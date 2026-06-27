@@ -1,0 +1,47 @@
+# Windows 客戶端計劃
+
+## 定位
+
+Windows GUI 是 MVP 一部分，也是第一個完整客戶端。
+
+## 技術棧
+
+- Tauri。
+- TypeScript UI。
+- Rust client core。
+- SQLite local store。
+- notify / ReadDirectoryChangesW。
+
+## MVP 功能
+
+- 帳密登入。
+- 裝置註冊。
+- 建立遊戲。
+- 為遊戲選擇多個同步檔案與目錄。
+- 預設自動同步。
+- 手動同步。
+- 版本歷史。
+- 還原前備份。
+- 本地備份保留設定，預設 5 份。
+- snapshot retention 設定，預設 20 版。
+- 衝突 UI：顯示時間、裝置、高亮最新版本。
+
+## 檔案偵測
+
+- watcher + periodic scan。
+- debounce 10 秒。
+- 檔案穩定後才 hash / upload。
+- 離線時建立 pending job。
+
+## 大檔案
+
+- 使用 presigned URL。
+- 上傳失敗可 retry。
+- 未完成上傳不建立 completed snapshot。
+
+## 驗收
+
+- 使用者可選多個目錄與檔案同步。
+- Windows 預設自動同步。
+- 衝突畫面清楚標示最新版本與裝置。
+- 外網 HTTPS server 可正常登入與同步。

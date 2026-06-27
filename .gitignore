@@ -1,0 +1,49 @@
+# OS / editors
+.DS_Store
+Thumbs.db
+desktop.ini
+.idea/
+.vscode/
+
+# Secrets / local config
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+
+# Logs / runtime data
+*.log
+*.db
+*.sqlite
+.savehub/
+
+# Go
+bin/
+*.test
+coverage.out
+
+# Rust
+target/
+**/*.rs.bk
+
+# Node / Tauri
+node_modules/
+dist/
+src-tauri/target/
+
+# Android / Gradle
+.gradle/
+local.properties
+**/build/
+*.apk
+*.aab
+
+# Deploy local data
+deploy/data/
+postgres_data/
+minio_data/
+caddy_data/
+
+# Local caches
+.cache/

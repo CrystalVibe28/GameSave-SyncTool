@@ -1,0 +1,59 @@
+# Android 客戶端計劃
+
+## 定位
+
+Android 只服務 Winlator / mtool 相關本地遊戲庫，不納入一般 Android 原生遊戲。預設只手動同步。
+
+## 技術棧
+
+- Kotlin。
+- Jetpack Compose。
+- Room。
+- Storage Access Framework。
+- DocumentFile。
+- WorkManager，後期。
+- Foreground Service，後期大量同步。
+
+## 路徑策略
+
+MVP 採使用者自選本地遊戲庫根目錄與同步目標。
+
+建議預設：
+
+```text
+/storage/emulated/0/Games
+```
+
+原則：
+
+- 透過 SAF 選擇目錄。
+- 保存 persisted URI permission。
+- 不深度支援 `/Android/data`。
+- 不同步一般 Android 原生遊戲資料。
+- Winlator / mtool 由使用者自行指到可被 SAF 存取的遊戲庫。
+
+## MVP 功能
+
+- 帳密登入。
+- 裝置註冊。
+- 選擇本地遊戲庫根目錄。
+- 為遊戲選擇同步檔案與目錄。
+- 手動 scan。
+- 手動 upload / download。
+- Room 保存 games、targets、jobs、snapshots。
+- conflict 顯示時間、裝置、高亮最新版本。
+- 還原前備份，預設保留 5 份。
+
+## 後期
+
+- WorkManager 排程。
+- Foreground Service 大量同步。
+- Winlator / mtool 路徑教學。
+- 公共遊戲清單庫套用。
+
+## 驗收
+
+- App 重啟後 SAF permission 仍可用。
+- Android 可手動同步使用者選定目標。
+- 不依賴背景 WebSocket。
+- 不要求 `/Android/data` 權限。

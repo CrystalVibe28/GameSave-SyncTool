@@ -1,0 +1,27 @@
+# 已確認決策
+
+## 2026-06-28 使用者確認
+
+- 產品是個人自架工具。
+- Server 使用 Go，client core 使用 Rust。
+- Storage 採 S3-compatible。
+- 部署目標是家用 NAS + Docker。
+- 需要能直接公開 HTTPS 給外網。
+- 帳號系統需要完整註冊 / 登入 / refresh token。
+- 裝置加入採帳密登入。
+- MVP 不做端對端加密。
+- 第一版讓使用者自選同步檔案與目錄，可多選。
+- 後期加入公共遊戲清單庫，保存遊戲引擎、存檔位置與同步規則。
+- Android 不納入一般 Android 原生遊戲。
+- Android 使用 SAF 選本地遊戲庫根目錄，預設建議 `/storage/emulated/0/Games`，不深度支援 `/Android/data`。
+- Windows / Linux 預設自動同步。
+- Android 預設手動同步。
+- 衝突保留雙版本，由使用者選；標示時間、裝置、高亮最新版本。
+- snapshot 保留版數由使用者設定，預設每款遊戲 20 版。
+- 本地備份由系統決策：還原前備份，預設每款遊戲保留最近 5 份，可調。
+- 需要支援大檔案。
+- 離線時允許累積本地變更，恢復連線後同步。
+- Windows GUI 是 MVP 一部分。
+- Linux 第一版只做 CLI。
+- 專案會開源，授權暫不決定。
+- 實作順序：通訊架構完整規劃、Docker 伺服端、Windows 客戶端、Android 客戶端。

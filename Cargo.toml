@@ -1,0 +1,6 @@
+[workspace]
+members = [
+  "crates/savehub-core",
+  "client-cli",
+]
+resolver = "3"
