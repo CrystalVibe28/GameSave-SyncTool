@@ -7,6 +7,13 @@
 - 先讀 `plan/README.md`，再依任務讀相關計劃文件。
 - 變更以最小可用為準；不要為未確認需求新增依賴、抽象或腳手架。
 
+## 分支規則
+
+- 執行任務時，優先選擇已有且符合用處的分支進行開發。
+- 開發前先從 `master` 合併最新進度到工作分支。
+- 需要建立新分支時，分支名稱使用 `<type>/<short-summary>`，例如 `feat/server-auth` 或 `fix/sync-conflict`。
+- 建立新分支後，需在 `AGENTS.md` 簡短記錄該分支的用途。
+
 ## 專案架構
 
 - `api/`：OpenAPI 契約，server 與 client 共用。
