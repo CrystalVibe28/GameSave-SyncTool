@@ -44,11 +44,11 @@
 
 ## Milestone 5：Windows Core
 
-- local sqlite。
 - scanner。
 - manifest builder。
 - BLAKE3。
-- job queue。
+- sync planner。
+- conflict 判斷。
 - backup / restore。
 
 ## Milestone 6：Windows GUI
@@ -57,12 +57,14 @@
 - game list。
 - sync target picker。
 - auto sync settings。
+- local sqlite / job queue。
 - history。
 - conflict resolver。
 
 ## Milestone 7：Android MVP
 
 - login。
+- Kotlin 實作相同 API / manifest / sync 規則。
 - SAF root picker。
 - target picker。
 - manual upload / download。

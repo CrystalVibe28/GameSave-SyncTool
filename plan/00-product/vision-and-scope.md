@@ -25,7 +25,7 @@ SaveHub 要做成個人自架的遊戲存檔同步管理工具。第一版不假
 - 完整帳號系統：註冊、登入、access token、refresh token。
 - 使用者自選同步目標：每款遊戲可設定多個檔案與目錄。
 - Windows GUI：登入、設定同步目標、自動同步、版本歷史、衝突處理。
-- Rust client core：manifest、BLAKE3、job queue、備份與還原。
+- Rust client core：manifest、BLAKE3、sync planner、備份與還原；MVP 先服務 Windows，Android 先用 Kotlin 實作相同規則。
 - S3-compatible storage 與 presigned URL。
 - Server snapshot retention：預設每款遊戲 20 版，可由使用者設定。
 - 本地還原備份：預設每款遊戲保留 5 份，可由使用者設定。

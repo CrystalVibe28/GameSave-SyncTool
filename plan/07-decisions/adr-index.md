@@ -6,9 +6,9 @@
 
 理由：個人自架 + 外網 HTTPS 已能覆蓋目標場景，P2P 會增加 NAT traversal 與衝突處理成本。
 
-## ADR-002：Server 使用 Go，Client Core 使用 Rust
+## ADR-002：Server 使用 Go，Windows/Linux Client Core 使用 Rust
 
-理由：Go 適合 API server 與 Docker 部署；Rust 適合檔案掃描、hash、manifest、client core。
+理由：Go 適合 API server 與 Docker 部署；Rust 適合 Windows / Linux 的檔案掃描、hash、manifest 與 sync planner。Android MVP 先用 Kotlin 實作同一協議，不導入 UniFFI。
 
 ## ADR-003：MVP 使用 S3-compatible Storage
 

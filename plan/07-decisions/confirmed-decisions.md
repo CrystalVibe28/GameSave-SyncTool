@@ -3,7 +3,7 @@
 ## 2026-06-28 使用者確認
 
 - 產品是個人自架工具。
-- Server 使用 Go，client core 使用 Rust。
+- Server 使用 Go，client core 使用 Rust；Rust core 先服務 Windows 與後續 Linux，Android MVP 先用 Kotlin 實作相同協議，不導入 UniFFI。
 - Storage 採 S3-compatible。
 - 部署目標是家用 NAS + Docker。
 - 需要能直接公開 HTTPS 給外網。

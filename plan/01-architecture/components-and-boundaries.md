@@ -20,20 +20,34 @@ Server 不負責：
 - 在 server 端 merge 存檔。
 - 信任 client 提供的絕對路徑。
 
-## Client Core 邊界
+## Client 邊界
 
-Client Core 負責：
+Client 端整體負責：
 
 - 掃描 save path。
 - 產生 manifest。
 - 計算 BLAKE3。
 - hash cache。
 - sync planner。
-- transfer manager。
+- transfer job。
 - staging / backup / restore。
 - local sqlite / Room metadata。
 
-Client Core 不負責：
+Rust Client Core MVP 先負責：
+
+- Windows / Linux 一般檔案系統 scanner。
+- manifest / hashing / hash cache。
+- sync planner / conflict 判斷。
+- backup / restore。
+
+Rust Client Core MVP 暫不負責：
+
+- Android SAF / Room integration。
+- 跨 Android / Rust 的 local DB 抽象。
+- 完整 transfer manager 框架。
+- daemon / WorkManager / background scheduler 抽象。
+
+Client 端不負責：
 
 - 直接操作 server DB。
 - 繞過 API 存取 storage。
@@ -41,7 +55,7 @@ Client Core 不負責：
 
 ## Platform Adapter
 
-平台差異只能放在 Platform Adapter：
+平台差異放在平台層；Rust sync core 不散落平台 if/else，也不在 Android MVP 強行導入 Adapter：
 
 ```text
 WindowsAdapter
@@ -54,7 +68,7 @@ AndroidAdapter
   -> SAF / WorkManager / BatteryManager / ConnectivityManager
 ```
 
-Sync Core 不應散落平台 if/else。
+Android MVP 先以 Kotlin + SAF 實作同一套協議與規則，等協議穩定後再評估 UniFFI。
 
 ## 儲存邊界
 

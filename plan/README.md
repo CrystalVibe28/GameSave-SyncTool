@@ -8,7 +8,7 @@ SaveHub 是一套面向 Windows、Android 與 Linux 的個人自架遊戲存檔�
 - 部署目標：家用 NAS + Docker，並可直接公開 HTTPS 給外網。
 - 架構：中心伺服器式同步，MVP 不做 P2P。
 - Server：Go + PostgreSQL + S3-compatible object storage。
-- Client Core：Rust。
+- Client Core：Rust，MVP 先服務 Windows；後續 Linux CLI 共用；Android 先以 Kotlin 實作相同協議，不在 MVP 導入 UniFFI。
 - Storage：MVP 直接使用 S3-compatible，建議 MinIO；不再以 LocalStorage 作正式 MVP。
 - 帳號：完整註冊 / 登入 / refresh token。
 - 裝置加入：帳密登入，不做 pairing code / QR code。
@@ -73,6 +73,6 @@ MVP 必須包含：
 - Docker Compose：API Server、PostgreSQL、MinIO、HTTPS reverse proxy。
 - Go Server：auth、device、sync target、snapshot、blob、conflict、retention。
 - Windows GUI：登入、自選同步檔案/目錄、自動同步、衝突處理、歷史與還原。
-- Rust Client Core：掃描、manifest、hash、job queue、備份、restore。
+- Rust Client Core：Windows 掃描、manifest、hash、sync planner、備份、restore。
 
-Android 是 MVP 後第一個平台擴充，Linux CLI 放在 Android 後。
+Android 是 MVP 後第一個平台擴充，Linux CLI 放在 Android 後。Android 第一版共用 API / manifest / sync 規則，不共用 Rust 程式碼。

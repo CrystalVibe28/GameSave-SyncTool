@@ -41,6 +41,7 @@
 ## Phase 3：Android 客戶端 MVP
 
 - Kotlin + Jetpack Compose。
+- 共用 API / manifest / sync 規則，不導入 Rust UniFFI。
 - SAF 選擇本地遊戲庫。
 - 手動同步。
 - Room local store。
@@ -50,6 +51,7 @@
 ## Phase 4：Linux CLI
 
 - Rust CLI。
+- 共用 Rust client core。
 - login。
 - game / target。
 - upload / pull / restore。

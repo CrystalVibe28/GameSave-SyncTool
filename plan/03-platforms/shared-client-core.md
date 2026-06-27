@@ -2,22 +2,40 @@
 
 ## 目標
 
-共用核心讓 Windows、Linux CLI / daemon 共享同步邏輯。Android 可先用 Kotlin 實作相同協議；等協議穩定後再評估 UniFFI 共用 Rust core。
+Rust 共用核心先讓 Windows Tauri 與後續 Linux CLI / daemon 共享同步邏輯。
+
+Android MVP 先用 Kotlin 實作相同 API、manifest 與 sync 規則；等協議穩定且重複成本明顯後，再評估 UniFFI 共用 Rust core。
+
+## MVP 範圍
+
+Rust core 放入：
+
+- manifest model / builder。
+- hashing。
+- hash cache 規則。
+- sync planner。
+- 一般檔案系統 scanner。
+- conflict 判斷。
+- backup / restore。
+
+暫不放入：
+
+- Android UniFFI binding。
+- 跨 Android / Rust 的 local DB 抽象。
+- 完整 transfer manager 框架。
+- daemon / WorkManager / background scheduler 抽象。
+- game detector 大框架。
 
 ## 模組
 
 ```text
 scanner
-game_detector
 manifest
 hashing
 hash_cache
 sync_planner
-transfer
-local_store
 backup_restore
 conflict
-platform_adapter
 ```
 
 ## Scanner
