@@ -11,6 +11,8 @@
 
 - 執行任務時，優先選擇已有且符合用處的分支進行開發。
 - 開發前先從 `master` 合併最新進度到工作分支。
+- 合併工作分支回 `master` 時，使用 Three-way Merge（例如 `git merge --no-ff <branch>`），不要使用 fast-forward。
+- 合併工作分支回 `master` 的 merge commit 訊息使用 `合併 <分支> 到 master`，例如 `合併 docs/openapi-full-spec 到 master`。
 - 需要建立新分支時，分支名稱使用 `<type>/<short-summary>`，例如 `feat/server-auth` 或 `fix/sync-conflict`。
 - 建立新分支後，需在 `AGENTS.md` 簡短記錄該分支的用途。
 
