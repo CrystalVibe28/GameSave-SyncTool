@@ -33,3 +33,7 @@
 - 不 commit secret、真實遊戲存檔或大型 fixture。
 - `.env.example` 可 commit，`.env*` 不可 commit。
 - 基本檢查：`go test ./...`、`cargo test --workspace`、`docker compose -f deploy/compose.yaml config`。
+
+## 分支記錄
+
+- `docs/openapi-full-spec`：Milestone 0 通訊架構完整規劃，撰寫完整的 OpenAPI 3.1 規格。

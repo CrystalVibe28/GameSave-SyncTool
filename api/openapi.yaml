@@ -2,38 +2,2022 @@ openapi: 3.1.0
 info:
   title: SaveHub API
   version: 0.1.0
-  description: Personal self-hosted game save sync API.
+  contact:
+    name: SaveHub
+  description: |
+    SaveHub — 個人自架遊戲存檔同步管理系統 API。
+
+    ## 認證
+
+    除 health check 與 auth 相關 endpoint 外，所有 API 皆需 Bearer JWT access token。
+    Access token 有效期為 15 分鐘，過期後使用 refresh token 換取新的 token pair。
+    Refresh token 使用 rotation 機制：每次 refresh 產生新 token 並撤銷舊的。
+
+    ## Blob 傳輸
+
+    檔案內容（blob）不經由 API server body 傳輸。Client 向 API 申請 presigned URL，
+    直接與 S3-compatible storage（MinIO）互動，上傳/下載完成後回報 API server。
+
+    ## WebSocket 即時通知
+
+    Client 可連線 `/api/v1/ws?token=<accessToken>` 接收即時事件通知。
+    WebSocket 僅做通知推送，不做狀態提交。Client 必須能在無 WebSocket 時透過 polling 工作。
+
+    心跳：server 每 30 秒 ping，client 60 秒無 pong 則斷線。
+
 servers:
   - url: http://localhost:8080
+    description: 本地開發
+  - url: https://{host}
+    description: 生產環境
+    variables:
+      host:
+        default: savehub.example.com
+        description: 自架主機的 FQDN
+
+security:
+  - BearerAuth: []
+
+tags:
+  - name: auth
+    description: 註冊、登入、token 管理
+  - name: devices
+    description: 裝置管理
+  - name: games
+    description: 遊戲管理
+  - name: sync-targets
+    description: 同步目標管理
+  - name: snapshots
+    description: Snapshot 生命週期
+  - name: blobs
+    description: Blob 存取與 presigned URL
+  - name: retention
+    description: Snapshot 保留策略
+  - name: conflicts
+    description: 衝突偵測與解決
+  - name: health
+    description: 健康檢查
+  - name: websocket
+    description: WebSocket 即時通知
+
+# ──────────────────────────────────────────────
+# Paths
+# ──────────────────────────────────────────────
 paths:
-  /healthz:
-    get:
-      summary: Health check
+  # ── Auth ────────────────────────────────────
+  /api/v1/auth/register:
+    post:
+      operationId: register
+      tags: [auth]
+      summary: 註冊新使用者
+      description: 建立新使用者帳號。密碼以 Argon2id 雜湊存儲。
+      security: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/RegisterRequest"
       responses:
-        "200":
-          description: API process is running.
+        "201":
+          description: 註冊成功
           content:
             application/json:
               schema:
-                $ref: "#/components/schemas/Status"
-  /readyz:
-    get:
-      summary: Readiness check
-      responses:
-        "200":
-          description: API dependencies are ready.
+                $ref: "#/components/schemas/User"
+        "400":
+          description: 驗證失敗
           content:
             application/json:
               schema:
-                $ref: "#/components/schemas/Status"
+                $ref: "#/components/schemas/Error"
+        "409":
+          description: 使用者名稱已被使用
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+
+  /api/v1/auth/login:
+    post:
+      operationId: login
+      tags: [auth]
+      summary: 登入並取得 token pair
+      description: |
+        登入成功後回傳 access token 與 refresh token。
+        同時自動建立或更新裝置記錄。
+      security: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/LoginRequest"
+      responses:
+        "200":
+          description: 登入成功
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/LoginResponse"
+        "401":
+          description: 帳號或密碼錯誤
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "429":
+          description: 超過速率限制
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+
+  /api/v1/auth/refresh:
+    post:
+      operationId: refreshToken
+      tags: [auth]
+      summary: 用 refresh token 換取新 token pair
+      description: |
+        Refresh token rotation：每次呼叫產生新的 access + refresh token，
+        舊的 refresh token 立即撤銷。
+      security: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/RefreshRequest"
+      responses:
+        "200":
+          description: Token 更新成功
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/RefreshResponse"
+        "401":
+          description: Refresh token 無效或已撤銷
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+
+  /api/v1/auth/logout:
+    post:
+      operationId: logout
+      tags: [auth]
+      summary: 登出並撤銷 refresh token
+      description: 撤銷指定的 refresh token，使其無法再用於換取新的 token pair。
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/LogoutRequest"
+      responses:
+        "204":
+          description: 登出成功
+        "401":
+          description: 未授權
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+
+  # ── Devices ─────────────────────────────────
+  /api/v1/devices:
+    get:
+      operationId: listDevices
+      tags: [devices]
+      summary: 列出使用者所有裝置
+      description: 回傳目前使用者名下的所有已註冊裝置。
+      responses:
+        "200":
+          description: 裝置列表
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/DeviceListResponse"
+        "401":
+          description: 未授權
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+
+  /api/v1/devices/{deviceId}:
+    delete:
+      operationId: revokeDevice
+      tags: [devices]
+      summary: 撤銷裝置
+      description: 撤銷指定裝置，同時刪除其所有 refresh token。
+      parameters:
+        - $ref: "#/components/parameters/DeviceId"
+      responses:
+        "204":
+          description: 裝置已撤銷
+        "401":
+          description: 未授權
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "404":
+          description: 裝置不存在
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+
+  # ── Games ───────────────────────────────────
+  /api/v1/games:
+    post:
+      operationId: createGame
+      tags: [games]
+      summary: 建立遊戲
+      description: 建立一款遊戲項目，作為同步目標與 snapshot 的容器。
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/CreateGameRequest"
+      responses:
+        "201":
+          description: 遊戲已建立
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Game"
+        "400":
+          description: 驗證失敗
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "401":
+          description: 未授權
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+
+    get:
+      operationId: listGames
+      tags: [games]
+      summary: 列出使用者所有遊戲
+      description: 分頁列出目前使用者建立的所有遊戲。
+      parameters:
+        - $ref: "#/components/parameters/Page"
+        - $ref: "#/components/parameters/PerPage"
+      responses:
+        "200":
+          description: 遊戲列表
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/GameListResponse"
+        "401":
+          description: 未授權
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+
+  /api/v1/games/{gameId}:
+    get:
+      operationId: getGame
+      tags: [games]
+      summary: 取得單一遊戲
+      description: 以 ID 取得遊戲的詳細資訊。
+      parameters:
+        - $ref: "#/components/parameters/GameId"
+      responses:
+        "200":
+          description: 遊戲詳情
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Game"
+        "401":
+          description: 未授權
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "404":
+          description: 遊戲不存在
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+
+    put:
+      operationId: updateGame
+      tags: [games]
+      summary: 更新遊戲資訊
+      description: 更新遊戲名稱等基本資訊。
+      parameters:
+        - $ref: "#/components/parameters/GameId"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/UpdateGameRequest"
+      responses:
+        "200":
+          description: 遊戲已更新
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Game"
+        "400":
+          description: 驗證失敗
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "401":
+          description: 未授權
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "404":
+          description: 遊戲不存在
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+
+  # ── Sync Targets ────────────────────────────
+  /api/v1/games/{gameId}/sync-targets:
+    post:
+      operationId: createSyncTarget
+      tags: [sync-targets]
+      summary: 建立同步目標
+      description: 為指定遊戲建立同步目標，定義要同步的本地檔案或目錄路徑與 glob 規則。
+      parameters:
+        - $ref: "#/components/parameters/GameId"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/CreateSyncTargetRequest"
+      responses:
+        "201":
+          description: 同步目標已建立
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/SyncTarget"
+        "400":
+          description: 驗證失敗
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "401":
+          description: 未授權
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "404":
+          description: 遊戲不存在
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "409":
+          description: 同裝置同路徑的同步目標已存在
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+
+    get:
+      operationId: listSyncTargets
+      tags: [sync-targets]
+      summary: 列出遊戲的同步目標
+      description: 列出指定遊戲下的所有同步目標（含所有裝置）。
+      parameters:
+        - $ref: "#/components/parameters/GameId"
+      responses:
+        "200":
+          description: 同步目標列表
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/SyncTargetListResponse"
+        "401":
+          description: 未授權
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "404":
+          description: 遊戲不存在
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+
+  /api/v1/sync-targets/{targetId}:
+    put:
+      operationId: updateSyncTarget
+      tags: [sync-targets]
+      summary: 更新同步目標
+      description: 更新同步目標的路徑提示或 glob 規則。
+      parameters:
+        - $ref: "#/components/parameters/TargetId"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/UpdateSyncTargetRequest"
+      responses:
+        "200":
+          description: 同步目標已更新
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/SyncTarget"
+        "400":
+          description: 驗證失敗
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "401":
+          description: 未授權
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "404":
+          description: 同步目標不存在
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+
+    delete:
+      operationId: deleteSyncTarget
+      tags: [sync-targets]
+      summary: 刪除同步目標
+      description: 刪除指定的同步目標。不影響已建立的 snapshot。
+      parameters:
+        - $ref: "#/components/parameters/TargetId"
+      responses:
+        "204":
+          description: 同步目標已刪除
+        "401":
+          description: 未授權
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "404":
+          description: 同步目標不存在
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+
+  # ── Snapshots ───────────────────────────────
+  /api/v1/games/{gameId}/latest:
+    get:
+      operationId: getLatestSnapshot
+      tags: [snapshots]
+      summary: 取得最新 completed snapshot
+      description: |
+        回傳指定遊戲的最新 completed snapshot。
+        若尚無任何 completed snapshot，回傳 404。
+      parameters:
+        - $ref: "#/components/parameters/GameId"
+      responses:
+        "200":
+          description: 最新 snapshot
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Snapshot"
+        "401":
+          description: 未授權
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "404":
+          description: 尚無任何 completed snapshot
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+
+  /api/v1/games/{gameId}/snapshots:
+    get:
+      operationId: listSnapshots
+      tags: [snapshots]
+      summary: 列出 snapshot 歷史
+      description: 分頁列出指定遊戲的 snapshot 歷史，按建立時間降序排列。
+      parameters:
+        - $ref: "#/components/parameters/GameId"
+        - $ref: "#/components/parameters/Page"
+        - $ref: "#/components/parameters/PerPage"
+      responses:
+        "200":
+          description: Snapshot 列表
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/SnapshotListResponse"
+        "401":
+          description: 未授權
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "404":
+          description: 遊戲不存在
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+
+    post:
+      operationId: createSnapshot
+      tags: [snapshots]
+      summary: 建立 snapshot（上傳流程起點）
+      description: |
+        Client 在本地掃描完檔案、產生 manifest 後呼叫此 endpoint。
+
+        **衝突偵測**：Server 檢查 `baseSnapshotId` 是否等於目前 latest completed snapshot。
+        若不一致，回傳 409 Conflict 並自動建立 conflict record。
+
+        成功時，Server 回傳 snapshot ID 與 `missingBlobHashes`（server 沒有的 blob），
+        Client 需逐一上傳這些 blob。
+      parameters:
+        - $ref: "#/components/parameters/GameId"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/CreateSnapshotRequest"
+      responses:
+        "201":
+          description: Snapshot 已建立，回傳需要上傳的 blob 清單
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/CreateSnapshotResponse"
+        "400":
+          description: 驗證失敗
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "401":
+          description: 未授權
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "404":
+          description: 遊戲不存在
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "409":
+          description: |
+            Snapshot 衝突：baseSnapshotId 不等於 server 上的 latest completed snapshot。
+            Server 已自動建立 conflict record。
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/SnapshotConflictError"
+
+  /api/v1/snapshots/{snapshotId}:
+    get:
+      operationId: getSnapshot
+      tags: [snapshots]
+      summary: 取得 snapshot 詳情
+      description: 回傳 snapshot 完整資訊，包含 manifest。
+      parameters:
+        - $ref: "#/components/parameters/SnapshotId"
+      responses:
+        "200":
+          description: Snapshot 詳情
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Snapshot"
+        "401":
+          description: 未授權
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "404":
+          description: Snapshot 不存在
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+
+  /api/v1/snapshots/{snapshotId}/complete:
+    post:
+      operationId: completeSnapshot
+      tags: [snapshots]
+      summary: 標記 snapshot 為 completed
+      description: |
+        Client 上傳所有 missing blob 後呼叫此 endpoint。
+        Server 驗證所有 manifest 中的 blob 皆已存在，然後將 snapshot 標記為 completed。
+      parameters:
+        - $ref: "#/components/parameters/SnapshotId"
+      responses:
+        "200":
+          description: Snapshot 已標記為 completed
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Snapshot"
+        "400":
+          description: 仍有 blob 未上傳
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "401":
+          description: 未授權
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "404":
+          description: Snapshot 不存在
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "409":
+          description: Snapshot 已完成或已失敗
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+
+  /api/v1/snapshots/{snapshotId}/fail:
+    post:
+      operationId: failSnapshot
+      tags: [snapshots]
+      summary: 標記 snapshot 為 failed
+      description: Client 上傳過程中發生不可恢復錯誤時呼叫。
+      parameters:
+        - $ref: "#/components/parameters/SnapshotId"
+      responses:
+        "200":
+          description: Snapshot 已標記為 failed
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Snapshot"
+        "401":
+          description: 未授權
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "404":
+          description: Snapshot 不存在
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "409":
+          description: Snapshot 已完成或已失敗
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+
+  # ── Blobs ───────────────────────────────────
+  /api/v1/blobs/{hash}:
+    get:
+      operationId: getBlobStatus
+      tags: [blobs]
+      summary: 檢查 blob 是否已存在
+      description: 以 BLAKE3 hash 查詢 blob 是否已在 storage 中。用於 client 端去重判斷。
+      parameters:
+        - $ref: "#/components/parameters/BlobHash"
+      responses:
+        "200":
+          description: Blob 狀態
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/BlobStatusResponse"
+        "401":
+          description: 未授權
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+
+  /api/v1/blobs/{hash}/upload-url:
+    post:
+      operationId: createBlobUploadUrl
+      tags: [blobs]
+      summary: 取得 presigned upload URL
+      description: |
+        回傳一個 presigned PUT URL，有效期 15 分鐘。
+        Client 直接將檔案 PUT 到此 URL（繞過 API server）。
+      parameters:
+        - $ref: "#/components/parameters/BlobHash"
+      responses:
+        "200":
+          description: Presigned upload URL
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/PresignedUrlResponse"
+        "401":
+          description: 未授權
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+
+  /api/v1/blobs/{hash}/download-url:
+    post:
+      operationId: createBlobDownloadUrl
+      tags: [blobs]
+      summary: 取得 presigned download URL
+      description: |
+        回傳一個 presigned GET URL，有效期 15 分鐘。
+        Client 直接從此 URL 下載檔案。
+      parameters:
+        - $ref: "#/components/parameters/BlobHash"
+      responses:
+        "200":
+          description: Presigned download URL
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/PresignedUrlResponse"
+        "401":
+          description: 未授權
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "404":
+          description: Blob 不存在
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+
+  /api/v1/blobs/{hash}/complete:
+    post:
+      operationId: completeBlobUpload
+      tags: [blobs]
+      summary: 通知 blob 上傳完成
+      description: |
+        Client 透過 presigned URL 上傳完成後呼叫此 endpoint。
+        Server 驗證 blob 已存在於 storage 中，並記錄 metadata。
+      parameters:
+        - $ref: "#/components/parameters/BlobHash"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/BlobCompleteRequest"
+      responses:
+        "200":
+          description: Blob 上傳確認完成
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/BlobStatusResponse"
+        "400":
+          description: 驗證失敗（hash 不符或大小不符）
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "401":
+          description: 未授權
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+
+  # ── Retention ───────────────────────────────
+  /api/v1/games/{gameId}/retention:
+    get:
+      operationId: getRetention
+      tags: [retention]
+      summary: 取得 snapshot 保留設定
+      description: 取得指定遊戲的 snapshot 保留版數設定。
+      parameters:
+        - $ref: "#/components/parameters/GameId"
+      responses:
+        "200":
+          description: 保留設定
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/RetentionSettings"
+        "401":
+          description: 未授權
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "404":
+          description: 遊戲不存在
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+
+    put:
+      operationId: updateRetention
+      tags: [retention]
+      summary: 更新 snapshot 保留設定
+      description: 更新指定遊戲的 snapshot 最大保留版數。Server 會在下次 snapshot 完成時自動清理超出的舊版本。
+      parameters:
+        - $ref: "#/components/parameters/GameId"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/UpdateRetentionRequest"
+      responses:
+        "200":
+          description: 保留設定已更新
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/RetentionSettings"
+        "400":
+          description: 驗證失敗
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "401":
+          description: 未授權
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "404":
+          description: 遊戲不存在
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+
+  # ── Conflicts ───────────────────────────────
+  /api/v1/conflicts:
+    get:
+      operationId: listConflicts
+      tags: [conflicts]
+      summary: 列出使用者的衝突
+      description: 預設只列出 status=open 的衝突。可用 status 參數篩選。
+      parameters:
+        - name: status
+          in: query
+          schema:
+            type: string
+            enum: [open, resolved, all]
+            default: open
+          description: 篩選衝突狀態
+      responses:
+        "200":
+          description: 衝突列表
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ConflictListResponse"
+        "401":
+          description: 未授權
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+
+  /api/v1/conflicts/{conflictId}:
+    get:
+      operationId: getConflict
+      tags: [conflicts]
+      summary: 取得衝突詳情
+      description: |
+        回傳衝突記錄以及雙方 snapshot（含 manifest），
+        讓 UI 能顯示版本時間、裝置名稱並高亮最新版本。
+      parameters:
+        - $ref: "#/components/parameters/ConflictId"
+      responses:
+        "200":
+          description: 衝突詳情
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ConflictDetailResponse"
+        "401":
+          description: 未授權
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "404":
+          description: 衝突不存在
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+
+  /api/v1/conflicts/{conflictId}/resolve:
+    post:
+      operationId: resolveConflict
+      tags: [conflicts]
+      summary: 解決衝突
+      description: |
+        選擇保留本地版本或遠端版本。
+
+        - **keep_local**：client 需以 remoteSnapshotId 為 base 重新上傳本地版本。
+        - **keep_remote**：client 下載 remote snapshot 並套用至本地。
+      parameters:
+        - $ref: "#/components/parameters/ConflictId"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/ResolveConflictRequest"
+      responses:
+        "200":
+          description: 衝突已解決
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Conflict"
+        "400":
+          description: 驗證失敗
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "401":
+          description: 未授權
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "404":
+          description: 衝突不存在
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "409":
+          description: 衝突已解決
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+
+  # ── Health ──────────────────────────────────
+  /api/v1/health:
+    get:
+      operationId: healthCheck
+      tags: [health]
+      summary: 存活檢查
+      description: 確認 API server 程序正在運行。不檢查外部依賴。
+      security: []
+      responses:
+        "200":
+          description: API 程序正在運行
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/HealthResponse"
+
+  /api/v1/health/ready:
+    get:
+      operationId: readinessCheck
+      tags: [health]
+      summary: 就緒檢查
+      description: 檢查 PostgreSQL 與 MinIO/S3 連線是否正常。
+      security: []
+      responses:
+        "200":
+          description: 所有依賴已就緒
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/HealthResponse"
+        "503":
+          description: 部分依賴不可用
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/HealthResponse"
+
+  # ── WebSocket ───────────────────────────────
+  /api/v1/ws:
+    get:
+      operationId: websocketConnect
+      tags: [websocket]
+      summary: WebSocket 即時通知連線
+      description: |
+        升級為 WebSocket 連線以接收即時事件通知。
+
+        **認證**：在 query parameter 中帶入 access token。
+
+        **心跳**：server 每 30 秒發送 ping frame，client 須在 60 秒內回覆 pong，否則斷線。
+
+        **事件格式**：所有事件為 JSON，以 `type` 欄位區分事件種類。
+        支援的事件類型請參見 WebSocketEvent schema。
+
+        **注意**：WebSocket 僅做通知推送。Client 收到通知後應呼叫對應的 REST API 取得完整資料。
+        Client 必須能在無 WebSocket 時透過 polling 正常工作。
+      security: []
+      parameters:
+        - name: token
+          in: query
+          required: true
+          schema:
+            type: string
+          description: JWT access token
+      responses:
+        "101":
+          description: 升級為 WebSocket 連線
+        "200":
+          description: WebSocket 連線已建立（HTTP 升級前的 OK 回應）
+        "401":
+          description: Token 無效或已過期
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+
+# ──────────────────────────────────────────────
+# Components
+# ──────────────────────────────────────────────
 components:
+  # ── Security Schemes ────────────────────────
+  securitySchemes:
+    BearerAuth:
+      type: http
+      scheme: bearer
+      bearerFormat: JWT
+      description: |
+        JWT access token，有效期 15 分鐘。
+        過期後使用 /api/v1/auth/refresh 換取新的 token pair。
+
+  # ── Parameters ──────────────────────────────
+  parameters:
+    DeviceId:
+      name: deviceId
+      in: path
+      required: true
+      schema:
+        type: string
+        format: uuid
+      description: 裝置 ID
+
+    GameId:
+      name: gameId
+      in: path
+      required: true
+      schema:
+        type: string
+        format: uuid
+      description: 遊戲 ID
+
+    TargetId:
+      name: targetId
+      in: path
+      required: true
+      schema:
+        type: string
+        format: uuid
+      description: 同步目標 ID
+
+    SnapshotId:
+      name: snapshotId
+      in: path
+      required: true
+      schema:
+        type: string
+        format: uuid
+      description: Snapshot ID
+
+    ConflictId:
+      name: conflictId
+      in: path
+      required: true
+      schema:
+        type: string
+        format: uuid
+      description: 衝突 ID
+
+    BlobHash:
+      name: hash
+      in: path
+      required: true
+      schema:
+        type: string
+        pattern: "^[0-9a-f]{64}$"
+      description: BLAKE3 hex digest（64 字元）
+
+    Page:
+      name: page
+      in: query
+      schema:
+        type: integer
+        minimum: 1
+        default: 1
+      description: 頁碼（從 1 開始）
+
+    PerPage:
+      name: perPage
+      in: query
+      schema:
+        type: integer
+        minimum: 1
+        maximum: 100
+        default: 20
+      description: 每頁筆數
+
+  # ── Schemas ─────────────────────────────────
   schemas:
-    Status:
+    # ── Error ─────────────────────────────────
+    Error:
+      type: object
+      required:
+        - error
+      properties:
+        error:
+          type: object
+          required:
+            - code
+            - message
+            - requestId
+          properties:
+            code:
+              $ref: "#/components/schemas/ErrorCode"
+            message:
+              type: string
+              description: 人可讀的錯誤訊息
+            requestId:
+              type: string
+              format: uuid
+              description: 可追蹤的請求 ID
+
+    ErrorCode:
+      type: string
+      description: 所有已知的機器可讀錯誤碼
+      enum:
+        # Auth
+        - invalid_credentials
+        - username_taken
+        - token_expired
+        - token_invalid
+        - refresh_token_revoked
+        # Device
+        - device_not_found
+        # Game
+        - game_not_found
+        # Sync Target
+        - sync_target_not_found
+        - duplicate_sync_target
+        # Snapshot
+        - snapshot_not_found
+        - snapshot_conflict
+        - snapshot_already_completed
+        - snapshot_already_failed
+        - snapshot_blobs_missing
+        # Blob
+        - blob_not_found
+        - blob_hash_mismatch
+        # Conflict
+        - conflict_not_found
+        - conflict_already_resolved
+        # General
+        - validation_error
+        - rate_limited
+        - internal_error
+
+    SnapshotConflictError:
+      type: object
+      description: Snapshot 衝突時的錯誤回應，額外包含 conflictId
+      required:
+        - error
+      properties:
+        error:
+          type: object
+          required:
+            - code
+            - message
+            - requestId
+            - conflictId
+          properties:
+            code:
+              type: string
+              const: snapshot_conflict
+            message:
+              type: string
+            requestId:
+              type: string
+              format: uuid
+            conflictId:
+              type: string
+              format: uuid
+              description: 自動建立的 conflict record ID
+
+    # ── Pagination ────────────────────────────
+    PaginationMeta:
+      type: object
+      required:
+        - total
+        - page
+        - perPage
+        - totalPages
+      properties:
+        total:
+          type: integer
+          minimum: 0
+          description: 總筆數
+        page:
+          type: integer
+          minimum: 1
+          description: 目前頁碼
+        perPage:
+          type: integer
+          minimum: 1
+          description: 每頁筆數
+        totalPages:
+          type: integer
+          minimum: 0
+          description: 總頁數
+
+    # ── Domain Models ─────────────────────────
+    User:
+      type: object
+      required:
+        - id
+        - username
+        - createdAt
+      properties:
+        id:
+          type: string
+          format: uuid
+        username:
+          type: string
+          minLength: 3
+          maxLength: 32
+        createdAt:
+          type: string
+          format: date-time
+
+    Device:
+      type: object
+      required:
+        - id
+        - name
+        - platform
+        - lastSeenAt
+        - createdAt
+      properties:
+        id:
+          type: string
+          format: uuid
+        name:
+          type: string
+          maxLength: 64
+        platform:
+          type: string
+          enum:
+            - windows
+            - linux
+            - android
+        lastSeenAt:
+          type: string
+          format: date-time
+        createdAt:
+          type: string
+          format: date-time
+
+    Game:
+      type: object
+      required:
+        - id
+        - name
+        - createdAt
+        - updatedAt
+      properties:
+        id:
+          type: string
+          format: uuid
+        name:
+          type: string
+          maxLength: 128
+        createdAt:
+          type: string
+          format: date-time
+        updatedAt:
+          type: string
+          format: date-time
+
+    SyncTarget:
+      type: object
+      required:
+        - id
+        - gameId
+        - deviceId
+        - kind
+        - localPathHint
+        - includePatterns
+        - excludePatterns
+        - createdAt
+      properties:
+        id:
+          type: string
+          format: uuid
+        gameId:
+          type: string
+          format: uuid
+        deviceId:
+          type: string
+          format: uuid
+        kind:
+          type: string
+          enum:
+            - file
+            - directory
+        localPathHint:
+          type: string
+          description: |
+            使用者本地路徑。Server 僅作顯示與 client 端映射用途，
+            不使用此路徑組成 storage key。
+        includePatterns:
+          type: array
+          items:
+            type: string
+          description: Glob 包含規則
+        excludePatterns:
+          type: array
+          items:
+            type: string
+          description: Glob 排除規則
+        createdAt:
+          type: string
+          format: date-time
+
+    ManifestEntry:
+      type: object
+      required:
+        - path
+        - hash
+        - size
+        - modifiedAt
+      properties:
+        path:
+          type: string
+          description: 相對路徑（相對於 sync target 根目錄）
+        hash:
+          type: string
+          pattern: "^[0-9a-f]{64}$"
+          description: BLAKE3 hex digest
+        size:
+          type: integer
+          format: int64
+          minimum: 0
+          description: 檔案大小（bytes）
+        modifiedAt:
+          type: string
+          format: date-time
+          description: 檔案最後修改時間
+
+    Manifest:
+      type: object
+      required:
+        - entries
+      properties:
+        entries:
+          type: array
+          items:
+            $ref: "#/components/schemas/ManifestEntry"
+
+    Snapshot:
+      type: object
+      required:
+        - id
+        - gameId
+        - deviceId
+        - status
+        - manifest
+        - createdAt
+      properties:
+        id:
+          type: string
+          format: uuid
+        gameId:
+          type: string
+          format: uuid
+        deviceId:
+          type: string
+          format: uuid
+        baseSnapshotId:
+          type:
+            - string
+            - "null"
+          format: uuid
+          description: 上一個 snapshot ID；首次上傳為 null
+        status:
+          type: string
+          enum:
+            - pending
+            - uploading
+            - completed
+            - failed
+        manifest:
+          $ref: "#/components/schemas/Manifest"
+        createdAt:
+          type: string
+          format: date-time
+        completedAt:
+          type:
+            - string
+            - "null"
+          format: date-time
+          description: Snapshot 完成時間；未完成時為 null
+
+    Conflict:
+      type: object
+      required:
+        - id
+        - gameId
+        - localSnapshotId
+        - remoteSnapshotId
+        - status
+        - createdAt
+      properties:
+        id:
+          type: string
+          format: uuid
+        gameId:
+          type: string
+          format: uuid
+        localSnapshotId:
+          type: string
+          format: uuid
+          description: Client 嘗試上傳的 snapshot ID
+        remoteSnapshotId:
+          type: string
+          format: uuid
+          description: Server 上的 latest completed snapshot ID
+        status:
+          type: string
+          enum:
+            - open
+            - resolved
+        resolution:
+          description: 解決方式；未解決時為 null
+          oneOf:
+            - type: string
+              enum:
+                - keep_local
+                - keep_remote
+            - type: "null"
+        resolvedAt:
+          type:
+            - string
+            - "null"
+          format: date-time
+          description: 解決時間；未解決時為 null
+        createdAt:
+          type: string
+          format: date-time
+
+    RetentionSettings:
+      type: object
+      required:
+        - gameId
+        - maxSnapshots
+      properties:
+        gameId:
+          type: string
+          format: uuid
+        maxSnapshots:
+          type: integer
+          minimum: 1
+          default: 20
+          description: 每款遊戲最多保留的 snapshot 版數
+
+    # ── Auth Request/Response ─────────────────
+    RegisterRequest:
+      type: object
+      required:
+        - username
+        - password
+      properties:
+        username:
+          type: string
+          minLength: 3
+          maxLength: 32
+        password:
+          type: string
+          minLength: 8
+          maxLength: 128
+
+    LoginRequest:
+      type: object
+      required:
+        - username
+        - password
+        - deviceName
+        - platform
+      properties:
+        username:
+          type: string
+        password:
+          type: string
+        deviceName:
+          type: string
+          maxLength: 64
+          description: 裝置顯示名稱
+        platform:
+          type: string
+          enum:
+            - windows
+            - linux
+            - android
+
+    LoginResponse:
+      type: object
+      required:
+        - accessToken
+        - refreshToken
+        - expiresIn
+        - user
+        - device
+      properties:
+        accessToken:
+          type: string
+          description: JWT access token
+        refreshToken:
+          type: string
+          description: Refresh token（rotation 機制）
+        expiresIn:
+          type: integer
+          description: Access token 有效秒數
+        user:
+          $ref: "#/components/schemas/User"
+        device:
+          $ref: "#/components/schemas/Device"
+
+    RefreshRequest:
+      type: object
+      required:
+        - refreshToken
+      properties:
+        refreshToken:
+          type: string
+
+    RefreshResponse:
+      type: object
+      required:
+        - accessToken
+        - refreshToken
+        - expiresIn
+      properties:
+        accessToken:
+          type: string
+        refreshToken:
+          type: string
+        expiresIn:
+          type: integer
+
+    LogoutRequest:
+      type: object
+      required:
+        - refreshToken
+      properties:
+        refreshToken:
+          type: string
+
+    # ── Device Response ───────────────────────
+    DeviceListResponse:
+      type: object
+      required:
+        - devices
+      properties:
+        devices:
+          type: array
+          items:
+            $ref: "#/components/schemas/Device"
+
+    # ── Game Request/Response ─────────────────
+    CreateGameRequest:
+      type: object
+      required:
+        - name
+      properties:
+        name:
+          type: string
+          maxLength: 128
+
+    UpdateGameRequest:
+      type: object
+      required:
+        - name
+      properties:
+        name:
+          type: string
+          maxLength: 128
+
+    GameListResponse:
+      type: object
+      required:
+        - games
+        - meta
+      properties:
+        games:
+          type: array
+          items:
+            $ref: "#/components/schemas/Game"
+        meta:
+          $ref: "#/components/schemas/PaginationMeta"
+
+    # ── Sync Target Request/Response ──────────
+    CreateSyncTargetRequest:
+      type: object
+      required:
+        - deviceId
+        - kind
+        - localPathHint
+      properties:
+        deviceId:
+          type: string
+          format: uuid
+        kind:
+          type: string
+          enum:
+            - file
+            - directory
+        localPathHint:
+          type: string
+        includePatterns:
+          type: array
+          items:
+            type: string
+          default:
+            - "**/*"
+        excludePatterns:
+          type: array
+          items:
+            type: string
+          default:
+            - ".savehub/**"
+
+    UpdateSyncTargetRequest:
+      type: object
+      properties:
+        localPathHint:
+          type: string
+        includePatterns:
+          type: array
+          items:
+            type: string
+        excludePatterns:
+          type: array
+          items:
+            type: string
+
+    SyncTargetListResponse:
+      type: object
+      required:
+        - syncTargets
+      properties:
+        syncTargets:
+          type: array
+          items:
+            $ref: "#/components/schemas/SyncTarget"
+
+    # ── Snapshot Request/Response ──────────────
+    CreateSnapshotRequest:
+      type: object
+      required:
+        - deviceId
+        - manifest
+      properties:
+        deviceId:
+          type: string
+          format: uuid
+        baseSnapshotId:
+          type:
+            - string
+            - "null"
+          format: uuid
+          description: |
+            Client 已知的 latest snapshot ID。
+            首次上傳時為 null。
+            Server 以此判斷是否發生衝突。
+        manifest:
+          $ref: "#/components/schemas/Manifest"
+
+    CreateSnapshotResponse:
+      type: object
+      required:
+        - snapshotId
+        - status
+        - missingBlobHashes
+      properties:
+        snapshotId:
+          type: string
+          format: uuid
+        status:
+          type: string
+          const: pending
+        missingBlobHashes:
+          type: array
+          items:
+            type: string
+            pattern: "^[0-9a-f]{64}$"
+          description: Server 尚未存有的 blob hash 清單，client 需逐一上傳
+
+    SnapshotListResponse:
+      type: object
+      required:
+        - snapshots
+        - meta
+      properties:
+        snapshots:
+          type: array
+          items:
+            $ref: "#/components/schemas/Snapshot"
+        meta:
+          $ref: "#/components/schemas/PaginationMeta"
+
+    # ── Blob Request/Response ─────────────────
+    BlobStatusResponse:
+      type: object
+      required:
+        - hash
+        - exists
+      properties:
+        hash:
+          type: string
+          pattern: "^[0-9a-f]{64}$"
+        size:
+          type:
+            - integer
+            - "null"
+          format: int64
+          description: 檔案大小；blob 不存在時為 null
+        exists:
+          type: boolean
+
+    PresignedUrlResponse:
+      type: object
+      required:
+        - url
+        - expiresAt
+      properties:
+        url:
+          type: string
+          format: uri
+          description: Presigned S3 URL
+        expiresAt:
+          type: string
+          format: date-time
+          description: URL 過期時間
+
+    BlobCompleteRequest:
+      type: object
+      required:
+        - size
+      properties:
+        size:
+          type: integer
+          format: int64
+          minimum: 0
+          description: Client 回報的檔案大小，供 server 驗證
+
+    # ── Retention Request ─────────────────────
+    UpdateRetentionRequest:
+      type: object
+      required:
+        - maxSnapshots
+      properties:
+        maxSnapshots:
+          type: integer
+          minimum: 1
+          description: 每款遊戲最多保留的 snapshot 版數
+
+    # ── Conflict Request/Response ─────────────
+    ConflictListResponse:
+      type: object
+      required:
+        - conflicts
+      properties:
+        conflicts:
+          type: array
+          items:
+            $ref: "#/components/schemas/Conflict"
+
+    ConflictDetailResponse:
+      type: object
+      required:
+        - conflict
+        - localSnapshot
+        - remoteSnapshot
+      properties:
+        conflict:
+          $ref: "#/components/schemas/Conflict"
+        localSnapshot:
+          $ref: "#/components/schemas/Snapshot"
+          description: Client 嘗試上傳的 snapshot（含 manifest）
+        remoteSnapshot:
+          $ref: "#/components/schemas/Snapshot"
+          description: Server 上的 latest completed snapshot（含 manifest）
+
+    ResolveConflictRequest:
+      type: object
+      required:
+        - resolution
+      properties:
+        resolution:
+          type: string
+          enum:
+            - keep_local
+            - keep_remote
+
+    # ── Health Response ───────────────────────
+    HealthResponse:
       type: object
       required:
         - status
+        - version
       properties:
         status:
           type: string
-          examples:
+          enum:
             - ok
+            - degraded
+        version:
+          type: string
+          description: API server 版本號
+        checks:
+          type: object
+          properties:
+            database:
+              type: string
+              enum:
+                - ok
+                - error
+            storage:
+              type: string
+              enum:
+                - ok
+                - error
+
+    # ── WebSocket Events ──────────────────────
+    WebSocketEvent:
+      description: |
+        WebSocket 事件的聯合型別。以 `type` 欄位區分事件種類。
+      discriminator:
+        propertyName: type
+        mapping:
+          snapshot_created: "#/components/schemas/SnapshotCreatedEvent"
+          conflict_created: "#/components/schemas/ConflictCreatedEvent"
+          device_revoked: "#/components/schemas/DeviceRevokedEvent"
+          quota_warning: "#/components/schemas/QuotaWarningEvent"
+          server_message: "#/components/schemas/ServerMessageEvent"
+      oneOf:
+        - $ref: "#/components/schemas/SnapshotCreatedEvent"
+        - $ref: "#/components/schemas/ConflictCreatedEvent"
+        - $ref: "#/components/schemas/DeviceRevokedEvent"
+        - $ref: "#/components/schemas/QuotaWarningEvent"
+        - $ref: "#/components/schemas/ServerMessageEvent"
+
+    SnapshotCreatedEvent:
+      type: object
+      required:
+        - type
+        - gameId
+        - snapshotId
+        - deviceId
+        - createdAt
+      properties:
+        type:
+          type: string
+          const: snapshot_created
+        gameId:
+          type: string
+          format: uuid
+        snapshotId:
+          type: string
+          format: uuid
+        deviceId:
+          type: string
+          format: uuid
+        createdAt:
+          type: string
+          format: date-time
+
+    ConflictCreatedEvent:
+      type: object
+      required:
+        - type
+        - conflictId
+        - gameId
+        - localSnapshotId
+        - remoteSnapshotId
+        - createdAt
+      properties:
+        type:
+          type: string
+          const: conflict_created
+        conflictId:
+          type: string
+          format: uuid
+        gameId:
+          type: string
+          format: uuid
+        localSnapshotId:
+          type: string
+          format: uuid
+        remoteSnapshotId:
+          type: string
+          format: uuid
+        createdAt:
+          type: string
+          format: date-time
+
+    DeviceRevokedEvent:
+      type: object
+      required:
+        - type
+        - deviceId
+      properties:
+        type:
+          type: string
+          const: device_revoked
+        deviceId:
+          type: string
+          format: uuid
+
+    QuotaWarningEvent:
+      type: object
+      required:
+        - type
+        - message
+        - currentUsage
+        - limit
+      properties:
+        type:
+          type: string
+          const: quota_warning
+        message:
+          type: string
+        currentUsage:
+          type: integer
+          format: int64
+          description: 目前使用量（bytes）
+        limit:
+          type: integer
+          format: int64
+          description: 配額上限（bytes）
+
+    ServerMessageEvent:
+      type: object
+      required:
+        - type
+        - message
+        - level
+      properties:
+        type:
+          type: string
+          const: server_message
+        message:
+          type: string
+        level:
+          type: string
+          enum:
+            - info
+            - warning
+            - error

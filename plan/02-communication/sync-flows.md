@@ -1,5 +1,7 @@
 # 同步流程
 
+> **狀態：已實現於 `api/openapi.yaml`。**
+
 ## 上傳流程
 
 ```mermaid

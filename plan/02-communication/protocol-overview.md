@@ -1,5 +1,7 @@
 # 通訊架構總覽
 
+> **狀態：已實現於 `api/openapi.yaml`。**
+
 ## 目標
 
 通訊架構是第 0 階段，必須先完整規劃再寫 server 與 client。它要支援外網 HTTPS、S3-compatible storage、大檔案、離線 job retry，以及 Windows 自動同步 / Android 手動同步兩種節奏。

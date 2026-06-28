@@ -1,5 +1,7 @@
 # REST API 規格草案
 
+> **狀態：已實現於 `api/openapi.yaml`。**
+
 ## Auth
 
 ```http
