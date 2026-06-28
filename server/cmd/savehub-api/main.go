@@ -9,8 +9,11 @@ import (
 
 func main() {
 	mux := http.NewServeMux()
+	mux.HandleFunc("GET /api/v1/health", status("ok"))
+	mux.HandleFunc("GET /api/v1/health/ready", status("ok"))
+	// 保留舊路徑，供 Docker HEALTHCHECK 與 reverse proxy 使用
 	mux.HandleFunc("GET /healthz", status("ok"))
-	mux.HandleFunc("GET /readyz", status("ready"))
+	mux.HandleFunc("GET /readyz", status("ok"))
 
 	addr := ":" + getenv("PORT", "8080")
 	log.Printf("savehub api listening on %s", addr)

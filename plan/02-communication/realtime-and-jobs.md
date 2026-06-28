@@ -1,5 +1,7 @@
 # 即時通知與工作佇列
 
+> **狀態：已實現於 `api/openapi.yaml`。**
+
 ## WebSocket 角色
 
 WebSocket 只做通知，不做必要狀態提交。

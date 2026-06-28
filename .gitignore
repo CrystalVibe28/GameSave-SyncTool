@@ -20,6 +20,7 @@ desktop.ini
 
 # Go
 bin/
+*.exe
 *.test
 coverage.out
 
