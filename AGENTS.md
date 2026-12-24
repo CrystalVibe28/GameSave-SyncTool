@@ -4,6 +4,7 @@
 
 - 語言：正體中文。
 - Commit：使用 Conventional Commits，說明文字使用繁體中文，例如 `chore: 初始化專案骨架`。
+- 每完成一步就 commit 一次，不要把多個步驟累積成一個 commit。
 - 先讀 `plan/README.md`，再依任務讀相關計劃文件。
 - 變更以最小可用為準；不要為未確認需求新增依賴、抽象或腳手架。
 
@@ -12,7 +13,7 @@
 - 執行任務時，優先選擇已有且符合用處的分支進行開發。
 - 開發前先從 `master` 合併最新進度到工作分支。
 - 合併工作分支回 `master` 時，使用 Three-way Merge（例如 `git merge --no-ff <branch>`），不要使用 fast-forward。
-- 合併工作分支回 `master` 的 merge commit 訊息使用 `合併 <分支> 到 master`，例如 `合併 docs/openapi-full-spec 到 master`。
+- Merge commit 訊息使用 git 預設格式，例如 `Merge branch 'feat/server-auth'`。
 - 需要建立新分支時，分支名稱使用 `<type>/<short-summary>`，例如 `feat/server-auth` 或 `fix/sync-conflict`。
 - 建立新分支後，需在 `AGENTS.md` 簡短記錄該分支的用途。
 
