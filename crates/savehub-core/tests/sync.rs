@@ -55,7 +55,11 @@ impl Device {
         let api = Api::new(String::new(), Box::<Memory>::default());
         let engine = Engine::new(store, api, Box::new(|| {}));
         engine.login(url, user, PASSWORD, name).unwrap();
-        Device { dir, engine, game: String::new() }
+        Device {
+            dir,
+            engine,
+            game: String::new(),
+        }
     }
 
     fn path(&self, rel: &str) -> PathBuf {
@@ -490,11 +494,15 @@ fn changed_target_path_is_not_trusted_from_server() {
 
 #[test]
 fn switching_account_forgets_bindings_but_not_files() {
-    let (Some((one, _two)), Some((url, other))) = (pair(), user()) else { return };
+    let (Some((one, _two)), Some((url, other))) = (pair(), user()) else {
+        return;
+    };
     one.engine.login(&url, &other, PASSWORD, "one").unwrap();
     assert!(one.engine.store.all_paths().unwrap().is_empty());
     assert_eq!(one.read("a"), "1");
     let game = one.engine.api.create_game("other").unwrap().id;
-    one.engine.add_target(&game, "save", Kind::Directory, &one.save_dir()).unwrap();
+    one.engine
+        .add_target(&game, "save", Kind::Directory, &one.save_dir())
+        .unwrap();
     assert_eq!(one.engine.sync(&game).unwrap(), Status::Synced);
 }

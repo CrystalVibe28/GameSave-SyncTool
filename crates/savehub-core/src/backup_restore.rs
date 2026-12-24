@@ -452,6 +452,23 @@ mod tests {
         assert!(same(&now(&c), &c.change.local));
     }
 
+    #[cfg(windows)]
+    #[test]
+    fn file_locked_by_game_rolls_back() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let c = case(LOCAL, REMOTE);
+        let s = staged(&c);
+        backup(std::slice::from_ref(&c.change), "b1").unwrap();
+        // 只允許共用讀取：遊戲開著存檔時無法取代
+        let path = c.change.target.path.join("edit");
+        let game = File::options().read(true).share_mode(1).open(path).unwrap();
+        assert!(swap(&s).is_err());
+        assert!(!same(&now(&c), &c.change.local), "應在途中失敗");
+        recover(&journal(&s, "b1")).unwrap();
+        assert!(same(&now(&c), &c.change.local));
+        drop(game);
+    }
+
     #[cfg(unix)]
     #[test]
     fn refuses_to_write_through_symlink() {

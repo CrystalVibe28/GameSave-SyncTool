@@ -200,7 +200,9 @@ impl Engine {
             }
         };
         let server = normalize_server(server)?;
-        let device = self.api.login(&server, username, password, &installation, device_name)?;
+        let device = self
+            .api
+            .login(&server, username, password, &installation, device_name)?;
         let account = format!("{username}@{server}");
         if self.store.setting("account")?.is_some_and(|old| old != account) {
             for (game_id, _) in self.store.all_paths()? {
