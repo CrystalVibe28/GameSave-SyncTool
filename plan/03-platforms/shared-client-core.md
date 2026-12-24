@@ -56,7 +56,7 @@ path + size + mtime
 精確判斷：
 
 ```text
-BLAKE3
+SHA-256
 ```
 
 size / mtime 未變可用 cache；任一變更必須重新 hash。

@@ -4,7 +4,7 @@
 
 ## 目標
 
-通訊架構是第 0 階段，必須先完整規劃再寫 server 與 client。它要支援外網 HTTPS、S3-compatible storage、大檔案、離線 job retry，以及 Windows 自動同步 / Android 手動同步兩種節奏。
+通訊架構是第 0 階段，必須先完整規劃再寫 server 與 client。它要支援外網 HTTPS、大檔案、離線 job retry，以及 Windows 自動同步 / Android 手動同步兩種節奏。
 
 ## 分層
 
@@ -12,9 +12,9 @@
 REST + JSON
   -> auth、device、game、sync target、snapshot、conflict
 
-Presigned URL
+HTTP 串流（同一個 API server）
   -> blob upload / download
-  -> 大檔案避免經過 API server
+  -> 不整檔載入記憶體
 
 WebSocket
   -> Windows / Linux 前景或常駐通知
@@ -35,14 +35,13 @@ Polling
 
 MVP 支援 whole-file large object：
 
-- presigned PUT。
+- 串流 PUT，server 邊寫邊驗 SHA-256。
+- 下載支援 `Range` 續傳。
 - upload timeout。
 - retry job。
-- hash 驗證。
 
 後續再加：
 
-- multipart upload。
 - resumable upload。
 - chunk sync。
 

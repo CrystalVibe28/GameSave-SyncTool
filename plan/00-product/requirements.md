@@ -5,6 +5,7 @@
 ### 帳號與裝置
 
 - 使用者可以註冊、登入、登出。
+- 第一個帳號建立後預設關閉註冊，可由管理者開放。
 - 系統使用 access token + refresh token。
 - 裝置透過帳密登入加入，不做 pairing code / QR code。
 - 使用者可以查看與撤銷裝置。
@@ -44,8 +45,8 @@
 
 - 家用 NAS + Docker 可部署。
 - 可公開 HTTPS 給外網。
-- S3-compatible storage，建議 MinIO。
-- 大檔案需可同步；MVP 用 presigned URL + whole-file upload。
+- Blob 存放於 NAS 本機磁碟。
+- 大檔案需可同步；MVP 用 whole-file 串流上傳。
 - Android 不頻繁背景掃描。
 - Linux 第一版只要求 CLI。
 - 專案會開源，授權暫不決定。

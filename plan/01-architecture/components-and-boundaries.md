@@ -8,7 +8,7 @@ Server 負責：
 - 裝置授權。
 - 遊戲 metadata。
 - snapshot 狀態轉移。
-- blob 是否存在。
+- blob 收發、hash 驗證與儲存。
 - conflict 建立與解決紀錄。
 - WebSocket / polling 通知。
 - quota、retention、cleanup。
@@ -26,7 +26,7 @@ Client 端整體負責：
 
 - 掃描 save path。
 - 產生 manifest。
-- 計算 BLAKE3。
+- 計算 SHA-256。
 - hash cache。
 - sync planner。
 - transfer job。
@@ -50,7 +50,7 @@ Rust Client Core MVP 暫不負責：
 Client 端不負責：
 
 - 直接操作 server DB。
-- 繞過 API 存取 storage。
+- 繞過 API 存取 blob 目錄。
 - 自動解密或 merge 未設計的遊戲存檔格式。
 
 ## Platform Adapter
@@ -81,10 +81,10 @@ Metadata 在 PostgreSQL：
 - snapshot_files。
 - conflicts。
 
-Blob 在 BlobStorage：
+Blob 在 NAS 磁碟（`BLOB_DIR`）：
 
 - 檔案內容。
-- 以 hash 為 key。
+- 以使用者 ID + SHA-256 為 key。
 - 不保存使用者傳入的原始路徑作為 storage path。
 
 ## API 契約邊界

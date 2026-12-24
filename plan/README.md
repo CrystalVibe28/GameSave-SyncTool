@@ -7,9 +7,9 @@ SaveHub 是一套面向 Windows、Android 與 Linux 的個人自架遊戲存檔�
 - 產品定位：個人自架工具，不先做公有多租戶服務。
 - 部署目標：家用 NAS + Docker，並可直接公開 HTTPS 給外網。
 - 架構：中心伺服器式同步，MVP 不做 P2P。
-- Server：Go + PostgreSQL + S3-compatible object storage。
+- Server：Go + PostgreSQL + NAS 本機磁碟。
 - Client Core：Rust，MVP 先服務 Windows；後續 Linux CLI 共用；Android 先以 Kotlin 實作相同協議，不在 MVP 導入 UniFFI。
-- Storage：MVP 直接使用 S3-compatible，建議 MinIO；不再以 LocalStorage 作正式 MVP。
+- Storage：Go API 直接把 blob 存到 NAS 磁碟，不使用 S3 / MinIO（ADR-008）。
 - 帳號：完整註冊 / 登入 / refresh token。
 - 裝置加入：帳密登入，不做 pairing code / QR code。
 - 加密：MVP 不做端對端加密；Production 仍必須 HTTPS。
@@ -20,7 +20,7 @@ SaveHub 是一套面向 Windows、Android 與 Linux 的個人自架遊戲存檔�
 - 衝突：保留雙版本，由使用者選；必須標示時間、裝置，並高亮最新版本。
 - 保留策略：Server snapshot 保留版數由使用者設定，預設每款遊戲 20 版。
 - 本地備份：還原前備份，預設每款遊戲保留最近 5 份，可調。
-- 大檔：需要支援；通訊與儲存規劃採 presigned URL，後續可加 multipart。
+- 大檔：需要支援；經 API server 串流上傳，下載支援 Range 續傳；上傳續傳後續再加。
 - 離線：允許離線累積本地變更，恢復連線後同步。
 - Windows GUI：屬於 MVP。
 - Linux 第一版：只做 CLI，不做 daemon。
@@ -70,7 +70,7 @@ SaveHub 是一套面向 Windows、Android 與 Linux 的個人自架遊戲存檔�
 
 MVP 必須包含：
 
-- Docker Compose：API Server、PostgreSQL、MinIO、HTTPS reverse proxy。
+- Docker Compose：API Server、PostgreSQL、HTTPS reverse proxy。
 - Go Server：auth、device、sync target、snapshot、blob、conflict、retention。
 - Windows GUI：登入、自選同步檔案/目錄、自動同步、衝突處理、歷史與還原。
 - Rust Client Core：Windows 掃描、manifest、hash、sync planner、備份、restore。

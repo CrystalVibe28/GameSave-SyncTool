@@ -4,7 +4,7 @@
 
 - 產品是個人自架工具。
 - Server 使用 Go，client core 使用 Rust；Rust core 先服務 Windows 與後續 Linux，Android MVP 先用 Kotlin 實作相同協議，不導入 UniFFI。
-- Storage 採 S3-compatible。
+- Storage 採 S3-compatible。（2026-12-24 已變更，見下）
 - 部署目標是家用 NAS + Docker。
 - 需要能直接公開 HTTPS 給外網。
 - 帳號系統需要完整註冊 / 登入 / refresh token。
@@ -25,3 +25,8 @@
 - Linux 第一版只做 CLI。
 - 專案會開源，授權暫不決定。
 - 實作順序：通訊架構完整規劃、Docker 伺服端、Windows 客戶端、Android 客戶端。
+
+## 2026-12-24 使用者確認
+
+- Storage 改為 Go API 直接存到 NAS 磁碟，不使用 S3 / MinIO。
+- 技術棧更新：Go 1.27、PostgreSQL 18、Alpine 3.25，blob hash 改用 SHA-256。

@@ -4,12 +4,12 @@
 
 ```mermaid
 flowchart LR
-  W["Windows GUI"] --> API["SaveHub API"]
-  A["Android App"] --> API
-  L["Linux CLI"] --> API
+  W["Windows GUI"] --> RP["HTTPS Reverse Proxy"]
+  A["Android App"] --> RP
+  L["Linux CLI"] --> RP
+  RP --> API["SaveHub API"]
   API --> DB["PostgreSQL"]
-  API --> S3["S3-compatible Storage / MinIO"]
-  API --> RP["HTTPS Reverse Proxy"]
+  API --> FS["NAS 磁碟（blob）"]
 ```
 
 ## 部署目標
@@ -20,7 +20,7 @@ flowchart LR
 
 - Server 是版本協調中心。
 - Client 負責本地掃描、hash、備份、還原。
-- Blob 存放於 S3-compatible storage。
+- Blob 由 API server 存放於 NAS 磁碟。
 - 使用者第一版自行設定同步檔案與目錄。
 - 公共遊戲清單庫屬於後期獨立服務，不阻塞 MVP。
 
@@ -30,12 +30,11 @@ flowchart LR
 Caddy / Nginx
   -> Go API Server
       -> PostgreSQL
-      -> MinIO
+      -> NAS 磁碟
 
 Windows GUI
   -> Rust Client Core
-  -> REST API
-  -> presigned upload / download URL
+  -> REST API（含 blob 串流上傳 / 下載）
 ```
 
 ## 平台優先序
