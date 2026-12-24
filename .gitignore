@@ -32,6 +32,7 @@ target/
 node_modules/
 dist/
 src-tauri/target/
+client-desktop/src-tauri/gen/
 
 # Android / Gradle
 .gradle/

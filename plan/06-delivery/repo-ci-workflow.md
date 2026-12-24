@@ -42,9 +42,9 @@ chore(deploy): 新增 postgres 服務
 
 ## CI
 
-目前只有 `.forgejo/workflows/ci.yml`，分 `api`、`server`、`rust` 三個 job。Forgejo 尚無 runner，暫時只能手動觸發。
+`.forgejo/workflows/ci.yml` 分 `api`、`server`、`rust` 三個 job，`desktop.yml` 檢查桌面端。Forgejo 尚無 runner，暫時只能手動觸發。
 
-Desktop 與 Android 開始實作時再拆出獨立 workflow，並使用 path filter 避免改文件也觸發建置。
+Android 開始實作時再拆出獨立 workflow，並使用 path filter 避免改文件也觸發建置。
 
 ## Fixtures
 

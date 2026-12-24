@@ -53,15 +53,9 @@ impl Device {
         fs::create_dir(dir.path().join("save")).unwrap();
         let store = Store::open(&dir.path().join("client.db")).unwrap();
         let api = Api::new(String::new(), Box::<Memory>::default());
-        let id = api
-            .login(url, user, PASSWORD, &Uuid::new_v4().to_string(), name)
-            .unwrap();
-        store.set_setting("device_id", &id).unwrap();
-        Device {
-            dir,
-            engine: Engine::new(store, api, Box::new(|| {})),
-            game: String::new(),
-        }
+        let engine = Engine::new(store, api, Box::new(|| {}));
+        engine.login(url, user, PASSWORD, name).unwrap();
+        Device { dir, engine, game: String::new() }
     }
 
     fn path(&self, rel: &str) -> PathBuf {
@@ -111,7 +105,7 @@ fn pair() -> Option<(Device, Device)> {
     one.engine
         .add_target(&one.game, "save", Kind::Directory, &one.save_dir())
         .unwrap();
-    assert_eq!(one.engine.status(&one.game), Some(Status::Synced));
+    assert_eq!(one.sync(), Status::Synced);
     let mut two = Device::new(&user, "two");
     two.game = one.game.clone();
     two.bind();
@@ -243,6 +237,7 @@ fn first_link_with_different_content_asks() {
         one.engine
             .add_target(&one.game, "save", Kind::Directory, &one.save_dir())
             .unwrap();
+        one.sync();
         let mut two = Device::new(&user, "two");
         two.game = one.game.clone();
         two.write("a", "mine");
@@ -358,6 +353,7 @@ fn file_target_uses_a_different_name_on_each_device() {
     one.engine
         .add_target(&one.game, "config", Kind::File, &file(&one, "one.cfg"))
         .unwrap();
+    one.sync();
     assert!(
         one.engine
             .add_target(&one.game, "again", Kind::File, &file(&one, "save/a"))
@@ -373,6 +369,7 @@ fn file_target_uses_a_different_name_on_each_device() {
         .find(|t| t.key == "config")
         .unwrap();
     two.engine.bind(&two.game, &target, &file(&two, "two.cfg")).unwrap();
+    two.sync();
     assert_eq!(fs::read_to_string(file(&two, "two.cfg")).unwrap(), "cfg");
 }
 
@@ -489,4 +486,15 @@ fn changed_target_path_is_not_trusted_from_server() {
         .unwrap();
     assert!(matches!(one.sync(), Status::Error { .. }));
     assert_eq!(fs::read_dir(&elsewhere).unwrap().count(), 0);
+}
+
+#[test]
+fn switching_account_forgets_bindings_but_not_files() {
+    let (Some((one, _two)), Some((url, other))) = (pair(), user()) else { return };
+    one.engine.login(&url, &other, PASSWORD, "one").unwrap();
+    assert!(one.engine.store.all_paths().unwrap().is_empty());
+    assert_eq!(one.read("a"), "1");
+    let game = one.engine.api.create_game("other").unwrap().id;
+    one.engine.add_target(&game, "save", Kind::Directory, &one.save_dir()).unwrap();
+    assert_eq!(one.engine.sync(&game).unwrap(), Status::Synced);
 }

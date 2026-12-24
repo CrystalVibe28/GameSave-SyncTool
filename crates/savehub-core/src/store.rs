@@ -167,6 +167,11 @@ impl Store {
         })
     }
 
+    /// 清除所有綁定與同步狀態；備份記錄保留。
+    pub fn forget_games(&self) -> Result<()> {
+        Ok(self.db().execute_batch("BEGIN; DELETE FROM game_paths; DELETE FROM hash_cache; DELETE FROM games; COMMIT")?)
+    }
+
     pub fn set_options(&self, id: &str, auto_sync: bool, backup_keep: u32) -> Result<()> {
         self.game(id)?;
         self.db().execute(

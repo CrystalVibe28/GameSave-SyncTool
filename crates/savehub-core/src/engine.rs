@@ -10,7 +10,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::json;
 use uuid::Uuid;
 
-use crate::api::{Api, Game, Summary, SyncTarget};
+use crate::api::{Api, Game, Summary, SyncTarget, normalize_server};
 use crate::backup_restore::{self as restore, Change};
 use crate::manifest::{Diff, FileEntry, Files, diff, same, token};
 use crate::scanner::{Kind, Rules, Target, scan};
@@ -186,6 +186,38 @@ impl Engine {
             restore::recover(&journal)?;
             self.store.clear_journal(game_id)?;
         }
+        Ok(())
+    }
+
+    /// 登入並記住帳號。換成另一個帳號時清除先前的綁定，備份檔案保留。
+    pub fn login(&self, server: &str, username: &str, password: &str, device_name: &str) -> Result<()> {
+        let installation = match self.store.setting("installation_id")? {
+            Some(id) => id,
+            None => {
+                let id = Uuid::new_v4().to_string();
+                self.store.set_setting("installation_id", &id)?;
+                id
+            }
+        };
+        let server = normalize_server(server)?;
+        let device = self.api.login(&server, username, password, &installation, device_name)?;
+        let account = format!("{username}@{server}");
+        if self.store.setting("account")?.is_some_and(|old| old != account) {
+            for (game_id, _) in self.store.all_paths()? {
+                self.recover(&game_id)?;
+            }
+            self.store.forget_games()?;
+        }
+        for (key, value) in [
+            ("account", account.as_str()),
+            ("server", &server),
+            ("username", username),
+            ("device_id", &device),
+            ("device_name", device_name),
+        ] {
+            self.store.set_setting(key, value)?;
+        }
+        self.clear_statuses();
         Ok(())
     }
 
@@ -777,24 +809,16 @@ impl Engine {
         })
     }
 
-    /// 變更目標或路徑。上傳結果未確認或衝突未解決時不可進行，否則會套用到錯的路徑。
+    /// 變更目標或路徑，不接著同步；首次同步可能很久，由呼叫端安排。上傳結果未確認或衝突未解決時不可進行，否則會套用到錯的路徑。
     fn configure(&self, game_id: &str, action: impl FnOnce() -> Result<()>) -> Result<()> {
-        {
-            let game_lock = self.game_lock(game_id);
-            let _guard = lock(&game_lock);
-            self.recover(game_id)?;
-            self.finish_pending(game_id)?;
-            if self.store.game(game_id)?.conflict_id.is_some() {
-                return Err(Error::Invalid("請先解決衝突，再變更同步設定".into()));
-            }
-            action()?;
+        let game_lock = self.game_lock(game_id);
+        let _guard = lock(&game_lock);
+        self.recover(game_id)?;
+        self.finish_pending(game_id)?;
+        if self.store.game(game_id)?.conflict_id.is_some() {
+            return Err(Error::Invalid("請先解決衝突，再變更同步設定".into()));
         }
-        if self.store.game(game_id)?.auto_sync {
-            // 設定已完成；同步結果顯示在狀態上
-            let _ = self.sync(game_id);
-        }
-        (self.changed)();
-        Ok(())
+        action()
     }
 
     fn check_path(&self, target_id: &str, kind: Kind, path: &str) -> Result<()> {

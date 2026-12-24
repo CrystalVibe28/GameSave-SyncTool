@@ -32,7 +32,15 @@ Windows GUI 是 MVP 一部分，也是第一個完整客戶端。
 - watcher + periodic scan。
 - debounce 10 秒。
 - 檔案穩定後才 hash / upload。
-- 離線時建立 pending job。
+- 離線時保留 base，恢復連線後重新掃描並上傳。
+- 每 60 秒輪詢 server，每 10 分鐘完整掃描一次，補上監看漏掉的事件。
+
+## 常駐
+
+- 關閉視窗後留在通知區繼續同步，由圖示選單結束。
+- 只允許一個執行個體，避免同時換發 refresh token。
+- Refresh token 存放於 Windows 認證管理員。
+- 開機自動啟動、衝突的系統通知、刪除與救回遊戲、裝置管理尚未提供。
 
 ## 大檔案
 
