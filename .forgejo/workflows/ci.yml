@@ -1,9 +1,8 @@
 name: ci
 
+# 目前沒有 runner，只保留手動觸發；有 runner 後再加回 push 與 pull_request
 on:
-  push:
-    branches: [master]
-  pull_request:
+  workflow_dispatch:
 
 jobs:
   api:
