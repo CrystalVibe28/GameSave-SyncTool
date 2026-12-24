@@ -35,10 +35,10 @@ MVP 採使用者自選本地遊戲庫根目錄與同步目標。
 ## MVP 功能
 
 - 帳密登入。
-- 裝置註冊。
+- 裝置註冊：首次啟動產生並保存 `installationId`。
 - 選擇本地遊戲庫根目錄。
 - 為遊戲選擇同步檔案與目錄。
-- 手動 scan。
+- 手動 scan；SAF 權限失效或任何檔案讀取失敗就中止，不得提交不完整的清單。
 - 手動 upload / download。
 - Room 保存 games、targets、jobs、snapshots。
 - conflict 顯示時間、裝置、高亮最新版本。
@@ -55,5 +55,5 @@ MVP 採使用者自選本地遊戲庫根目錄與同步目標。
 
 - App 重啟後 SAF permission 仍可用。
 - Android 可手動同步使用者選定目標。
-- 不依賴背景 WebSocket。
+- 不依賴背景常駐連線。
 - 不要求 `/Android/data` 權限。

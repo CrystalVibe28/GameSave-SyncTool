@@ -10,13 +10,15 @@ Server 負責：
 - snapshot 狀態轉移。
 - blob 收發、hash 驗證與儲存。
 - conflict 建立與解決紀錄。
-- WebSocket / polling 通知。
-- quota、retention、cleanup。
+- 補齊裝置未提交的同步目標，確保每個 snapshot 完整。
+- 儲存區掛載檢查與剩餘空間保護。
+- retention、cleanup。
 
 Server 不負責：
 
 - 掃描使用者本地硬碟。
 - 判斷本地遊戲是否正在執行。
+- 判斷檔案是否符合 include / exclude 規則（只保存規則，由 client 套用）。
 - 在 server 端 merge 存檔。
 - 信任 client 提供的絕對路徑。
 

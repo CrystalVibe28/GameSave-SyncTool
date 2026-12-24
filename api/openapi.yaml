@@ -9,21 +9,29 @@ info:
 
     ## 認證
 
-    除 health check 與 auth 相關 endpoint 外，所有 API 皆需 Bearer JWT access token。
-    Access token 有效期為 15 分鐘，過期後使用 refresh token 換取新的 token pair。
-    Refresh token 使用 rotation 機制：每次 refresh 產生新 token 並撤銷舊的。
+    除 health check、register、login、refresh 與 logout 外，所有 API 皆需 Bearer access token。
+    Token 是查資料庫的隨機字串，client 不應解析其內容。Access token 有效 15 分鐘，refresh token 有效 90 天。
+
+    每台裝置只有一個 session，refresh 會同時換掉兩個 token，因此 client 同一時間只能送出一個 refresh 請求。
+    若 refresh 的回應遺失，需重新登入。撤銷裝置立即生效。
+
+    「目前裝置」一律由 token 決定。存取其他使用者的資源一律回 404。
 
     ## Blob 傳輸
 
     檔案內容（blob）直接經由 API server 串流上傳與下載，由 server 存放於 NAS 磁碟。
     Blob 以 SHA-256 識別，並依使用者隔離：去重與存取都只限於自己上傳過的 blob。
 
-    ## WebSocket 即時通知
+    外網可能經過 Cloudflare（單次請求上限 100 MB），超過 `maxUploadBytes` 的檔案必須以 `Content-Range` 分段上傳。
 
-    Client 可連線 `/api/v1/ws`（使用相同的 Bearer token）接收即時事件通知。
-    WebSocket 僅做通知推送，不做狀態提交。Client 必須能在無 WebSocket 時透過 polling 工作。
+    ## 即時性
 
-    心跳：server 每 30 秒 ping，client 60 秒無 pong 則斷線。
+    Client 以 `GET /api/v1/games` 輪詢，一次取得所有遊戲的最新版、設定版本與未解決衝突數。
+
+    ## 重試
+
+    網路錯誤、429 與 5xx 可重試，有 `Retry-After` 時依其等待；其餘 4xx 不可原樣重試。
+    建立 snapshot 以 `operationId` 去重，complete、resolve 與 publish 可安全重送。
 
 servers:
   - url: http://localhost:8080
@@ -43,6 +51,8 @@ tags:
     description: 註冊、登入、token 管理
   - name: devices
     description: 裝置管理
+  - name: storage
+    description: 儲存空間狀態
   - name: games
     description: 遊戲管理
   - name: sync-targets
@@ -57,8 +67,6 @@ tags:
     description: 衝突偵測與解決
   - name: health
     description: 健康檢查
-  - name: websocket
-    description: WebSocket 即時通知
 
 # ──────────────────────────────────────────────
 # Paths
@@ -73,8 +81,8 @@ paths:
       description: |
         建立新使用者帳號。密碼以 Argon2id 雜湊存儲。
 
-        Server 尚無任何使用者時允許註冊第一個帳號；之後預設關閉註冊，
-        需由管理者設定 `ALLOW_REGISTRATION=true` 才會開放。
+        預設關閉，需由管理者設定 `ALLOW_REGISTRATION=true` 才會開放。
+        帳號通常由 NAS 本機指令 `savehub-api user create` 建立，包括第一個帳號。
       security: []
       requestBody:
         required: true
@@ -107,6 +115,12 @@ paths:
             application/json:
               schema:
                 $ref: "#/components/schemas/Error"
+        "429":
+          description: 超過速率限制
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
 
   /api/v1/auth/login:
     post:
@@ -115,7 +129,8 @@ paths:
       summary: 登入並取得 token pair
       description: |
         登入成功後回傳 access token 與 refresh token。
-        同時自動建立或更新裝置記錄。
+        以 `installationId` 辨識裝置：同一使用者已有相同 ID 的有效裝置時更新它，否則建立新裝置。
+        重新登入會使該裝置先前的 token 失效。已撤銷的裝置重新登入會成為新裝置。
       security: []
       requestBody:
         required: true
@@ -130,6 +145,12 @@ paths:
             application/json:
               schema:
                 $ref: "#/components/schemas/LoginResponse"
+        "400":
+          description: 驗證失敗
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
         "401":
           description: 帳號或密碼錯誤
           content:
@@ -150,7 +171,7 @@ paths:
       summary: 用 refresh token 換取新 token pair
       description: |
         Refresh token rotation：每次呼叫產生新的 access + refresh token，
-        舊的 refresh token 立即撤銷。
+        舊的 token 立即失效。
       security: []
       requestBody:
         required: true
@@ -166,7 +187,7 @@ paths:
               schema:
                 $ref: "#/components/schemas/RefreshResponse"
         "401":
-          description: Refresh token 無效或已撤銷
+          description: Refresh token 無效、過期或已撤銷
           content:
             application/json:
               schema:
@@ -176,8 +197,10 @@ paths:
     post:
       operationId: logout
       tags: [auth]
-      summary: 登出並撤銷 refresh token
-      description: 撤銷指定的 refresh token，使其無法再用於換取新的 token pair。
+      summary: 登出目前裝置
+      description: |
+        使 refresh token 所屬 session 的所有 token 失效。不需要 access token；token 已無效時同樣回 204。
+      security: []
       requestBody:
         required: true
         content:
@@ -187,8 +210,43 @@ paths:
       responses:
         "204":
           description: 登出成功
+        "400":
+          description: 驗證失敗
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+
+  /api/v1/auth/password:
+    post:
+      operationId: changePassword
+      tags: [auth]
+      summary: 修改密碼
+      description: |
+        成功後其他裝置的 session 全部失效，目前裝置不受影響。
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/ChangePasswordRequest"
+      responses:
+        "204":
+          description: 密碼已修改
+        "400":
+          description: 驗證失敗
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
         "401":
-          description: 未授權
+          description: 未授權，或目前密碼錯誤（invalid_credentials）
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "429":
+          description: 超過速率限制
           content:
             application/json:
               schema:
@@ -200,7 +258,7 @@ paths:
       operationId: listDevices
       tags: [devices]
       summary: 列出使用者所有裝置
-      description: 回傳目前使用者名下的所有已註冊裝置。
+      description: 回傳目前使用者名下未撤銷的裝置。
       responses:
         "200":
           description: 裝置列表
@@ -220,7 +278,7 @@ paths:
       operationId: revokeDevice
       tags: [devices]
       summary: 撤銷裝置
-      description: 撤銷指定裝置，同時刪除其所有 refresh token。
+      description: 撤銷指定裝置，其 token 立即失效，同步目標綁定一併移除。該裝置建立的 snapshot 與裝置名稱仍保留。
       parameters:
         - $ref: "#/components/parameters/DeviceId"
       responses:
@@ -234,6 +292,27 @@ paths:
                 $ref: "#/components/schemas/Error"
         "404":
           description: 裝置不存在
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+
+  /api/v1/storage:
+    get:
+      operationId: getStorage
+      tags: [storage]
+      summary: 取得儲存空間狀態
+      description: |
+        供 client 在 NAS 快滿或儲存區異常時提醒使用者。
+      responses:
+        "200":
+          description: 儲存空間狀態
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/StorageStatus"
+        "401":
+          description: 未授權
           content:
             application/json:
               schema:
@@ -276,8 +355,14 @@ paths:
       operationId: listGames
       tags: [games]
       summary: 列出使用者所有遊戲
-      description: 分頁列出目前使用者建立的所有遊戲。
+      description: 分頁列出目前使用者的遊戲，含最新版摘要、設定版本與未解決衝突數，適合輪詢。
       parameters:
+        - name: deleted
+          in: query
+          schema:
+            type: boolean
+            default: false
+          description: 為 true 時只列出已刪除、仍在寬限期內可救回的遊戲
         - $ref: "#/components/parameters/Page"
         - $ref: "#/components/parameters/PerPage"
       responses:
@@ -361,13 +446,66 @@ paths:
               schema:
                 $ref: "#/components/schemas/Error"
 
+    delete:
+      operationId: deleteGame
+      tags: [games]
+      summary: 刪除遊戲
+      description: |
+        軟刪除：立即從列表消失並停止同步，寬限期（預設 7 天）內可救回，之後連同所有 snapshot 永久刪除。不影響各裝置的本機存檔。
+      parameters:
+        - $ref: "#/components/parameters/GameId"
+      responses:
+        "204":
+          description: 遊戲已刪除
+        "401":
+          description: 未授權
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "404":
+          description: 遊戲不存在
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+
+  /api/v1/games/{gameId}/restore:
+    post:
+      operationId: restoreGame
+      tags: [games]
+      summary: 救回已刪除的遊戲
+      description: |
+        僅限寬限期內。
+      parameters:
+        - $ref: "#/components/parameters/GameId"
+      responses:
+        "200":
+          description: 遊戲已救回
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Game"
+        "401":
+          description: 未授權
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "404":
+          description: 遊戲不存在或未被刪除
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+
   # ── Sync Targets ────────────────────────────
   /api/v1/games/{gameId}/sync-targets:
     post:
       operationId: createSyncTarget
       tags: [sync-targets]
       summary: 建立同步目標
-      description: 為指定遊戲建立同步目標，定義要同步的本地檔案或目錄路徑與 glob 規則。其他裝置以相同的 `key` 對應到同一個目標。
+      description: 為遊戲建立同步目標，由所有裝置共用。各裝置再以 binding 指定自己的本地路徑。遞增遊戲的 `configVersion`。
       parameters:
         - $ref: "#/components/parameters/GameId"
       requestBody:
@@ -402,7 +540,7 @@ paths:
               schema:
                 $ref: "#/components/schemas/Error"
         "409":
-          description: 同裝置在此遊戲已有相同 `key` 或相同路徑的同步目標
+          description: 此遊戲已有相同 `key` 的同步目標
           content:
             application/json:
               schema:
@@ -412,7 +550,7 @@ paths:
       operationId: listSyncTargets
       tags: [sync-targets]
       summary: 列出遊戲的同步目標
-      description: 列出指定遊戲下的所有同步目標（含所有裝置）。
+      description: 列出指定遊戲的所有同步目標，含各裝置的綁定。
       parameters:
         - $ref: "#/components/parameters/GameId"
       responses:
@@ -440,7 +578,10 @@ paths:
       operationId: updateSyncTarget
       tags: [sync-targets]
       summary: 更新同步目標
-      description: 更新同步目標的路徑提示或 glob 規則。
+      description: |
+        更新 glob 規則，未提供的欄位不變。遞增遊戲的 `configVersion`。
+
+        新增排除規則只會停止同步符合的檔案；client 不得因此刪除本機檔案。
       parameters:
         - $ref: "#/components/parameters/TargetId"
       requestBody:
@@ -478,13 +619,84 @@ paths:
     delete:
       operationId: deleteSyncTarget
       tags: [sync-targets]
-      summary: 刪除同步目標
-      description: 刪除指定的同步目標。不影響已建立的 snapshot。
+      summary: 從遊戲移除同步目標
+      description: |
+        對所有裝置生效。之後的 snapshot 不再包含此目標；既有 snapshot 與各裝置的本機檔案不變。遞增遊戲的 `configVersion`。
       parameters:
         - $ref: "#/components/parameters/TargetId"
       responses:
         "204":
-          description: 同步目標已刪除
+          description: 同步目標已移除
+        "401":
+          description: 未授權
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "404":
+          description: 同步目標不存在
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+
+  /api/v1/sync-targets/{targetId}/binding:
+    put:
+      operationId: bindSyncTarget
+      tags: [sync-targets]
+      summary: 綁定目前裝置的本地路徑
+      description: |
+        建立或更新目前裝置對此目標的綁定。
+
+        `linked` 表示這台裝置已處理過遠端既有內容。新綁定，或 `localPathHint` 改變時，
+        未明確傳入 `linked: true` 就會重設為 false。`linked` 為 false 且遠端已有不同內容時，不能上傳此目標（`target_link_required`）。
+
+        只有在套用遠端內容之後，或使用者明確選擇以本機內容為準時，才可傳入 `linked: true`。
+      parameters:
+        - $ref: "#/components/parameters/TargetId"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/BindSyncTargetRequest"
+      responses:
+        "200":
+          description: 綁定已更新
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/SyncTarget"
+        "400":
+          description: 驗證失敗
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "401":
+          description: 未授權
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "404":
+          description: 同步目標不存在
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+
+    delete:
+      operationId: unbindSyncTarget
+      tags: [sync-targets]
+      summary: 解除目前裝置的綁定
+      description: |
+        目前裝置不再同步此目標，遠端內容不變。未綁定時同樣回 204。
+      parameters:
+        - $ref: "#/components/parameters/TargetId"
+      responses:
+        "204":
+          description: 綁定已解除
         "401":
           description: 未授權
           content:
@@ -534,9 +746,18 @@ paths:
       operationId: listSnapshots
       tags: [snapshots]
       summary: 列出 snapshot 歷史
-      description: 分頁列出指定遊戲的 snapshot 歷史，按建立時間降序排列。
+      description: 分頁列出指定遊戲的 snapshot 摘要，由新到舊。不含 manifest。
       parameters:
         - $ref: "#/components/parameters/GameId"
+        - name: status
+          in: query
+          schema:
+            type: string
+            enum: [completed, conflicted, trashed]
+            default: completed
+          description: |
+            `trashed` 為已被保留策略淘汰或衝突落選、仍在寬限期內的版本，釘選即可救回。
+            另兩者不含 trashed。
         - $ref: "#/components/parameters/Page"
         - $ref: "#/components/parameters/PerPage"
       responses:
@@ -564,13 +785,17 @@ paths:
       tags: [snapshots]
       summary: 建立 snapshot（上傳流程起點）
       description: |
-        Client 在本地掃描完檔案、產生 manifest 後呼叫此 endpoint。
+        提交目前裝置**所有已綁定**目標的完整檔案清單；目標不齊或多出都回 400。
+        任何檔案掃描失敗時不得呼叫，否則缺少的檔案會被當成已刪除。
+        未綁定的目標由 server 在 complete 時從最新版補齊。
 
-        Server 回傳 snapshot ID 與 `missingBlobHashes`（目前使用者尚未上傳的 blob），
-        Client 需逐一上傳這些 blob，再呼叫 complete。
+        - 內容與最新版相同：回 200，`status` 為 completed，`snapshotId` 為最新版，不建立新版本。
+        - 有變更：回 201，client 上傳 `missingBlobHashes` 後呼叫 complete。
 
-        **衝突偵測**：此步驟不判斷衝突，一律在 complete 時判斷，
-        因此衝突的本地版本也會完整保存在 server。
+        **重試**：相同 `operationId` 與相同內容會回傳原本的 snapshot 與目前仍缺少的 blob；內容不同則回 409。
+        同一裝置在同一遊戲建立新的 snapshot 時，先前未完成的會標記為 failed。
+
+        **衝突偵測**：此步驟不判斷衝突，一律在 complete 時判斷，因此衝突的本地版本也會完整保存在 server。
       parameters:
         - $ref: "#/components/parameters/GameId"
       requestBody:
@@ -580,8 +805,14 @@ paths:
             schema:
               $ref: "#/components/schemas/CreateSnapshotRequest"
       responses:
+        "200":
+          description: 內容與最新版相同，或重送先前的請求
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/CreateSnapshotResponse"
         "201":
-          description: Snapshot 已建立，回傳需要上傳的 blob 清單
+          description: Snapshot 已建立
           content:
             application/json:
               schema:
@@ -600,6 +831,17 @@ paths:
                 $ref: "#/components/schemas/Error"
         "404":
           description: 遊戲不存在
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "409":
+          description: |
+            - `config_outdated`：`configVersion` 過期，需重新取得同步目標後再掃描。
+            - `target_link_required`：綁定尚未 linked，且遠端已有不同內容，需先由使用者選擇。
+            - `empty_target_unconfirmed`：遠端有檔案但提交空清單，需使用者確認後帶 `confirmEmpty`。
+            - `conflict_open`：此裝置在此遊戲有未解決衝突（含 conflictId）。
+            - `operation_id_reused`：相同 `operationId` 但內容不同。
           content:
             application/json:
               schema:
@@ -642,12 +884,12 @@ paths:
         Client 上傳所有 missing blob 後呼叫此 endpoint。
         Server 在同一個 transaction 內鎖定該遊戲並依序：
 
-        1. 驗證 manifest 中的 blob 皆已存在，缺少時回傳 400，可補傳後重試。
-        2. 檢查 `baseSnapshotId` 是否等於目前 latest completed snapshot（兩者皆無亦視為相等）。
-        3. 一致則標記為 completed 並成為 latest；
+        1. 驗證 manifest 中的 blob 皆已存在且大小相符，否則回傳 400；缺少的可補傳後重試。
+        2. 檢查 `baseSnapshotId` 是否等於目前 latest completed snapshot；尚無 latest 時視為一致。
+        3. 一致則從原 latest 補齊未提交的目標，標記為 completed 並成為 latest；
            不一致則標記為 `conflicted`、建立 conflict record 並回傳 409，latest 不變。
 
-        對已 `conflicted` 的 snapshot 重複呼叫會回傳相同的 409 與 `conflictId`。
+        可安全重送：已 completed 回 200；已 `conflicted` 回相同的 409 與 `conflictId`。
       parameters:
         - $ref: "#/components/parameters/SnapshotId"
       responses:
@@ -658,7 +900,7 @@ paths:
               schema:
                 $ref: "#/components/schemas/Snapshot"
         "400":
-          description: 仍有 blob 未上傳
+          description: 仍有 blob 未上傳（snapshot_blobs_missing），或大小與 manifest 不符
           content:
             application/json:
               schema:
@@ -676,7 +918,7 @@ paths:
               schema:
                 $ref: "#/components/schemas/Error"
         "409":
-          description: 發生衝突（snapshot_conflict，含 conflictId），或 snapshot 已完成或已失敗
+          description: 發生衝突（snapshot_conflict，含 conflictId），或 snapshot 已失敗
           content:
             application/json:
               schema:
@@ -689,7 +931,7 @@ paths:
       operationId: failSnapshot
       tags: [snapshots]
       summary: 標記 snapshot 為 failed
-      description: Client 上傳過程中發生不可恢復錯誤時呼叫。
+      description: Client 放棄上傳時呼叫，例如上傳途中來源檔案已改變。對已 failed 的 snapshot 重送同樣回 200。
       parameters:
         - $ref: "#/components/parameters/SnapshotId"
       responses:
@@ -712,7 +954,7 @@ paths:
               schema:
                 $ref: "#/components/schemas/Error"
         "409":
-          description: Snapshot 已完成、已失敗或已衝突
+          description: Snapshot 已完成或已衝突
           content:
             application/json:
               schema:
@@ -723,7 +965,7 @@ paths:
       operationId: updateSnapshotPin
       tags: [snapshots]
       summary: 釘選或取消釘選 snapshot
-      description: 釘選的 snapshot 不會被保留策略清理，也不計入 `maxSnapshots`。
+      description: 釘選的 snapshot 不會被保留策略清理，也不計入 `maxSnapshots`。釘選寬限期內的版本即可救回。
       parameters:
         - $ref: "#/components/parameters/SnapshotId"
       requestBody:
@@ -757,6 +999,62 @@ paths:
             application/json:
               schema:
                 $ref: "#/components/schemas/Error"
+        "409":
+          description: Snapshot 尚未完成或已失敗（snapshot_not_completed）
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+
+  /api/v1/snapshots/{snapshotId}/publish:
+    post:
+      operationId: publishSnapshot
+      tags: [snapshots]
+      summary: 發布為新的最新版
+      description: |
+        以指定 snapshot 的內容建立新的最新版，其他裝置會跟進。不需重傳 blob，原 snapshot 不變。
+        該 snapshot 當時還沒有的同步目標沿用目前最新版的內容；已從遊戲移除的目標不會恢復。
+
+        以相同參數重送時，若前一次已成功則回傳同一個結果。
+      parameters:
+        - $ref: "#/components/parameters/SnapshotId"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/PublishSnapshotRequest"
+      responses:
+        "200":
+          description: 新的最新版
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Snapshot"
+        "400":
+          description: 驗證失敗，或 snapshot 引用的 blob 已遺失（snapshot_blobs_missing）
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "401":
+          description: 未授權
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "404":
+          description: Snapshot 不存在
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "409":
+          description: 最新版已改變（latest_changed），或 snapshot 尚未完成（snapshot_not_completed）
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
 
   # ── Blobs ───────────────────────────────────
   /api/v1/blobs/{hash}:
@@ -764,7 +1062,9 @@ paths:
       operationId: checkBlob
       tags: [blobs]
       summary: 檢查 blob 是否已上傳
-      description: 供中斷後續傳時略過已完成的 blob。只反映目前使用者上傳過的 blob。
+      description: |
+        供中斷後續傳使用。只反映目前使用者上傳過的 blob。
+        404 時 `Upload-Offset` 為已收到的位元組數，client 從該位置繼續上傳。
       parameters:
         - $ref: "#/components/parameters/BlobHash"
       responses:
@@ -774,12 +1074,19 @@ paths:
           description: 未授權
         "404":
           description: 目前使用者沒有此 blob
+          headers:
+            Upload-Offset:
+              $ref: "#/components/headers/UploadOffset"
+        "503":
+          description: 儲存區無法使用
 
     get:
       operationId: downloadBlob
       tags: [blobs]
       summary: 下載 blob
-      description: 串流回傳檔案內容。支援單一範圍的 `Range` 請求，可用於續傳下載。
+      description: |
+        串流回傳檔案內容。支援 `Range` 請求，可用於續傳下載。
+        回應 200 表示內容從頭開始，不可附加到既有的部分檔案；完成後仍須驗證整檔 SHA-256。
       parameters:
         - $ref: "#/components/parameters/BlobHash"
         - name: Range
@@ -790,10 +1097,31 @@ paths:
       responses:
         "200":
           description: 完整檔案內容
+          headers:
+            ETag:
+              schema:
+                type: string
+              description: 以雙引號包住的 SHA-256
+            Accept-Ranges:
+              schema:
+                type: string
+                const: bytes
           content:
             application/octet-stream: {}
         "206":
           description: 指定範圍的檔案內容
+          headers:
+            ETag:
+              schema:
+                type: string
+              description: 以雙引號包住的 SHA-256
+            Accept-Ranges:
+              schema:
+                type: string
+                const: bytes
+            Content-Range:
+              schema:
+                type: string
           content:
             application/octet-stream: {}
         "401":
@@ -809,28 +1137,52 @@ paths:
               schema:
                 $ref: "#/components/schemas/Error"
         "416":
-          description: Range 超出檔案大小
+          description: Range 超出檔案大小；`Content-Range` 含總長度
+          headers:
+            Content-Range:
+              schema:
+                type: string
+        "503":
+          description: 儲存區無法使用（storage_unavailable）
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
 
     put:
       operationId: uploadBlob
       tags: [blobs]
       summary: 上傳 blob
       description: |
-        以 request body 串流上傳檔案內容。Server 邊寫入暫存檔邊計算 SHA-256，
-        與路徑中的 hash 相符才以原子方式改名為正式檔案；不符則捨棄並回傳 400。
+        以 request body 串流上傳。必須帶 `Content-Length`，且單次不得超過 `maxUploadBytes`。
 
-        此操作為冪等：重複上傳相同 blob 同樣回傳 204。
+        - 不帶 `Content-Range`：body 為整個檔案，從頭開始。
+        - 帶 `Content-Range: bytes <start>-<end>/<total>`：依序上傳其中一段，`start` 必須等於目前的 `Upload-Offset`。
+
+        收到完整檔案且 SHA-256 與路徑相符才保存並回 204；還有剩餘部分則回 202。
+        連線中斷時，已收到的部分會保留，以 `HEAD` 或回應的 `Upload-Offset` 得知續傳位置。
+        blob 已存在時直接回 204。超過 24 小時沒有進展的部分上傳會被清除。
       parameters:
         - $ref: "#/components/parameters/BlobHash"
+        - name: Content-Range
+          in: header
+          schema:
+            type: string
+          description: 例如 `bytes 67108864-134217727/200000000`
       requestBody:
         required: true
         content:
           application/octet-stream: {}
       responses:
+        "202":
+          description: 此段已保存，尚有剩餘部分
+          headers:
+            Upload-Offset:
+              $ref: "#/components/headers/UploadOffset"
         "204":
           description: Blob 已保存
         "400":
-          description: 內容與 hash 不符（blob_hash_mismatch）
+          description: 內容與 hash 不符（blob_hash_mismatch，已收到的部分會捨棄），或 `Content-Range` 格式錯誤
           content:
             application/json:
               schema:
@@ -841,8 +1193,37 @@ paths:
             application/json:
               schema:
                 $ref: "#/components/schemas/Error"
+        "409":
+          description: |
+            - `upload_offset_mismatch`：起點或總長度與已收到的部分不符，依 `Upload-Offset` 續傳。
+            - `upload_in_progress`：同一 blob 正在上傳，稍後以 HEAD 確認。
+          headers:
+            Upload-Offset:
+              $ref: "#/components/headers/UploadOffset"
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "411":
+          description: 缺少 `Content-Length`
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
         "413":
-          description: 超過單檔大小限制（blob_too_large）
+          description: 超過單檔大小（blob_too_large）或單次上傳大小（upload_too_large）
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "503":
+          description: 同時上傳數已滿（server_busy），或儲存區無法使用（storage_unavailable）
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "507":
+          description: NAS 剩餘空間不足（storage_full），不應自動重試
           content:
             application/json:
               schema:
@@ -854,7 +1235,7 @@ paths:
       operationId: getRetention
       tags: [retention]
       summary: 取得 snapshot 保留設定
-      description: 取得指定遊戲的 snapshot 保留版數設定。
+      description: 取得指定遊戲的 snapshot 保留設定。
       parameters:
         - $ref: "#/components/parameters/GameId"
       responses:
@@ -881,7 +1262,7 @@ paths:
       operationId: updateRetention
       tags: [retention]
       summary: 更新 snapshot 保留設定
-      description: 更新指定遊戲的 snapshot 最大保留版數。Server 會在下次 snapshot 完成時自動清理超出的舊版本。
+      description: 更新指定遊戲的 snapshot 最大保留版數。超出的舊版本立即移入 trashed，寬限期（預設 7 天）後才永久刪除。
       parameters:
         - $ref: "#/components/parameters/GameId"
       requestBody:
@@ -931,6 +1312,14 @@ paths:
             enum: [open, resolved, all]
             default: open
           description: 篩選衝突狀態
+        - name: gameId
+          in: query
+          schema:
+            type: string
+            format: uuid
+          description: 只列出指定遊戲
+        - $ref: "#/components/parameters/Page"
+        - $ref: "#/components/parameters/PerPage"
       responses:
         "200":
           description: 衝突列表
@@ -951,8 +1340,8 @@ paths:
       tags: [conflicts]
       summary: 取得衝突詳情
       description: |
-        回傳衝突記錄以及雙方 snapshot（含 manifest），
-        讓 UI 能顯示版本時間、裝置名稱並高亮最新版本。
+        回傳衝突記錄、本地版本與**目前**的最新版（含 manifest）。
+        最新版可能比衝突發生時更新，resolve 時以 `latestSnapshot.id` 作為 `expectedLatestSnapshotId`。
       parameters:
         - $ref: "#/components/parameters/ConflictId"
       responses:
@@ -981,14 +1370,13 @@ paths:
       tags: [conflicts]
       summary: 解決衝突
       description: |
-        選擇保留本地版本或遠端版本。
+        在單一 transaction 內完成：
 
-        - **keep_local**：client 以 remoteSnapshotId 為 base、localSnapshotId 的 manifest
-          建立新 snapshot 並完成它。Blob 已在 server，不需重新上傳。
-        - **keep_remote**：client 下載 remote snapshot 並套用至本地。
+        - **keep_local**：把 localSnapshot 的內容發布為新的最新版，不需重傳 blob。
+        - **keep_remote**：保留目前最新版。Client 接著下載並套用。
 
-        Client 必須在上述動作成功後才呼叫此 endpoint：
-        衝突為 open 時，兩個版本都不會被清理。
+        未被選擇的版本仍在歷史或 trashed 中。`expectedLatestSnapshotId` 與目前最新版不符時回 `latest_changed`，
+        需重新取得衝突詳情讓使用者再選一次。任何裝置都可以解決衝突。以相同 `resolution` 重送會回傳原結果。
       parameters:
         - $ref: "#/components/parameters/ConflictId"
       requestBody:
@@ -1005,7 +1393,7 @@ paths:
               schema:
                 $ref: "#/components/schemas/Conflict"
         "400":
-          description: 驗證失敗
+          description: 驗證失敗，或 snapshot 引用的 blob 已遺失（snapshot_blobs_missing）
           content:
             application/json:
               schema:
@@ -1023,7 +1411,7 @@ paths:
               schema:
                 $ref: "#/components/schemas/Error"
         "409":
-          description: 衝突已解決
+          description: 最新版已改變（latest_changed），或已用另一種方式解決（conflict_already_resolved）
           content:
             application/json:
               schema:
@@ -1050,7 +1438,7 @@ paths:
       operationId: readinessCheck
       tags: [health]
       summary: 就緒檢查
-      description: 檢查 PostgreSQL 連線與 blob 儲存目錄是否可寫入。
+      description: 檢查 PostgreSQL 連線，以及 blob 目錄是否為原本的儲存區且可寫入。結果會快取數秒。
       security: []
       responses:
         "200":
@@ -1066,36 +1454,6 @@ paths:
               schema:
                 $ref: "#/components/schemas/HealthResponse"
 
-  # ── WebSocket ───────────────────────────────
-  /api/v1/ws:
-    get:
-      operationId: websocketConnect
-      tags: [websocket]
-      summary: WebSocket 即時通知連線
-      description: |
-        升級為 WebSocket 連線以接收即時事件通知。
-
-        **認證**：升級請求需帶 `Authorization: Bearer <accessToken>` header，不接受 query parameter，避免 token 進入 log。
-
-        **心跳**：server 每 30 秒發送 ping frame，client 須在 60 秒內回覆 pong，否則斷線。
-
-        **事件格式**：所有事件為 JSON，以 `type` 欄位區分事件種類。
-        支援的事件類型請參見 WebSocketEvent schema。
-
-        **注意**：WebSocket 僅做通知推送。Client 收到通知後應呼叫對應的 REST API 取得完整資料。
-        Client 必須能在無 WebSocket 時透過 polling 正常工作。
-      responses:
-        "101":
-          description: 升級為 WebSocket 連線
-        "200":
-          description: WebSocket 連線已建立（HTTP 升級前的 OK 回應）
-        "401":
-          description: Token 無效或已過期
-          content:
-            application/json:
-              schema:
-                $ref: "#/components/schemas/Error"
-
 # ──────────────────────────────────────────────
 # Components
 # ──────────────────────────────────────────────
@@ -1105,10 +1463,18 @@ components:
     BearerAuth:
       type: http
       scheme: bearer
-      bearerFormat: JWT
       description: |
-        JWT access token，有效期 15 分鐘。
+        隨機 access token，有效期 15 分鐘。
         過期後使用 /api/v1/auth/refresh 換取新的 token pair。
+
+  # ── Headers ─────────────────────────────────
+  headers:
+    UploadOffset:
+      schema:
+        type: integer
+        format: int64
+        minimum: 0
+      description: 已收到的位元組數，也是下一段的起點
 
   # ── Parameters ──────────────────────────────
   parameters:
@@ -1209,6 +1575,10 @@ components:
               type: string
               format: uuid
               description: 可追蹤的請求 ID
+            conflictId:
+              type: string
+              format: uuid
+              description: 僅 `snapshot_conflict` 與 `conflict_open` 提供
 
     ErrorCode:
       type: string
@@ -1220,7 +1590,6 @@ components:
         - registration_disabled
         - token_expired
         - token_invalid
-        - refresh_token_revoked
         # Device
         - device_not_found
         # Game
@@ -1228,23 +1597,38 @@ components:
         # Sync Target
         - sync_target_not_found
         - duplicate_sync_target
+        - config_outdated
+        - target_link_required
+        - empty_target_unconfirmed
         # Snapshot
         - snapshot_not_found
         - snapshot_conflict
         - snapshot_already_completed
         - snapshot_already_failed
         - snapshot_already_conflicted
+        - snapshot_not_completed
         - snapshot_blobs_missing
+        - operation_id_reused
+        - latest_changed
         # Blob
         - blob_not_found
         - blob_hash_mismatch
         - blob_too_large
+        - upload_too_large
+        - upload_offset_mismatch
+        - upload_in_progress
+        # Storage
+        - storage_full
+        - storage_unavailable
         # Conflict
         - conflict_not_found
         - conflict_already_resolved
+        - conflict_open
         # General
         - validation_error
+        - not_found
         - rate_limited
+        - server_busy
         - internal_error
 
     SnapshotConflictError:
@@ -1315,6 +1699,7 @@ components:
           type: string
           minLength: 3
           maxLength: 32
+          pattern: "^[A-Za-z0-9_.-]+$"
         createdAt:
           type: string
           format: date-time
@@ -1352,51 +1737,75 @@ components:
       required:
         - id
         - name
+        - configVersion
+        - latest
+        - openConflictCount
         - createdAt
         - updatedAt
+        - deletedAt
       properties:
         id:
           type: string
           format: uuid
+          description: 遊戲 ID
         name:
           type: string
+          minLength: 1
           maxLength: 128
+        configVersion:
+          type: integer
+          minimum: 1
+          description: 同步目標設定的版本；改變時 client 必須重新取得同步目標再掃描
+        latest:
+          description: 最新版摘要；尚無任何版本時為 null
+          oneOf:
+            - $ref: "#/components/schemas/SnapshotSummary"
+            - type: "null"
+        openConflictCount:
+          type: integer
+          minimum: 0
+          description: 未解決衝突數
         createdAt:
           type: string
           format: date-time
+          description: 建立時間
         updatedAt:
           type: string
           format: date-time
+          description: 更新時間
+        deletedAt:
+          type:
+            - string
+            - "null"
+          format: date-time
+          description: 刪除時間；未刪除時為 null
 
     SyncTargetKey:
       type: string
       pattern: "^[a-z0-9][a-z0-9_-]{0,63}$"
       description: |
-        同步目標的跨裝置邏輯名稱，例如 `save`、`config`。同一遊戲、同一裝置內唯一，建立後不可變更。
-        不同裝置以相同 key 對應同一個目標，各自指向自己的本地路徑。
+        同步目標的邏輯名稱，例如 `save`、`config`。同一遊戲內唯一，建立後不可變更。
 
     SyncTarget:
       type: object
       required:
         - id
         - gameId
-        - deviceId
         - key
         - kind
-        - localPathHint
         - includePatterns
         - excludePatterns
+        - bindings
         - createdAt
       properties:
         id:
           type: string
           format: uuid
+          description: 同步目標 ID
         gameId:
           type: string
           format: uuid
-        deviceId:
-          type: string
-          format: uuid
+          description: 遊戲 ID
         key:
           $ref: "#/components/schemas/SyncTargetKey"
         kind:
@@ -1404,41 +1813,66 @@ components:
           enum:
             - file
             - directory
-        localPathHint:
-          type: string
-          description: |
-            使用者本地路徑。Server 僅作顯示與 client 端映射用途，
-            不使用此路徑組成 storage key。
         includePatterns:
           type: array
+          description: Glob 包含規則，由 client 套用
           items:
             type: string
-          description: Glob 包含規則
+            minLength: 1
+            maxLength: 256
         excludePatterns:
           type: array
+          description: Glob 排除規則，由 client 套用
           items:
             type: string
-          description: Glob 排除規則
+            minLength: 1
+            maxLength: 256
+        bindings:
+          type: array
+          items:
+            $ref: "#/components/schemas/TargetBinding"
         createdAt:
           type: string
           format: date-time
+          description: 建立時間
 
-    ManifestEntry:
+    TargetBinding:
       type: object
       required:
-        - targetKey
+        - deviceId
+        - localPathHint
+        - linked
+      properties:
+        deviceId:
+          type: string
+          format: uuid
+          description: 裝置 ID
+        localPathHint:
+          type: string
+          maxLength: 1024
+          description: 該裝置的本地路徑，僅作顯示，server 不使用它組成 storage key
+        linked:
+          type: boolean
+          description: 此裝置是否已處理過遠端既有內容；false 時不能覆蓋遠端
+
+    FileEntry:
+      type: object
+      required:
         - path
         - hash
         - size
         - modifiedAt
       properties:
-        targetKey:
-          $ref: "#/components/schemas/SyncTargetKey"
         path:
           type: string
+          minLength: 1
+          maxLength: 1024
           description: |
-            相對於 sync target 根目錄的路徑，使用 `/` 分隔；`kind=file` 時為檔名。
-            同一 manifest 內 `targetKey` + `path` 不可重複。
+            相對於 sync target 根目錄的路徑，使用 `/` 分隔；`kind=file` 時固定為 `.`。
+            同一目標內不可重複，也不可只差大小寫，或同一路徑既是檔案又是目錄。
+
+            為了跨平台還原，拒絕：空片段、`.`、`..`、控制字元、`\\ < > : " | ? *`、
+            以空白或 `.` 結尾的片段、Windows 保留名稱（如 `CON`、`NUL.txt`），以及第一層為 `.savehub`。
         hash:
           type: string
           pattern: "^[0-9a-f]{64}$"
@@ -1453,11 +1887,24 @@ components:
           format: date-time
           description: 檔案最後修改時間
 
+    ManifestEntry:
+      allOf:
+        - type: object
+          required:
+            - targetKey
+          properties:
+            targetKey:
+              $ref: "#/components/schemas/SyncTargetKey"
+        - $ref: "#/components/schemas/FileEntry"
+
     Manifest:
       type: object
       description: |
-        遊戲所有同步目標的完整檔案清單；未列出的檔案視為已刪除。
-        本裝置未設定的 `targetKey`，client 必須原樣保留 base snapshot 中的項目，避免誤刪其他裝置的存檔。
+        Snapshot 的完整檔案清單；未列出的檔案視為已刪除，但 client 不得刪除：
+
+        - 本裝置未綁定的目標。
+        - 符合排除規則的本機檔案。
+        - `targetKeys` 未包含的目標。
       required:
         - entries
       properties:
@@ -1466,79 +1913,143 @@ components:
           items:
             $ref: "#/components/schemas/ManifestEntry"
 
-    Snapshot:
+    SnapshotSummary:
       type: object
       required:
         - id
         - gameId
         - deviceId
+        - deviceName
+        - baseSnapshotId
+        - sourceSnapshotId
         - status
-        - manifest
         - pinned
+        - fileCount
+        - totalBytes
+        - latestFileModifiedAt
         - createdAt
+        - completedAt
+        - purgeAt
       properties:
         id:
           type: string
           format: uuid
+          description: Snapshot ID
         gameId:
           type: string
           format: uuid
+          description: 遊戲 ID
         deviceId:
           type: string
           format: uuid
+          description: 建立此版本的裝置
+        deviceName:
+          type: string
+          description: 裝置名稱；裝置已撤銷時仍保留
         baseSnapshotId:
           type:
             - string
             - "null"
           format: uuid
-          description: 上一個 snapshot ID；首次上傳為 null
+          description: 建立時所依據的版本；可能已被清除
+        sourceSnapshotId:
+          type:
+            - string
+            - "null"
+          format: uuid
+          description: 由發布歷史版本或 keep_local 產生時，內容來源的 snapshot
         status:
           type: string
           enum:
             - pending
-            - uploading
             - completed
             - failed
             - conflicted
-        manifest:
-          $ref: "#/components/schemas/Manifest"
         pinned:
           type: boolean
           description: 是否釘選；釘選的 snapshot 不會被自動清理
+        fileCount:
+          type: integer
+          minimum: 0
+          description: 檔案數
+        totalBytes:
+          type: integer
+          minimum: 0
+          format: int64
+          description: 檔案總大小（bytes）
+        latestFileModifiedAt:
+          type:
+            - string
+            - "null"
+          format: date-time
+          description: 檔案中最新的修改時間，可視為存檔時間；沒有檔案時為 null
         createdAt:
           type: string
           format: date-time
+          description: 開始上傳的時間
         completedAt:
           type:
             - string
             - "null"
           format: date-time
-          description: Snapshot 完成時間；未完成時為 null
+          description: 完成或判定衝突的時間；其他狀態為 null
+        purgeAt:
+          type:
+            - string
+            - "null"
+          format: date-time
+          description: 預定永久刪除的時間；不在 trashed 時為 null
+
+    Snapshot:
+      allOf:
+        - $ref: "#/components/schemas/SnapshotSummary"
+        - type: object
+          required:
+            - targetKeys
+            - manifest
+          properties:
+            targetKeys:
+              type: array
+              description: 此 snapshot 涵蓋的目標；conflicted 只含該裝置提交的目標
+              items:
+                $ref: "#/components/schemas/SyncTargetKey"
+            manifest:
+              $ref: "#/components/schemas/Manifest"
 
     Conflict:
       type: object
       required:
         - id
         - gameId
+        - deviceId
         - localSnapshotId
         - remoteSnapshotId
         - status
+        - resolution
+        - resultSnapshotId
+        - resolvedAt
         - createdAt
       properties:
         id:
           type: string
           format: uuid
+          description: 衝突 ID
         gameId:
           type: string
           format: uuid
+          description: 遊戲 ID
+        deviceId:
+          type: string
+          format: uuid
+          description: 上傳本地版本的裝置
         localSnapshotId:
           type: string
           format: uuid
-          description: Client 上傳的 snapshot ID（狀態為 conflicted，內容已保存於 server）
+          description: 本地版本（狀態為 conflicted，內容已保存於 server）
         remoteSnapshotId:
           type: string
           format: uuid
-          description: Server 上的 latest completed snapshot ID
+          description: 衝突發生時的最新版
         status:
           type: string
           enum:
@@ -1552,6 +2063,12 @@ components:
                 - keep_local
                 - keep_remote
             - type: "null"
+        resultSnapshotId:
+          type:
+            - string
+            - "null"
+          format: uuid
+          description: 解決後的最新版；未解決時為 null
         resolvedAt:
           type:
             - string
@@ -1561,21 +2078,62 @@ components:
         createdAt:
           type: string
           format: date-time
+          description: 建立時間
 
     RetentionSettings:
       type: object
       required:
         - gameId
         - maxSnapshots
+        - keepDailyDays
       properties:
         gameId:
           type: string
           format: uuid
+          description: 遊戲 ID
         maxSnapshots:
           type: integer
           minimum: 1
+          maximum: 1000
           default: 20
-          description: 每款遊戲最多保留的 snapshot 版數，不含釘選與未解決衝突的 snapshot
+          description: 最多保留的版數，不含釘選與未解決衝突的 snapshot
+        keepDailyDays:
+          type: integer
+          minimum: 0
+          maximum: 365
+          default: 7
+          description: 另外保留最近幾天每天的最後一版（以 UTC 分日）；0 為關閉
+
+    StorageStatus:
+      type: object
+      required:
+        - status
+        - usedBytes
+        - freeBytes
+        - totalBytes
+      properties:
+        status:
+          type: string
+          enum:
+            - ok
+            - low_space
+            - unavailable
+          description: low_space 與 unavailable 時無法上傳
+        usedBytes:
+          type: integer
+          minimum: 0
+          format: int64
+          description: 目前使用者的 blob 總大小（去重後）
+        freeBytes:
+          type: integer
+          minimum: 0
+          format: int64
+          description: NAS 剩餘空間；unavailable 時為 0
+        totalBytes:
+          type: integer
+          minimum: 0
+          format: int64
+          description: NAS 總空間；unavailable 時為 0
 
     # ── Auth Request/Response ─────────────────
     RegisterRequest:
@@ -1588,6 +2146,7 @@ components:
           type: string
           minLength: 3
           maxLength: 32
+          pattern: "^[A-Za-z0-9_.-]+$"
         password:
           type: string
           minLength: 8
@@ -1598,6 +2157,7 @@ components:
       required:
         - username
         - password
+        - installationId
         - deviceName
         - platform
       properties:
@@ -1605,8 +2165,13 @@ components:
           type: string
         password:
           type: string
+        installationId:
+          type: string
+          format: uuid
+          description: Client 安裝時產生並保存的 ID，用來辨識同一台裝置
         deviceName:
           type: string
+          minLength: 1
           maxLength: 64
           description: 裝置顯示名稱
         platform:
@@ -1627,7 +2192,7 @@ components:
       properties:
         accessToken:
           type: string
-          description: JWT access token
+          description: Access token
         refreshToken:
           type: string
           description: Refresh token（rotation 機制）
@@ -1669,6 +2234,19 @@ components:
         refreshToken:
           type: string
 
+    ChangePasswordRequest:
+      type: object
+      required:
+        - currentPassword
+        - newPassword
+      properties:
+        currentPassword:
+          type: string
+        newPassword:
+          type: string
+          minLength: 8
+          maxLength: 128
+
     # ── Device Response ───────────────────────
     DeviceListResponse:
       type: object
@@ -1688,6 +2266,7 @@ components:
       properties:
         name:
           type: string
+          minLength: 1
           maxLength: 128
 
     UpdateGameRequest:
@@ -1697,6 +2276,7 @@ components:
       properties:
         name:
           type: string
+          minLength: 1
           maxLength: 128
 
     GameListResponse:
@@ -1716,14 +2296,9 @@ components:
     CreateSyncTargetRequest:
       type: object
       required:
-        - deviceId
         - key
         - kind
-        - localPathHint
       properties:
-        deviceId:
-          type: string
-          format: uuid
         key:
           $ref: "#/components/schemas/SyncTargetKey"
         kind:
@@ -1731,34 +2306,55 @@ components:
           enum:
             - file
             - directory
-        localPathHint:
-          type: string
         includePatterns:
           type: array
-          items:
-            type: string
+          maxItems: 100
           default:
             - "**/*"
-        excludePatterns:
-          type: array
           items:
             type: string
+            minLength: 1
+            maxLength: 256
+        excludePatterns:
+          type: array
+          maxItems: 100
           default:
             - ".savehub/**"
+          items:
+            type: string
+            minLength: 1
+            maxLength: 256
 
     UpdateSyncTargetRequest:
       type: object
       properties:
-        localPathHint:
-          type: string
         includePatterns:
           type: array
+          maxItems: 100
           items:
             type: string
+            minLength: 1
+            maxLength: 256
         excludePatterns:
           type: array
+          maxItems: 100
           items:
             type: string
+            minLength: 1
+            maxLength: 256
+
+    BindSyncTargetRequest:
+      type: object
+      required:
+        - localPathHint
+      properties:
+        localPathHint:
+          type: string
+          minLength: 1
+          maxLength: 1024
+        linked:
+          type: boolean
+          description: 省略時，路徑未變則維持原值，否則為 false
 
     SyncTargetListResponse:
       type: object
@@ -1774,23 +2370,51 @@ components:
     CreateSnapshotRequest:
       type: object
       required:
-        - deviceId
-        - manifest
+        - operationId
+        - baseSnapshotId
+        - configVersion
+        - targets
       properties:
-        deviceId:
+        operationId:
           type: string
           format: uuid
+          description: Client 為這次上傳產生的 ID，重試時沿用
         baseSnapshotId:
           type:
             - string
             - "null"
           format: uuid
           description: |
-            Client 已知的 latest snapshot ID。
-            首次上傳時為 null。
-            Server 在 complete 時以此判斷是否發生衝突。
-        manifest:
-          $ref: "#/components/schemas/Manifest"
+            產生這次變更所依據的版本，也就是本裝置最後成功套用或上傳的 snapshot；從未同步過為 null。
+            **不是剛從 server 查到的 latest**：以查到的 latest 填入會無聲覆蓋其他裝置的進度。欄位必填，省略會回 400。
+        configVersion:
+          type: integer
+          minimum: 1
+          description: 掃描時所用的 `Game.configVersion`
+        targets:
+          type: array
+          maxItems: 100
+          description: 目前裝置所有已綁定的目標，不多也不少
+          items:
+            $ref: "#/components/schemas/SnapshotTarget"
+
+    SnapshotTarget:
+      type: object
+      required:
+        - key
+        - entries
+      properties:
+        key:
+          $ref: "#/components/schemas/SyncTargetKey"
+        entries:
+          type: array
+          description: 此目標的完整檔案清單；單次請求所有目標合計最多 20000 筆
+          items:
+            $ref: "#/components/schemas/FileEntry"
+        confirmEmpty:
+          type: boolean
+          default: false
+          description: 使用者已確認要清空此目標
 
     CreateSnapshotResponse:
       type: object
@@ -1798,19 +2422,30 @@ components:
         - snapshotId
         - status
         - missingBlobHashes
+        - maxUploadBytes
       properties:
         snapshotId:
           type: string
           format: uuid
+          description: Snapshot ID
         status:
           type: string
-          const: pending
+          enum:
+            - pending
+            - completed
+            - failed
+            - conflicted
         missingBlobHashes:
           type: array
+          description: 仍需上傳的 blob
           items:
             type: string
             pattern: "^[0-9a-f]{64}$"
-          description: 目前使用者尚未上傳的 blob hash 清單，client 需逐一上傳
+        maxUploadBytes:
+          type: integer
+          minimum: 1
+          format: int64
+          description: 單次 PUT 的最大位元組數；更大的檔案需分段
 
     SnapshotListResponse:
       type: object
@@ -1821,7 +2456,7 @@ components:
         snapshots:
           type: array
           items:
-            $ref: "#/components/schemas/Snapshot"
+            $ref: "#/components/schemas/SnapshotSummary"
         meta:
           $ref: "#/components/schemas/PaginationMeta"
 
@@ -1833,54 +2468,79 @@ components:
         pinned:
           type: boolean
 
+    PublishSnapshotRequest:
+      type: object
+      required:
+        - expectedLatestSnapshotId
+      properties:
+        expectedLatestSnapshotId:
+          type: string
+          format: uuid
+          description: 使用者看到的最新版 ID；與目前不符時拒絕
+
     # ── Retention Request ─────────────────────
     UpdateRetentionRequest:
       type: object
       required:
         - maxSnapshots
+        - keepDailyDays
       properties:
         maxSnapshots:
           type: integer
           minimum: 1
-          description: 每款遊戲最多保留的 snapshot 版數，不含釘選與未解決衝突的 snapshot
+          maximum: 1000
+          default: 20
+          description: 最多保留的版數，不含釘選與未解決衝突的 snapshot
+        keepDailyDays:
+          type: integer
+          minimum: 0
+          maximum: 365
+          default: 7
+          description: 另外保留最近幾天每天的最後一版（以 UTC 分日）；0 為關閉
 
     # ── Conflict Request/Response ─────────────
     ConflictListResponse:
       type: object
       required:
         - conflicts
+        - meta
       properties:
         conflicts:
           type: array
           items:
             $ref: "#/components/schemas/Conflict"
+        meta:
+          $ref: "#/components/schemas/PaginationMeta"
 
     ConflictDetailResponse:
       type: object
       required:
         - conflict
         - localSnapshot
-        - remoteSnapshot
+        - latestSnapshot
       properties:
         conflict:
           $ref: "#/components/schemas/Conflict"
         localSnapshot:
           $ref: "#/components/schemas/Snapshot"
-          description: Client 嘗試上傳的 snapshot（含 manifest）
-        remoteSnapshot:
+        latestSnapshot:
           $ref: "#/components/schemas/Snapshot"
-          description: Server 上的 latest completed snapshot（含 manifest）
 
     ResolveConflictRequest:
       type: object
       required:
         - resolution
+        - expectedLatestSnapshotId
       properties:
         resolution:
           type: string
           enum:
             - keep_local
             - keep_remote
+        expectedLatestSnapshotId:
+          type: string
+          format: uuid
+          description: 使用者看到的最新版 ID；與目前不符時拒絕
 
     # ── Health Response ───────────────────────
     HealthResponse:
@@ -1910,130 +2570,3 @@ components:
               enum:
                 - ok
                 - error
-
-    # ── WebSocket Events ──────────────────────
-    WebSocketEvent:
-      description: |
-        WebSocket 事件的聯合型別。以 `type` 欄位區分事件種類。
-      discriminator:
-        propertyName: type
-        mapping:
-          snapshot_created: "#/components/schemas/SnapshotCreatedEvent"
-          conflict_created: "#/components/schemas/ConflictCreatedEvent"
-          device_revoked: "#/components/schemas/DeviceRevokedEvent"
-          quota_warning: "#/components/schemas/QuotaWarningEvent"
-          server_message: "#/components/schemas/ServerMessageEvent"
-      oneOf:
-        - $ref: "#/components/schemas/SnapshotCreatedEvent"
-        - $ref: "#/components/schemas/ConflictCreatedEvent"
-        - $ref: "#/components/schemas/DeviceRevokedEvent"
-        - $ref: "#/components/schemas/QuotaWarningEvent"
-        - $ref: "#/components/schemas/ServerMessageEvent"
-
-    SnapshotCreatedEvent:
-      type: object
-      required:
-        - type
-        - gameId
-        - snapshotId
-        - deviceId
-        - createdAt
-      properties:
-        type:
-          type: string
-          const: snapshot_created
-        gameId:
-          type: string
-          format: uuid
-        snapshotId:
-          type: string
-          format: uuid
-        deviceId:
-          type: string
-          format: uuid
-        createdAt:
-          type: string
-          format: date-time
-
-    ConflictCreatedEvent:
-      type: object
-      required:
-        - type
-        - conflictId
-        - gameId
-        - localSnapshotId
-        - remoteSnapshotId
-        - createdAt
-      properties:
-        type:
-          type: string
-          const: conflict_created
-        conflictId:
-          type: string
-          format: uuid
-        gameId:
-          type: string
-          format: uuid
-        localSnapshotId:
-          type: string
-          format: uuid
-        remoteSnapshotId:
-          type: string
-          format: uuid
-        createdAt:
-          type: string
-          format: date-time
-
-    DeviceRevokedEvent:
-      type: object
-      required:
-        - type
-        - deviceId
-      properties:
-        type:
-          type: string
-          const: device_revoked
-        deviceId:
-          type: string
-          format: uuid
-
-    QuotaWarningEvent:
-      type: object
-      required:
-        - type
-        - message
-        - currentUsage
-        - limit
-      properties:
-        type:
-          type: string
-          const: quota_warning
-        message:
-          type: string
-        currentUsage:
-          type: integer
-          format: int64
-          description: 目前使用量（bytes）
-        limit:
-          type: integer
-          format: int64
-          description: 配額上限（bytes）
-
-    ServerMessageEvent:
-      type: object
-      required:
-        - type
-        - message
-        - level
-      properties:
-        type:
-          type: string
-          const: server_message
-        message:
-          type: string
-        level:
-          type: string
-          enum:
-            - info
-            - warning
-            - error

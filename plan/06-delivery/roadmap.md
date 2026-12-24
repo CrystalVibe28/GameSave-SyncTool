@@ -20,9 +20,11 @@
 - game。
 - sync target。
 - snapshot。
-- blob 串流上傳 / 下載。
-- retention。
-- conflict。
+- blob 分段上傳 / 下載。
+- retention 與 cleanup worker。
+- conflict 偵測與解決。
+- 發布歷史版本。
+- 本機管理指令、備份與驗證。
 
 ## Phase 2：Windows 客戶端 MVP
 
@@ -31,7 +33,7 @@
 - 帳密登入。
 - 遊戲與同步目標設定。
 - 預設自動同步。
-- 大檔案串流上傳。
+- 大檔案分段上傳。
 - history / restore。
 - conflict UI。
 - 本地備份保留設定。
@@ -67,7 +69,9 @@
 
 - Linux daemon。
 - Android WorkManager。
-- 分段續傳上傳。
+- WebSocket 即時通知。
+- Snapshot 備註、單檔還原、遊戲封存、整款匯出。
+- 定期完整性巡檢、NAS 通知。
 - quota。
 - E2EE 評估。
 - 安裝包與自動更新。

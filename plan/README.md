@@ -10,7 +10,8 @@ SaveHub 是一套面向 Windows、Android 與 Linux 的個人自架遊戲存檔�
 - Server：Go + PostgreSQL + NAS 本機磁碟。
 - Client Core：Rust，MVP 先服務 Windows；後續 Linux CLI 共用；Android 先以 Kotlin 實作相同協議，不在 MVP 導入 UniFFI。
 - Storage：Go API 直接把 blob 存到 NAS 磁碟，不使用 S3 / MinIO（ADR-008）。
-- 帳號：完整註冊 / 登入 / refresh token。
+- 帳號：登入 / refresh token；第一個帳號由 NAS 本機指令建立，HTTP 註冊預設關閉（ADR-017）。
+- Token：查資料庫的隨機 token，不使用 JWT（ADR-011）。
 - 裝置加入：帳密登入，不做 pairing code / QR code。
 - 加密：MVP 不做端對端加密；Production 仍必須 HTTPS。
 - 同步目標：第一版由使用者自選多個檔案與目錄；遊戲偵測與公共遊戲清單庫放後期。
@@ -18,9 +19,11 @@ SaveHub 是一套面向 Windows、Android 與 Linux 的個人自架遊戲存檔�
 - Android 路徑：使用 SAF 讓使用者選本地遊戲庫根目錄與同步目標；預設建議 `/storage/emulated/0/Games`，不深度支援 `/Android/data`。
 - 預設同步：Windows / Linux 自動同步；Android 預設手動同步。
 - 衝突：保留雙版本，由使用者選；必須標示時間、裝置，並高亮最新版本。
-- 保留策略：Server snapshot 保留版數由使用者設定，預設每款遊戲 20 版。
+- 保留策略：預設每款遊戲 20 版，加上近 7 天每天最後一版；淘汰後再保留 7 天（ADR-014）。
+- 還原：預設只影響本機，另可發布為最新版。
+- 通知：MVP 只用 polling，WebSocket 延後（ADR-016）。
 - 本地備份：還原前備份，預設每款遊戲保留最近 5 份，可調。
-- 大檔：需要支援；經 API server 串流上傳，下載支援 Range 續傳；上傳續傳後續再加。
+- 大檔：經 API server 串流收發，上傳與下載都可分段續傳；外網經過 Cloudflare（ADR-015）。
 - 離線：允許離線累積本地變更，恢復連線後同步。
 - Windows GUI：屬於 MVP。
 - Linux 第一版：只做 CLI，不做 daemon。

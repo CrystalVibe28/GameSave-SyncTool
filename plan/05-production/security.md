@@ -12,9 +12,11 @@ SaveHub 需要支援直接公開 HTTPS 給外網。Production 部署必須使用
 - refresh token rotation。
 - refresh token 只存 hash。
 - 支援裝置撤銷。
-- 第一個帳號之後預設關閉註冊（`ALLOW_REGISTRATION`）。
-- WebSocket 使用 `Authorization` header，token 不放在網址。
-- `JWT_SECRET` 沒有預設值，未設定時拒絕啟動。
+- access token 為查資料庫的隨機 token，同樣只存 hash；撤銷裝置立即生效。
+- 帳號由 NAS 本機指令建立；HTTP 註冊預設關閉（`ALLOW_REGISTRATION`），沒有第一個帳號例外。
+- Argon2id 同時計算數有上限，避免大量登入耗盡 NAS 記憶體。
+- 登入次數依來源 IP 限制；來源 IP 由 Caddy 依 `TRUSTED_PROXIES` 判定。
+- 存取其他使用者的資源一律回 404。
 
 ## E2EE
 
@@ -40,10 +42,14 @@ empty path
 null byte
 ```
 
+完整規則見[同步模型](../04-domain/sync-model.md#路徑規則)。
+
 ## Limits
 
 - request body size limit。
 - 單檔大小限制，可配置。
 - 單 snapshot 檔案數限制。
+- 磁碟保留空間（`MIN_FREE_BYTES`）。
+- 同時上傳數。
 - 使用者 quota，後期。
 - rate limit。

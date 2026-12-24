@@ -11,42 +11,67 @@ sequenceDiagram
   participant O as NAS 磁碟
   participant D as DB
 
-  C->>C: scan selected files/directories
-  C->>C: build manifest + SHA-256
-  C->>A: GET latest snapshot
-  A->>D: read latest completed snapshot
-  D-->>A: latest snapshot id
-  A-->>C: latest snapshot id
-  C->>A: POST create snapshot
-  A->>D: save pending snapshot
-  A-->>C: snapshot id + missing blob hashes
-  loop each missing blob
-    C->>A: PUT /blobs/{hash}
-    A->>O: stream to temp file + SHA-256
-    A->>O: hash 相符才原子改名
-    A-->>C: 204
-  end
-  C->>A: POST complete snapshot
-  A->>D: lock game, verify blobs, compare base with latest
-  alt base == latest
-    A-->>C: 200 completed
-  else base != latest
-    A-->>C: 409 snapshot_conflict（本地版本已保存）
+  C->>C: 掃描已綁定的目標（任一失敗就中止）
+  C->>C: 產生各目標的檔案清單 + SHA-256
+  C->>A: POST create snapshot（baseSnapshotId = 本機最後成功同步的版本）
+  A->>D: 鎖定遊戲，檢查設定版本、綁定與清空保護
+  alt 內容與最新版相同
+    A-->>C: 200 completed（不建立新版本）
+  else 有變更
+    A-->>C: 201 snapshot id + missing blob hashes + maxUploadBytes
+    loop 每個缺少的 blob
+      C->>A: PUT /blobs/{hash}（大檔以 Content-Range 分段）
+      A->>O: 附加到暫存檔並累積 SHA-256
+      A->>O: 最後一段且 hash 相符才原子改名
+    end
+    C->>A: POST complete snapshot
+    A->>D: 鎖定遊戲、確認 blob、比對 base 與 latest
+    alt base == latest
+      A->>D: 補齊未提交的目標，成為 latest
+      A-->>C: 200 completed
+    else base != latest
+      A-->>C: 409 snapshot_conflict（本地版本已保存）
+    end
   end
 ```
+
+`baseSnapshotId` 是產生這次變更所依據的版本，**不是剛從 server 查到的 latest**。只有以下情況可以推進本機的 base：
+
+- 成功套用一個遠端 snapshot。
+- 上傳得到 completed。
+- 衝突解決完成，且本機內容已與結果一致。
+
+查詢 latest 不得改動 base，否則離線裝置會無聲覆蓋其他裝置的進度。
+
+## 首次連結
+
+裝置綁定一個遠端已有檔案的目標時（新裝置、重灌、補綁、改路徑），`linked` 為 false，上傳會得到 `target_link_required`：
+
+- 本機與遠端相同：直接上傳，server 會自動標記已連結。
+- 本機空白：下載並套用後，以 `linked: true` 更新綁定。
+- 兩邊不同：由使用者選擇。選遠端則備份後套用；選本機則直接以 `linked: true` 更新綁定再上傳，遠端舊內容仍在歷史中。
+
+## 清空保護
+
+某個目標在遠端有檔案、這次卻提交空清單時，回傳 `empty_target_unconfirmed`。使用者確認後以 `confirmEmpty: true` 重送。根目錄不存在或讀取失敗屬於掃描錯誤，不可當成空清單提交。
 
 ## 下載流程
 
 ```text
-1. Client 查詢 snapshot。
-2. Client 取得 manifest。
-3. Client 以 GET /blobs/{hash} 下載缺少的 blob 到 temporary directory。
-4. Client 驗證 SHA-256。
-5. Client 備份目前本地同步目標。
-6. Client 寫入 staging。
-7. Client 套用 staging。
-8. Client 更新 local metadata。
+1. Client 查詢 snapshot，取得 manifest。
+2. 只處理本裝置已綁定的目標。
+3. 以 GET /blobs/{hash} 下載缺少的 blob 到 temporary directory，驗證 SHA-256。
+4. 檢查所有目的路徑，有不相容的檔名就整批停止。
+5. 確認本機內容仍與使用者看到的一致，否則重新比對。
+6. 備份目前本地同步目標。
+7. 寫入 staging 後套用。符合排除規則的本機檔案一律不刪。
+8. 更新本機 base。
 ```
+
+## 還原歷史版本
+
+- 預設只還原本機：走下載流程，但**不改動 base**，之後的變更仍以原本的 base 上傳。還原期間暫停自動同步。
+- 發布為最新版：`POST /snapshots/{id}/publish`，不需重傳 blob；其他裝置會跟進。
 
 ## 衝突流程
 
@@ -54,39 +79,32 @@ sequenceDiagram
 local baseSnapshotId = A1
 server latestSnapshotId = A2
 client 建立 A3 並上傳所有 blob
--> client 呼叫 complete
--> Server 在 transaction 內比對 base 與 latest，標記 A3 為 conflicted
--> Server 保存 conflict record，回 snapshot_conflict
--> Client 顯示本機版本與遠端版本
--> UI 標示時間、裝置、高亮最新版本
--> 使用者選擇保留哪一版
--> client 完成對應動作後才呼叫 resolve
+-> complete 時 server 標記 A3 為 conflicted，建立 conflict，回 snapshot_conflict
+-> client 暫停該遊戲的自動同步，遊玩與本地備份照常
+-> UI 顯示兩個版本的裝置、存檔時間與上傳時間，高亮 server 最新版
+-> 使用者選擇，client 帶 expectedLatestSnapshotId 呼叫 resolve
+   -> keep_local：server 把 A3 發布為新的最新版
+   -> keep_remote：server 標記已解決，client 接著套用最新版
+-> 若最新版已改變，回 latest_changed，重新顯示後再選
 ```
+
+每台裝置在每款遊戲最多一個未解決衝突；解決前再上傳會得到 `conflict_open`。
 
 ## 離線流程
 
 ```text
-1. Client 偵測本地變更。
-2. 網路不可用時建立 pending local manifest。
-3. 保存 upload job。
-4. 網路恢復後查詢 latest snapshot。
-5. base 一致則上傳。
-6. base 不一致則進入 conflict。
+1. Client 偵測本地變更，保存 pending upload job（多次變更合併，保留最早的 base）。
+2. 網路恢復後重新掃描並上傳。
+3. base 一致則完成；不一致則本地版本仍會完整上傳，再進入 conflict。
 ```
 
-## 大檔案流程
-
-MVP 支援 whole-file large object upload：
-
-- Blob 經 API server 串流寫入磁碟，不整檔載入記憶體。
-- Hash 不符的上傳直接捨棄。
-- Server complete snapshot 前必須確認 blob 存在。
-- 分段續傳上傳放後期。
+離線太久、base 已被 server 清除時，一樣進入 conflict。
 
 ## 失敗保證
 
 - 上傳失敗：snapshot 不可成為 completed。
 - 兩台裝置同時上傳：只有先完成者成為 latest，另一方進入 conflict。
-- 下載失敗：不更新 `last_synced_snapshot_id`。
+- 回應遺失：以相同 `operationId` 重試，不會產生重複版本或衝突。
+- 下載失敗：不更新本機 base。
 - 還原失敗：原始存檔保留，backup 保留。
 - Hash 不符：中止套用。

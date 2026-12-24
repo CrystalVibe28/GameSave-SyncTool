@@ -17,11 +17,14 @@
 - blob 目錄掛載。
 - Caddy compose。
 - health / ready endpoints。
+- 儲存區 ID 與掛載檢查。
+- 備份腳本與 `verify`。
 
 ## Milestone 2：Auth / Device
 
-- register。
-- login。
+- 本機指令建立帳號、重設密碼。
+- register（預設關閉）。
+- login、修改密碼。
 - refresh token rotation。
 - device list。
 - device revoke。
@@ -29,19 +32,21 @@
 ## Milestone 3：Game / Sync Target
 
 - game CRUD。
-- sync target CRUD。
+- sync target CRUD 與裝置綁定。
 - include / exclude patterns。
 - retention settings。
 
 ## Milestone 4：Snapshot / Blob
 
 - create snapshot。
-- blob 串流上傳（驗 SHA-256、原子改名）。
+- blob 分段上傳（驗 SHA-256、原子改名）。
 - blob 下載（Range）。
 - complete snapshot。
 - latest snapshot。
 - conflict detection（complete transaction 內）。
+- conflict resolve、publish。
 - snapshot pin。
+- retention 與 cleanup worker。
 
 ## Milestone 5：Windows Core
 

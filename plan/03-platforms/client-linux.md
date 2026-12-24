@@ -14,7 +14,6 @@ Linux 第一版只做 CLI，不做 daemon / systemd service。daemon 是後期�
 
 ```bash
 savehub login
-savehub device register
 savehub game add
 savehub target add
 savehub upload

@@ -44,6 +44,7 @@ conflict
 - 產生相對 path。
 - 忽略 `.savehub/`。
 - 避免跟隨不安全 symlink，MVP 可預設不跟隨。
+- 根目錄不存在或任何檔案讀取失敗時整次掃描失敗，不回傳部分結果。
 
 ## Hash Cache
 
@@ -66,8 +67,9 @@ size / mtime 未變可用 cache；任一變更必須重新 hash。
 輸入：
 
 - local manifest。
-- local last synced snapshot。
+- local last synced snapshot（base，查詢 remote 不得改動它）。
 - remote latest snapshot。
+- 目標綁定的 `linked` 狀態。
 
 輸出：
 
@@ -75,6 +77,7 @@ size / mtime 未變可用 cache；任一變更必須重新 hash。
 - download。
 - no-op。
 - conflict。
+- 首次連結（需使用者選擇）。
 
 ## Backup / Restore
 

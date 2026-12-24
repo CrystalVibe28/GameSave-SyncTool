@@ -6,8 +6,8 @@
 - Windows GUI 可透過外網 HTTPS 登入。
 - 使用者可為一款遊戲選擇多個檔案與目錄。
 - Windows 預設自動同步。
-- 大檔案可串流上傳。
-- Server snapshot 預設保留 20 版。
+- 大檔案可分段上傳並從中斷處續傳。
+- Server snapshot 預設保留 20 版加近 7 天每日一版。
 - 本地備份預設保留 5 份。
 - 衝突 UI 顯示時間、裝置，並高亮最新版本。
 
@@ -19,12 +19,25 @@
 - blob upload / download requires auth。
 - user cannot read another user's blob by hash。
 - blob hash mismatch is rejected and leaves no file。
-- registration closed after first user。
+- registration closed by default, even with no users。
 - pending snapshot not latest。
 - base mismatch creates conflict。
 - two concurrent completes on same base: exactly one becomes latest。
 - conflicted snapshot keeps all its blobs。
 - retention worker does not delete pinned snapshot。
+- retention keeps the last snapshot of each recent day。
+- retried create / complete adds no version and no conflict。
+- device submitting some targets leaves other targets untouched。
+- binding a target that already has remote files cannot overwrite them silently。
+- emptying a target needs confirmation。
+- stale base, including a purged one, ends in conflict。
+- resolve / publish rejected when latest changed。
+- cleanup never removes a blob referenced by a concurrent create。
+- interrupted chunked upload resumes, also after server restart。
+- wrong or empty blob directory blocks reads, writes and cleanup。
+- low disk space rejects upload。
+- unportable or case-colliding paths rejected。
+- every resource of another user returns 404。
 
 ## Windows Tests
 

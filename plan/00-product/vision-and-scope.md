@@ -22,14 +22,14 @@ SaveHub 要做成個人自架的遊戲存檔同步管理工具。第一版不假
 
 - 通訊架構完整規劃。
 - Docker 伺服端：Go API、PostgreSQL、HTTPS reverse proxy。
-- 完整帳號系統：註冊、登入、access token、refresh token。
+- 帳號系統：本機指令建立帳號、登入、access token、refresh token。
 - 使用者自選同步目標：每款遊戲可設定多個檔案與目錄。
 - Windows GUI：登入、設定同步目標、自動同步、版本歷史、衝突處理。
 - Rust client core：manifest、SHA-256、sync planner、備份與還原；MVP 先服務 Windows，Android 先用 Kotlin 實作相同規則。
 - Blob 由 Go API 串流存放於 NAS 磁碟。
-- Server snapshot retention：預設每款遊戲 20 版，可由使用者設定。
+- Server snapshot retention：預設每款遊戲 20 版加近 7 天每日一版，可由使用者設定。
 - 本地還原備份：預設每款遊戲保留 5 份，可由使用者設定。
-- 大檔案支援：MVP 支援 whole-file 串流上傳；分段續傳可後續加。
+- 大檔案支援：串流收發，上傳與下載皆可分段續傳。
 
 ## MVP 不做
 
@@ -38,6 +38,7 @@ SaveHub 要做成個人自架的遊戲存檔同步管理工具。第一版不假
 - 一般 Android 原生遊戲同步。
 - 深度支援 `/Android/data`。
 - 公共遊戲清單庫。
+- WebSocket 即時通知。
 - 自動合併二進位存檔。
 - Linux daemon / systemd service。
 
