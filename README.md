@@ -16,14 +16,24 @@ SaveHub 是個人自架的遊戲存檔同步管理系統，目標是讓使用者
 ## 本機檢查
 
 ```bash
-cd server && go test ./...
+cd server && go test ./...   # 未設定 TEST_DATABASE_URL 時略過整合測試
 cargo test --workspace
 docker compose -f deploy/compose.yaml config -q   # 需先建立 deploy/.env
+```
+
+Server 整合測試需要 PostgreSQL 18，每個測試使用獨立 schema：
+
+```bash
+docker run -d --rm --name savehub-test-pg -e POSTGRES_PASSWORD=test -p 127.0.0.1:55432:5432 postgres:18-alpine
+cd server && TEST_DATABASE_URL='postgres://postgres:test@127.0.0.1:55432/postgres?sslmode=disable' go test ./...
 ```
 
 ## 部署
 
 ```bash
-cp deploy/.env.example deploy/.env   # 填入 JWT_SECRET 與 POSTGRES_PASSWORD
+cp deploy/.env.example deploy/.env   # 填入 POSTGRES_PASSWORD 與 BLOB_HOST_DIR
 docker compose -f deploy/compose.yaml up -d --build
+docker compose -f deploy/compose.yaml exec savehub-api savehub-api user create <名稱>   # 印出隨機密碼
 ```
+
+外網經過 Cloudflare 時的設定、備份與還原見 [部署規劃](plan/05-production/deployment.md)。

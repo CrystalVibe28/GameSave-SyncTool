@@ -1,3 +1,13 @@
+{
+	servers {
+		trusted_proxies static {$TRUSTED_PROXIES:127.0.0.1/32}
+		client_ip_headers CF-Connecting-IP
+	}
+}
+
 {$CADDY_SITE_ADDRESS:http://localhost} {
-  reverse_proxy savehub-api:8080
+	reverse_proxy savehub-api:8080 {
+		# API 以此標頭限制登入次數；一律覆寫，client 無法偽造
+		header_up X-Real-IP {client_ip}
+	}
 }

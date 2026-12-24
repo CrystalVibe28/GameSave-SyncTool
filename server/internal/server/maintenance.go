@@ -1,0 +1,232 @@
+package server
+
+import (
+	"context"
+	"embed"
+	"errors"
+	"fmt"
+	"log/slog"
+	"time"
+	"uuid"
+
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgxpool"
+
+	"savehub/server/internal/blobstore"
+)
+
+//go:embed migrations/*.sql
+var migrations embed.FS
+
+// Migrate 依檔名順序套用尚未執行的 migration；同時啟動多個程序時只有一個會執行。
+func Migrate(ctx context.Context, db *pgxpool.Pool) error {
+	files, err := migrations.ReadDir("migrations")
+	if err != nil {
+		return err
+	}
+	return pgx.BeginFunc(ctx, db, func(tx pgx.Tx) error {
+		if _, err := tx.Exec(ctx, `SELECT pg_advisory_xact_lock(7283482)`); err != nil {
+			return err
+		}
+		if _, err := tx.Exec(ctx, `CREATE TABLE IF NOT EXISTS schema_migrations (name text PRIMARY KEY, applied_at timestamptz NOT NULL DEFAULT now())`); err != nil {
+			return err
+		}
+		known := []string{}
+		for _, f := range files {
+			known = append(known, f.Name())
+			tag, err := tx.Exec(ctx, `INSERT INTO schema_migrations (name) VALUES ($1) ON CONFLICT DO NOTHING`, f.Name())
+			if err != nil {
+				return err
+			}
+			if tag.RowsAffected() == 0 {
+				continue
+			}
+			sql, err := migrations.ReadFile("migrations/" + f.Name())
+			if err != nil {
+				return err
+			}
+			if _, err := tx.Exec(ctx, string(sql)); err != nil {
+				return fmt.Errorf("migration %s: %w", f.Name(), err)
+			}
+			slog.Info("migration applied", "name", f.Name())
+		}
+		// 舊版程式不可在較新的 schema 上執行
+		var unknown int
+		if err := tx.QueryRow(ctx, `SELECT count(*) FROM schema_migrations WHERE name <> ALL($1)`, known).Scan(&unknown); err != nil {
+			return err
+		}
+		if unknown > 0 {
+			return errors.New("資料庫由較新的版本建立，不支援降版")
+		}
+		return nil
+	})
+}
+
+// AttachStorage 把 blob 目錄與資料庫綁定。首次啟動時建立標記；之後不符也不視為啟動失敗，由 readiness 與各請求回報。
+func AttachStorage(ctx context.Context, db *pgxpool.Pool, blobs *blobstore.Store) error {
+	var id string
+	err := db.QueryRow(ctx, `SELECT storage_id FROM instance`).Scan(&id)
+	if err != nil && !errors.Is(err, pgx.ErrNoRows) {
+		return err
+	}
+	first := id == ""
+	if id, err = blobs.Attach(id, uuid.New().String()); err != nil {
+		return fmt.Errorf("無法初始化 blob 目錄: %w", err)
+	}
+	if first {
+		_, err = db.Exec(ctx, `INSERT INTO instance (storage_id) VALUES ($1)`, id)
+	}
+	return err
+}
+
+// RunCleanup 啟動時與之後每小時清理一次，直到 ctx 結束。
+func (s *Server) RunCleanup(ctx context.Context) {
+	t := time.NewTicker(time.Hour)
+	defer t.Stop()
+	for {
+		if err := s.Cleanup(ctx); err != nil && ctx.Err() == nil {
+			slog.Error("cleanup failed", "error", err)
+		}
+		select {
+		case <-ctx.Done():
+			return
+		case <-t.C:
+		}
+	}
+}
+
+func (s *Server) Cleanup(ctx context.Context) error {
+	if _, err := s.db.Exec(ctx, `UPDATE snapshots SET status = 'failed' WHERE status = 'pending' AND expires_at < now()`); err != nil {
+		return err
+	}
+	// 失敗的 snapshot 多留一個 TTL，讓 client 重試時能得到明確結果
+	if _, err := s.db.Exec(ctx, `DELETE FROM snapshots WHERE status = 'failed' AND expires_at < now() - $1::interval`, pendingTTL); err != nil {
+		return err
+	}
+
+	// 每日一版會隨時間過期，因此要定期重算
+	rows, err := s.db.Query(ctx, `SELECT id, user_id FROM games WHERE deleted_at IS NULL`)
+	if err != nil {
+		return err
+	}
+	type ref struct{ ID, User string }
+	games, err := pgx.CollectRows(rows, pgx.RowToStructByPos[ref])
+	if err != nil {
+		return err
+	}
+	for _, g := range games {
+		err := s.tx(ctx, func(tx pgx.Tx) error {
+			if _, err := lockGame(ctx, tx, g.User, g.ID); err != nil {
+				return err
+			}
+			return applyRetention(ctx, tx, g.ID)
+		})
+		if err != nil && !errors.Is(err, errGameNotFound) {
+			return err
+		}
+	}
+
+	for _, sql := range []string{
+		`DELETE FROM snapshots WHERE deleted_at < now() - make_interval(days => $1)`,
+		`DELETE FROM games WHERE deleted_at < now() - make_interval(days => $1)`,
+	} {
+		if _, err := s.db.Exec(ctx, sql, s.cfg.GraceDays); err != nil {
+			return err
+		}
+	}
+	return s.collectBlobs(ctx)
+}
+
+const blobReferenced = `EXISTS (SELECT 1 FROM snapshot_files f JOIN snapshots s ON s.id = f.snapshot_id
+	WHERE f.hash = b.hash AND s.user_id = b.user_id)`
+
+func (s *Server) collectBlobs(ctx context.Context) error {
+	if err := s.checkStorage(); err != nil {
+		return err
+	}
+	if err := s.blobs.CleanTemp(pendingTTL); err != nil {
+		return err
+	}
+	// 兩階段：先標記時間，超過寬限期後鎖定並重新確認才刪除
+	for _, sql := range []string{
+		`UPDATE blobs b SET unreferenced_since = NULL WHERE unreferenced_since IS NOT NULL AND ` + blobReferenced,
+		`UPDATE blobs b SET unreferenced_since = now() WHERE unreferenced_since IS NULL AND NOT ` + blobReferenced,
+	} {
+		if _, err := s.db.Exec(ctx, sql); err != nil {
+			return err
+		}
+	}
+	rows, err := s.db.Query(ctx, `SELECT user_id, hash FROM blobs WHERE unreferenced_since < now() - make_interval(days => $1)`, s.cfg.GraceDays)
+	if err != nil {
+		return err
+	}
+	expired, err := pgx.CollectRows(rows, pgx.RowToStructByPos[blobstore.Key])
+	if err != nil {
+		return err
+	}
+	for _, k := range expired {
+		if err := s.removeBlob(ctx, k); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (s *Server) removeBlob(ctx context.Context, k blobstore.Key) error {
+	unlock, ok := s.blobs.TryLock(k)
+	if !ok {
+		return nil // 正在上傳，下次再處理
+	}
+	defer unlock()
+	removed := false
+	err := s.tx(ctx, func(tx pgx.Tx) error {
+		if _, err := tx.Exec(ctx, `SELECT 1 FROM blobs WHERE user_id = $1 AND hash = $2 FOR UPDATE`, k.User, k.Hash); err != nil {
+			return err
+		}
+		// 必須是獨立的一句，才看得到等待鎖期間提交的引用
+		tag, err := tx.Exec(ctx, `DELETE FROM blobs b WHERE user_id = $1 AND hash = $2
+			AND unreferenced_since < now() - make_interval(days => $3) AND NOT `+blobReferenced, k.User, k.Hash, s.cfg.GraceDays)
+		removed = tag.RowsAffected() == 1
+		return err
+	})
+	if err != nil || !removed {
+		return err
+	}
+	// 先提交再刪檔：中途崩潰只會留下無主檔案，不會讓資料庫指向不存在的檔案
+	return s.blobs.Remove(k)
+}
+
+// Verify 比對資料庫與磁碟，更新每個 blob 的遺失標記，回傳檢查數與問題數。
+func (s *Server) Verify(ctx context.Context, checksum bool) (checked, bad int, err error) {
+	if err := s.blobs.Check(); err != nil {
+		return 0, 0, err
+	}
+	type row struct {
+		User, Hash string
+		Size       int64
+		Missing    bool
+	}
+	rows, err := s.db.Query(ctx, `SELECT user_id, hash, size, missing FROM blobs ORDER BY user_id, hash`)
+	if err != nil {
+		return 0, 0, err
+	}
+	list, err := pgx.CollectRows(rows, pgx.RowToStructByPos[row])
+	if err != nil {
+		return 0, 0, err
+	}
+	for _, b := range list {
+		verr := s.blobs.Verify(blobstore.Key{User: b.User, Hash: b.Hash}, b.Size, checksum)
+		checked++
+		if verr != nil {
+			bad++
+			slog.Error("blob damaged", "user_id", b.User, "hash", b.Hash, "error", verr)
+		}
+		// 只做快速檢查時，不能清除先前由 checksum 發現的損壞標記
+		if missing := verr != nil; missing != b.Missing && (missing || checksum) {
+			if _, err := s.db.Exec(ctx, `UPDATE blobs SET missing = $3 WHERE user_id = $1 AND hash = $2`, b.User, b.Hash, missing); err != nil {
+				return checked, bad, err
+			}
+		}
+	}
+	return checked, bad, nil
+}

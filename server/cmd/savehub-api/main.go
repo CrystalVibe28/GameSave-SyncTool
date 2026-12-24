@@ -2,84 +2,163 @@ package main
 
 import (
 	"context"
-	"database/sql"
-	"encoding/json"
-	"log"
+	"errors"
+	"flag"
+	"fmt"
+	"log/slog"
 	"net/http"
 	"os"
+	"os/signal"
+	"strconv"
+	"syscall"
 	"time"
 
-	_ "github.com/jackc/pgx/v5/stdlib"
+	"github.com/jackc/pgx/v5/pgxpool"
+
+	"savehub/server/internal/blobstore"
+	"savehub/server/internal/server"
 )
 
-const version = "0.1.0"
-
-type healthResponse struct {
-	Status  string            `json:"status"`
-	Version string            `json:"version"`
-	Checks  map[string]string `json:"checks,omitempty"`
-}
+const usage = `用法：
+  savehub-api                               啟動服務
+  savehub-api user create <名稱>            建立帳號，印出隨機密碼
+  savehub-api user reset-password <名稱>    重設密碼並登出所有裝置
+  savehub-api migrate                       只套用 migration
+  savehub-api verify [--checksum]           比對資料庫與磁碟上的 blob`
 
 func main() {
-	db, err := sql.Open("pgx", os.Getenv("DATABASE_URL"))
-	if err != nil {
-		log.Fatalf("invalid DATABASE_URL: %v", err)
-	}
-	ready := readiness(db, getenv("BLOB_DIR", "data/blobs"))
-
-	mux := http.NewServeMux()
-	mux.HandleFunc("GET /api/v1/health", health)
-	mux.HandleFunc("GET /api/v1/health/ready", ready)
-	// 保留舊路徑，供 Docker HEALTHCHECK 與 reverse proxy 使用
-	mux.HandleFunc("GET /healthz", health)
-	mux.HandleFunc("GET /readyz", ready)
-
-	addr := ":" + getenv("PORT", "8080")
-	log.Printf("savehub api listening on %s", addr)
-	log.Fatal(http.ListenAndServe(addr, mux))
-}
-
-func health(w http.ResponseWriter, _ *http.Request) {
-	writeJSON(w, http.StatusOK, healthResponse{Status: "ok", Version: version})
-}
-
-func readiness(db *sql.DB, blobDir string) http.HandlerFunc {
-	return func(w http.ResponseWriter, r *http.Request) {
-		ctx, cancel := context.WithTimeout(r.Context(), 3*time.Second)
-		defer cancel()
-
-		code := http.StatusOK
-		body := healthResponse{Status: "ok", Version: version, Checks: map[string]string{}}
-		for name, err := range map[string]error{
-			"database": db.PingContext(ctx),
-			"storage":  checkWritable(blobDir),
-		} {
-			body.Checks[name] = "ok"
-			if err != nil {
-				// 細節只進 log，此 endpoint 不需登入
-				log.Printf("readiness check %s failed: %v", name, err)
-				body.Checks[name] = "error"
-				body.Status = "degraded"
-				code = http.StatusServiceUnavailable
-			}
-		}
-		writeJSON(w, code, body)
+	slog.SetDefault(slog.New(slog.NewJSONHandler(os.Stderr, nil)))
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+	if err := run(ctx, os.Args[1:]); err != nil {
+		fmt.Fprintln(os.Stderr, "savehub-api:", err)
+		os.Exit(1)
 	}
 }
 
-func checkWritable(dir string) error {
-	f, err := os.CreateTemp(dir, ".ready-*")
+func run(ctx context.Context, args []string) error {
+	cfg, minFree, err := loadConfig()
 	if err != nil {
 		return err
 	}
-	defer os.Remove(f.Name())
-	return f.Close()
+	cmd := "serve"
+	if len(args) > 0 {
+		cmd, args = args[0], args[1:]
+	}
+	isUser := cmd == "user" && len(args) == 2 && (args[0] == "create" || args[0] == "reset-password")
+	flags := flag.NewFlagSet(cmd, flag.ContinueOnError)
+	checksum := flags.Bool("checksum", false, "重算每個檔案的 SHA-256")
+	if cmd == "verify" {
+		if err := flags.Parse(args); err != nil {
+			return err
+		}
+		args = flags.Args()
+	}
+	if !isUser && (len(args) > 0 || (cmd != "serve" && cmd != "migrate" && cmd != "verify")) {
+		return errors.New(usage)
+	}
+
+	// DATABASE_URL 留空時，pgx 會讀取 PGHOST、PGPASSWORD 等標準環境變數
+	db, err := pgxpool.New(ctx, os.Getenv("DATABASE_URL"))
+	if err != nil {
+		return fmt.Errorf("資料庫設定錯誤: %w", err)
+	}
+	defer db.Close()
+	if err := waitForDB(ctx, db); err != nil {
+		return err
+	}
+	if err := server.Migrate(ctx, db); err != nil {
+		return err
+	}
+	if cmd == "migrate" {
+		return nil
+	}
+
+	blobs := blobstore.New(getenv("BLOB_DIR", "data/blobs"), minFree)
+	srv := server.New(cfg, db, blobs)
+	if isUser {
+		do := srv.CreateUser
+		if args[0] == "reset-password" {
+			do = srv.ResetPassword
+		}
+		password, err := do(ctx, args[1])
+		if err == nil {
+			fmt.Printf("使用者：%s\n密碼：%s\n", args[1], password)
+		}
+		return err
+	}
+	if err := server.AttachStorage(ctx, db, blobs); err != nil {
+		return err
+	}
+	if cmd == "verify" {
+		checked, bad, err := srv.Verify(ctx, *checksum)
+		if err != nil {
+			return err
+		}
+		fmt.Printf("已檢查 %d 個 blob，%d 個有問題\n", checked, bad)
+		if bad > 0 {
+			return errors.New("有 blob 遺失或損壞；仍持有相同檔案的裝置下次同步時會補傳")
+		}
+		return nil
+	}
+	return serve(ctx, srv)
 }
 
-func writeJSON(w http.ResponseWriter, code int, body any) {
-	w.Header().Set("Content-Type", "application/json")
-	w.WriteHeader(code)
-	_ = json.NewEncoder(w).Encode(body)
+func serve(ctx context.Context, srv *server.Server) error {
+	hs := &http.Server{
+		Addr:              ":" + getenv("PORT", "8080"),
+		Handler:           srv.Handler(),
+		ReadHeaderTimeout: 10 * time.Second,
+		IdleTimeout:       2 * time.Minute,
+		// 讀寫期限由 handler 依進度延長；全域逾時會中斷大檔傳輸
+	}
+	go srv.RunCleanup(ctx)
+	failed := make(chan error, 1)
+	go func() { failed <- hs.ListenAndServe() }()
+	slog.Info("listening", "addr", hs.Addr, "version", server.Version)
+	select {
+	case err := <-failed:
+		return err
+	case <-ctx.Done():
+	}
+	slog.Info("shutting down")
+	shutdown, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	return hs.Shutdown(shutdown)
+}
+
+func waitForDB(ctx context.Context, db *pgxpool.Pool) error {
+	var err error
+	for range 30 {
+		if err = db.Ping(ctx); err == nil {
+			return nil
+		}
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(time.Second):
+		}
+	}
+	return fmt.Errorf("無法連線資料庫: %w", err)
+}
+
+func loadConfig() (cfg server.Config, minFree int64, err error) {
+	num := func(key string, fallback, min int64) int64 {
+		v, perr := strconv.ParseInt(getenv(key, strconv.FormatInt(fallback, 10)), 10, 64)
+		if perr != nil || v < min {
+			err = errors.Join(err, fmt.Errorf("%s 必須是不小於 %d 的整數", key, min))
+		}
+		return v
+	}
+	cfg = server.Config{
+		AllowRegistration: os.Getenv("ALLOW_REGISTRATION") == "true",
+		MaxUploadBytes:    num("MAX_UPLOAD_BYTES", 64<<20, 1<<20),
+		MaxBlobBytes:      num("MAX_BLOB_BYTES", 10<<30, 1<<20),
+		GraceDays:         int(num("PURGE_GRACE_DAYS", 7, 1)),
+		LoginPerMinute:    int(num("LOGIN_PER_MINUTE", 10, 1)),
+	}
+	minFree = num("MIN_FREE_BYTES", 1<<30, 0)
+	return cfg, minFree, err
 }
 
 func getenv(key, fallback string) string {
