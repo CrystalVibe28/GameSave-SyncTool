@@ -1,0 +1,37 @@
+name: ci
+
+on:
+  push:
+    branches: [master]
+  pull_request:
+
+jobs:
+  api:
+    runs-on: docker
+    container:
+      image: node:24-bookworm
+    steps:
+      - uses: https://data.forgejo.org/actions/checkout@v7
+      - run: npx --yes @stoplight/spectral-cli@6 lint api/openapi.yaml
+
+  server:
+    runs-on: docker
+    container:
+      image: node:24-bookworm
+    steps:
+      - uses: https://data.forgejo.org/actions/checkout@v7
+      - uses: https://data.forgejo.org/actions/setup-go@v7
+        with:
+          go-version-file: server/go.mod
+          cache: false
+      - run: go vet ./... && go test ./...
+        working-directory: server
+
+  rust:
+    runs-on: docker
+    container:
+      image: node:24-bookworm
+    steps:
+      - uses: https://data.forgejo.org/actions/checkout@v7
+      - run: curl -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal
+      - run: ~/.cargo/bin/cargo test --workspace --locked
