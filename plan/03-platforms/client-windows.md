@@ -15,12 +15,13 @@ Windows GUI 是 MVP 一部分，也是第一個完整客戶端。
 ## MVP 功能
 
 - 帳密登入。
-- 裝置註冊。
+- 裝置註冊：首次啟動產生並保存 `installationId`。
 - 建立遊戲。
 - 為遊戲選擇多個同步檔案與目錄。
 - 預設自動同步。
 - 手動同步。
-- 版本歷史。
+- 版本歷史，還原前預覽差異（比對兩份 manifest）。
+- 還原預設只影響本機，另提供「發布為最新版」。
 - 還原前備份。
 - 本地備份保留設定，預設 5 份。
 - snapshot retention 設定，預設 20 版。
@@ -35,7 +36,7 @@ Windows GUI 是 MVP 一部分，也是第一個完整客戶端。
 
 ## 大檔案
 
-- 串流上傳，下載可用 `Range` 續傳。
+- 超過 `maxUploadBytes` 的檔案分段上傳，可從 `Upload-Offset` 續傳；下載可用 `Range` 續傳。
 - 上傳失敗可 retry。
 - 未完成上傳不建立 completed snapshot。
 

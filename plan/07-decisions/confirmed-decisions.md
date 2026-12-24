@@ -30,3 +30,11 @@
 
 - Storage 改為 Go API 直接存到 NAS 磁碟，不使用 S3 / MinIO。
 - 技術棧更新：Go 1.27、PostgreSQL 18、Alpine 3.25，blob hash 改用 SHA-256。
+
+## 2026-12-24 伺服器計劃審查後確認
+
+- 保留策略在「每款遊戲 20 版」之外，加上「近 7 天每天保留最後一版」；被淘汰的版本先保留 7 天才真正刪除。
+- 還原歷史版本預設只影響本機，另提供「發布為最新版」。
+- Access token 改為查資料庫的隨機 token，不使用 JWT。
+- WebSocket 延後，MVP 只用 polling。
+- 外網經過 Cloudflare 代理或 Tunnel，因此大檔分段續傳上傳提前到 MVP。

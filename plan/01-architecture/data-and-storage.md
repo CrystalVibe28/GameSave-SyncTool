@@ -5,13 +5,14 @@
 ```text
 User
   Device
+    Session
   Game
     SyncTarget
+      TargetBinding（每台裝置一筆）
     Snapshot
       SnapshotFile
         Blob
     Conflict
-    RetentionPolicy
 ```
 
 ## SyncTarget
@@ -22,16 +23,23 @@ User
 sync_targets
 - id
 - game_id
-- device_id
 - key
 - kind: file / directory
-- local_path_hint
 - include_patterns
 - exclude_patterns
-- created_at
+
+target_bindings
+- target_id
+- device_id
+- local_path_hint
+- linked
 ```
 
-`key` 是跨裝置的邏輯名稱（例如 `save`、`config`），同一遊戲、同一裝置內唯一。manifest 以 `targetKey` + 相對路徑識別檔案，不同裝置用相同 key 指向各自的本地路徑。
+`key` 是跨裝置的邏輯名稱（例如 `save`、`config`），同一遊戲內唯一。manifest 以 `targetKey` + 相對路徑識別檔案，不同裝置把同一個目標綁定到各自的本地路徑。
+
+目標的任何變更都會遞增遊戲的 `config_version`。Client 建立 snapshot 時必須帶上目前的版本，過期就要先重新取得目標設定。
+
+`linked` 表示這台裝置已經處理過遠端既有內容。綁定一個遠端已有檔案的目標時，`linked` 為 false 且不能上傳，直到使用者選擇要用哪一邊；更改路徑後會重設。
 
 `local_path_hint` 只作 client 顯示與本機映射用途，server 不使用它組 storage key。
 
@@ -39,16 +47,16 @@ sync_targets
 
 ```text
 users
-refresh_tokens
 devices
-games
+sessions
+games            含保留設定、config_version、latest_snapshot_id
 sync_targets
+target_bindings
 snapshots
 snapshot_files
 blobs
 conflicts
-retention_policies
-sync_events
+instance         blob 儲存區 ID
 ```
 
 ## Storage
@@ -56,16 +64,27 @@ sync_events
 Go API 直接把 blob 寫入 `BLOB_DIR`（掛載自 NAS 磁碟）。
 
 ```text
+$BLOB_DIR/.savehub-storage          儲存區 ID
+$BLOB_DIR/.tmp/                     上傳中的分段
 $BLOB_DIR/<user_id>/ab/abcdef...
 ```
 
 - 依使用者分目錄：去重與存取權限都限於自己上傳過的 blob，知道 hash 也無法取得他人檔案。
-- 上傳先寫入同一磁碟的暫存檔，SHA-256 相符並 fsync 後才原子改名，不會留下半個 blob。
-- 刪除 blob 前必須確認沒有任何 snapshot 引用，包含 pending 與未解決衝突的 snapshot。
+- 上傳先寫入同一磁碟的暫存檔，SHA-256 相符並 fsync 後才原子改名，再 fsync 上層目錄，不會留下半個 blob。
+- 儲存區 ID 同時存在磁碟與資料庫。兩者不符（例如 NAS 沒掛載、Docker 建了空目錄）時，拒絕所有 blob 讀寫與清理。
+- 剩餘空間低於 `MIN_FREE_BYTES` 時拒絕上傳，避免塞滿磁碟連帶弄壞 PostgreSQL。
+
+## Blob 清理
+
+1. 沒有任何 snapshot 引用的 blob 先標記時間，不立即刪除。
+2. 超過寬限期後鎖定該列，重新確認仍無引用，才刪除資料列與檔案。
+3. 建立 snapshot 時先寫入引用，再鎖定並檢查 blob 是否存在。因此清理要嘛看到引用而放棄，要嘛先完成而讓 client 重新上傳。
+
+pending、未解決衝突、已淘汰但仍在寬限期內的 snapshot 都算引用。
 
 ## 傳輸
 
-- Client 以 `PUT /blobs/{hash}` 串流上傳，server 邊寫邊驗 SHA-256。
+- Client 以 `PUT /blobs/{hash}` 串流上傳，server 邊寫邊驗 SHA-256；大檔以 `Content-Range` 分段，可從中斷處續傳。
 - Client 以 `GET /blobs/{hash}` 下載，支援 `Range` 續傳。
 - Server 確認所有 blob 存在後完成 snapshot。
 
@@ -73,7 +92,9 @@ $BLOB_DIR/<user_id>/ab/abcdef...
 
 Server snapshot retention：
 
-- 預設每款遊戲 20 版。
+- 預設每款遊戲 20 版，加上近 7 天每天的最後一版（UTC）。
+- 目前最新版永遠保留。
+- 淘汰後標記 `deleted_at`，7 天後才刪除；期間可列出，釘選即可救回。
 - 使用者可調整。
 - 手動 pin 的 snapshot 不自動清理，也不計入版數。
 - 未解決衝突引用的 snapshot 不自動清理，也不計入版數。

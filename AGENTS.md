@@ -34,9 +34,10 @@
 - Rust workspace 共享核心邏輯，平台差異放在 adapter 層。
 - 不 commit secret、真實遊戲存檔或大型 fixture。
 - `.env.example` 可 commit，`.env*` 不可 commit。
-- 基本檢查：`go test ./...`、`cargo test --workspace`、`docker compose -f deploy/compose.yaml config -q`（需先依 `deploy/.env.example` 建立 `deploy/.env`）。
+- 基本檢查：`go test ./...`（整合測試需設定 `TEST_DATABASE_URL`，見 `README.md`）、`cargo test --workspace`、`docker compose -f deploy/compose.yaml config -q`（需先依 `deploy/.env.example` 建立 `deploy/.env`）。
 
 ## 分支記錄
 
 - `docs/openapi-full-spec`：Milestone 0 通訊架構完整規劃，撰寫完整的 OpenAPI 3.1 規格。
 - `feat/nas-blob-storage`：blob 改由 Go API 存到 NAS 磁碟，修正契約缺口並更新技術棧。
+- `feat/server-mvp`：依審查結論修正計劃與 OpenAPI 契約，並實作完整的 Go API server。

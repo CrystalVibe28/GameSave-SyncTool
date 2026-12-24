@@ -5,26 +5,30 @@
 ## Auth
 
 ```http
-POST /api/v1/auth/register
+POST /api/v1/auth/register     預設關閉
 POST /api/v1/auth/login
 POST /api/v1/auth/refresh
-POST /api/v1/auth/logout
+POST /api/v1/auth/logout       只需要 refresh token
+POST /api/v1/auth/password
 ```
 
-## Device
+## Device / Storage
 
 ```http
 GET    /api/v1/devices
 DELETE /api/v1/devices/{deviceId}
+GET    /api/v1/storage
 ```
 
 ## Game
 
 ```http
-POST /api/v1/games
-GET  /api/v1/games
-GET  /api/v1/games/{gameId}
-PUT  /api/v1/games/{gameId}
+POST   /api/v1/games
+GET    /api/v1/games              ?deleted=true 列出可救回的遊戲
+GET    /api/v1/games/{gameId}
+PUT    /api/v1/games/{gameId}
+DELETE /api/v1/games/{gameId}     軟刪除
+POST   /api/v1/games/{gameId}/restore
 ```
 
 ## Sync Target
@@ -34,39 +38,49 @@ POST   /api/v1/games/{gameId}/sync-targets
 GET    /api/v1/games/{gameId}/sync-targets
 PUT    /api/v1/sync-targets/{targetId}
 DELETE /api/v1/sync-targets/{targetId}
-```
-
-Sync target request：
-
-```json
-{
-  "deviceId": "device_windows",
-  "key": "save",
-  "kind": "directory",
-  "localPathHint": "D:/Games/GameA/www/save",
-  "includePatterns": ["**/*"],
-  "excludePatterns": [".savehub/**"]
-}
+PUT    /api/v1/sync-targets/{targetId}/binding    目前裝置的本地路徑
+DELETE /api/v1/sync-targets/{targetId}/binding
 ```
 
 ## Snapshot
 
 ```http
 GET  /api/v1/games/{gameId}/latest
-GET  /api/v1/games/{gameId}/snapshots
+GET  /api/v1/games/{gameId}/snapshots    ?status=completed|conflicted|trashed，只回摘要
 POST /api/v1/games/{gameId}/snapshots
 GET  /api/v1/snapshots/{snapshotId}
 POST /api/v1/snapshots/{snapshotId}/complete
 POST /api/v1/snapshots/{snapshotId}/fail
 PUT  /api/v1/snapshots/{snapshotId}/pin
+POST /api/v1/snapshots/{snapshotId}/publish      發布為新的最新版
 ```
+
+建立 snapshot：
+
+```json
+{
+  "operationId": "0b8f0c5e-7a51-4c55-8a4e-0c5b8d6f1a11",
+  "baseSnapshotId": "7d0f3f0e-6c0e-4a53-9d43-5a5d5b9f6b10",
+  "configVersion": 3,
+  "targets": [
+    {
+      "key": "save",
+      "entries": [
+        { "path": "file1.rpgsave", "hash": "<SHA-256 hex>", "size": 12345, "modifiedAt": "2026-06-27T19:36:40Z" }
+      ]
+    }
+  ]
+}
+```
+
+裝置身分由 token 決定，不放在 body。
 
 ## Blob
 
 ```http
 HEAD /api/v1/blobs/{hash}
 GET  /api/v1/blobs/{hash}
-PUT  /api/v1/blobs/{hash}
+PUT  /api/v1/blobs/{hash}     可帶 Content-Range 分段
 ```
 
 ## Retention
@@ -91,7 +105,7 @@ POST /api/v1/conflicts/{conflictId}/resolve
   "error": {
     "code": "snapshot_conflict",
     "message": "Base snapshot does not match latest snapshot.",
-    "requestId": "req_123"
+    "requestId": "3f0c2c9e-0a53-4f3e-9d0c-6d1d0f0f9a77"
   }
 }
 ```

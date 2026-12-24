@@ -1,0 +1,439 @@
+package server
+
+import (
+	"context"
+	"os"
+	"path/filepath"
+	"sync"
+	"testing"
+	"time"
+	"uuid"
+
+	"savehub/server/internal/blobstore"
+)
+
+// pair 建立一款遊戲與兩台都已綁定 save 的裝置，且內容一致。
+func pair(e *env) (a, b *client, game, target string) {
+	e.t.Helper()
+	e.user("alice")
+	a, b = e.login("alice", "pc"), e.login("alice", "phone")
+	game = a.game("G")
+	target = a.target(game, "save", "directory")
+	a.bind(target)
+	a.sync(game, map[string]files{"save": {"f": "v1"}}).want(200)
+	b.bind(target, true)
+	b.base = a.base
+	return
+}
+
+func TestRetriesAndNoChange(t *testing.T) {
+	e := newEnv(t)
+	a, _, game, _ := pair(e)
+	saves := map[string]files{"save": {"f": "v2", "g/h": "v2"}} // 相同內容只需上傳一次
+	in := a.snapshotBody(game, saves)
+	first := a.do("POST", "/games/"+game+"/snapshots", in).want(201)
+	again := a.do("POST", "/games/"+game+"/snapshots", in).want(200)
+	id := first.str("snapshotId")
+	if again.str("snapshotId") != id || len(again.get("missingBlobHashes").([]any)) != 1 {
+		t.Fatalf("retry: %s", again.raw)
+	}
+	a.do("POST", "/snapshots/"+id+"/complete", nil).want(400, "snapshot_blobs_missing")
+	a.uploadMissing(first, saves)
+	a.do("POST", "/snapshots/"+id+"/complete", nil).want(200)
+	if r := a.do("POST", "/snapshots/"+id+"/complete", nil).want(200); r.str("id") != id {
+		t.Fatal("complete retry returned another snapshot")
+	}
+	a.do("POST", "/snapshots/"+id+"/fail", nil).want(409, "snapshot_already_completed")
+	if r := a.do("POST", "/games/"+game+"/snapshots", in).want(200); r.str("status") != "completed" {
+		t.Fatalf("%s", r.raw)
+	}
+	changed := a.snapshotBody(game, map[string]files{"save": {"f": "v3"}})
+	changed["operationId"] = in["operationId"]
+	a.do("POST", "/games/"+game+"/snapshots", changed).want(409, "operation_id_reused")
+
+	// 內容相同時不建立新版本，即使 base 是舊的
+	r := a.do("POST", "/games/"+game+"/snapshots", a.snapshotBody(game, saves)).want(200)
+	if r.str("snapshotId") != id || r.str("status") != "completed" {
+		t.Fatalf("%s", r.raw)
+	}
+	if n := len(a.history(game, "completed")); n != 2 {
+		t.Fatalf("%d versions, want 2", n)
+	}
+	if n := e.count(`SELECT count(*) FROM conflicts`); n != 0 {
+		t.Fatalf("%d conflicts", n)
+	}
+}
+
+func TestCreateValidation(t *testing.T) {
+	e := newEnv(t)
+	a, _, game, target := pair(e)
+	url := "/games/" + game + "/snapshots"
+	saves := map[string]files{"save": {"f": "v2"}}
+
+	in := a.snapshotBody(game, saves)
+	delete(in, "baseSnapshotId") // 漏填不可當成 null
+	a.do("POST", url, in).want(400, "validation_error")
+	in = a.snapshotBody(game, saves)
+	in["targets"].([]obj)[0]["entries"] = nil
+	a.do("POST", url, in).want(400)
+	a.do("POST", url, a.snapshotBody(game, map[string]files{"save": {"../x": "v"}})).want(400)
+	a.do("POST", url, a.snapshotBody(game, map[string]files{"other": {"x": "v"}})).want(400)
+	a.do("POST", url, a.snapshotBody(game, map[string]files{})).want(400)
+
+	// 清空需要確認
+	in = a.snapshotBody(game, map[string]files{"save": {}})
+	a.do("POST", url, in).want(409, "empty_target_unconfirmed")
+	in["targets"].([]obj)[0]["confirmEmpty"] = true
+	a.do("POST", url, in).want(201)
+
+	// 規則改變後，舊設定的掃描結果不可上傳
+	in = a.snapshotBody(game, saves)
+	a.do("PUT", "/sync-targets/"+target, obj{"excludePatterns": []string{"*.log"}}).want(200)
+	a.do("POST", url, in).want(409, "config_outdated")
+
+	// 宣告的大小與實際內容不符
+	in = a.snapshotBody(game, saves)
+	in["targets"].([]obj)[0]["entries"].([]obj)[0]["size"] = 999
+	r := a.do("POST", url, in).want(201)
+	a.put("v2").want(204)
+	a.do("POST", "/snapshots/"+r.str("snapshotId")+"/complete", nil).want(400, "validation_error")
+
+	// 新的上傳取代未完成的舊上傳
+	a.do("POST", url, a.snapshotBody(game, saves)).want(201)
+	a.do("POST", "/snapshots/"+r.str("snapshotId")+"/complete", nil).want(409, "snapshot_already_failed")
+	a.do("PUT", "/snapshots/"+r.str("snapshotId")+"/pin", obj{"pinned": true}).want(409, "snapshot_not_completed")
+}
+
+func TestUnmanagedTargetsAreKept(t *testing.T) {
+	e := newEnv(t)
+	a, b, game, _ := pair(e)
+	config := a.target(game, "config", "file")
+	a.bind(config)
+	a.sync(game, map[string]files{"save": {"f": "v1"}, "config": {".": "cfg"}}).want(200)
+
+	// b 沒有綁定 config，上傳時不可影響它
+	b.base = a.base
+	b.sync(game, map[string]files{"save": {"f": "v2"}}).want(200)
+	_, got := a.latest(game)
+	wantFiles(t, got, map[string]string{"save/f": "v2", "config/.": "cfg"})
+
+	// b 事後補綁 config：base 已是最新版，但不可無聲覆蓋
+	b.bind(config)
+	mine := map[string]files{"save": {"f": "v2"}, "config": {".": "winlator default"}}
+	url := "/games/" + game + "/snapshots"
+	b.do("POST", url, b.snapshotBody(game, mine)).want(409, "target_link_required")
+	b.do("POST", url, b.snapshotBody(game, map[string]files{"save": {"f": "v2"}, "config": {}})).want(409, "target_link_required")
+	// 內容相同則自動連結
+	b.do("POST", url, b.snapshotBody(game, map[string]files{"save": {"f": "v2"}, "config": {".": "cfg"}})).want(200)
+	b.sync(game, mine).want(200)
+	// 換路徑後要重新選擇
+	b.do("PUT", "/sync-targets/"+config+"/binding", obj{"localPathHint": "/elsewhere"}).want(200)
+	b.do("POST", url, b.snapshotBody(game, map[string]files{"save": {"f": "v2"}, "config": {".": "x"}})).want(409, "target_link_required")
+	b.bind(config, true)
+	b.sync(game, map[string]files{"save": {"f": "v2"}, "config": {".": "x"}}).want(200)
+
+	// 移除目標後，新版本不再包含它
+	a.do("DELETE", "/sync-targets/"+config, nil).want(204)
+	a.base = b.base
+	a.sync(game, map[string]files{"save": {"f": "v3"}}).want(200)
+	_, got = a.latest(game)
+	wantFiles(t, got, map[string]string{"save/f": "v3"})
+}
+
+func TestConcurrentCompleteHasOneWinner(t *testing.T) {
+	e := newEnv(t)
+	a, b, game, _ := pair(e)
+	ids := []string{a.begin(game, map[string]files{"save": {"f": "from a"}}), b.begin(game, map[string]files{"save": {"f": "from b"}})}
+	codes := make([]int, 2)
+	var wg sync.WaitGroup
+	for i, c := range []*client{a, b} {
+		wg.Go(func() { codes[i] = c.do("POST", "/snapshots/"+ids[i]+"/complete", nil).status })
+	}
+	wg.Wait()
+	if codes[0]+codes[1] != 200+409 {
+		t.Fatalf("codes = %v", codes)
+	}
+	// 落敗的版本完整保存在 server
+	conflict := a.do("GET", "/conflicts", nil).want(200).get("conflicts").([]any)[0].(obj)["id"].(string)
+	r := a.do("GET", "/conflicts/"+conflict, nil).want(200)
+	for _, h := range manifest(r, "localSnapshot.manifest") {
+		a.do("GET", "/blobs/"+h, nil).want(200)
+	}
+	if e.count(`SELECT count(*) FROM conflicts`) != 1 {
+		t.Fatal("want exactly one conflict")
+	}
+}
+
+func TestConflictResolution(t *testing.T) {
+	e := newEnv(t)
+	a, b, game, _ := pair(e)
+	// a 另外管理 b 沒有的 config
+	a.bind(a.target(game, "config", "file"))
+	a.sync(game, map[string]files{"save": {"f": "a2"}, "config": {".": "c1"}}).want(200)
+	lost := b.sync(game, map[string]files{"save": {"f": "b2"}}).want(409, "snapshot_conflict")
+	id := lost.str("error.conflictId")
+	seen := a.base
+
+	// 未解決前，b 不可再上傳
+	r := b.do("POST", "/games/"+game+"/snapshots", b.snapshotBody(game, map[string]files{"save": {"f": "b3"}})).want(409, "conflict_open")
+	if r.str("error.conflictId") != id {
+		t.Fatal("conflict_open without conflictId")
+	}
+	if n := a.do("GET", "/games", nil).want(200).get("games").([]any)[0].(obj)["openConflictCount"]; n != 1.0 {
+		t.Fatalf("openConflictCount = %v", n)
+	}
+	local := e.localSnapshot(id)
+	if r := b.do("POST", "/snapshots/"+local+"/complete", nil).want(409, "snapshot_conflict"); r.str("error.conflictId") != id {
+		t.Fatal("complete retry created another conflict")
+	}
+
+	// 使用者看著舊畫面時，a 又推進了最新版
+	a.sync(game, map[string]files{"save": {"f": "a3"}, "config": {".": "c2"}}).want(200)
+	url := "/conflicts/" + id + "/resolve"
+	for _, how := range []string{"keep_local", "keep_remote"} {
+		b.do("POST", url, obj{"resolution": how, "expectedLatestSnapshotId": seen}).want(409, "latest_changed")
+	}
+	now := b.do("GET", "/conflicts/"+id, nil).want(200).str("latestSnapshot.id")
+	in := obj{"resolution": "keep_local", "expectedLatestSnapshotId": now}
+	result := b.do("POST", url, in).want(200).str("resultSnapshotId")
+	if b.do("POST", url, in).want(200).str("resultSnapshotId") != result {
+		t.Fatal("resolve retry changed the result")
+	}
+	b.do("POST", url, obj{"resolution": "keep_remote", "expectedLatestSnapshotId": now}).want(409, "conflict_already_resolved")
+
+	// 只有 b 提交的目標換成本地版本，config 維持 a 的最新內容
+	latest, got := a.latest(game)
+	if latest != result {
+		t.Fatal("result is not latest")
+	}
+	wantFiles(t, got, map[string]string{"save/f": "b2", "config/.": "c2"})
+	if trashed := a.history(game, "trashed"); len(trashed) != 1 || trashed[0] != local {
+		t.Fatalf("trashed = %v", trashed)
+	}
+	b.base = result
+	b.sync(game, map[string]files{"save": {"f": "b3"}}).want(200)
+
+	// keep_remote 不改變最新版
+	a.base = result
+	id = a.sync(game, map[string]files{"save": {"f": "a4"}, "config": {".": "c2"}}).want(409).str("error.conflictId")
+	a.do("POST", "/conflicts/"+id+"/resolve", obj{"resolution": "keep_remote", "expectedLatestSnapshotId": b.base}).want(200)
+	if latest, _ := a.latest(game); latest != b.base {
+		t.Fatal("keep_remote moved latest")
+	}
+}
+
+func (e *env) localSnapshot(conflict string) (id string) {
+	e.db.QueryRow(context.Background(), `SELECT local_snapshot_id FROM conflicts WHERE id = $1`, conflict).Scan(&id)
+	return id
+}
+
+func TestStaleOrPurgedBaseBecomesConflict(t *testing.T) {
+	e := newEnv(t)
+	a, b, game, _ := pair(e)
+	old := a.base.(string)
+	a.sync(game, map[string]files{"save": {"f": "v2"}}).want(200)
+	e.exec(`DELETE FROM snapshots WHERE id = $1`, old) // 離線期間 base 已被清除
+	b.sync(game, map[string]files{"save": {"f": "offline"}}).want(409, "snapshot_conflict")
+
+	c := e.login("alice", "new pc") // 從未同步過
+	c.bind(a.target(game, "extra", "directory"))
+	c.sync(game, map[string]files{"extra": {"x": "1"}}).want(409, "snapshot_conflict")
+}
+
+func TestPublishHistory(t *testing.T) {
+	e := newEnv(t)
+	a, b, game, save := pair(e)
+	v1 := a.base.(string)
+	config := a.target(game, "config", "file")
+	a.bind(config)
+	a.sync(game, map[string]files{"save": {"f": "v2"}, "config": {".": "c"}}).want(200)
+	in := obj{"expectedLatestSnapshotId": a.base}
+	r := b.do("POST", "/snapshots/"+v1+"/publish", in).want(200)
+	if r.str("sourceSnapshotId") != v1 || r.str("deviceName") != "phone" {
+		t.Fatalf("%s", r.raw)
+	}
+	// 舊版當時還沒有 config，不可因此清掉它
+	_, got := a.latest(game)
+	wantFiles(t, got, map[string]string{"save/f": "v1", "config/.": "c"})
+	if again := b.do("POST", "/snapshots/"+v1+"/publish", in).want(200); again.str("id") != r.str("id") {
+		t.Fatal("retry published twice")
+	}
+	b.do("POST", "/snapshots/"+a.base.(string)+"/publish", in).want(409, "latest_changed")
+
+	// 目標以相同 key 重建成另一種 kind 後，舊內容不可混入
+	a.do("DELETE", "/sync-targets/"+save, nil).want(204)
+	a.bind(a.target(game, "save", "file"))
+	a.base = r.str("id")
+	a.sync(game, map[string]files{"save": {".": "single"}, "config": {".": "c"}}).want(200)
+	a.do("POST", "/snapshots/"+v1+"/publish", obj{"expectedLatestSnapshotId": a.base}).want(200)
+	_, got = a.latest(game)
+	wantFiles(t, got, map[string]string{"save/.": "single", "config/.": "c"})
+}
+
+func TestRetentionAndTrash(t *testing.T) {
+	e := newEnv(t)
+	a, _, game, _ := pair(e)
+	url := "/games/" + game + "/retention"
+	if r := a.do("GET", url, nil).want(200); r.get("maxSnapshots") != 20.0 || r.get("keepDailyDays") != 7.0 {
+		t.Fatalf("defaults: %s", r.raw)
+	}
+	a.do("PUT", url, obj{"maxSnapshots": 2}).want(400)
+	ids := []string{a.base.(string)}
+	for _, v := range []string{"v2", "v3", "v4", "v5", "v6", "v7", "v8"} {
+		a.sync(game, map[string]files{"save": {"f": v}}).want(200)
+		ids = append(ids, a.base.(string))
+	}
+	// v1 十天前；v2、v3 三天前同一天；v4 釘選；其餘今天
+	for i, d := range []int{10, 3, 3, 1} {
+		e.exec(`UPDATE snapshots SET completed_at = date_trunc('day', $2::timestamptz, 'UTC') + $3 * interval '1 minute' WHERE id = $1`, ids[i], daysAgo(d), i)
+	}
+	a.do("PUT", "/snapshots/"+ids[3]+"/pin", obj{"pinned": true}).want(200)
+	a.do("PUT", url, obj{"maxSnapshots": 2, "keepDailyDays": 7}).want(200)
+	// 留下最新 2 版、三天前的最後一版（v3）與釘選的 v4
+	want := []string{ids[7], ids[6], ids[3], ids[2]}
+	if got := a.history(game, "completed"); !equal(got, want) {
+		t.Fatalf("kept %v, want %v", got, want)
+	}
+	if got := a.history(game, "trashed"); len(got) != 4 {
+		t.Fatalf("trashed %v", got)
+	}
+
+	// 寬限期內釘選即可救回，blob 仍在
+	r := a.do("PUT", "/snapshots/"+ids[0]+"/pin", obj{"pinned": true}).want(200)
+	if r.get("purgeAt") != nil {
+		t.Fatal("still scheduled for purge")
+	}
+	e.exec(`UPDATE snapshots SET deleted_at = now() - interval '8 days' WHERE deleted_at IS NOT NULL`)
+	e.cleanup()
+	a.do("GET", "/snapshots/"+ids[4], nil).want(404)
+	a.do("GET", "/blobs/"+sum("v5"), nil).want(200) // 剛失去引用，仍在 blob 自己的寬限期
+	e.exec(`UPDATE blobs SET unreferenced_since = unreferenced_since - interval '8 days'`)
+	e.cleanup()
+	a.do("GET", "/blobs/"+sum("v5"), nil).want(404)
+	if _, err := os.Stat(filepath.Join(e.dir, e.userID("alice"), sum("v5")[:2], sum("v5"))); !os.IsNotExist(err) {
+		t.Fatalf("file kept: %v", err)
+	}
+	for _, v := range []string{"v1", "v3", "v4", "v7", "v8"} {
+		a.do("GET", "/blobs/"+sum(v), nil).want(200)
+	}
+
+	// 每日一版過期後，由定期清理淘汰
+	e.exec(`UPDATE snapshots SET completed_at = completed_at - interval '30 days' WHERE id = $1`, ids[2])
+	e.cleanup()
+	if got := a.history(game, "completed"); len(got) != 4 {
+		t.Fatalf("kept %v", got)
+	}
+}
+
+func equal(a, b []string) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for i := range a {
+		if a[i] != b[i] {
+			return false
+		}
+	}
+	return true
+}
+
+func TestOpenConflictSurvivesRetention(t *testing.T) {
+	e := newEnv(t)
+	a, b, game, _ := pair(e)
+	a.sync(game, map[string]files{"save": {"f": "a2"}}).want(200)
+	id := b.sync(game, map[string]files{"save": {"f": "b2"}}).want(409).str("error.conflictId")
+	a.do("PUT", "/games/"+game+"/retention", obj{"maxSnapshots": 1, "keepDailyDays": 0}).want(200)
+	a.sync(game, map[string]files{"save": {"f": "a3"}}).want(200)
+	a.sync(game, map[string]files{"save": {"f": "a4"}}).want(200)
+	e.exec(`UPDATE snapshots SET deleted_at = now() - interval '8 days' WHERE deleted_at IS NOT NULL`)
+	e.cleanup()
+	if n := e.count(`SELECT count(*) FROM conflicts c JOIN snapshots l ON l.id = c.local_snapshot_id JOIN snapshots r ON r.id = c.remote_snapshot_id
+		WHERE c.id = $1 AND l.deleted_at IS NULL AND r.deleted_at IS NULL`, id); n != 1 {
+		t.Fatal("conflicting versions were cleaned up")
+	}
+}
+
+func TestGameDeleteAndRestore(t *testing.T) {
+	e := newEnv(t)
+	a, _, game, _ := pair(e)
+	a.do("DELETE", "/games/"+game, nil).want(204)
+	a.do("GET", "/games/"+game+"/latest", nil).want(404, "game_not_found")
+	a.do("GET", "/snapshots/"+a.base.(string), nil).want(404)
+	if n := len(a.do("GET", "/games?deleted=true", nil).want(200).get("games").([]any)); n != 1 {
+		t.Fatalf("%d deleted games listed", n)
+	}
+	e.cleanup()
+	a.do("POST", "/games/"+game+"/restore", nil).want(200)
+	_, got := a.latest(game)
+	wantFiles(t, got, map[string]string{"save/f": "v1"})
+	a.do("DELETE", "/games/"+game, nil).want(204)
+	e.exec(`UPDATE games SET deleted_at = now() - interval '8 days'`)
+	e.cleanup()
+	a.do("POST", "/games/"+game+"/restore", nil).want(404)
+	if e.count(`SELECT count(*) FROM snapshots`) != 0 {
+		t.Fatal("snapshots left behind")
+	}
+}
+
+func TestPendingExpiry(t *testing.T) {
+	e := newEnv(t)
+	a, _, game, _ := pair(e)
+	saves := map[string]files{"save": {"f": "slow"}}
+	r := a.do("POST", "/games/"+game+"/snapshots", a.snapshotBody(game, saves)).want(201)
+	id := r.str("snapshotId")
+	e.exec(`UPDATE snapshots SET expires_at = now() - interval '1 minute' WHERE id = $1`, id)
+	a.uploadMissing(r, saves) // 有上傳進展就延長期限
+	e.cleanup()
+	a.do("POST", "/snapshots/"+id+"/complete", nil).want(200)
+
+	id = a.begin(game, map[string]files{"save": {"f": "abandoned"}})
+	e.exec(`UPDATE snapshots SET expires_at = now() - interval '1 minute' WHERE id = $1`, id)
+	e.cleanup()
+	a.do("POST", "/snapshots/"+id+"/complete", nil).want(409, "snapshot_already_failed")
+	e.exec(`UPDATE snapshots SET expires_at = now() - interval '2 days' WHERE id = $1`, id)
+	e.cleanup()
+	a.do("GET", "/snapshots/"+id, nil).want(404)
+}
+
+// 清理與建立 snapshot 同時搶同一個 blob：server 說存在的 blob 就必須真的存在。
+func TestCleanupNeverRemovesReferencedBlob(t *testing.T) {
+	e := newEnv(t)
+	a, _, game, _ := pair(e)
+	uid := e.userID("alice")
+	// 過期的標記不足以刪除，必須重新確認引用
+	e.exec(`UPDATE blobs SET unreferenced_since = now() - interval '30 days'`)
+	if err := e.removeBlob(context.Background(), blobstore.Key{User: uid, Hash: sum("v1")}); err != nil {
+		t.Fatal(err)
+	}
+	a.do("GET", "/blobs/"+sum("v1"), nil).want(200)
+
+	kept, removed := 0, 0
+	for i := range 40 {
+		content := uuid.New().String()
+		a.put(content).want(204)
+		e.exec(`UPDATE blobs SET unreferenced_since = now() - interval '30 days' WHERE hash = $1`, sum(content))
+		in := a.snapshotBody(game, map[string]files{"save": {"f": content}})
+		var r reply
+		var wg sync.WaitGroup
+		wg.Go(func() { r = a.do("POST", "/games/"+game+"/snapshots", in) })
+		wg.Go(func() {
+			time.Sleep(time.Duration(i%8) * time.Millisecond) // 讓兩種先後順序都會發生
+			if err := e.removeBlob(context.Background(), blobstore.Key{User: uid, Hash: sum(content)}); err != nil {
+				t.Error(err)
+			}
+		})
+		wg.Wait()
+		r.want(201)
+		_, err := os.Stat(filepath.Join(e.dir, uid, sum(content)[:2], sum(content)))
+		if missing := len(r.get("missingBlobHashes").([]any)) == 1; missing != os.IsNotExist(err) {
+			t.Fatalf("round %d: reported missing=%v, stat: %v", i, missing, err)
+		} else if missing {
+			removed++
+		} else {
+			kept++
+		}
+	}
+	if kept == 0 || removed == 0 {
+		t.Logf("只發生一種順序：kept %d, removed %d", kept, removed)
+	}
+}

@@ -1,0 +1,285 @@
+package server
+
+import (
+	"bytes"
+	"context"
+	"os"
+	"path/filepath"
+	"regexp"
+	"slices"
+	"strings"
+	"testing"
+	"uuid"
+)
+
+// 契約與實作的端點必須一致。
+func TestRoutesMatchOpenAPI(t *testing.T) {
+	b, err := os.ReadFile("../../../api/openapi.yaml")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var spec, impl []string
+	path := ""
+	for line := range strings.Lines(string(b)) {
+		if m := regexp.MustCompile(`^  (/\S+):`).FindStringSubmatch(line); m != nil {
+			path = m[1]
+		} else if m := regexp.MustCompile(`^    (get|put|post|delete|head|patch):`).FindStringSubmatch(line); m != nil && path != "" {
+			spec = append(spec, strings.ToUpper(m[1])+" "+path)
+		} else if strings.HasPrefix(line, "components:") {
+			break
+		}
+	}
+	for _, r := range (&Server{}).routes() {
+		impl = append(impl, r.pattern)
+	}
+	slices.Sort(spec)
+	slices.Sort(impl)
+	if !slices.Equal(spec, impl) {
+		t.Fatalf("spec: %v\nimpl: %v", spec, impl)
+	}
+}
+
+func TestCheckEntries(t *testing.T) {
+	ok := [][]string{{"a.sav", "dir/b.sav", "dir/c/d"}, {"存檔 01.rpgsave", "console.txt", "com10", ".hidden"}, {"sub/.savehub/x"}}
+	bad := [][]string{
+		{"../x"}, {"a/../b"}, {"/abs"}, {"a/"}, {"a//b"}, {"."}, {"./a"}, {""}, {`C:\x`}, {`a\b`}, {"C:/x"}, {"a:stream"},
+		{"x\x00y"}, {"x\ny"}, {"a?"}, {"name."}, {"name "}, {"CON"}, {"nul.txt"}, {"a/Lpt1.sav"}, {"con .txt"},
+		{".savehub/metadata.db"}, {".SaveHub/x"}, {strings.Repeat("a", 256)},
+		{"Save.dat", "save.dat"}, {"a", "a"}, {"foo", "foo/bar"}, {"foo/bar", "Foo"},
+	}
+	check := func(paths []string) error {
+		var list []fileEntry
+		for _, p := range paths {
+			list = append(list, fileEntry{Path: p})
+		}
+		slices.SortFunc(list, func(a, b fileEntry) int { return strings.Compare(a.Path, b.Path) })
+		return checkEntries("directory", list)
+	}
+	for _, p := range ok {
+		if err := check(p); err != nil {
+			t.Errorf("%q rejected: %v", p, err)
+		}
+	}
+	for _, p := range bad {
+		if check(p) == nil {
+			t.Errorf("%q accepted", p)
+		}
+	}
+	if checkEntries("file", []fileEntry{{Path: "."}}) != nil || checkEntries("file", []fileEntry{{Path: "save.dat"}}) == nil {
+		t.Error("kind=file must use path \".\"")
+	}
+}
+
+func TestAuthLifecycle(t *testing.T) {
+	e := newEnv(t)
+	anon := &client{e: e}
+	// 沒有任何使用者時也不開放註冊
+	anon.do("POST", "/auth/register", obj{"username": "mallory", "password": password}).want(403, "registration_disabled")
+	e.user("Alice")
+	bad := obj{"username": "alice", "password": "wrong password", "installationId": uuid.New().String(), "deviceName": "pc", "platform": "windows"}
+	anon.do("POST", "/auth/login", bad).want(401, "invalid_credentials")
+	bad["username"] = "nobody"
+	anon.do("POST", "/auth/login", bad).want(401, "invalid_credentials")
+
+	pc, phone := e.login("alice", "DESKTOP"), e.login("alice", "DESKTOP") // 同名但不同安裝
+	if pc.device == phone.device {
+		t.Fatal("different installations merged into one device")
+	}
+	first := pc.device
+	old := *pc
+	pc.relogin("改名")
+	if pc.device != first {
+		t.Fatal("same installation became a new device")
+	}
+	old.do("GET", "/games", nil).want(401, "token_invalid")
+
+	r := pc.do("POST", "/auth/refresh", obj{"refreshToken": pc.refresh}).want(200)
+	pc.do("GET", "/games", nil).want(401, "token_invalid")
+	pc.do("POST", "/auth/refresh", obj{"refreshToken": pc.refresh}).want(401, "token_invalid")
+	pc.token, pc.refresh = r.str("accessToken"), r.str("refreshToken")
+	pc.do("GET", "/games", nil).want(200)
+
+	e.exec(`UPDATE sessions SET access_expires_at = now() - interval '1 second' WHERE device_id = $1`, pc.device)
+	pc.do("GET", "/games", nil).want(401, "token_expired")
+	// access token 過期後仍可登出
+	pc.do("POST", "/auth/logout", obj{"refreshToken": pc.refresh}).want(204)
+	pc.do("POST", "/auth/refresh", obj{"refreshToken": pc.refresh}).want(401)
+	pc.relogin("pc")
+
+	// 撤銷立即生效；重新登入成為新裝置
+	pc.do("DELETE", "/devices/"+phone.device, nil).want(204)
+	phone.do("GET", "/games", nil).want(401, "token_invalid")
+	revoked := phone.device
+	phone.relogin("phone")
+	if phone.device == revoked {
+		t.Fatal("revoked device came back")
+	}
+
+	pc.do("POST", "/auth/password", obj{"currentPassword": "nope nope", "newPassword": "another password"}).want(401, "invalid_credentials")
+	pc.do("POST", "/auth/password", obj{"currentPassword": password, "newPassword": "another password"}).want(204)
+	pc.do("GET", "/games", nil).want(200)
+	phone.do("GET", "/games", nil).want(401)
+
+	if _, err := e.ResetPassword(context.Background(), "ALICE"); err != nil {
+		t.Fatal(err)
+	}
+	pc.do("GET", "/games", nil).want(401)
+	if e.count(`SELECT count(*) FROM sessions WHERE octet_length(access_hash) <> 32`) != 0 {
+		t.Fatal("token stored unhashed")
+	}
+}
+
+func TestLoginRateLimit(t *testing.T) {
+	e := newEnv(t)
+	e.limiter.limit = 2
+	anon := &client{e: e}
+	in := obj{"username": "x", "password": "y", "installationId": uuid.New().String(), "deviceName": "pc", "platform": "linux"}
+	anon.do("POST", "/auth/login", in).want(401)
+	anon.do("POST", "/auth/login", in).want(401)
+	if r := anon.do("POST", "/auth/login", in).want(429, "rate_limited"); r.header.Get("Retry-After") == "" {
+		t.Fatal("missing Retry-After")
+	}
+	anon.send("POST", "/api/v1/auth/login", strings.NewReader("{}"), "X-Real-IP", "203.0.113.9").want(400)
+}
+
+// 其他使用者的資源在每個端點都必須是 404。
+func TestOtherUsersResourcesAreHidden(t *testing.T) {
+	e := newEnv(t)
+	e.user("alice")
+	e.user("mallory")
+	a, a2, m := e.login("alice", "pc"), e.login("alice", "phone"), e.login("mallory", "evil")
+	game := a.game("G")
+	target := a.target(game, "save", "directory")
+	a.bind(target)
+	a2.bind(target)
+	a.sync(game, map[string]files{"save": {"f": "secret"}}).want(200)
+	a2.bind(target, true)
+	conflict := a2.sync(game, map[string]files{"save": {"f": "other"}}).want(409, "snapshot_conflict").str("error.conflictId")
+	latest, _ := a.latest(game)
+
+	replace := strings.NewReplacer("{gameId}", game, "{targetId}", target, "{snapshotId}", latest,
+		"{conflictId}", conflict, "{deviceId}", a.device, "{hash}", sum("secret"))
+	body := obj{"name": "x", "key": "k", "kind": "file", "localPathHint": "x", "pinned": true, "maxSnapshots": 1, "keepDailyDays": 0,
+		"resolution": "keep_local", "expectedLatestSnapshotId": latest, "operationId": uuid.New().String(), "baseSnapshotId": nil,
+		"configVersion": 1, "targets": []obj{}}
+	for _, r := range e.routes() {
+		method, path, _ := strings.Cut(r.pattern, " ")
+		if !strings.Contains(path, "{") || method == "PUT" && strings.Contains(path, "blobs") {
+			continue
+		}
+		if got := m.do(method, strings.TrimPrefix(replace.Replace(path), "/api/v1"), body); got.status != 404 {
+			t.Errorf("%s: %d %s", r.pattern, got.status, got.raw)
+		}
+	}
+	if n := len(m.do("GET", "/conflicts?status=all", nil).want(200).get("conflicts").([]any)); n != 0 {
+		t.Errorf("sees %d foreign conflicts", n)
+	}
+	a.do("GET", "/games/"+game, nil).want(200)
+	(&client{e: e}).do("GET", "/blobs/"+sum("secret"), nil).want(401)
+	(&client{e: e}).do("GET", "/nope", nil).want(404, "not_found")
+}
+
+func TestBlobTransfer(t *testing.T) {
+	e := newEnv(t)
+	e.user("alice")
+	c := e.login("alice", "pc")
+	data := bytes.Repeat([]byte("0123456789abcdef"), 150_000) // 2.4 MB，超過單次上限
+	url := "/api/v1/blobs/" + sum(string(data))
+	c.send("PUT", url, bytes.NewReader(data)).want(413, "upload_too_large")
+	c.send("PUT", url, bytes.NewReader(data[:1<<20]), "Content-Range", "bytes 0-1048575/2400000").want(202)
+	if off := c.send("HEAD", url, nil).want(404).header.Get("Upload-Offset"); off != "1048576" {
+		t.Fatalf("Upload-Offset = %q", off)
+	}
+	// 回應遺失後重送同一段，要能得知正確位置
+	if r := c.send("PUT", url, bytes.NewReader(data[:1<<20]), "Content-Range", "bytes 0-1048575/2400000").want(409, "upload_offset_mismatch"); r.header.Get("Upload-Offset") != "1048576" {
+		t.Fatal("missing Upload-Offset")
+	}
+	c.send("PUT", url, bytes.NewReader(data[1<<20:2<<20]), "Content-Range", "bytes 1048576-2097151/2400000").want(202)
+	c.send("PUT", url, bytes.NewReader(data[2<<20:]), "Content-Range", "bytes 2097152-2399999/2400000").want(204)
+	c.send("PUT", url, bytes.NewReader(data[:10]), "Content-Range", "bytes 0-9/2400000").want(204) // 已存在
+	if r := c.send("HEAD", url, nil).want(200); r.header.Get("Content-Length") != "2400000" {
+		t.Fatalf("Content-Length = %q", r.header.Get("Content-Length"))
+	}
+	if r := c.send("GET", url, nil).want(200); !bytes.Equal(r.raw, data) {
+		t.Fatal("content differs")
+	}
+	r := c.send("GET", url, nil, "Range", "bytes=2399990-").want(206)
+	if string(r.raw) != string(data[2399990:]) || r.header.Get("Content-Range") != "bytes 2399990-2399999/2400000" {
+		t.Fatalf("range: %q %q", r.raw, r.header.Get("Content-Range"))
+	}
+	c.send("GET", url, nil, "Range", "bytes=2400000-").want(416)
+
+	c.send("PUT", "/api/v1/blobs/"+sum("a"), strings.NewReader("b")).want(400, "blob_hash_mismatch")
+	c.send("PUT", "/api/v1/blobs/"+sum("a"), struct{ *strings.Reader }{strings.NewReader("a")}).want(411)
+	c.send("PUT", url, strings.NewReader("abc"), "Content-Range", "bytes 0-9/10").want(400)
+	c.send("PUT", "/api/v1/blobs/"+sum("z"), strings.NewReader("z"), "Content-Range", "bytes 0-0/99999999").want(413, "blob_too_large")
+	c.put("").want(204)
+	c.send("GET", "/api/v1/blobs/"+sum(""), nil).want(200)
+	c.send("GET", "/api/v1/blobs/..%2f..%2fetc", nil).want(404)
+}
+
+func TestStorageProtection(t *testing.T) {
+	e := newEnv(t)
+	e.user("alice")
+	c := e.login("alice", "pc")
+	c.put("x").want(204)
+	c.do("GET", "/health/ready", nil).want(200)
+	if r := c.do("GET", "/storage", nil).want(200); r.str("status") != "ok" || r.get("usedBytes") != 1.0 {
+		t.Fatalf("%s", r.raw)
+	}
+	e.exec(`UPDATE blobs SET unreferenced_since = now() - interval '30 days'`)
+
+	// NAS 沒掛載：標記檔不在，但目錄仍可寫入
+	marker := filepath.Join(e.dir, ".savehub-storage")
+	os.Rename(marker, marker+".bak")
+	e.readyAt = e.readyAt.AddDate(0, 0, -1)
+	c.do("GET", "/health/ready", nil).want(503)
+	c.put("y").want(503, "storage_unavailable")
+	c.do("GET", "/blobs/"+sum("x"), nil).want(503, "storage_unavailable")
+	c.do("HEAD", "/blobs/"+sum("x"), nil).want(503)
+	if r := c.do("GET", "/storage", nil).want(200); r.str("status") != "unavailable" {
+		t.Fatalf("%s", r.raw)
+	}
+	if e.Cleanup(context.Background()) == nil || e.count(`SELECT count(*) FROM blobs`) != 1 {
+		t.Fatal("cleanup ran against the wrong storage")
+	}
+	os.Rename(marker+".bak", marker)
+	e.cleanup()
+	if e.count(`SELECT count(*) FROM blobs`) != 0 {
+		t.Fatal("expired blob kept")
+	}
+}
+
+func TestVerifyMarksDamageAndClientRepairs(t *testing.T) {
+	e := newEnv(t)
+	e.user("alice")
+	c := e.login("alice", "pc")
+	game := c.game("G")
+	c.bind(c.target(game, "save", "directory"))
+	saves := map[string]files{"save": {"a": "one", "b": "two"}}
+	c.sync(game, saves).want(200)
+
+	path := filepath.Join(e.dir, e.userID("alice"), sum("one")[:2], sum("one"))
+	if err := os.WriteFile(path, []byte("0ne"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if n, bad, err := e.Verify(context.Background(), false); n != 2 || bad != 0 || err != nil {
+		t.Fatal(n, bad, err)
+	}
+	if _, bad, _ := e.Verify(context.Background(), true); bad != 1 {
+		t.Fatal("corruption not detected")
+	}
+	e.Verify(context.Background(), false) // 快速檢查不可清除損壞標記
+	c.do("GET", "/blobs/"+sum("one"), nil).want(404)
+	c.do("POST", "/snapshots/"+c.base.(string)+"/publish", obj{"expectedLatestSnapshotId": c.base}).want(400, "snapshot_blobs_missing")
+	c.sync(game, saves).want(200)
+	c.do("GET", "/blobs/"+sum("one"), nil).want(200)
+	if _, bad, _ := e.Verify(context.Background(), true); bad != 0 {
+		t.Fatal("not repaired")
+	}
+}
+
+func (e *env) userID(name string) (id string) {
+	e.db.QueryRow(context.Background(), `SELECT id FROM users WHERE username = $1`, name).Scan(&id)
+	return id
+}

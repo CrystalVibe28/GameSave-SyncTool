@@ -25,14 +25,33 @@ caddy_data
 Env：
 
 ```text
-JWT_SECRET          必填
 POSTGRES_PASSWORD   必填
 BLOB_HOST_DIR       blob 的 NAS 絕對路徑
-ALLOW_REGISTRATION  預設 false；第一個帳號不受限
+PUID / PGID         API 容器的執行身分，需能寫入 BLOB_HOST_DIR
+ALLOW_REGISTRATION  預設 false
 CADDY_SITE_ADDRESS  對外網域
+TRUSTED_PROXIES     Cloudflare 或 Tunnel 的來源網段
+TUNNEL_TOKEN        使用 Cloudflare Tunnel 時填寫
 ```
 
 必填項目沒有預設值，未設定時 Compose 會拒絕啟動。
+
+## 第一個帳號
+
+```bash
+docker compose -f deploy/compose.yaml exec savehub-api savehub-api user create <名稱>
+```
+
+指令會印出隨機密碼，登入後可修改。
+
+## Cloudflare
+
+兩種接法擇一，並設定 `TRUSTED_PROXIES`，否則所有使用者會共用同一個登入次數限制：
+
+- **代理（橘雲）**：Cloudflare 連到 NAS 的 443。SSL 模式用 Full (strict)，`TRUSTED_PROXIES` 填 Cloudflare 公布的網段。
+- **Tunnel**：以 `--profile tunnel` 啟動 `cloudflared`，public hostname 指向 `http://caddy:80`，`CADDY_SITE_ADDRESS=:80`，`TRUSTED_PROXIES=private_ranges`。此時不要對外開放 NAS 的 80 / 443。
+
+限制：Free / Pro 單次請求 100 MB、origin 125 秒內必須回應，因此 `MAX_UPLOAD_BYTES` 不可調到 100 MB 以上。
 
 ## HTTPS
 
@@ -45,15 +64,23 @@ CADDY_SITE_ADDRESS  對外網域
 必須備份：
 
 - PostgreSQL dump。
-- blob 目錄；先 dump PostgreSQL 再複製 blob，期間暫停清理工作，避免 DB 引用到未備份的 blob。
+- blob 目錄（含 `.savehub-storage`，不含 `.tmp`）。
 - `.env`。
+
+`sudo deploy/backup.sh <目的地>` 先 dump PostgreSQL 再複製 blob，不需停機：dump 引用的 blob 至少還會保留一個寬限期（7 天），只要複製在這之前完成就一致。
+
+## 升級
+
+- 先備份。API 啟動時自動套用 migration，完成前不接受請求。
+- 不支援降版；要退回舊版，請連同資料庫一起還原。
+- PostgreSQL 大版本升級以 dump / restore 進行。
 
 ## Restore Drill
 
 ```text
-1. 啟動新 Docker Compose。
-2. restore PostgreSQL。
-3. restore blob 目錄。
-4. 啟動 API。
+1. 還原 blob 目錄（含 .savehub-storage）與 .env。
+2. 只啟動 postgres，還原 dump。
+3. 執行 savehub-api verify --checksum，確認沒有缺少或損壞的 blob。
+4. 啟動 API 與 Caddy。
 5. Windows client 可登入並下載 snapshot。
 ```

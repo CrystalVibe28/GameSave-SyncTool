@@ -25,7 +25,7 @@ error_code
 
 ## Metrics
 
-Production 指標：
+後期再加入，MVP 先以 log 與 `GET /storage` 觀察：
 
 ```text
 api_request_total
@@ -49,24 +49,34 @@ GET /readyz
 `readyz` 要檢查：
 
 - DB。
-- Blob 目錄可寫入。
+- Blob 目錄是原本的儲存區且可寫入。
+
+結果快取數秒，避免公開端點被用來大量觸發磁碟寫入。
 
 ## Cleanup Workers
 
-- pending snapshot timeout cleanup。
-- failed upload cleanup。
-- retention worker。
-- soft-deleted snapshot purge。
+每小時執行一次：
+
+- 24 小時沒有上傳活動的 pending snapshot 標記為 failed 並清除。
+- 過期的上傳暫存檔。
+- retention（每日一版會隨時間過期，不能只在上傳時計算）。
+- 超過寬限期的 snapshot、遊戲與無引用 blob。
+
+儲存區檢查失敗時不執行 blob 清理。
+
+## 完整性檢查
+
+`savehub-api verify` 比對資料庫與磁碟。缺少或損壞的 blob 會標記為遺失，任何仍持有相同檔案的 client 下次同步時會自動補傳。
 
 ## Audit Log
 
-記錄：
+以結構化 log 記錄（不另建資料表）：
 
 - login。
 - device register / revoke。
 - snapshot create / delete。
 - conflict resolve。
-- quota exceeded。
+- 儲存空間不足。
 
 ## Client Diagnostics
 
