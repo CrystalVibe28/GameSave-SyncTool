@@ -18,5 +18,12 @@ SaveHub 是個人自架的遊戲存檔同步管理系統，目標是讓使用者
 ```bash
 cd server && go test ./...
 cargo test --workspace
-docker compose -f deploy/compose.yaml config
+docker compose -f deploy/compose.yaml config -q   # 需先建立 deploy/.env
+```
+
+## 部署
+
+```bash
+cp deploy/.env.example deploy/.env   # 填入 JWT_SECRET 與 POSTGRES_PASSWORD
+docker compose -f deploy/compose.yaml up -d --build
 ```
