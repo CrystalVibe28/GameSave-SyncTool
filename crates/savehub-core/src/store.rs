@@ -1,0 +1,388 @@
+//! 本機 SQLite。`base` 與 `journal` 是資料安全的依據，必須在同一個 transaction 內更新。
+
+use std::path::{Path, PathBuf};
+use std::sync::{Mutex, MutexGuard};
+use std::time::Duration;
+
+use jiff::Timestamp;
+use rusqlite::{Connection, OptionalExtension, params};
+use serde::{Deserialize, Serialize};
+
+use crate::backup_restore::Journal;
+use crate::manifest::{FileEntry, Files};
+use crate::scanner::{Cached, HashCache, Kind};
+use crate::{Error, Result};
+
+const SCHEMA: &str = "
+CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS games (
+  id TEXT PRIMARY KEY,
+  auto_sync INTEGER NOT NULL DEFAULT 1,
+  backup_keep INTEGER NOT NULL DEFAULT 5,
+  base_id TEXT,
+  held TEXT,
+  conflict_id TEXT,
+  pending TEXT,
+  journal TEXT
+);
+CREATE TABLE IF NOT EXISTS game_paths (
+  target_id TEXT PRIMARY KEY,
+  game_id TEXT NOT NULL,
+  path TEXT NOT NULL,
+  target TEXT NOT NULL,
+  base TEXT
+);
+CREATE TABLE IF NOT EXISTS hash_cache (
+  target_id TEXT NOT NULL,
+  path TEXT NOT NULL,
+  size INTEGER NOT NULL,
+  modified_ns INTEGER NOT NULL,
+  hash TEXT NOT NULL,
+  PRIMARY KEY (target_id, path)
+) WITHOUT ROWID;
+CREATE TABLE IF NOT EXISTS backups (
+  id TEXT PRIMARY KEY,
+  game_id TEXT NOT NULL,
+  created_at TEXT NOT NULL,
+  reason TEXT NOT NULL,
+  pinned INTEGER NOT NULL DEFAULT 0,
+  targets TEXT NOT NULL
+);
+";
+
+/// 一款遊戲在本裝置的同步狀態。
+pub struct GameRow {
+    pub auto_sync: bool,
+    pub backup_keep: u32,
+    /// 本機內容所依據的版本，只在成功套用、上傳或解決衝突後推進。
+    pub base_id: Option<String>,
+    /// 只還原到本機的內容；檔案再次改變前不上傳。
+    pub held: Option<Files>,
+    pub conflict_id: Option<String>,
+    /// 已建立但不確定是否完成的上傳。
+    pub pending: Option<Pending>,
+    pub journal: Option<Journal>,
+}
+
+#[derive(Serialize, Deserialize)]
+pub struct Pending {
+    pub snapshot_id: String,
+    pub files: Files,
+}
+
+/// 目標在本裝置的路徑。`target` 是最後一次取得的目標設定，供離線掃描使用。
+#[derive(Clone)]
+pub struct PathRow {
+    pub target_id: String,
+    pub path: PathBuf,
+    pub target: String,
+    pub base: Option<Vec<FileEntry>>,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Backup {
+    pub id: String,
+    pub created_at: Timestamp,
+    pub reason: String,
+    pub pinned: bool,
+    #[serde(skip_serializing)]
+    pub targets: Vec<BackupTarget>,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+pub struct BackupTarget {
+    pub key: String,
+    pub kind: Kind,
+    pub dir: PathBuf,
+    pub entries: Vec<FileEntry>,
+}
+
+pub struct Store(Mutex<Connection>);
+
+fn from_json<T: serde::de::DeserializeOwned>(text: Option<String>) -> Result<Option<T>> {
+    Ok(text.map(|t| serde_json::from_str(&t)).transpose()?)
+}
+
+impl Store {
+    pub fn open(path: &Path) -> Result<Store> {
+        let db = Connection::open(path)?;
+        db.busy_timeout(Duration::from_secs(10))?;
+        db.pragma_update(None, "journal_mode", "WAL")?;
+        // journal 必須在替換存檔前真正寫入磁碟
+        db.pragma_update(None, "synchronous", "FULL")?;
+        db.execute_batch(SCHEMA)?;
+        Ok(Store(Mutex::new(db)))
+    }
+
+    fn db(&self) -> MutexGuard<'_, Connection> {
+        self.0.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    pub fn setting(&self, key: &str) -> Result<Option<String>> {
+        let db = self.db();
+        Ok(db
+            .query_row("SELECT value FROM settings WHERE key = ?", [key], |r| r.get(0))
+            .optional()?)
+    }
+
+    pub fn set_setting(&self, key: &str, value: &str) -> Result<()> {
+        self.db()
+            .execute("INSERT OR REPLACE INTO settings VALUES (?, ?)", [key, value])?;
+        Ok(())
+    }
+
+    pub fn game(&self, id: &str) -> Result<GameRow> {
+        let db = self.db();
+        db.execute("INSERT OR IGNORE INTO games (id) VALUES (?)", [id])?;
+        let sql = "SELECT auto_sync, backup_keep, base_id, held, conflict_id, pending, journal FROM games WHERE id = ?";
+        type Row = (
+            bool,
+            u32,
+            Option<String>,
+            Option<String>,
+            Option<String>,
+            Option<String>,
+            Option<String>,
+        );
+        let row: Row = db.query_row(sql, [id], |r| {
+            Ok((
+                r.get(0)?,
+                r.get(1)?,
+                r.get(2)?,
+                r.get(3)?,
+                r.get(4)?,
+                r.get(5)?,
+                r.get(6)?,
+            ))
+        })?;
+        Ok(GameRow {
+            auto_sync: row.0,
+            backup_keep: row.1,
+            base_id: row.2,
+            held: from_json(row.3)?,
+            conflict_id: row.4,
+            pending: from_json(row.5)?,
+            journal: from_json(row.6)?,
+        })
+    }
+
+    pub fn set_options(&self, id: &str, auto_sync: bool, backup_keep: u32) -> Result<()> {
+        self.game(id)?;
+        self.db().execute(
+            "UPDATE games SET auto_sync = ?, backup_keep = ? WHERE id = ?",
+            params![auto_sync, backup_keep, id],
+        )?;
+        Ok(())
+    }
+
+    fn set_game(&self, id: &str, column: &str, value: Option<String>) -> Result<()> {
+        self.db().execute(
+            &format!("UPDATE games SET {column} = ? WHERE id = ?"),
+            params![value, id],
+        )?;
+        Ok(())
+    }
+
+    pub fn set_base_id(&self, id: &str, base: &str) -> Result<()> {
+        self.set_game(id, "base_id", Some(base.into()))
+    }
+
+    pub fn set_held(&self, id: &str, held: Option<&Files>) -> Result<()> {
+        self.set_game(id, "held", held.map(serde_json::to_string).transpose()?)
+    }
+
+    pub fn set_conflict(&self, id: &str, conflict: Option<&str>) -> Result<()> {
+        self.set_game(id, "conflict_id", conflict.map(Into::into))
+    }
+
+    pub fn set_pending(&self, id: &str, pending: Option<&Pending>) -> Result<()> {
+        self.set_game(id, "pending", pending.map(serde_json::to_string).transpose()?)
+    }
+
+    pub fn clear_journal(&self, id: &str) -> Result<()> {
+        self.set_game(id, "journal", None)
+    }
+
+    pub fn paths(&self, game_id: &str) -> Result<Vec<PathRow>> {
+        let db = self.db();
+        let mut query =
+            db.prepare("SELECT target_id, path, target, base FROM game_paths WHERE game_id = ? ORDER BY target_id")?;
+        let rows = query.query_map([game_id], |r| {
+            Ok((
+                r.get(0)?,
+                r.get::<_, String>(1)?,
+                r.get(2)?,
+                r.get::<_, Option<String>>(3)?,
+            ))
+        })?;
+        rows.map(|row| {
+            let (target_id, path, target, base) = row?;
+            Ok(PathRow {
+                target_id,
+                path: path.into(),
+                target,
+                base: from_json(base)?,
+            })
+        })
+        .collect()
+    }
+
+    /// 所有遊戲的 (遊戲 ID, 路徑)。
+    pub fn all_paths(&self) -> Result<Vec<(String, PathRow)>> {
+        let ids: Vec<String> = {
+            let db = self.db();
+            let mut query = db.prepare("SELECT DISTINCT game_id FROM game_paths")?;
+            query.query_map([], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?
+        };
+        let mut out = Vec::new();
+        for id in ids {
+            out.extend(self.paths(&id)?.into_iter().map(|row| (id.clone(), row)));
+        }
+        Ok(out)
+    }
+
+    /// 設定路徑。base 一律清除，因為新位置的內容還沒與遠端比對過。
+    pub fn set_path(&self, game_id: &str, target_id: &str, path: &str, target: &str) -> Result<()> {
+        self.game(game_id)?;
+        let mut db = self.db();
+        let tx = db.transaction()?;
+        tx.execute(
+            "INSERT OR REPLACE INTO game_paths (target_id, game_id, path, target) VALUES (?, ?, ?, ?)",
+            [target_id, game_id, path, target],
+        )?;
+        tx.execute("DELETE FROM hash_cache WHERE target_id = ?", [target_id])?;
+        Ok(tx.commit()?)
+    }
+
+    pub fn set_target(&self, target_id: &str, target: &str) -> Result<()> {
+        self.db().execute(
+            "UPDATE game_paths SET target = ?1 WHERE target_id = ?2 AND target <> ?1",
+            [target, target_id],
+        )?;
+        Ok(())
+    }
+
+    pub fn remove_path(&self, target_id: &str) -> Result<()> {
+        let db = self.db();
+        db.execute("DELETE FROM game_paths WHERE target_id = ?", [target_id])?;
+        db.execute("DELETE FROM hash_cache WHERE target_id = ?", [target_id])?;
+        Ok(())
+    }
+
+    /// 開始替換存檔前記錄備份與 journal。
+    pub fn begin_apply(&self, game_id: &str, backup: Option<&Backup>, journal: &Journal) -> Result<()> {
+        let mut db = self.db();
+        let tx = db.transaction()?;
+        if let Some(b) = backup {
+            tx.execute(
+                "INSERT INTO backups (id, game_id, created_at, reason, targets) VALUES (?, ?, ?, ?, ?)",
+                params![
+                    b.id,
+                    game_id,
+                    b.created_at.to_string(),
+                    b.reason,
+                    serde_json::to_string(&b.targets)?
+                ],
+            )?;
+        }
+        tx.execute(
+            "UPDATE games SET journal = ? WHERE id = ?",
+            params![serde_json::to_string(journal)?, game_id],
+        )?;
+        Ok(tx.commit()?)
+    }
+
+    /// 一次更新 base 並清除 journal、pending 與 held（除非指定新的 held）。
+    pub fn finish(
+        &self,
+        game_id: &str,
+        bases: &[(String, Vec<FileEntry>)],
+        base_id: Option<&str>,
+        held: Option<&Files>,
+    ) -> Result<()> {
+        let mut db = self.db();
+        let tx = db.transaction()?;
+        for (target_id, base) in bases {
+            tx.execute(
+                "UPDATE game_paths SET base = ? WHERE target_id = ?",
+                params![serde_json::to_string(base)?, target_id],
+            )?;
+        }
+        tx.execute(
+            "UPDATE games SET journal = NULL, pending = NULL, held = ?, base_id = coalesce(?, base_id) WHERE id = ?",
+            params![held.map(serde_json::to_string).transpose()?, base_id, game_id],
+        )?;
+        Ok(tx.commit()?)
+    }
+
+    pub fn cache(&self, target_id: &str) -> Result<HashCache> {
+        let db = self.db();
+        let mut query = db.prepare("SELECT path, size, modified_ns, hash FROM hash_cache WHERE target_id = ?")?;
+        let rows = query.query_map([target_id], |r| {
+            Ok((
+                r.get(0)?,
+                Cached {
+                    size: r.get::<_, i64>(1)? as u64,
+                    modified_ns: r.get(2)?,
+                    hash: r.get(3)?,
+                },
+            ))
+        })?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    pub fn set_cache(&self, target_id: &str, cache: &HashCache) -> Result<()> {
+        let mut db = self.db();
+        let tx = db.transaction()?;
+        tx.execute("DELETE FROM hash_cache WHERE target_id = ?", [target_id])?;
+        {
+            let mut insert = tx.prepare("INSERT INTO hash_cache VALUES (?, ?, ?, ?, ?)")?;
+            for (path, c) in cache {
+                insert.execute(params![target_id, path, c.size as i64, c.modified_ns, c.hash])?;
+            }
+        }
+        Ok(tx.commit()?)
+    }
+
+    pub fn backups(&self, game_id: &str) -> Result<Vec<Backup>> {
+        let db = self.db();
+        let mut query = db.prepare(
+            "SELECT id, created_at, reason, pinned, targets FROM backups WHERE game_id = ? ORDER BY rowid DESC",
+        )?;
+        let rows = query.query_map([game_id], |r| {
+            Ok((
+                r.get(0)?,
+                r.get::<_, String>(1)?,
+                r.get(2)?,
+                r.get(3)?,
+                r.get::<_, String>(4)?,
+            ))
+        })?;
+        rows.map(|row| {
+            let (id, created_at, reason, pinned, targets) = row?;
+            let created_at = created_at
+                .parse()
+                .map_err(|e| Error::Invalid(format!("備份時間錯誤：{e}")))?;
+            Ok(Backup {
+                id,
+                created_at,
+                reason,
+                pinned,
+                targets: serde_json::from_str(&targets)?,
+            })
+        })
+        .collect()
+    }
+
+    pub fn pin_backup(&self, id: &str, pinned: bool) -> Result<()> {
+        self.db()
+            .execute("UPDATE backups SET pinned = ? WHERE id = ?", params![pinned, id])?;
+        Ok(())
+    }
+
+    pub fn delete_backup(&self, id: &str) -> Result<()> {
+        self.db().execute("DELETE FROM backups WHERE id = ?", [id])?;
+        Ok(())
+    }
+}

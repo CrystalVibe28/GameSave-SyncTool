@@ -18,6 +18,9 @@ Rust core 放入：
 - conflict 判斷。
 - backup / restore。
 
+- REST API client（含分段上傳、續傳下載、token 換發）。
+- 本機 SQLite 與單次同步流程，供 GUI 與 CLI 共用。
+
 暫不放入：
 
 - Android UniFFI binding。
@@ -29,20 +32,23 @@ Rust core 放入：
 ## 模組
 
 ```text
-scanner
-manifest
+scanner         掃描、過濾規則、hash cache 判斷
+manifest        清單比對與路徑檢查
 hashing
-hash_cache
-sync_planner
-backup_restore
-conflict
+sync_planner    純函式的三方比對
+backup_restore  暫存、備份、替換、當機回復
+api
+store           本機 SQLite
+engine          單次同步流程
 ```
 
 ## Scanner
 
 - 只掃使用者授權路徑。
 - 產生相對 path。
-- 忽略 `.savehub/`。
+- 任何層級的 `.savehub/` 都忽略。
+- 過濾規則不分大小寫，`*` 不跨越 `/`；排除規則符合目錄時整個目錄都排除。
+- 只差大小寫的路徑視為同一個檔案，不當成變更。
 - 避免跟隨不安全 symlink，MVP 可預設不跟隨。
 - 根目錄不存在或任何檔案讀取失敗時整次掃描失敗，不回傳部分結果。
 
@@ -87,7 +93,8 @@ size / mtime 未變可用 cache；任一變更必須重新 hash。
 .savehub/
   backups/
   staging/
-  metadata.db
 ```
+
+檔案目標放在同一層目錄的 `.savehub/`。其餘本機狀態集中在應用程式資料夾的 `client.db`。
 
 套用遠端 snapshot 前必須先備份。

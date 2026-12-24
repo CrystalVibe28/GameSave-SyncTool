@@ -28,6 +28,8 @@ sync_jobs
 
 尚未開始的 upload job 合併成最後狀態，但保留最早的 `base_snapshot_id`。已開始的 job 若發現來源檔案改變，呼叫 fail 後重新掃描。
 
+Windows / Linux 不另存 job 表：每次同步都重新掃描並與保存的 base 比對，等同於合併後的 upload job，重啟後也不會遺失。只有「已送出 complete 但沒收到回應」需要保存。
+
 ## Retry
 
 預設 retry：
