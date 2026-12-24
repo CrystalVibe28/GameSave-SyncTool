@@ -23,13 +23,15 @@ sync_targets
 - id
 - game_id
 - device_id
+- key
 - kind: file / directory
 - local_path_hint
-- relative_root
 - include_patterns
 - exclude_patterns
 - created_at
 ```
+
+`key` 是跨裝置的邏輯名稱（例如 `save`、`config`），同一遊戲、同一裝置內唯一。manifest 以 `targetKey` + 相對路徑識別檔案，不同裝置用相同 key 指向各自的本地路徑。
 
 `local_path_hint` 只作 client 顯示與本機映射用途，server 不使用它組 storage key。
 
@@ -51,20 +53,21 @@ sync_events
 
 ## Storage
 
-MVP 直接使用 S3-compatible storage，建議 MinIO。
+Go API 直接把 blob 寫入 `BLOB_DIR`（掛載自 NAS 磁碟）。
 
 ```text
-s3://savehub-blobs/blobs/blake3/ab/abcdef...
+$BLOB_DIR/<user_id>/ab/abcdef...
 ```
 
-API server 不直接把 blob 寫入本地正式儲存路徑。
+- 依使用者分目錄：去重與存取權限都限於自己上傳過的 blob，知道 hash 也無法取得他人檔案。
+- 上傳先寫入同一磁碟的暫存檔，SHA-256 相符並 fsync 後才原子改名，不會留下半個 blob。
+- 刪除 blob 前必須確認沒有任何 snapshot 引用，包含 pending 與未解決衝突的 snapshot。
 
 ## 傳輸
 
-- Client 向 API 要 presigned upload URL。
-- Client 直接上傳 blob 到 MinIO。
-- Client 回報 upload complete。
-- Server 驗證 blob 存在後完成 snapshot。
+- Client 以 `PUT /blobs/{hash}` 串流上傳，server 邊寫邊驗 SHA-256。
+- Client 以 `GET /blobs/{hash}` 下載，支援 `Range` 續傳。
+- Server 確認所有 blob 存在後完成 snapshot。
 
 ## Retention
 
@@ -72,7 +75,8 @@ Server snapshot retention：
 
 - 預設每款遊戲 20 版。
 - 使用者可調整。
-- 手動 pin 的 snapshot 不自動清理。
+- 手動 pin 的 snapshot 不自動清理，也不計入版數。
+- 未解決衝突引用的 snapshot 不自動清理，也不計入版數。
 
 Local restore backup：
 

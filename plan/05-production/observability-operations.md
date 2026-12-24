@@ -49,7 +49,7 @@ GET /readyz
 `readyz` 要檢查：
 
 - DB。
-- BlobStorage。
+- Blob 目錄可寫入。
 
 ## Cleanup Workers
 

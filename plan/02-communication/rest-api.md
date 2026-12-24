@@ -14,7 +14,6 @@ POST /api/v1/auth/logout
 ## Device
 
 ```http
-POST   /api/v1/devices
 GET    /api/v1/devices
 DELETE /api/v1/devices/{deviceId}
 ```
@@ -42,6 +41,7 @@ Sync target request：
 ```json
 {
   "deviceId": "device_windows",
+  "key": "save",
   "kind": "directory",
   "localPathHint": "D:/Games/GameA/www/save",
   "includePatterns": ["**/*"],
@@ -58,15 +58,15 @@ POST /api/v1/games/{gameId}/snapshots
 GET  /api/v1/snapshots/{snapshotId}
 POST /api/v1/snapshots/{snapshotId}/complete
 POST /api/v1/snapshots/{snapshotId}/fail
+PUT  /api/v1/snapshots/{snapshotId}/pin
 ```
 
 ## Blob
 
 ```http
+HEAD /api/v1/blobs/{hash}
 GET  /api/v1/blobs/{hash}
-POST /api/v1/blobs/{hash}/upload-url
-POST /api/v1/blobs/{hash}/download-url
-POST /api/v1/blobs/{hash}/complete
+PUT  /api/v1/blobs/{hash}
 ```
 
 ## Retention

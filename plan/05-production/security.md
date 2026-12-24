@@ -12,18 +12,20 @@ SaveHub 需要支援直接公開 HTTPS 給外網。Production 部署必須使用
 - refresh token rotation。
 - refresh token 只存 hash。
 - 支援裝置撤銷。
+- 第一個帳號之後預設關閉註冊（`ALLOW_REGISTRATION`）。
+- WebSocket 使用 `Authorization` header，token 不放在網址。
+- `JWT_SECRET` 沒有預設值，未設定時拒絕啟動。
 
 ## E2EE
 
 MVP 不做端對端加密。Server 可以看到 metadata 與 blob hash。正式資料傳輸仍必須透過 HTTPS。
 
-## Object Storage
+## Blob Storage
 
-- 使用 S3-compatible storage。
-- bucket 不公開。
-- 由 API server 簽發 presigned URL。
-- presigned URL 有短有效期。
-- storage key 只能由 server 依 hash 產生。
+- Blob 目錄不對外公開，只能經由已登入的 API 存取。
+- 使用者只能存取自己上傳過的 blob。
+- 上傳內容必須與宣告的 SHA-256 相符。
+- 檔案路徑只能由 server 依使用者 ID 與驗證過格式的 hash 產生。
 
 ## Path Safety
 

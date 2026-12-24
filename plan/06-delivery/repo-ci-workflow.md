@@ -22,38 +22,29 @@ savehub/
 ## Branch
 
 ```text
-main
-feature/*
-fix/*
+master
+<type>/<short-summary>
 ```
 
 不使用完整 Git Flow。
 
 ## Commit
 
-使用 Conventional Commits，英文：
+使用 Conventional Commits，說明文字使用繁體中文：
 
 ```text
-feat(server): add snapshot API
-feat(cli): implement manifest upload
-fix(core): reject parent directory paths
-docs(plan): split production architecture
-chore(deploy): add postgres compose service
+feat(server): 新增 snapshot API
+feat(cli): 實作 manifest 上傳
+fix(core): 拒絕上層目錄路徑
+docs(plan): 拆分生產架構文件
+chore(deploy): 新增 postgres 服務
 ```
 
 ## CI
 
-分工作流：
+目前只有 `.forgejo/workflows/ci.yml`，分 `api`、`server`、`rust` 三個 job。
 
-```text
-server.yml
-rust.yml
-desktop.yml
-android.yml
-docs.yml
-```
-
-使用 path filter，避免改文件 build Android。
+Desktop 與 Android 開始實作時再拆出獨立 workflow，並使用 path filter 避免改文件也觸發建置。
 
 ## Fixtures
 

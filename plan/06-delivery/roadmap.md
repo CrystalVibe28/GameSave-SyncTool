@@ -7,7 +7,6 @@
 - Device model。
 - Sync target model。
 - Snapshot / blob flow。
-- Presigned URL flow。
 - Conflict flow。
 - Retention flow。
 
@@ -15,14 +14,13 @@
 
 - Go API server。
 - PostgreSQL。
-- MinIO。
 - Caddy / HTTPS。
 - register / login / refresh token。
 - device。
 - game。
 - sync target。
 - snapshot。
-- blob presigned URL。
+- blob 串流上傳 / 下載。
 - retention。
 - conflict。
 
@@ -33,7 +31,7 @@
 - 帳密登入。
 - 遊戲與同步目標設定。
 - 預設自動同步。
-- 大檔案 presigned upload。
+- 大檔案串流上傳。
 - history / restore。
 - conflict UI。
 - 本地備份保留設定。
@@ -69,7 +67,7 @@
 
 - Linux daemon。
 - Android WorkManager。
-- multipart upload。
+- 分段續傳上傳。
 - quota。
 - E2EE 評估。
 - 安裝包與自動更新。

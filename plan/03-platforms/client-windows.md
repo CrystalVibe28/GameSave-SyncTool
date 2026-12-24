@@ -35,7 +35,7 @@ Windows GUI 是 MVP 一部分，也是第一個完整客戶端。
 
 ## 大檔案
 
-- 使用 presigned URL。
+- 串流上傳，下載可用 `Range` 續傳。
 - 上傳失敗可 retry。
 - 未完成上傳不建立 completed snapshot。
 

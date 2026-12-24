@@ -6,7 +6,7 @@
 - auth / refresh token flow。
 - sync target schema。
 - snapshot schema。
-- blob presigned URL flow。
+- blob 串流上傳 / 下載。
 - conflict response。
 - retention API。
 
@@ -14,7 +14,7 @@
 
 - Go server skeleton。
 - PostgreSQL migration。
-- MinIO client。
+- blob 目錄掛載。
 - Caddy compose。
 - health / ready endpoints。
 
@@ -36,17 +36,18 @@
 ## Milestone 4：Snapshot / Blob
 
 - create snapshot。
-- presigned upload URL。
-- blob complete。
+- blob 串流上傳（驗 SHA-256、原子改名）。
+- blob 下載（Range）。
 - complete snapshot。
 - latest snapshot。
-- conflict detection。
+- conflict detection（complete transaction 內）。
+- snapshot pin。
 
 ## Milestone 5：Windows Core
 
 - scanner。
 - manifest builder。
-- BLAKE3。
+- SHA-256。
 - sync planner。
 - conflict 判斷。
 - backup / restore。

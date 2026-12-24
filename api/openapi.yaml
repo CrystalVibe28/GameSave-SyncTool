@@ -15,12 +15,12 @@ info:
 
     ## Blob 傳輸
 
-    檔案內容（blob）不經由 API server body 傳輸。Client 向 API 申請 presigned URL，
-    直接與 S3-compatible storage（MinIO）互動，上傳/下載完成後回報 API server。
+    檔案內容（blob）直接經由 API server 串流上傳與下載，由 server 存放於 NAS 磁碟。
+    Blob 以 SHA-256 識別，並依使用者隔離：去重與存取都只限於自己上傳過的 blob。
 
     ## WebSocket 即時通知
 
-    Client 可連線 `/api/v1/ws?token=<accessToken>` 接收即時事件通知。
+    Client 可連線 `/api/v1/ws`（使用相同的 Bearer token）接收即時事件通知。
     WebSocket 僅做通知推送，不做狀態提交。Client 必須能在無 WebSocket 時透過 polling 工作。
 
     心跳：server 每 30 秒 ping，client 60 秒無 pong 則斷線。
@@ -50,7 +50,7 @@ tags:
   - name: snapshots
     description: Snapshot 生命週期
   - name: blobs
-    description: Blob 存取與 presigned URL
+    description: Blob 上傳與下載
   - name: retention
     description: Snapshot 保留策略
   - name: conflicts
@@ -70,7 +70,11 @@ paths:
       operationId: register
       tags: [auth]
       summary: 註冊新使用者
-      description: 建立新使用者帳號。密碼以 Argon2id 雜湊存儲。
+      description: |
+        建立新使用者帳號。密碼以 Argon2id 雜湊存儲。
+
+        Server 尚無任何使用者時允許註冊第一個帳號；之後預設關閉註冊，
+        需由管理者設定 `ALLOW_REGISTRATION=true` 才會開放。
       security: []
       requestBody:
         required: true
@@ -87,6 +91,12 @@ paths:
                 $ref: "#/components/schemas/User"
         "400":
           description: 驗證失敗
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "403":
+          description: 註冊已關閉（registration_disabled）
           content:
             application/json:
               schema:
@@ -357,7 +367,7 @@ paths:
       operationId: createSyncTarget
       tags: [sync-targets]
       summary: 建立同步目標
-      description: 為指定遊戲建立同步目標，定義要同步的本地檔案或目錄路徑與 glob 規則。
+      description: 為指定遊戲建立同步目標，定義要同步的本地檔案或目錄路徑與 glob 規則。其他裝置以相同的 `key` 對應到同一個目標。
       parameters:
         - $ref: "#/components/parameters/GameId"
       requestBody:
@@ -392,7 +402,7 @@ paths:
               schema:
                 $ref: "#/components/schemas/Error"
         "409":
-          description: 同裝置同路徑的同步目標已存在
+          description: 同裝置在此遊戲已有相同 `key` 或相同路徑的同步目標
           content:
             application/json:
               schema:
@@ -556,11 +566,11 @@ paths:
       description: |
         Client 在本地掃描完檔案、產生 manifest 後呼叫此 endpoint。
 
-        **衝突偵測**：Server 檢查 `baseSnapshotId` 是否等於目前 latest completed snapshot。
-        若不一致，回傳 409 Conflict 並自動建立 conflict record。
+        Server 回傳 snapshot ID 與 `missingBlobHashes`（目前使用者尚未上傳的 blob），
+        Client 需逐一上傳這些 blob，再呼叫 complete。
 
-        成功時，Server 回傳 snapshot ID 與 `missingBlobHashes`（server 沒有的 blob），
-        Client 需逐一上傳這些 blob。
+        **衝突偵測**：此步驟不判斷衝突，一律在 complete 時判斷，
+        因此衝突的本地版本也會完整保存在 server。
       parameters:
         - $ref: "#/components/parameters/GameId"
       requestBody:
@@ -594,14 +604,6 @@ paths:
             application/json:
               schema:
                 $ref: "#/components/schemas/Error"
-        "409":
-          description: |
-            Snapshot 衝突：baseSnapshotId 不等於 server 上的 latest completed snapshot。
-            Server 已自動建立 conflict record。
-          content:
-            application/json:
-              schema:
-                $ref: "#/components/schemas/SnapshotConflictError"
 
   /api/v1/snapshots/{snapshotId}:
     get:
@@ -638,7 +640,14 @@ paths:
       summary: 標記 snapshot 為 completed
       description: |
         Client 上傳所有 missing blob 後呼叫此 endpoint。
-        Server 驗證所有 manifest 中的 blob 皆已存在，然後將 snapshot 標記為 completed。
+        Server 在同一個 transaction 內鎖定該遊戲並依序：
+
+        1. 驗證 manifest 中的 blob 皆已存在，缺少時回傳 400，可補傳後重試。
+        2. 檢查 `baseSnapshotId` 是否等於目前 latest completed snapshot（兩者皆無亦視為相等）。
+        3. 一致則標記為 completed 並成為 latest；
+           不一致則標記為 `conflicted`、建立 conflict record 並回傳 409，latest 不變。
+
+        對已 `conflicted` 的 snapshot 重複呼叫會回傳相同的 409 與 `conflictId`。
       parameters:
         - $ref: "#/components/parameters/SnapshotId"
       responses:
@@ -667,11 +676,13 @@ paths:
               schema:
                 $ref: "#/components/schemas/Error"
         "409":
-          description: Snapshot 已完成或已失敗
+          description: 發生衝突（snapshot_conflict，含 conflictId），或 snapshot 已完成或已失敗
           content:
             application/json:
               schema:
-                $ref: "#/components/schemas/Error"
+                anyOf:
+                  - $ref: "#/components/schemas/SnapshotConflictError"
+                  - $ref: "#/components/schemas/Error"
 
   /api/v1/snapshots/{snapshotId}/fail:
     post:
@@ -701,76 +712,39 @@ paths:
               schema:
                 $ref: "#/components/schemas/Error"
         "409":
-          description: Snapshot 已完成或已失敗
+          description: Snapshot 已完成、已失敗或已衝突
           content:
             application/json:
               schema:
                 $ref: "#/components/schemas/Error"
 
-  # ── Blobs ───────────────────────────────────
-  /api/v1/blobs/{hash}:
-    get:
-      operationId: getBlobStatus
-      tags: [blobs]
-      summary: 檢查 blob 是否已存在
-      description: 以 BLAKE3 hash 查詢 blob 是否已在 storage 中。用於 client 端去重判斷。
+  /api/v1/snapshots/{snapshotId}/pin:
+    put:
+      operationId: updateSnapshotPin
+      tags: [snapshots]
+      summary: 釘選或取消釘選 snapshot
+      description: 釘選的 snapshot 不會被保留策略清理，也不計入 `maxSnapshots`。
       parameters:
-        - $ref: "#/components/parameters/BlobHash"
+        - $ref: "#/components/parameters/SnapshotId"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/UpdateSnapshotPinRequest"
       responses:
         "200":
-          description: Blob 狀態
+          description: 釘選狀態已更新
           content:
             application/json:
               schema:
-                $ref: "#/components/schemas/BlobStatusResponse"
-        "401":
-          description: 未授權
+                $ref: "#/components/schemas/Snapshot"
+        "400":
+          description: 驗證失敗
           content:
             application/json:
               schema:
                 $ref: "#/components/schemas/Error"
-
-  /api/v1/blobs/{hash}/upload-url:
-    post:
-      operationId: createBlobUploadUrl
-      tags: [blobs]
-      summary: 取得 presigned upload URL
-      description: |
-        回傳一個 presigned PUT URL，有效期 15 分鐘。
-        Client 直接將檔案 PUT 到此 URL（繞過 API server）。
-      parameters:
-        - $ref: "#/components/parameters/BlobHash"
-      responses:
-        "200":
-          description: Presigned upload URL
-          content:
-            application/json:
-              schema:
-                $ref: "#/components/schemas/PresignedUrlResponse"
-        "401":
-          description: 未授權
-          content:
-            application/json:
-              schema:
-                $ref: "#/components/schemas/Error"
-
-  /api/v1/blobs/{hash}/download-url:
-    post:
-      operationId: createBlobDownloadUrl
-      tags: [blobs]
-      summary: 取得 presigned download URL
-      description: |
-        回傳一個 presigned GET URL，有效期 15 分鐘。
-        Client 直接從此 URL 下載檔案。
-      parameters:
-        - $ref: "#/components/parameters/BlobHash"
-      responses:
-        "200":
-          description: Presigned download URL
-          content:
-            application/json:
-              schema:
-                $ref: "#/components/schemas/PresignedUrlResponse"
         "401":
           description: 未授權
           content:
@@ -778,43 +752,97 @@ paths:
               schema:
                 $ref: "#/components/schemas/Error"
         "404":
-          description: Blob 不存在
+          description: Snapshot 不存在
           content:
             application/json:
               schema:
                 $ref: "#/components/schemas/Error"
 
-  /api/v1/blobs/{hash}/complete:
-    post:
-      operationId: completeBlobUpload
+  # ── Blobs ───────────────────────────────────
+  /api/v1/blobs/{hash}:
+    head:
+      operationId: checkBlob
       tags: [blobs]
-      summary: 通知 blob 上傳完成
+      summary: 檢查 blob 是否已上傳
+      description: 供中斷後續傳時略過已完成的 blob。只反映目前使用者上傳過的 blob。
+      parameters:
+        - $ref: "#/components/parameters/BlobHash"
+      responses:
+        "200":
+          description: Blob 已存在，`Content-Length` 為檔案大小
+        "401":
+          description: 未授權
+        "404":
+          description: 目前使用者沒有此 blob
+
+    get:
+      operationId: downloadBlob
+      tags: [blobs]
+      summary: 下載 blob
+      description: 串流回傳檔案內容。支援單一範圍的 `Range` 請求，可用於續傳下載。
+      parameters:
+        - $ref: "#/components/parameters/BlobHash"
+        - name: Range
+          in: header
+          schema:
+            type: string
+          description: 例如 `bytes=1048576-`
+      responses:
+        "200":
+          description: 完整檔案內容
+          content:
+            application/octet-stream: {}
+        "206":
+          description: 指定範圍的檔案內容
+          content:
+            application/octet-stream: {}
+        "401":
+          description: 未授權
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "404":
+          description: 目前使用者沒有此 blob
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "416":
+          description: Range 超出檔案大小
+
+    put:
+      operationId: uploadBlob
+      tags: [blobs]
+      summary: 上傳 blob
       description: |
-        Client 透過 presigned URL 上傳完成後呼叫此 endpoint。
-        Server 驗證 blob 已存在於 storage 中，並記錄 metadata。
+        以 request body 串流上傳檔案內容。Server 邊寫入暫存檔邊計算 SHA-256，
+        與路徑中的 hash 相符才以原子方式改名為正式檔案；不符則捨棄並回傳 400。
+
+        此操作為冪等：重複上傳相同 blob 同樣回傳 204。
       parameters:
         - $ref: "#/components/parameters/BlobHash"
       requestBody:
         required: true
         content:
-          application/json:
-            schema:
-              $ref: "#/components/schemas/BlobCompleteRequest"
+          application/octet-stream: {}
       responses:
-        "200":
-          description: Blob 上傳確認完成
-          content:
-            application/json:
-              schema:
-                $ref: "#/components/schemas/BlobStatusResponse"
+        "204":
+          description: Blob 已保存
         "400":
-          description: 驗證失敗（hash 不符或大小不符）
+          description: 內容與 hash 不符（blob_hash_mismatch）
           content:
             application/json:
               schema:
                 $ref: "#/components/schemas/Error"
         "401":
           description: 未授權
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "413":
+          description: 超過單檔大小限制（blob_too_large）
           content:
             application/json:
               schema:
@@ -955,8 +983,12 @@ paths:
       description: |
         選擇保留本地版本或遠端版本。
 
-        - **keep_local**：client 需以 remoteSnapshotId 為 base 重新上傳本地版本。
+        - **keep_local**：client 以 remoteSnapshotId 為 base、localSnapshotId 的 manifest
+          建立新 snapshot 並完成它。Blob 已在 server，不需重新上傳。
         - **keep_remote**：client 下載 remote snapshot 並套用至本地。
+
+        Client 必須在上述動作成功後才呼叫此 endpoint：
+        衝突為 open 時，兩個版本都不會被清理。
       parameters:
         - $ref: "#/components/parameters/ConflictId"
       requestBody:
@@ -1018,7 +1050,7 @@ paths:
       operationId: readinessCheck
       tags: [health]
       summary: 就緒檢查
-      description: 檢查 PostgreSQL 與 MinIO/S3 連線是否正常。
+      description: 檢查 PostgreSQL 連線與 blob 儲存目錄是否可寫入。
       security: []
       responses:
         "200":
@@ -1043,7 +1075,7 @@ paths:
       description: |
         升級為 WebSocket 連線以接收即時事件通知。
 
-        **認證**：在 query parameter 中帶入 access token。
+        **認證**：升級請求需帶 `Authorization: Bearer <accessToken>` header，不接受 query parameter，避免 token 進入 log。
 
         **心跳**：server 每 30 秒發送 ping frame，client 須在 60 秒內回覆 pong，否則斷線。
 
@@ -1052,14 +1084,6 @@ paths:
 
         **注意**：WebSocket 僅做通知推送。Client 收到通知後應呼叫對應的 REST API 取得完整資料。
         Client 必須能在無 WebSocket 時透過 polling 正常工作。
-      security: []
-      parameters:
-        - name: token
-          in: query
-          required: true
-          schema:
-            type: string
-          description: JWT access token
       responses:
         "101":
           description: 升級為 WebSocket 連線
@@ -1140,7 +1164,7 @@ components:
       schema:
         type: string
         pattern: "^[0-9a-f]{64}$"
-      description: BLAKE3 hex digest（64 字元）
+      description: SHA-256 hex digest（小寫，64 字元）
 
     Page:
       name: page
@@ -1193,6 +1217,7 @@ components:
         # Auth
         - invalid_credentials
         - username_taken
+        - registration_disabled
         - token_expired
         - token_invalid
         - refresh_token_revoked
@@ -1208,10 +1233,12 @@ components:
         - snapshot_conflict
         - snapshot_already_completed
         - snapshot_already_failed
+        - snapshot_already_conflicted
         - snapshot_blobs_missing
         # Blob
         - blob_not_found
         - blob_hash_mismatch
+        - blob_too_large
         # Conflict
         - conflict_not_found
         - conflict_already_resolved
@@ -1341,12 +1368,20 @@ components:
           type: string
           format: date-time
 
+    SyncTargetKey:
+      type: string
+      pattern: "^[a-z0-9][a-z0-9_-]{0,63}$"
+      description: |
+        同步目標的跨裝置邏輯名稱，例如 `save`、`config`。同一遊戲、同一裝置內唯一，建立後不可變更。
+        不同裝置以相同 key 對應同一個目標，各自指向自己的本地路徑。
+
     SyncTarget:
       type: object
       required:
         - id
         - gameId
         - deviceId
+        - key
         - kind
         - localPathHint
         - includePatterns
@@ -1362,6 +1397,8 @@ components:
         deviceId:
           type: string
           format: uuid
+        key:
+          $ref: "#/components/schemas/SyncTargetKey"
         kind:
           type: string
           enum:
@@ -1389,18 +1426,23 @@ components:
     ManifestEntry:
       type: object
       required:
+        - targetKey
         - path
         - hash
         - size
         - modifiedAt
       properties:
+        targetKey:
+          $ref: "#/components/schemas/SyncTargetKey"
         path:
           type: string
-          description: 相對路徑（相對於 sync target 根目錄）
+          description: |
+            相對於 sync target 根目錄的路徑，使用 `/` 分隔；`kind=file` 時為檔名。
+            同一 manifest 內 `targetKey` + `path` 不可重複。
         hash:
           type: string
           pattern: "^[0-9a-f]{64}$"
-          description: BLAKE3 hex digest
+          description: SHA-256 hex digest
         size:
           type: integer
           format: int64
@@ -1413,6 +1455,9 @@ components:
 
     Manifest:
       type: object
+      description: |
+        遊戲所有同步目標的完整檔案清單；未列出的檔案視為已刪除。
+        本裝置未設定的 `targetKey`，client 必須原樣保留 base snapshot 中的項目，避免誤刪其他裝置的存檔。
       required:
         - entries
       properties:
@@ -1429,6 +1474,7 @@ components:
         - deviceId
         - status
         - manifest
+        - pinned
         - createdAt
       properties:
         id:
@@ -1453,8 +1499,12 @@ components:
             - uploading
             - completed
             - failed
+            - conflicted
         manifest:
           $ref: "#/components/schemas/Manifest"
+        pinned:
+          type: boolean
+          description: 是否釘選；釘選的 snapshot 不會被自動清理
         createdAt:
           type: string
           format: date-time
@@ -1484,7 +1534,7 @@ components:
         localSnapshotId:
           type: string
           format: uuid
-          description: Client 嘗試上傳的 snapshot ID
+          description: Client 上傳的 snapshot ID（狀態為 conflicted，內容已保存於 server）
         remoteSnapshotId:
           type: string
           format: uuid
@@ -1525,7 +1575,7 @@ components:
           type: integer
           minimum: 1
           default: 20
-          description: 每款遊戲最多保留的 snapshot 版數
+          description: 每款遊戲最多保留的 snapshot 版數，不含釘選與未解決衝突的 snapshot
 
     # ── Auth Request/Response ─────────────────
     RegisterRequest:
@@ -1667,12 +1717,15 @@ components:
       type: object
       required:
         - deviceId
+        - key
         - kind
         - localPathHint
       properties:
         deviceId:
           type: string
           format: uuid
+        key:
+          $ref: "#/components/schemas/SyncTargetKey"
         kind:
           type: string
           enum:
@@ -1735,7 +1788,7 @@ components:
           description: |
             Client 已知的 latest snapshot ID。
             首次上傳時為 null。
-            Server 以此判斷是否發生衝突。
+            Server 在 complete 時以此判斷是否發生衝突。
         manifest:
           $ref: "#/components/schemas/Manifest"
 
@@ -1757,7 +1810,7 @@ components:
           items:
             type: string
             pattern: "^[0-9a-f]{64}$"
-          description: Server 尚未存有的 blob hash 清單，client 需逐一上傳
+          description: 目前使用者尚未上傳的 blob hash 清單，client 需逐一上傳
 
     SnapshotListResponse:
       type: object
@@ -1772,50 +1825,13 @@ components:
         meta:
           $ref: "#/components/schemas/PaginationMeta"
 
-    # ── Blob Request/Response ─────────────────
-    BlobStatusResponse:
+    UpdateSnapshotPinRequest:
       type: object
       required:
-        - hash
-        - exists
+        - pinned
       properties:
-        hash:
-          type: string
-          pattern: "^[0-9a-f]{64}$"
-        size:
-          type:
-            - integer
-            - "null"
-          format: int64
-          description: 檔案大小；blob 不存在時為 null
-        exists:
+        pinned:
           type: boolean
-
-    PresignedUrlResponse:
-      type: object
-      required:
-        - url
-        - expiresAt
-      properties:
-        url:
-          type: string
-          format: uri
-          description: Presigned S3 URL
-        expiresAt:
-          type: string
-          format: date-time
-          description: URL 過期時間
-
-    BlobCompleteRequest:
-      type: object
-      required:
-        - size
-      properties:
-        size:
-          type: integer
-          format: int64
-          minimum: 0
-          description: Client 回報的檔案大小，供 server 驗證
 
     # ── Retention Request ─────────────────────
     UpdateRetentionRequest:
@@ -1826,7 +1842,7 @@ components:
         maxSnapshots:
           type: integer
           minimum: 1
-          description: 每款遊戲最多保留的 snapshot 版數
+          description: 每款遊戲最多保留的 snapshot 版數，不含釘選與未解決衝突的 snapshot
 
     # ── Conflict Request/Response ─────────────
     ConflictListResponse:

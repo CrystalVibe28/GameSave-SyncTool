@@ -43,7 +43,7 @@ local.properties
 # Deploy local data
 deploy/data/
 postgres_data/
-minio_data/
+blob_data/
 caddy_data/
 
 # Local caches
