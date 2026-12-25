@@ -26,7 +26,13 @@ pub fn report(engine: &Engine, remote: &Mutex<Remote>, version: &str) -> Result<
     private.push((home.unwrap_or_default(), "<使用者目錄>"));
     // 連線錯誤可能只帶主機名稱
     let server = store.setting("server")?.unwrap_or_default();
-    let authority = server.split("://").last().unwrap_or_default().split('/').next().unwrap_or_default();
+    let authority = server
+        .split("://")
+        .last()
+        .unwrap_or_default()
+        .split('/')
+        .next()
+        .unwrap_or_default();
     let host = authority.rsplit_once(':').map_or(authority, |(host, _)| host);
     private.push((host.into(), "<伺服器>"));
 
