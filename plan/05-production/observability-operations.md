@@ -42,11 +42,11 @@ db_query_duration_ms
 ## Health Checks
 
 ```http
-GET /healthz
-GET /readyz
+GET /api/v1/health
+GET /api/v1/health/ready
 ```
 
-`readyz` 要檢查：
+`/api/v1/health/ready` 要檢查：
 
 - DB。
 - Blob 目錄是原本的儲存區且可寫入。
