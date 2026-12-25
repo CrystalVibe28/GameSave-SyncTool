@@ -1,0 +1,78 @@
+type Child = Node | string | null | false | undefined;
+type Props = Record<string, string | number | boolean | EventListener | undefined>;
+
+/** 建立元素。文字一律成為文字節點，檔名與裝置名稱不會被當成 HTML。 */
+export function h<K extends keyof HTMLElementTagNameMap>(
+  tag: K,
+  props: Props = {},
+  ...children: Child[]
+): HTMLElementTagNameMap[K] {
+  const el = document.createElement(tag);
+  for (const [name, value] of Object.entries(props)) {
+    if (typeof value === "function") el.addEventListener(name, value);
+    else if (value === true) el.setAttribute(name, "");
+    else if (value !== undefined && value !== false) el.setAttribute(name, String(value));
+  }
+  el.append(...children.filter((c): c is Node | string => !!c));
+  return el;
+}
+
+const dateFormat = new Intl.DateTimeFormat("zh-TW", { dateStyle: "medium", timeStyle: "short" });
+
+export function time(value: string | null): string {
+  return value ? dateFormat.format(new Date(value)) : "無";
+}
+
+export function size(bytes: number): string {
+  const units = ["B", "KB", "MB", "GB", "TB"];
+  let i = 0;
+  while (bytes >= 1024 && i < units.length - 1) {
+    bytes /= 1024;
+    i++;
+  }
+  return `${i && bytes < 10 ? bytes.toFixed(1) : Math.round(bytes)} ${units[i]}`;
+}
+
+/** 顯示對話框，回傳按下的按鈕；按 Esc 為空字串。 */
+export function ask(title: string, body: Child[], actions: { value: string; label: string; primary?: boolean }[]) {
+  const buttons = actions.map((a) =>
+    h("button", { value: a.value, class: a.primary && "primary" }, a.label),
+  );
+  const cancel = h("button", { value: "", autofocus: true }, "取消");
+  return open(title, [...body, h("form", { method: "dialog", class: "actions" }, cancel, ...buttons)]);
+}
+
+/** 顯示含表單的對話框；`submit` 失敗時留在原畫面並顯示錯誤。 */
+export function edit(title: string, fields: Child[], label: string, submit: (data: FormData) => Promise<unknown>) {
+  const error = h("p", { role: "alert", class: "error" });
+  const save = h("button", { class: "primary" }, label);
+  const form = h("form", {}, ...fields, error);
+  const cancel = h("button", { type: "button", click: () => form.closest("dialog")?.close() }, "取消");
+  form.append(h("div", { class: "actions" }, cancel, save));
+  form.addEventListener("submit", async (event) => {
+    event.preventDefault();
+    save.disabled = true;
+    error.textContent = "";
+    try {
+      await submit(new FormData(form));
+      form.closest("dialog")?.close();
+    } catch (e) {
+      error.textContent = String(e);
+    } finally {
+      save.disabled = false;
+    }
+  });
+  return open(title, [form]);
+}
+
+function open(title: string, body: Child[]): Promise<string> {
+  const dialog = h("dialog", { "aria-labelledby": "dialog-title" }, h("h1", { id: "dialog-title" }, title), ...body);
+  document.body.append(dialog);
+  dialog.showModal();
+  return new Promise((resolve) => {
+    dialog.addEventListener("close", () => {
+      dialog.remove();
+      resolve(dialog.returnValue);
+    });
+  });
+}

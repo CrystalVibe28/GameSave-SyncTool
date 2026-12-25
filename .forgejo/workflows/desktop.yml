@@ -1,0 +1,20 @@
+name: desktop
+
+# 目前沒有 runner，只保留手動觸發；有 runner 後再加回 push 與 pull_request，並以 paths 限制為 client-desktop/ 與 crates/
+on:
+  workflow_dispatch:
+
+jobs:
+  desktop:
+    runs-on: docker
+    container:
+      image: node:24-trixie
+    defaults:
+      run:
+        working-directory: client-desktop
+    steps:
+      - uses: https://data.forgejo.org/actions/checkout@v7
+      - run: apt-get update && apt-get install -y --no-install-recommends build-essential libwebkit2gtk-4.1-dev libayatana-appindicator3-dev librsvg2-dev
+      - run: curl -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal
+      - run: npm ci && npm run build
+      - run: ~/.cargo/bin/cargo test --locked --manifest-path src-tauri/Cargo.toml

@@ -42,3 +42,4 @@
 - `docs/openapi-full-spec`：Milestone 0 通訊架構完整規劃，撰寫完整的 OpenAPI 3.1 規格。
 - `feat/nas-blob-storage`：blob 改由 Go API 存到 NAS 磁碟，修正契約缺口並更新技術棧。
 - `feat/server-mvp`：依審查結論修正計劃與 OpenAPI 契約，並實作完整的 Go API server。
+- `feat/windows-client`：實作 Rust 共用核心（掃描、同步、備份還原）與 Windows/Tauri GUI。

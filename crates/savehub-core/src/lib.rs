@@ -1,1 +1,13 @@
+pub mod api;
+pub mod backup_restore;
+pub mod engine;
+mod error;
+pub mod hashing;
+pub mod manifest;
+pub mod scanner;
+pub mod store;
+pub mod sync_planner;
+
+pub use error::{Error, Result};
+
 pub const APP_DIR: &str = ".savehub";

@@ -1,0 +1,413 @@
+:root {
+  color-scheme: light dark;
+  --ground: light-dark(#e6ebf4, #131b2c);
+  --panel: light-dark(#ffffff, #1c2740);
+  --ink: light-dark(#17223b, #e8edf8);
+  --quiet: light-dark(#54617c, #a3b0cb);
+  --line: light-dark(#b9c4da, #3a4868);
+  --blue: light-dark(#2456c7, #8fb0ff);
+  --on-blue: light-dark(#ffffff, #101a30);
+  --gold: light-dark(#f2b632, #f2b632);
+  --gold-wash: light-dark(#fff5da, #3a321f);
+  --red: light-dark(#b3203a, #ff9aa9);
+  accent-color: var(--blue);
+  font: 15px/1.6 "Segoe UI Variable Text", "Segoe UI", "Microsoft JhengHei UI", "Noto Sans CJK TC", system-ui, sans-serif;
+}
+
+* {
+  box-sizing: border-box;
+}
+
+body {
+  margin: 0;
+  height: 100vh;
+  display: grid;
+  grid-template-columns: 240px minmax(0, 1fr);
+  background: var(--ground);
+  color: var(--ink);
+}
+
+h1,
+h2,
+h3,
+p,
+ul,
+ol,
+dl,
+dd {
+  margin: 0;
+  padding: 0;
+}
+
+ul,
+ol {
+  list-style: none;
+}
+
+h1 {
+  font-size: 26px;
+  line-height: 1.3;
+}
+
+h2 {
+  font-size: 17px;
+}
+
+h3 {
+  font-size: 17px;
+}
+
+button,
+input,
+select,
+textarea {
+  font: inherit;
+  color: inherit;
+  background: var(--panel);
+  border: 1px solid var(--line);
+  border-radius: 4px;
+  padding: 5px 12px;
+}
+
+input[type="checkbox"] {
+  width: 18px;
+  height: 18px;
+}
+
+button {
+  cursor: pointer;
+  white-space: nowrap;
+}
+
+button:hover:not(:disabled) {
+  border-color: var(--blue);
+}
+
+button:disabled {
+  cursor: progress;
+  opacity: 0.6;
+}
+
+button.primary {
+  background: var(--blue);
+  border-color: var(--blue);
+  color: var(--on-blue);
+}
+
+:focus-visible {
+  outline: 3px solid var(--blue);
+  outline-offset: 2px;
+}
+
+.error {
+  color: var(--red);
+}
+
+.error:empty {
+  display: none;
+}
+
+.quiet,
+.hint {
+  color: var(--quiet);
+}
+
+.actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 8px;
+}
+
+.actions.start {
+  justify-content: flex-start;
+}
+
+label {
+  display: grid;
+  gap: 4px;
+}
+
+/* 登入 */
+
+.login {
+  grid-column: 1 / -1;
+  place-self: center;
+  width: min(400px, 90vw);
+  display: grid;
+  gap: 14px;
+}
+
+/* 遊戲清單 */
+
+nav {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 16px 12px;
+  overflow-y: auto;
+  border-right: 1px solid var(--line);
+}
+
+nav li button {
+  width: 100%;
+  display: grid;
+  padding: 8px 12px 8px 28px;
+  position: relative;
+  text-align: left;
+  white-space: normal;
+  overflow-wrap: anywhere;
+  background: none;
+  border-color: transparent;
+}
+
+nav li span {
+  font-size: 13px;
+  color: var(--quiet);
+}
+
+nav li button[aria-current] {
+  background: var(--panel);
+  border-color: var(--line);
+}
+
+nav li button:is([data-state="conflict"], [data-state="choose"], [data-state="confirmEmpty"], [data-state="error"]) span {
+  color: var(--red);
+  font-weight: 600;
+}
+
+/* 選單游標：目前的遊戲與最新的存檔 */
+nav li button[aria-current]::before,
+.slot.latest::before {
+  content: "";
+  position: absolute;
+  left: 11px;
+  border: 6px solid transparent;
+  border-left: 9px solid var(--gold);
+  border-right: 0;
+}
+
+nav li button[aria-current]::before {
+  top: 15px;
+}
+
+nav footer {
+  margin-top: auto;
+  padding-top: 16px;
+  display: grid;
+  gap: 8px;
+  justify-items: start;
+  font-size: 13px;
+  overflow-wrap: anywhere;
+}
+
+nav footer button[aria-current] {
+  border-color: var(--gold);
+}
+
+/* 遊戲內容 */
+
+main {
+  padding: 24px 28px 40px;
+  overflow-y: auto;
+  display: flex;
+  flex-direction: column;
+  gap: 28px;
+}
+
+main > section {
+  display: grid;
+  gap: 10px;
+}
+
+main > section:empty {
+  display: none;
+}
+
+main > section > header {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+}
+
+main > .status {
+  grid-template-columns: minmax(0, 1fr) auto;
+  align-items: center;
+  gap: 8px 20px;
+  padding: 16px 20px;
+  background: var(--panel);
+  border-radius: 4px;
+  overflow-wrap: anywhere;
+}
+
+.status:is([data-state="conflict"], [data-state="choose"], [data-state="confirmEmpty"], [data-state="held"]) {
+  background: var(--gold-wash);
+}
+
+.status > p {
+  grid-column: 1 / -1;
+}
+
+.targets li {
+  display: grid;
+  grid-template-columns: 110px minmax(0, 1fr) auto;
+  align-items: center;
+  gap: 12px;
+  padding: 8px 0;
+  border-top: 1px solid var(--line);
+}
+
+.targets strong,
+.path {
+  overflow-wrap: anywhere;
+}
+
+/* 存檔欄位 */
+
+.slots {
+  display: grid;
+  gap: 6px;
+}
+
+.slot {
+  position: relative;
+  background: var(--panel);
+  border: 2px solid var(--line);
+  border-radius: 6px;
+}
+
+.slot.latest {
+  border-color: var(--gold);
+}
+
+.slots .slot {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px 16px;
+  padding: 8px 12px 8px 30px;
+  font-variant-numeric: tabular-nums;
+}
+
+.slots .slot.latest::before {
+  top: 18px;
+}
+
+.slots .actions {
+  margin-left: auto;
+}
+
+.tag {
+  font-size: 13px;
+  font-weight: 600;
+  background: var(--gold);
+  color: #17223b;
+  padding: 0 8px;
+  border-radius: 3px;
+  width: fit-content;
+}
+
+article.slot {
+  padding: 14px 16px 14px 30px;
+  display: grid;
+  gap: 8px;
+  align-content: start;
+  overflow-wrap: anywhere;
+}
+
+article.slot.latest::before {
+  top: 21px;
+}
+
+article dl {
+  display: grid;
+  grid-template-columns: auto 1fr;
+  gap: 2px 14px;
+}
+
+article dt {
+  color: var(--quiet);
+}
+
+.versus {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 12px;
+}
+
+.options {
+  display: grid;
+  gap: 12px;
+  max-width: 420px;
+}
+
+.options label:not(.check) {
+  grid-template-columns: 1fr 100px;
+  align-items: center;
+}
+
+.check {
+  grid-template-columns: auto 1fr;
+  align-items: center;
+  gap: 8px;
+}
+
+/* 對話框 */
+
+dialog {
+  width: min(640px, calc(100vw - 48px));
+  max-height: calc(100vh - 48px);
+  padding: 24px;
+  color: inherit;
+  background: var(--ground);
+  border: 1px solid var(--line);
+  border-radius: 6px;
+}
+
+dialog[open],
+dialog > form:not(.actions) {
+  display: grid;
+  gap: 16px;
+}
+
+dialog:modal {
+  overscroll-behavior: contain;
+}
+
+dialog::backdrop {
+  background: rgb(10 16 30 / 0.55);
+  overflow: hidden;
+  overscroll-behavior: contain;
+}
+
+dialog h1 {
+  font-size: 20px;
+}
+
+.field {
+  display: grid;
+  grid-template-columns: 1fr auto;
+  align-items: end;
+  gap: 8px;
+}
+
+.diff {
+  max-height: 220px;
+  overflow-y: auto;
+  padding: 8px 12px;
+  background: var(--panel);
+  border: 1px solid var(--line);
+  border-radius: 4px;
+  overflow-wrap: anywhere;
+}
+
+.diff span {
+  display: inline-block;
+  width: 3em;
+  color: var(--quiet);
+}
+
+.diff .removed span {
+  color: var(--red);
+}

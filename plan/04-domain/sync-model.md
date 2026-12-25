@@ -75,11 +75,9 @@ Server 不要求 base 仍然存在。離線很久的裝置，其 base 可能已�
 客戶端保存：
 
 ```text
-games
-game_paths
-manifests
-hash_cache
-sync_jobs
-conflicts
 settings
+games        自動同步、base 版本、還原狀態、未確認的上傳、替換 journal
+game_paths   本機路徑與該目標的 base 清單
+hash_cache
+backups
 ```

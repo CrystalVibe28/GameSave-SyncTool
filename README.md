@@ -28,6 +28,13 @@ docker run -d --rm --name savehub-test-pg -e POSTGRES_PASSWORD=test -p 127.0.0.1
 cd server && TEST_DATABASE_URL='postgres://postgres:test@127.0.0.1:55432/postgres?sslmode=disable' go test ./...
 ```
 
+Rust 核心的同步測試需要一個開放註冊、已啟動的 server；未設定 `SAVEHUB_TEST_URL` 時略過：
+
+```bash
+# server 端請設定 ALLOW_REGISTRATION=true LOGIN_PER_MINUTE=100000 MAX_UPLOAD_BYTES=1048576
+SAVEHUB_TEST_URL=http://localhost:8080 cargo test -p savehub-core
+```
+
 ## 部署
 
 ```bash

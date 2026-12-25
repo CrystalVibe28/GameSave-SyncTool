@@ -3,4 +3,6 @@ members = [
   "crates/savehub-core",
   "client-cli",
 ]
+# desktop 需要 WebView 系統套件，獨立建置以免影響核心與 CLI 的檢查
+exclude = ["client-desktop/src-tauri"]
 resolver = "3"
