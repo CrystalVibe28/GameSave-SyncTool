@@ -523,13 +523,30 @@ fn deleted_game_can_be_restored_and_frees_its_path() {
 
     // 在另一台刪除後，這台的同一個位置可以給新遊戲使用
     let game = one.engine.api.create_game("new").unwrap().id;
-    let add = || {
-        one.engine
-            .add_target(&game, "save", Kind::Directory, &one.save_dir())
-    };
+    let add = || one.engine.add_target(&game, "save", Kind::Directory, &one.save_dir());
     assert!(add().is_err());
     two.engine.api.delete_game(&two.game).unwrap();
     add().unwrap();
     assert_eq!(one.engine.sync(&game).unwrap(), Status::Synced);
     assert_eq!(one.read("a"), "2");
+}
+
+#[test]
+fn password_change_and_device_removal_log_out_the_other_device() {
+    let Some(user) = user() else { return };
+    let (one, two) = (Device::new(&user, "one"), Device::new(&user, "two"));
+    let new = "another-password";
+    let wrong = one.engine.api.change_password("wrong-password", new).unwrap_err();
+    assert_eq!(wrong.code(), "invalid_credentials");
+    one.engine.api.change_password(PASSWORD, new).unwrap();
+    assert!(matches!(two.engine.api.games(), Err(Error::LoggedOut)));
+    one.engine.api.games().unwrap();
+
+    two.engine.login(&user.0, &user.1, new, "two").unwrap();
+    let devices = one.engine.api.devices().unwrap();
+    assert_eq!(devices["devices"].as_array().unwrap().len(), 2);
+    let id = two.engine.store.setting("device_id").unwrap().unwrap();
+    one.engine.api.revoke_device(&id).unwrap();
+    assert!(matches!(two.engine.api.games(), Err(Error::LoggedOut)));
+    assert_eq!(one.engine.api.storage().unwrap()["status"], "ok");
 }
