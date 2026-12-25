@@ -32,6 +32,7 @@ pub struct Game {
     pub config_version: i64,
     pub latest: Option<Summary>,
     pub open_conflict_count: i64,
+    pub deleted_at: Option<Timestamp>,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -339,14 +340,41 @@ impl Api {
         check(self.request(method, path, body.as_ref())?).map(|_| ())
     }
 
+    /// 其他裝置會被登出，目前裝置不受影響。
+    pub fn change_password(&self, current: &str, new: &str) -> Result<()> {
+        let body = json!({ "currentPassword": current, "newPassword": new });
+        self.call_empty(Method::POST, "/auth/password", Some(body))
+    }
+
+    pub fn devices(&self) -> Result<Value> {
+        self.call(Method::GET, "/devices", None)
+    }
+
+    pub fn revoke_device(&self, id: &str) -> Result<()> {
+        self.call_empty(Method::DELETE, &format!("/devices/{id}"), None)
+    }
+
+    pub fn storage(&self) -> Result<Value> {
+        self.call(Method::GET, "/storage", None)
+    }
+
     pub fn games(&self) -> Result<Vec<Game>> {
+        self.list_games(false)
+    }
+
+    /// 已刪除、仍在寬限期內可救回的遊戲。
+    pub fn deleted_games(&self) -> Result<Vec<Game>> {
+        self.list_games(true)
+    }
+
+    fn list_games(&self, deleted: bool) -> Result<Vec<Game>> {
         #[derive(Deserialize)]
         struct List {
             games: Vec<Game>,
         }
         let mut out = Vec::new();
         for page in 1.. {
-            let list: List = self.call(Method::GET, &format!("/games?perPage=100&page={page}"), None)?;
+            let list: List = self.call(Method::GET, &format!("/games?deleted={deleted}&perPage=100&page={page}"), None)?;
             let last = list.games.len() < 100;
             out.extend(list.games);
             if last {
@@ -362,6 +390,14 @@ impl Api {
 
     pub fn create_game(&self, name: &str) -> Result<Game> {
         self.call(Method::POST, "/games", Some(json!({ "name": name })))
+    }
+
+    pub fn delete_game(&self, id: &str) -> Result<()> {
+        self.call_empty(Method::DELETE, &format!("/games/{id}"), None)
+    }
+
+    pub fn restore_game(&self, id: &str) -> Result<()> {
+        self.call_empty(Method::POST, &format!("/games/{id}/restore"), None)
     }
 
     pub fn targets(&self, game_id: &str) -> Result<Vec<SyncTarget>> {

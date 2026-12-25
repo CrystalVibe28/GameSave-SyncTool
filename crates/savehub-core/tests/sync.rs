@@ -506,3 +506,30 @@ fn switching_account_forgets_bindings_but_not_files() {
         .unwrap();
     assert_eq!(one.engine.sync(&game).unwrap(), Status::Synced);
 }
+
+#[test]
+fn deleted_game_can_be_restored_and_frees_its_path() {
+    let Some((one, two)) = pair() else { return };
+    one.engine.api.delete_game(&one.game).unwrap();
+    assert!(one.engine.api.games().unwrap().is_empty());
+    assert_eq!(one.engine.api.deleted_games().unwrap()[0].id, one.game);
+
+    // 救回後沿用原本的綁定
+    one.engine.api.restore_game(&one.game).unwrap();
+    one.write("a", "2");
+    assert_eq!(one.sync(), Status::Synced);
+    assert_eq!(two.sync(), Status::Synced);
+    assert_eq!(two.read("a"), "2");
+
+    // 在另一台刪除後，這台的同一個位置可以給新遊戲使用
+    let game = one.engine.api.create_game("new").unwrap().id;
+    let add = || {
+        one.engine
+            .add_target(&game, "save", Kind::Directory, &one.save_dir())
+    };
+    assert!(add().is_err());
+    two.engine.api.delete_game(&two.game).unwrap();
+    add().unwrap();
+    assert_eq!(one.engine.sync(&game).unwrap(), Status::Synced);
+    assert_eq!(one.read("a"), "2");
+}

@@ -838,13 +838,28 @@ impl Engine {
         }
         let folded = |p: &Path| PathBuf::from(crate::manifest::fold(&p.to_string_lossy()));
         let new = folded(&new);
-        for (_, row) in self.store.all_paths()? {
+        for (other, row) in self.store.all_paths()? {
             let old = folded(&row.path);
-            if row.target_id != target_id && (new.starts_with(&old) || old.starts_with(&new)) {
+            if row.target_id == target_id || !(new.starts_with(&old) || old.starts_with(&new)) {
+                continue;
+            }
+            if !self.abandoned(&other, &row.target_id)? {
                 return bad("與另一個同步目標重疊");
             }
+            self.store.remove_path(&row.target_id)?;
         }
         Ok(())
+    }
+
+    /// 遊戲或目標已從 server 刪除，本機留下的綁定不可再占用位置。
+    /// 替換到一半的存檔除外，它的 journal 還需要這個位置才能回復。
+    fn abandoned(&self, game_id: &str, target_id: &str) -> Result<bool> {
+        let gone = match self.api.targets(game_id) {
+            Ok(targets) => targets.iter().all(|t| t.id != target_id),
+            Err(e) if e.code() == "game_not_found" => true,
+            Err(e) => return Err(e),
+        };
+        Ok(gone && self.store.game(game_id)?.journal.is_none())
     }
 
     pub fn bind(&self, game_id: &str, target: &SyncTarget, path: &str) -> Result<()> {
