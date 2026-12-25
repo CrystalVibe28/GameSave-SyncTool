@@ -1,6 +1,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod auto_sync;
+mod diagnostics;
 mod secrets;
 
 use std::error::Error as StdError;
@@ -17,9 +18,14 @@ use serde_json::Value;
 use tauri::menu::{Menu, MenuItem};
 use tauri::tray::{MouseButton, TrayIconBuilder, TrayIconEvent};
 use tauri::{AppHandle, Emitter, Manager, State, WindowEvent};
+use tauri_plugin_autostart::ManagerExt;
 use tauri_plugin_dialog::DialogExt;
+use tauri_plugin_notification::NotificationExt;
 
 use auto_sync::{Message, Remote};
+
+/// 開機自動啟動時帶入的參數，只留在通知區而不開視窗。
+const HIDDEN: &str = "--hidden";
 
 struct App {
     engine: Arc<Engine>,
@@ -68,6 +74,7 @@ struct AppView {
     logged_in: bool,
     server: String,
     username: String,
+    device_id: String,
     device_name: String,
     offline: Option<String>,
     games: Vec<GameView>,
@@ -96,6 +103,7 @@ fn state(app: State<'_, App>) -> Reply<AppView> {
         logged_in: app.engine.api.logged_in(),
         server: setting("server"),
         username: setting("username"),
+        device_id: setting("device_id"),
         device_name,
         offline: remote.error.clone(),
         games,
@@ -131,6 +139,83 @@ async fn create_game(app: State<'_, App>, name: String) -> Reply<Game> {
         .games
         .push(game.clone());
     Ok(game)
+}
+
+#[tauri::command]
+async fn delete_game(app: State<'_, App>, game_id: String) -> Reply<()> {
+    let id = game_id.clone();
+    blocking(&app, move |e| e.api.delete_game(&id)).await?;
+    app.remote
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .games
+        .retain(|g| g.id != game_id);
+    Ok(())
+}
+
+#[tauri::command]
+async fn deleted_games(app: State<'_, App>) -> Reply<Vec<Game>> {
+    let engine = app.engine.clone();
+    read(move || engine.api.deleted_games()).await
+}
+
+#[tauri::command]
+async fn restore_game(app: State<'_, App>, game_id: String) -> Reply<()> {
+    configure(&app, game_id, |e, id| e.api.restore_game(id)).await
+}
+
+#[tauri::command]
+async fn change_password(app: State<'_, App>, current: String, new: String) -> Reply<()> {
+    blocking(&app, move |e| e.api.change_password(&current, &new)).await
+}
+
+#[tauri::command]
+async fn devices(app: State<'_, App>) -> Reply<Value> {
+    let engine = app.engine.clone();
+    read(move || engine.api.devices()).await
+}
+
+#[tauri::command]
+async fn revoke_device(app: State<'_, App>, device_id: String) -> Reply<()> {
+    blocking(&app, move |e| e.api.revoke_device(&device_id)).await
+}
+
+#[tauri::command]
+async fn storage(app: State<'_, App>) -> Reply<Value> {
+    let engine = app.engine.clone();
+    read(move || engine.api.storage()).await
+}
+
+#[tauri::command]
+async fn autostart(handle: AppHandle) -> Reply<bool> {
+    handle.autolaunch().is_enabled().map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn set_autostart(handle: AppHandle, enabled: bool) -> Reply<()> {
+    let manager = handle.autolaunch();
+    let result = if enabled { manager.enable() } else { manager.disable() };
+    result.map_err(|e| e.to_string())
+}
+
+/// 使用者取消選擇位置時回傳 false。
+#[tauri::command]
+async fn export_diagnostics(handle: AppHandle, app: State<'_, App>) -> Reply<bool> {
+    let (engine, remote) = (app.engine.clone(), app.remote.clone());
+    let export = move || -> Reply<bool> {
+        let dialog = handle.dialog().file().add_filter("JSON", &["json"]);
+        let Some(path) = dialog.set_file_name("savehub-diagnostics.json").blocking_save_file() else {
+            return Ok(false);
+        };
+        let path = path.into_path().map_err(|e| e.to_string())?;
+        let version = handle.package_info().version.to_string();
+        let report = diagnostics::report(&engine, &remote, &version).map_err(|e| e.to_string())?;
+        std::fs::write(&path, format!("{report:#}")).map_err(|e| format!("無法寫入診斷檔：{e}"))?;
+        Ok(true)
+    };
+    tauri::async_runtime::spawn_blocking(export)
+        .await
+        .map_err(|e| e.to_string())?
 }
 
 #[derive(Serialize)]
@@ -358,9 +443,25 @@ fn setup(app: &mut tauri::App) -> Result<(), Box<dyn StdError>> {
         remote: remote.clone(),
         wake: wake.clone(),
     });
+    let handle = app.handle().clone();
+    app.notification().on_action(move |_| show(&handle))?;
+    let handle = app.handle().clone();
+    let notify_conflict = move |game: &Game| {
+        // 使用者正在看視窗時，畫面已經會提示
+        let window = handle.get_webview_window("main");
+        if window.is_some_and(|w| w.is_focused().unwrap_or(false)) {
+            return;
+        }
+        let _ = handle
+            .notification()
+            .builder()
+            .title(format!("「{}」需要選擇版本", game.name))
+            .body("兩台裝置都有新的存檔。開啟 SaveHub 選擇要繼續使用的版本，在那之前會暫停同步。")
+            .show();
+    };
     std::thread::Builder::new()
         .name("auto-sync".into())
-        .spawn(move || auto_sync::run(engine, remote, notify_ui, wake, messages))?;
+        .spawn(move || auto_sync::run(engine, remote, notify_ui, notify_conflict, wake, messages))?;
 
     let open = MenuItem::with_id(app, "open", "開啟 SaveHub", true, None::<&str>)?;
     let quit = MenuItem::with_id(app, "quit", "結束並停止同步", true, None::<&str>)?;
@@ -385,6 +486,9 @@ fn setup(app: &mut tauri::App) -> Result<(), Box<dyn StdError>> {
         tray = tray.icon(icon.clone());
     }
     tray.build(app)?;
+    if !std::env::args().any(|arg| arg == HIDDEN) {
+        show(app.handle());
+    }
     Ok(())
 }
 
@@ -392,7 +496,9 @@ fn main() {
     tauri::Builder::default()
         // 必須最先註冊。兩個程序同時換發 token 會讓其中一個被登出
         .plugin(tauri_plugin_single_instance::init(|handle, _, _| show(handle)))
+        .plugin(tauri_plugin_autostart::Builder::new().arg(HIDDEN).build())
         .plugin(tauri_plugin_dialog::init())
+        .plugin(tauri_plugin_notification::init())
         .setup(setup)
         .on_window_event(|window, event| {
             // 關閉視窗後仍要自動同步，由通知區圖示結束
@@ -406,6 +512,16 @@ fn main() {
             login,
             logout,
             create_game,
+            delete_game,
+            deleted_games,
+            restore_game,
+            change_password,
+            devices,
+            revoke_device,
+            storage,
+            autostart,
+            set_autostart,
+            export_diagnostics,
             targets,
             pick_path,
             add_target,

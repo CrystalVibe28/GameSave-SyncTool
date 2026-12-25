@@ -5,6 +5,7 @@ Tauri 2 + TypeScript UI（無前端框架）+ `crates/savehub-core`。
 - `src/`：UI。
 - `src-tauri/src/main.rs`：UI 命令、通知區圖示與單一執行個體。
 - `src-tauri/src/auto_sync.rs`：檔案監看、輪詢與重試排程。
+- `src-tauri/src/diagnostics.rs`：匯出診斷資料。
 - `src-tauri/src/secrets.rs`：refresh token 存放於 Windows 認證管理員。
 
 `src-tauri` 不屬於根目錄的 Cargo workspace，因為建置需要 WebView 系統套件。

@@ -1,6 +1,6 @@
 //! 自動同步排程：檔案變動後等待靜止，另外定期輪詢 server 與完整掃描。
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender};
 use std::sync::{Arc, Mutex};
@@ -59,6 +59,7 @@ pub fn run(
     engine: Arc<Engine>,
     remote: Arc<Mutex<Remote>>,
     changed: impl Fn(),
+    conflicted: impl Fn(&Game),
     sender: Sender<Message>,
     messages: Receiver<Message>,
 ) {
@@ -75,6 +76,8 @@ pub fn run(
     let mut watched: Vec<(String, PathBuf, Kind)> = Vec::new();
     let mut dirty: HashMap<String, Instant> = HashMap::new();
     let mut last: HashMap<String, Last> = HashMap::new();
+    // 同一個衝突只通知一次，未解決前每次完整掃描都會再遇到它
+    let mut notified: HashSet<String> = HashSet::new();
     let mut next_poll = Instant::now();
     loop {
         let mut message = messages.recv_timeout(Duration::from_secs(1));
@@ -122,10 +125,13 @@ pub fn run(
             }
             // 先清除，同步期間的新變動才會再觸發一次
             dirty.remove(&game.id);
-            let failed = matches!(
-                engine.sync(&game.id),
-                Err(_) | Ok(Status::Error { .. } | Status::Offline { .. })
-            );
+            let result = engine.sync(&game.id);
+            if let Ok(Status::Conflict { conflict_id }) = &result
+                && notified.insert(conflict_id.clone())
+            {
+                conflicted(&game);
+            }
+            let failed = matches!(result, Err(_) | Ok(Status::Error { .. } | Status::Offline { .. }));
             // 同步可能產生或發現新的最新版，立即重新取得供畫面顯示；內容沒再變就不會重複同步
             if !failed {
                 next_poll = Instant::now();

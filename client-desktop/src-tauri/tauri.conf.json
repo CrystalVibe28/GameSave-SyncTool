@@ -10,7 +10,7 @@
     "frontendDist": "../dist"
   },
   "app": {
-    "windows": [{ "title": "SaveHub", "width": 1040, "height": 720, "minWidth": 720, "minHeight": 480 }],
+    "windows": [{ "title": "SaveHub", "width": 1040, "height": 720, "minWidth": 720, "minHeight": 480, "visible": false }],
     "security": {
       "csp": "default-src 'self'; connect-src ipc: http://ipc.localhost; img-src 'self' data:; style-src 'self'"
     }

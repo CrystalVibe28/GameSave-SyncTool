@@ -32,10 +32,31 @@ export interface Game {
   backupKeep: number;
 }
 
+export interface DeletedGame {
+  id: string;
+  name: string;
+  deletedAt: string;
+}
+
+export interface Device {
+  id: string;
+  name: string;
+  platform: "windows" | "linux" | "android";
+  lastSeenAt: string;
+}
+
+export interface Storage {
+  status: "ok" | "low_space" | "unavailable";
+  usedBytes: number;
+  freeBytes: number;
+  totalBytes: number;
+}
+
 export interface AppState {
   loggedIn: boolean;
   server: string;
   username: string;
+  deviceId: string;
   deviceName: string;
   offline: string | null;
   games: Game[];
@@ -88,7 +109,17 @@ export const api = {
   login: (server: string, username: string, password: string, deviceName: string) =>
     invoke<void>("login", { server, username, password, deviceName }),
   logout: () => invoke<void>("logout"),
+  changePassword: (current: string, next: string) => invoke<void>("change_password", { current, new: next }),
+  devices: () => invoke<{ devices: Device[] }>("devices"),
+  revokeDevice: (deviceId: string) => invoke<void>("revoke_device", { deviceId }),
+  storage: () => invoke<Storage>("storage"),
+  autostart: () => invoke<boolean>("autostart"),
+  setAutostart: (enabled: boolean) => invoke<void>("set_autostart", { enabled }),
+  exportDiagnostics: () => invoke<boolean>("export_diagnostics"),
   createGame: (name: string) => invoke<Game>("create_game", { name }),
+  deleteGame: (gameId: string) => invoke<void>("delete_game", { gameId }),
+  deletedGames: () => invoke<DeletedGame[]>("deleted_games"),
+  restoreGame: (gameId: string) => invoke<void>("restore_game", { gameId }),
   targets: (gameId: string) => invoke<Target[]>("targets", { gameId }),
   pickPath: (kind: Kind) => invoke<string | null>("pick_path", { kind }),
   addTarget: (gameId: string, key: string, kind: Kind, path: string) =>

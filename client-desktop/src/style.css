@@ -120,6 +120,10 @@ button.primary {
   gap: 8px;
 }
 
+.actions.start {
+  justify-content: flex-start;
+}
+
 label {
   display: grid;
   gap: 4px;
@@ -196,6 +200,10 @@ nav footer {
   justify-items: start;
   font-size: 13px;
   overflow-wrap: anywhere;
+}
+
+nav footer button[aria-current] {
+  border-color: var(--gold);
 }
 
 /* 遊戲內容 */

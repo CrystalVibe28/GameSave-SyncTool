@@ -374,7 +374,8 @@ impl Api {
         }
         let mut out = Vec::new();
         for page in 1.. {
-            let list: List = self.call(Method::GET, &format!("/games?deleted={deleted}&perPage=100&page={page}"), None)?;
+            let path = format!("/games?deleted={deleted}&perPage=100&page={page}");
+            let list: List = self.call(Method::GET, &path, None)?;
             let last = list.games.len() < 100;
             out.extend(list.games);
             if last {

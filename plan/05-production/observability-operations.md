@@ -84,6 +84,5 @@ Client 可匯出診斷包：
 
 - app version。
 - platform。
-- last sync jobs。
-- error codes。
-- 不包含 token 與真實存檔內容。
+- 每款遊戲的同步狀態與最近的錯誤訊息。
+- 不包含 token、真實存檔內容、遊戲名稱、伺服器位址與完整本機路徑。

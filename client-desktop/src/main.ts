@@ -1,9 +1,11 @@
 import { listen } from "@tauri-apps/api/event";
-import { api, type AppState, type Backup, type Diffs, type Game, type Kind, type Source, type Status, type Summary, type Target } from "./api";
+import { api, type AppState, type Backup, type DeletedGame, type Device, type Diffs, type Game, type Kind, type Source, type Status, type Storage, type Summary, type Target } from "./api";
 import { ask, edit, h, size, time } from "./dom";
 
 let state: AppState;
 let selected: string | null = null;
+/** 顯示 SaveHub 設定而不是遊戲。 */
+let settings = false;
 /** 避免內容沒變時重建畫面而失去焦點。 */
 let shown = "";
 let detailShown = "";
@@ -14,6 +16,10 @@ const targetBox = h("section");
 const historyBox = h("section");
 const backupBox = h("section");
 const optionBox = h("section");
+const deviceBox = h("section");
+const storageBox = h("section");
+const deletedBox = h("section");
+const appBox = h("section");
 const alertBox = h("p", { role: "alert", class: "error" });
 const main = h("main");
 
@@ -477,7 +483,156 @@ async function renderOptions(g: Game) {
     }
     await refresh();
   });
-  return [h("h2", {}, "設定"), form];
+  return [h("h2", {}, "設定"), form, h("div", {}, button("刪除遊戲", () => deleteGame(g)))];
+}
+
+async function deleteGame(g: Game) {
+  const answer = await ask(
+    `刪除「${g.name}」？`,
+    [
+      h("p", {}, "所有裝置都會停止同步這款遊戲。各裝置上的存檔與備份都會保留。"),
+      h("p", {}, "伺服器會保留所有版本一段時間（預設 7 天），期間可以從「SaveHub 設定」救回，之後永久刪除。"),
+    ],
+    [{ value: "yes", label: "刪除遊戲" }],
+  );
+  if (answer) await api.deleteGame(g.id);
+}
+
+// ── SaveHub 設定 ──────────────────────────────
+
+function renderDevices(devices: Device[]) {
+  const platforms = { windows: "Windows", linux: "Linux", android: "Android" };
+  const revoke = async (d: Device) => {
+    const answer = await ask(
+      `移除「${d.name}」？`,
+      [h("p", {}, "這台裝置會立即登出並停止同步，它上面的存檔會保留。重新登入後，需要再選擇一次存檔位置。")],
+      [{ value: "yes", label: "移除裝置" }],
+    );
+    if (!answer) return;
+    await api.revokeDevice(d.id);
+    await renderSettings();
+  };
+  deviceBox.replaceChildren(
+    h("h2", {}, "裝置"),
+    h(
+      "ul",
+      { class: "slots" },
+      ...devices.map((d) =>
+        h(
+          "li",
+          { class: "slot" },
+          h("strong", {}, d.name),
+          h("span", { class: "quiet" }, `${platforms[d.platform]}，最後連線 ${time(d.lastSeenAt)}`),
+          d.id === state.deviceId
+            ? h("span", { class: "tag" }, "這台電腦")
+            : h("span", { class: "actions" }, button("移除", () => revoke(d), { "aria-label": `移除 ${d.name}` })),
+        ),
+      ),
+    ),
+  );
+}
+
+function renderStorage(s: Storage) {
+  const problems = {
+    ok: "",
+    low_space: "伺服器的可用空間不足，新的存檔可能無法上傳。",
+    unavailable: "伺服器的存檔磁碟目前無法使用，請檢查 NAS。",
+  };
+  storageBox.replaceChildren(
+    h("h2", {}, "伺服器空間"),
+    h("p", {}, `你的存檔使用 ${size(s.usedBytes)}`, s.status !== "unavailable" && `，磁碟還有 ${size(s.freeBytes)} 可用，共 ${size(s.totalBytes)}`),
+    h("p", { class: "error" }, problems[s.status]),
+  );
+}
+
+function renderDeleted(games: DeletedGame[]) {
+  const restoreGame = async (g: DeletedGame) => {
+    await api.restoreGame(g.id);
+    await renderSettings();
+  };
+  deletedBox.replaceChildren(
+    h("h2", {}, "已刪除的遊戲"),
+    games.length
+      ? h(
+          "ul",
+          { class: "slots" },
+          ...games.map((g) =>
+            h(
+              "li",
+              { class: "slot" },
+              h("strong", {}, g.name),
+              h("span", { class: "quiet" }, `刪除於 ${time(g.deletedAt)}`),
+              h("span", { class: "actions" }, button("救回", () => restoreGame(g), { "aria-label": `救回 ${g.name}` })),
+            ),
+          ),
+        )
+      : h("p", {}, "沒有可以救回的遊戲。"),
+  );
+}
+
+function changePassword(done: HTMLElement) {
+  const field = (label: string, name: string, props: Parameters<typeof h>[1]) =>
+    h("label", {}, label, h("input", { name, type: "password", required: true, ...props }));
+  const next = { autocomplete: "new-password", minlength: 8, maxlength: 128 };
+  return edit(
+    "修改密碼",
+    [
+      field("目前的密碼", "current", { autocomplete: "current-password" }),
+      field("新密碼（至少 8 個字元）", "next", next),
+      field("再輸入一次新密碼", "repeat", next),
+      h("p", { class: "hint" }, "修改後，其他裝置需要用新密碼重新登入。"),
+    ],
+    "修改密碼",
+    async (data) => {
+      if (data.get("next") !== data.get("repeat")) throw "兩次輸入的新密碼不同";
+      await api.changePassword(String(data.get("current")), String(data.get("next")));
+      done.textContent = "密碼已修改";
+    },
+  );
+}
+
+function renderApp(autostart: boolean) {
+  const done = h("span", { role: "status" });
+  const start = h("input", { type: "checkbox", checked: autostart });
+  start.addEventListener("change", async () => {
+    alertBox.textContent = "";
+    start.disabled = true;
+    try {
+      await api.setAutostart(start.checked);
+    } catch (e) {
+      start.checked = !start.checked;
+      alertBox.textContent = String(e);
+    } finally {
+      start.disabled = false;
+    }
+  });
+  const diagnose = async () => {
+    done.textContent = "";
+    if (await api.exportDiagnostics()) done.textContent = "診斷資料已匯出";
+  };
+  appBox.replaceChildren(
+    h("h2", {}, "這台電腦與帳號"),
+    h("label", { class: "check" }, start, "開機時自動啟動，並留在通知區同步"),
+    h("div", { class: "actions start" }, button("修改密碼", () => changePassword(done)), button("匯出診斷資料", diagnose), done),
+    h("p", { class: "hint" }, "診斷資料用於回報問題，不含密碼、登入狀態、遊戲名稱與存檔內容。"),
+  );
+}
+
+async function renderSettings() {
+  // 各區塊分開載入，離線時仍可使用這台電腦的設定
+  const load = async <T>(box: HTMLElement, title: string, work: () => Promise<T>, show: (value: T) => void) => {
+    try {
+      show(await work());
+    } catch (e) {
+      box.replaceChildren(h("h2", {}, title), h("p", { class: "error" }, String(e)));
+    }
+  };
+  await Promise.all([
+    load(appBox, "這台電腦與帳號", api.autostart, renderApp),
+    load(deviceBox, "裝置", api.devices, ({ devices }) => renderDevices(devices)),
+    load(storageBox, "伺服器空間", api.storage, renderStorage),
+    load(deletedBox, "已刪除的遊戲", api.deletedGames, renderDeleted),
+  ]);
 }
 
 // ── 畫面 ──────────────────────────────────────
@@ -487,6 +642,7 @@ function renderSidebar() {
     edit("新增遊戲", [h("label", {}, "遊戲名稱", h("input", { name: "name", required: true, maxlength: 128 }))], "新增遊戲", async (data) => {
       const created = await api.createGame(String(data.get("name")).trim());
       selected = created.id;
+      settings = false;
       await refresh();
     });
   sidebar.replaceChildren(
@@ -501,10 +657,11 @@ function renderSidebar() {
             "button",
             {
               type: "button",
-              "aria-current": g.id === selected && "true",
+              "aria-current": !settings && g.id === selected && "true",
               "data-state": g.status?.state,
               click: () => {
                 selected = g.id;
+                settings = false;
                 render();
               },
             },
@@ -520,6 +677,18 @@ function renderSidebar() {
       {},
       h("p", {}, `${state.username}，${state.deviceName}`),
       state.offline && h("p", { class: "error" }, "連不上伺服器"),
+      h(
+        "button",
+        {
+          type: "button",
+          "aria-current": settings && "true",
+          click: () => {
+            settings = true;
+            render();
+          },
+        },
+        "SaveHub 設定",
+      ),
       button("登出", async () => {
         const answer = await ask("登出這台裝置？", [h("p", {}, "存檔會留在這台電腦，但不再同步，直到重新登入。")], [{ value: "yes", label: "登出", primary: true }]);
         if (answer) await api.logout();
@@ -551,17 +720,30 @@ async function renderDetails(g: Game, first: boolean) {
 }
 
 function render() {
-  const view = JSON.stringify([state, selected]);
+  const view = JSON.stringify([state, selected, settings]);
   if (view === shown) return;
   const before: AppState | undefined = shown ? JSON.parse(shown)[0] : undefined;
   shown = view;
   if (!state.loggedIn) {
+    settings = false;
     if (before?.loggedIn !== false) document.body.replaceChildren(loginView());
     return;
   }
   if (!before?.loggedIn) document.body.replaceChildren(sidebar, main);
   if (!game()) selected = state.games[0]?.id ?? null;
   renderSidebar();
+  if (settings) {
+    // 只在進入時載入一次，狀態更新時不重建，以免失去焦點
+    detailShown = "";
+    if (!deviceBox.isConnected) {
+      alertBox.textContent = "";
+      const boxes = [appBox, deviceBox, storageBox, deletedBox];
+      for (const box of boxes) box.replaceChildren();
+      main.replaceChildren(h("h1", {}, "SaveHub 設定"), alertBox, ...boxes);
+      void renderSettings();
+    }
+    return;
+  }
   const g = game();
   if (!g) {
     detailShown = "";
