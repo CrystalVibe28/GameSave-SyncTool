@@ -55,7 +55,8 @@ data class UploadState(
   @PrimaryKey val gameId: String,
   val base: String? = null,
   val operation: String? = null,
-  val digest: String? = null
+  val digest: String? = null,
+  val linkingIds: String? = null
 )
 
 @Entity
@@ -154,9 +155,15 @@ private val restoreMigration = object : Migration(1, 2) {
   }
 }
 
+private val linkMigration = object : Migration(2, 3) {
+  override fun migrate(db: SupportSQLiteDatabase) {
+    db.execSQL("ALTER TABLE UploadState ADD COLUMN linkingIds TEXT")
+  }
+}
+
 @Database(
   entities = [Game::class, Target::class, Binding::class, UploadState::class, Backup::class, RestoreJob::class],
-  version = 2, exportSchema = false
+  version = 3, exportSchema = false
 )
 abstract class LibraryDatabase : RoomDatabase() {
   abstract fun dao(): LibraryDao
@@ -182,7 +189,7 @@ data class SyncConfig(val game: Game, val unlinked: Set<String>)
 class Library(context: Context, val account: Account, private val api: Api) {
   private val scope = "${account.server}/${account.userId}/${account.deviceId}".sha256()
   private val db = Room.databaseBuilder(context, LibraryDatabase::class.java, "library-$scope.db")
-    .addMigrations(restoreMigration).build()
+    .addMigrations(restoreMigration, linkMigration).build()
   private val storage = File(context.noBackupFilesDir, scope)
   private val settings = context.getSharedPreferences("library-$scope", Context.MODE_PRIVATE)
   val dao = db.dao()

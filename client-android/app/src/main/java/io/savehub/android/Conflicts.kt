@@ -65,7 +65,10 @@ class Conflicts(private val library: Library, private val api: Api) {
     val resultId = result.getString("resultSnapshotId")
     if (conflict.fromHere) {
       // 清除已結束的上傳作業。選遠端時要等實際套用完成，才能更新基準。
-      val base = if (choice == Resolution.SUBMITTED) resultId else library.dao.upload(conflict.gameId)?.base
+      val submittedKeys = conflict.keys.toSet()
+      val allCovered = library.dao.targets(conflict.gameId).all { it.hint == null || it.key in submittedKeys }
+      val base = if (choice == Resolution.SUBMITTED && allCovered) resultId
+        else library.dao.upload(conflict.gameId)?.base
       library.dao.saveUpload(UploadState(conflict.gameId, base))
     }
     return resultId

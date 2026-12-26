@@ -45,7 +45,9 @@ class Upload(private val library: Library, private val api: Api, private val doc
 
   fun review(scan: Scan): Review {
     val (game, unlinked) = verify(scan)
-    val base = dao.upload(game.id)?.base
+    val upload = dao.upload(game.id)
+    val base = upload?.base
+    val linking = upload?.linkingIds?.split(',').orEmpty().toSet()
     val latest = game.latestId?.let { api.json("GET", "/games/${game.id}/latest") }
     check(latest?.getString("id") == game.latestId) { "版本已變更，請重新比對" }
     val remote = latest?.manifestFor(game.id).orEmpty()
@@ -78,7 +80,7 @@ class Upload(private val library: Library, private val api: Api, private val doc
       changed += ours.count { (path, hash) -> raw[path] != hash }
       removed += (raw.keys - ours.keys).map { "$key/$it" }
       if (ours.isEmpty()) emptied += key
-      if (raw.isNotEmpty() && (key in unlinked || base == null)) {
+      if (raw.isNotEmpty() && (key in unlinked || base == null || part.target.id in linking)) {
         first += key
         continue
       }
@@ -130,10 +132,11 @@ class Upload(private val library: Library, private val api: Api, private val doc
     val operation = state.operation?.takeIf { state.digest == digest } ?: UUID.randomUUID().toString()
     body.put("operationId", operation)
     require(body.toString().toByteArray().size <= 16 * 1024 * 1024) { "存檔清單超過 16 MiB" }
-    if (review.first.isNotEmpty()) {
-      library.link(current.targets.filter { it.target.key in review.first })
-    }
-    dao.saveUpload(state.copy(operation = operation, digest = digest))
+    // PUT linked=true 和建立版本不是同一筆交易。斷線後仍要讓使用者重新確認這些目標。
+    val linking = current.targets.filter { it.target.key in review.first }
+    val linkingIds = linking.takeIf { it.isNotEmpty() }?.joinToString(",") { it.target.id }
+    dao.saveUpload(state.copy(operation = operation, digest = digest, linkingIds = linkingIds))
+    if (linking.isNotEmpty()) library.link(linking)
 
     val created = api.json("POST", "/games/${game.id}/snapshots", body)
     val snapshot = created.getString("snapshotId")
@@ -152,7 +155,7 @@ class Upload(private val library: Library, private val api: Api, private val doc
         check(completed.getString("status") == "completed" && completed.getString("id") == snapshot)
       }
       "failed" -> {
-        dao.saveUpload(UploadState(game.id, state.base))
+        dao.saveUpload(UploadState(game.id, state.base, linkingIds = linkingIds))
         error("上傳已逾時，請重新比較後再上傳")
       }
       "conflicted" -> {
