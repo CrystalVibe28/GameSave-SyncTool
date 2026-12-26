@@ -74,7 +74,8 @@ data class RestoreJob(
   val backupId: String,
   val root: String,
   val digest: String,
-  val started: Int = 0
+  val started: Int = 0,
+  val writing: Int = 0
 )
 
 @Dao
@@ -123,8 +124,8 @@ interface LibraryDao {
   @Insert
   fun begin(job: RestoreJob)
 
-  @Query("UPDATE RestoreJob SET started = :count WHERE backupId = :id")
-  fun markStarted(id: String, count: Int): Int
+  @Query("UPDATE RestoreJob SET started = :count, writing = :writing WHERE backupId = :id")
+  fun progress(id: String, count: Int, writing: Int): Int
 
   @Query("DELETE FROM RestoreJob WHERE backupId = :id")
   fun end(id: String): Int
@@ -147,7 +148,8 @@ private val restoreMigration = object : Migration(1, 2) {
     """)
     db.execSQL("""
       CREATE TABLE RestoreJob (slot INTEGER NOT NULL PRIMARY KEY, gameId TEXT NOT NULL,
-        backupId TEXT NOT NULL, root TEXT NOT NULL, digest TEXT NOT NULL, started INTEGER NOT NULL)
+        backupId TEXT NOT NULL, root TEXT NOT NULL, digest TEXT NOT NULL, started INTEGER NOT NULL,
+        writing INTEGER NOT NULL)
     """)
   }
 }

@@ -116,8 +116,10 @@ class Backups(private val library: Library, private val documents: Documents, pr
         check(current?.id == change.oldId && documents.content(current) == change.old) {
           "「${change.location.display}」已變更，停止套用"
         }
-        check(dao.markStarted(backup.id, index + 1) == 1)
+        // writing 的正值代表套用中，負值代表回復中，0 代表已驗證。
+        check(dao.progress(backup.id, index + 1, index + 1) == 1)
         documents.replace(change.location, current, change.new, stage)
+        check(dao.progress(backup.id, index + 1, 0) == 1)
       }
       verifyResult(plan)
       library.finishRestore(gameId, latest, backup)
@@ -164,14 +166,22 @@ class Backups(private val library: Library, private val documents: Documents, pr
       val change = changes[index]
       val current = documents.locate(change.location)
       val actual = documents.content(current)
-      when {
-        actual == change.old -> Unit
-        actual == change.new || actual == null -> documents.replace(change.location, current, change.old, dir)
-        !keepUnknown && index == job.started - 1 && partial(actual, change.new, stage) ->
+      if (actual != change.old) {
+        val interrupted = actual != null && when (job.writing) {
+          index + 1 -> partial(actual, change.new, stage)
+          -(index + 1) -> partial(actual, change.old, dir)
+          else -> false
+        }
+        if (actual == change.new || actual == null || interrupted) {
+          check(dao.progress(job.backupId, index + 1, -(index + 1)) == 1)
           documents.replace(change.location, current, change.old, dir)
-        keepUnknown -> preserved++
-        else -> error("「${change.location.display}」已被其他程式修改")
+        } else if (keepUnknown) {
+          preserved++
+        } else {
+          error("「${change.location.display}」已被其他程式修改")
+        }
       }
+      check(dao.progress(job.backupId, index, 0) == 1)
     }
     if (keepUnknown) {
       val backup = Backup(job.backupId, gameId, Instant.parse(data.getString("completedAt")).toEpochMilli(),

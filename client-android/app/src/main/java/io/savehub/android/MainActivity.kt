@@ -472,13 +472,18 @@ private fun ConfirmRestore(model: SaveHubModel, plan: RestorePlan) {
 
 @Composable
 private fun Recovery(model: SaveHubModel, job: RestoreJob, authorize: () -> Unit) {
+  var confirmed by remember(job) { mutableStateOf(false) }
   Column(Modifier.verticalScroll(rememberScrollState()).padding(bottom = 24.dp)) {
     Panel {
       Heading("上次還原中斷")
       Text("同步已暫停。請先關閉遊戲，再復原上次操作前的存檔。")
       Hint("無法辨識的變更會保留在原處。復原後仍可從本機備份取回原始存檔。")
       Hint("原遊戲庫　${DocumentsContract.getTreeDocumentId(Uri.parse(job.root))}")
-      Button(onClick = model::recover, modifier = Modifier.fillMaxWidth()) { Text("復原中斷的操作") }
+      Row(verticalAlignment = Alignment.CenterVertically) {
+        Checkbox(checked = confirmed, onCheckedChange = { confirmed = it })
+        Text("已關閉遊戲，同意回復已寫入和未寫完的存檔")
+      }
+      Button(onClick = model::recover, enabled = confirmed, modifier = Modifier.fillMaxWidth()) { Text("復原中斷的操作") }
       OutlinedButton(onClick = authorize, modifier = Modifier.fillMaxWidth()) { Text("重新授權原遊戲庫") }
     }
   }
