@@ -75,7 +75,12 @@ interface LibraryDao {
   @Insert(onConflict = REPLACE)
   fun saveTargets(targets: List<Target>)
 
-  @Query("SELECT * FROM Binding")
+  @Query("""
+    SELECT b.* FROM Binding b
+    JOIN Target t ON t.id = b.targetId
+    JOIN Game g ON g.id = t.gameId
+    WHERE b.hint = t.hint
+  """)
   fun bindings(): List<Binding>
 
   @Insert(onConflict = REPLACE)
@@ -180,7 +185,8 @@ class Library(context: Context, val account: Account, private val api: Api) {
 
   fun bind(target: Target, binding: Binding) {
     val path = binding.relativePath
-    for (other in dao.bindings()) {
+    val bindings = dao.bindings()
+    for (other in bindings) {
       if (other.targetId == target.id || other.root != binding.root) continue
       val otherPath = other.relativePath
       require(binding.documentId != other.documentId && !path.equals(otherPath, true) &&
@@ -189,7 +195,7 @@ class Library(context: Context, val account: Account, private val api: Api) {
       }
     }
     val body = JSONObject().put("localPathHint", binding.hint)
-    if (dao.bindings().none { it == binding }) body.put("linked", false)
+    if (binding !in bindings) body.put("linked", false)
     api.json("PUT", "/sync-targets/${target.id}/binding", body)
     db.runInTransaction {
       dao.bind(binding)

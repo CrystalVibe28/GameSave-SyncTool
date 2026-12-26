@@ -75,7 +75,9 @@ private fun SaveHub(model: SaveHubModel) {
           if (state.folder != null) "選取存檔" else state.game?.name ?: "SaveHub",
           Modifier.weight(1f), style = MaterialTheme.typography.headlineSmall, fontWeight = FontWeight.Bold
         )
-        if (state.account != null && state.folder == null) {
+        if (state.folder != null) {
+          TextButton(onClick = model::cancelBrowser) { Text("取消") }
+        } else if (state.account != null) {
           TextButton(onClick = model::refresh) { Text("重新整理") }
           if (state.game == null) TextButton(onClick = model::logout) { Text("登出") }
         }

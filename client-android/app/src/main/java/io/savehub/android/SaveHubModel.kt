@@ -52,7 +52,7 @@ class SaveHubModel(application: Application) : AndroidViewModel(application) {
       } catch (cancelled: CancellationException) {
         throw cancelled
       } catch (e: Exception) {
-        before.copy(message = explain(e))
+        before.copy(scan = null, message = explain(e))
       }
     }
   }
@@ -150,6 +150,10 @@ class SaveHubModel(application: Application) : AndroidViewModel(application) {
       folder != null -> screen = screen.copy(folder = null, message = null)
       else -> screen = screen.copy(game = null, targets = emptyList(), scan = null, message = null)
     }
+  }
+
+  fun cancelBrowser() {
+    if (screen.busy == null) screen = screen.copy(folder = null, message = null)
   }
 
   private fun uploader() = Upload(current, api, documents())

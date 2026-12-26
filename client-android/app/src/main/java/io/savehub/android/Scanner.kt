@@ -37,6 +37,16 @@ private fun patterns(json: String): List<Regex> {
 
 private const val CHANGED = "掃描期間存檔已變動，請關閉遊戲後重新掃描"
 
+// 與 Go strings.ToLower 一樣逐碼點處理，不套用字串層級的語境規則。
+private fun fold(name: String) = buildString {
+  var i = 0
+  while (i < name.length) {
+    val code = name.codePointAt(i)
+    appendCodePoint(Character.toLowerCase(code))
+    i += Character.charCount(code)
+  }
+}
+
 class Scanner(private val documents: Documents) {
   fun scan(targets: List<Target>, bindings: List<Binding>): List<ScannedTarget> {
     documents.verifyAccess()
@@ -72,7 +82,7 @@ class Scanner(private val documents: Documents) {
           if (excludes.any { it.matches(relative) }) continue
           if (!child.directory && includes.isNotEmpty() && includes.none { it.matches(relative) }) continue
           portable(child.name, relative)
-          require(siblings.add(child.name.lowercase())) { "同一目錄有只差大小寫的名稱「$relative」" }
+          require(siblings.add(fold(child.name))) { "同一目錄有只差大小寫的名稱「$relative」" }
           pending.add(child to relative)
         }
       }
