@@ -102,7 +102,10 @@ class Upload(private val library: Library, private val api: Api, private val doc
         dao.saveUpload(UploadState(game.id, state.base))
         error("上傳已逾時，請重新比較後再上傳")
       }
-      "conflicted" -> error("兩個版本都已保存，請先處理同步衝突")
+      "conflicted" -> {
+        dao.saveUpload(UploadState(game.id, state.base))
+        throw ApiError(409, "snapshot_conflict", "兩個版本都已保存，請先處理同步衝突")
+      }
       else -> error("無法辨識上傳狀態")
     }
     dao.saveUpload(UploadState(game.id, snapshot))
