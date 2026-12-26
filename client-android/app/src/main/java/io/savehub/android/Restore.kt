@@ -11,7 +11,7 @@ class Restore(private val library: Library, private val api: Api, private val do
     return Scan(game, targets)
   }
 
-  fun preview(game: Game, source: Source, id: String? = null): RestorePlan {
+  fun preview(game: Game, source: Source, id: String? = null, review: Review? = null): RestorePlan {
     val current = if (source == Source.BACKUP) game else library.refreshGame(game.id)
     val local = scan(current)
     val data = when (source) {
@@ -22,7 +22,13 @@ class Restore(private val library: Library, private val api: Api, private val do
         Backups(library, documents, game.id).manifest(backup)
       }
     }
-    val plan = planRestore(local, source, data)
+    if (review != null) {
+      check(source == Source.LATEST && current.latestId == review.latest?.id &&
+        current.configVersion == review.scan.game.configVersion && local.targets == review.scan.targets) {
+        "本機存檔、目標或遠端版本已變更，請重新比對"
+      }
+    }
+    val plan = planRestore(local, source, data, review)
     val expected = if (source == Source.LATEST) current.latestId else id
     check(plan.version.id == expected) { "版本已變更，請重新比對" }
     if (source == Source.BACKUP) {
@@ -61,14 +67,15 @@ class Restore(private val library: Library, private val api: Api, private val do
       if (backup != null) backups.stageBackup(backup, blob)
       else api.download(blob, File(backups.stage, blob.hash))
     }
-    val latest = plan.version.id.takeIf { plan.source == Source.LATEST }
+    val latest = plan.version.id.takeIf { plan.advanceBase }
     backups.apply(plan, latest) { verify(plan) }
-    if (latest == null) return "本機已還原，遠端版本和同步基準維持不變"
+    if (plan.source != Source.LATEST) return "本機已還原，遠端版本和同步基準維持不變"
     try {
       library.link(plan.selected)
     } catch (_: Exception) {
       return "已套用最新版，但未完成裝置連結。請重新選擇下載最新版以重試連結。"
     }
-    return "已套用遠端最新版"
+    return if (plan.advanceBase) "已套用選定目標的遠端最新版"
+    else "已套用選定目標。其他目標仍有差異，請重新掃描並比對。"
   }
 }

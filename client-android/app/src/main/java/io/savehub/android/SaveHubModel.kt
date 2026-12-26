@@ -220,6 +220,12 @@ class SaveHubModel(application: Application) : AndroidViewModel(application) {
     updated.copy(message = updated.message ?: "已同步至伺服器")
   }
 
+  fun chooseRemote(review: Review) = action("比對選定目標的遠端版本") {
+    val game = review.scan.game
+    val plan = Restore(current, api, documents()).preview(game, Source.LATEST, review = review)
+    cached(game.id).copy(restore = plan)
+  }
+
   private fun conflictList(gameId: String, message: String? = null): Screen {
     current.refreshGame(gameId)
     val conflicts = Conflicts(current, api).open(gameId)
