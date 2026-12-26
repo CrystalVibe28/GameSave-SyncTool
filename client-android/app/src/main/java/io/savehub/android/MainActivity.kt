@@ -1,0 +1,372 @@
+package io.savehub.android
+
+import android.os.Build
+import android.os.Bundle
+import android.provider.DocumentsContract
+import android.net.Uri
+import android.text.format.Formatter
+import androidx.activity.ComponentActivity
+import androidx.activity.compose.BackHandler
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.compose.setContent
+import androidx.activity.enableEdgeToEdge
+import androidx.activity.result.contract.ActivityResultContracts.OpenDocumentTree
+import androidx.compose.foundation.Image
+import androidx.compose.foundation.isSystemInDarkTheme
+import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.material3.*
+import androidx.compose.runtime.*
+import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.res.painterResource
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.KeyboardType
+import androidx.compose.ui.text.input.PasswordVisualTransformation
+import androidx.compose.ui.text.input.VisualTransformation
+import androidx.compose.ui.unit.dp
+import androidx.lifecycle.ViewModelProvider
+import java.time.Instant
+import java.time.ZoneId
+import java.time.format.DateTimeFormatter
+
+class MainActivity : ComponentActivity() {
+  override fun onCreate(savedInstanceState: Bundle?) {
+    super.onCreate(savedInstanceState)
+    enableEdgeToEdge()
+    val model = ViewModelProvider(this)[SaveHubModel::class.java]
+    setContent {
+      val colors = if (isSystemInDarkTheme()) darkColorScheme(
+        primary = Color(0xFF8FB0FF), onPrimary = Color(0xFF101A30),
+        background = Color(0xFF131B2C), surface = Color(0xFF1C2740),
+        onSurface = Color(0xFFE8EDF8), onSurfaceVariant = Color(0xFFA3B0CB)
+      ) else lightColorScheme(
+        primary = Color(0xFF2456C7), background = Color(0xFFE6EBF4),
+        surface = Color.White, onSurface = Color(0xFF17223B), onSurfaceVariant = Color(0xFF54617C)
+      )
+      MaterialTheme(colorScheme = colors) { SaveHub(model) }
+    }
+  }
+}
+
+@Composable
+private fun SaveHub(model: SaveHubModel) {
+  val state = model.screen
+  val picker = rememberLauncherForActivityResult(OpenDocumentTree()) { uri ->
+    if (uri != null) model.authorize(uri)
+  }
+  BackHandler(enabled = state.game != null || state.busy != null) { model.back() }
+  Surface(Modifier.fillMaxSize(), color = MaterialTheme.colorScheme.background) {
+    Column(
+      Modifier.safeDrawingPadding().imePadding().padding(horizontal = 18.dp),
+      horizontalAlignment = Alignment.CenterHorizontally
+    ) {
+      Row(
+        Modifier.widthIn(max = 640.dp).fillMaxWidth().padding(vertical = 8.dp),
+        verticalAlignment = Alignment.CenterVertically
+      ) {
+        if (state.game != null) {
+          TextButton(onClick = model::back) { Text("返回") }
+        } else {
+          Image(painterResource(R.drawable.savehub), contentDescription = null, modifier = Modifier.size(36.dp))
+          Spacer(Modifier.width(10.dp))
+        }
+        Text(
+          if (state.folder != null) "選取存檔" else state.game?.name ?: "SaveHub",
+          Modifier.weight(1f), style = MaterialTheme.typography.headlineSmall, fontWeight = FontWeight.Bold
+        )
+        if (state.folder != null) {
+          TextButton(onClick = model::cancelBrowser) { Text("取消") }
+        } else if (state.account != null) {
+          TextButton(onClick = model::refresh) { Text("重新整理") }
+          if (state.game == null) TextButton(onClick = model::logout) { Text("登出") }
+        }
+      }
+      state.message?.let {
+        Surface(
+          Modifier.widthIn(max = 640.dp).fillMaxWidth().padding(bottom = 10.dp),
+          shape = MaterialTheme.shapes.medium, color = MaterialTheme.colorScheme.secondaryContainer
+        ) { Text(it, Modifier.padding(14.dp)) }
+      }
+      Box(Modifier.widthIn(max = 640.dp).fillMaxWidth().weight(1f)) {
+        when {
+          state.account == null -> Login(model)
+          state.folder != null -> Browser(model, state.folder)
+          state.game == null -> Games(model, state) {
+            picker.launch(state.root?.let { Uri.parse(it) })
+          }
+          else -> GameDetail(model, state, state.game)
+        }
+      }
+    }
+  }
+  state.busy?.let {
+    AlertDialog(
+      onDismissRequest = {}, confirmButton = {},
+      text = {
+        Column(verticalArrangement = Arrangement.spacedBy(16.dp)) {
+          Text(it)
+          LinearProgressIndicator(Modifier.fillMaxWidth())
+        }
+      }
+    )
+  }
+  state.review?.let { ConfirmUpload(model, it) }
+}
+
+@Composable
+private fun Panel(content: @Composable ColumnScope.() -> Unit) {
+  Surface(Modifier.fillMaxWidth(), shape = MaterialTheme.shapes.large) {
+    Column(Modifier.padding(18.dp), verticalArrangement = Arrangement.spacedBy(10.dp), content = content)
+  }
+}
+
+@Composable
+private fun Heading(title: String) {
+  Text(title, style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold)
+}
+
+@Composable
+private fun Hint(text: String) {
+  Text(text, style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
+}
+
+@Composable
+private fun Field(name: String, value: String, type: KeyboardType = KeyboardType.Text, change: (String) -> Unit) {
+  OutlinedTextField(
+    value = value, onValueChange = change, label = { Text(name) }, singleLine = true,
+    keyboardOptions = KeyboardOptions(keyboardType = type), modifier = Modifier.fillMaxWidth(),
+    visualTransformation = if (type == KeyboardType.Password) PasswordVisualTransformation() else VisualTransformation.None
+  )
+}
+
+@Composable
+private fun Login(model: SaveHubModel) {
+  var server by rememberSaveable { mutableStateOf("https://") }
+  var username by rememberSaveable { mutableStateOf("") }
+  var password by remember { mutableStateOf("") }
+  var device by rememberSaveable { mutableStateOf(Build.MODEL.take(64)) }
+  Column(Modifier.verticalScroll(rememberScrollState()).padding(bottom = 24.dp)) {
+    Panel {
+      Heading("連線到你的伺服器")
+      Hint("登入後，這台裝置就能手動上傳 Winlator 或 mtool 的遊戲存檔。")
+      Field("伺服器網址", server, KeyboardType.Uri) { server = it }
+      Field("帳號", username) { username = it }
+      Field("密碼", password, KeyboardType.Password) { password = it }
+      Field("裝置名稱", device) { device = it.take(64) }
+      Button(
+        onClick = {
+          model.login(server, username, password, device)
+          password = ""
+        },
+        enabled = server.length > 8 && username.isNotBlank() && password.isNotEmpty() && device.isNotBlank(),
+        modifier = Modifier.fillMaxWidth()
+      ) { Text("登入") }
+    }
+  }
+}
+
+private val spacing = Arrangement.spacedBy(12.dp)
+private val insets = PaddingValues(bottom = 30.dp)
+
+@Composable
+private fun Games(model: SaveHubModel, state: Screen, pickRoot: () -> Unit) {
+  val account = checkNotNull(state.account)
+  var adding by rememberSaveable { mutableStateOf(false) }
+  LazyColumn(contentPadding = insets, verticalArrangement = spacing) {
+    item {
+      Panel {
+        Heading(account.user)
+        Hint(account.server)
+        HorizontalDivider()
+        Heading("本機遊戲庫")
+        Hint(state.root?.let { DocumentsContract.getTreeDocumentId(Uri.parse(it)) }
+          ?: "建議選擇內部儲存空間的 Games 資料夾。只需要讀取權限。")
+        OutlinedButton(onClick = pickRoot) { Text(if (state.root == null) "選擇資料夾" else "重新授權或更換") }
+      }
+    }
+    item {
+      Row(verticalAlignment = Alignment.CenterVertically) {
+        Heading("我的遊戲 · ${state.games.size}")
+        Spacer(Modifier.weight(1f))
+        Button(onClick = { adding = true }) { Text("新增遊戲") }
+      }
+    }
+    if (state.games.isEmpty()) item { Hint("尚無遊戲。新增遊戲後，指定要同步的存檔位置。") }
+    items(state.games, key = { it.id }) { game ->
+      Surface(onClick = { model.select(game) }, shape = MaterialTheme.shapes.large) {
+        Column(Modifier.fillMaxWidth().padding(18.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+          Heading(game.name)
+          Latest(game)
+        }
+      }
+    }
+  }
+  if (adding) AddDialog(null, { adding = false }) { name, _ ->
+    adding = false
+    model.createGame(name)
+  }
+}
+
+@Composable
+private fun Latest(game: Game) {
+  if (game.latestAt == null) {
+    Hint("尚無遠端版本")
+  } else {
+    val date = runCatching {
+      val time = Instant.parse(game.latestAt).atZone(ZoneId.systemDefault())
+      DateTimeFormatter.ofPattern("yyyy/MM/dd HH:mm").format(time)
+    }.getOrDefault(game.latestAt)
+    Hint("最新版本 · ${game.latestDevice} · $date · ${game.fileCount} 個檔案")
+  }
+  if (game.conflicts > 0) Text("有 ${game.conflicts} 筆待處理衝突", color = MaterialTheme.colorScheme.error)
+}
+
+@Composable
+private fun AddDialog(game: Game?, dismiss: () -> Unit, submit: (String, Boolean) -> Unit) {
+  var value by rememberSaveable { mutableStateOf("") }
+  var directory by rememberSaveable { mutableStateOf(true) }
+  AlertDialog(
+    onDismissRequest = dismiss, title = { Text(if (game == null) "新增遊戲" else "新增同步目標") },
+    text = {
+      Column(verticalArrangement = spacing) {
+        Field(if (game == null) "遊戲名稱" else "目標代號，例如 save", value) {
+          value = it.take(if (game == null) 128 else 64)
+        }
+        if (game != null) {
+          Hint("代號由所有裝置共用。若其他裝置已新增目標，請直接指定該目標的位置。")
+          Row(horizontalArrangement = spacing) {
+            FilterChip(selected = directory, onClick = { directory = true }, label = { Text("資料夾") })
+            FilterChip(selected = !directory, onClick = { directory = false }, label = { Text("單一檔案") })
+          }
+        }
+      }
+    },
+    confirmButton = { Button(onClick = { submit(value, directory) }, enabled = value.isNotBlank()) { Text("新增") } },
+    dismissButton = { TextButton(onClick = dismiss) { Text("取消") } }
+  )
+}
+
+@Composable
+private fun GameDetail(model: SaveHubModel, state: Screen, game: Game) {
+  var adding by rememberSaveable(game.id) { mutableStateOf(false) }
+  var unbind by remember { mutableStateOf<Target?>(null) }
+  LazyColumn(contentPadding = insets, verticalArrangement = spacing) {
+    item {
+      Panel {
+        Heading("手動同步")
+        Latest(game)
+        if (state.root == null) Hint("請先返回遊戲清單選擇本機遊戲庫。")
+        if (state.targets.none { it.hint != null }) Hint("新增或選擇目標，再指定存檔位置。")
+        state.scan?.let { scan ->
+          HorizontalDivider()
+          for (part in scan.targets) {
+            val size = Formatter.formatFileSize(LocalContext.current, part.entries.sumOf { it.size })
+            Text("${part.target.key} · ${part.entries.size} 個檔案 · $size")
+          }
+        }
+        Row(horizontalArrangement = spacing) {
+          OutlinedButton(
+            onClick = model::scan, enabled = state.root != null && state.targets.any { it.hint != null }
+          ) { Text(if (state.scan == null) "掃描存檔" else "重新掃描") }
+          Button(onClick = model::compare, enabled = state.scan != null) { Text("比對並上傳") }
+        }
+      }
+    }
+    item {
+      Row(verticalAlignment = Alignment.CenterVertically) {
+        Heading("同步目標")
+        Spacer(Modifier.weight(1f))
+        TextButton(onClick = { adding = true }) { Text("新增目標") }
+      }
+    }
+    items(state.targets, key = { it.id }) { target ->
+      val binding = state.bindings.find { it.targetId == target.id && it.root == state.root && it.hint == target.hint }
+      Panel {
+        Heading("${target.key} · ${if (target.directory) "資料夾" else "檔案"}")
+        Hint(binding?.relativePath ?: if (target.hint == null) "尚未指定本機位置" else "請重新指定本機位置")
+        Row(horizontalArrangement = spacing) {
+          OutlinedButton(onClick = { model.browse(target) }, enabled = state.root != null) { Text("指定位置") }
+          if (target.hint != null) TextButton(onClick = { unbind = target }) { Text("解除綁定") }
+        }
+      }
+    }
+  }
+  if (adding) AddDialog(game, { adding = false }) { key, directory ->
+    adding = false
+    model.createTarget(key, directory)
+  }
+  unbind?.let { target ->
+    AlertDialog(
+      onDismissRequest = { unbind = null }, title = { Text("解除「${target.key}」的綁定？") },
+      text = { Text("這台裝置會停止同步此目標。現有存檔和遠端歷史都會保留。") },
+      confirmButton = { Button(onClick = { unbind = null; model.unbind(target) }) { Text("解除綁定") } },
+      dismissButton = { TextButton(onClick = { unbind = null }) { Text("取消") } }
+    )
+  }
+}
+
+@Composable
+private fun Browser(model: SaveHubModel, folder: Folder) {
+  val target = folder.target
+  Column(verticalArrangement = spacing) {
+    Panel {
+      Heading("為「${target.key}」選擇${if (target.directory) "資料夾" else "檔案"}")
+      Hint(childPath("遊戲庫", folder.path))
+      if (target.directory && folder.path.isNotEmpty()) {
+        Button(onClick = { model.bind(target, folder.path) }) { Text("使用此資料夾") }
+      }
+    }
+    key(folder.path) {
+      LazyColumn(contentPadding = insets, verticalArrangement = Arrangement.spacedBy(6.dp)) {
+        if (folder.children.isEmpty()) item { Hint("這裡沒有可選取的項目") }
+        items(folder.children, key = { it.name }) { child ->
+          val path = childPath(folder.path, child.name)
+          Surface(
+            onClick = { if (child.directory) model.browse(target, path) else model.bind(target, path) },
+            shape = MaterialTheme.shapes.medium
+          ) {
+            Row(Modifier.fillMaxWidth().padding(16.dp), verticalAlignment = Alignment.CenterVertically) {
+              Text(child.name, Modifier.weight(1f))
+              Hint(if (child.directory) "開啟 ›" else "選取")
+            }
+          }
+        }
+      }
+    }
+  }
+}
+
+@Composable
+private fun ConfirmUpload(model: SaveHubModel, review: Review) {
+  var confirmed by remember(review) { mutableStateOf(false) }
+  AlertDialog(
+    onDismissRequest = model::back, title = { Text("確認上傳「${review.scan.game.name}」") },
+    text = {
+      Column(Modifier.verticalScroll(rememberScrollState()), verticalArrangement = spacing) {
+        Latest(review.scan.game)
+        Text("新增或變更 ${review.changed} 個檔案，從遠端最新版移除 ${review.removed.size} 個檔案。")
+        for (path in review.removed.take(8)) Hint(path)
+        if (review.removed.size > 8) Hint("另有 ${review.removed.size - 8} 個檔案")
+        if (review.emptied.isNotEmpty()) {
+          Row(verticalAlignment = Alignment.CenterVertically) {
+            Checkbox(checked = confirmed, onCheckedChange = { confirmed = it })
+            Text("我確認要清空遠端目標「${review.emptied.joinToString("、")}」", color = MaterialTheme.colorScheme.error)
+          }
+        }
+        Hint("請先關閉遊戲。上傳前會再次檢查本機存檔。")
+      }
+    },
+    confirmButton = {
+      Button(onClick = { model.upload(review) }, enabled = review.emptied.isEmpty() || confirmed) { Text("確認上傳") }
+    },
+    dismissButton = { TextButton(onClick = model::back) { Text("取消") } }
+  )
+}

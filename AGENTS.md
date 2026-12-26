@@ -24,7 +24,7 @@
 - `crates/`：Rust 共用 client core。
 - `client-cli/`：Rust CLI。
 - `client-desktop/`：Windows/Tauri client 規劃入口。
-- `client-android/`：Android/Kotlin client 規劃入口。
+- `client-android/`：Kotlin、Jetpack Compose 與 Room 的 Android 客戶端。
 - `deploy/`：Docker Compose、Caddy 與部署設定。
 - `docs/`：實作文件；產品與架構計劃放在 `plan/`。
 - `plan/`：計劃書與決策紀錄。
@@ -43,3 +43,4 @@
 - `feat/nas-blob-storage`：blob 改由 Go API 存到 NAS 磁碟，修正契約缺口並更新技術棧。
 - `feat/server-mvp`：依審查結論修正計劃與 OpenAPI 契約，並實作完整的 Go API server。
 - `feat/windows-client`：實作 Rust 共用核心（掃描、同步、備份還原）與 Windows/Tauri GUI。
+- `feat/android-client`：實作 Android/Kotlin 客戶端，支援 Winlator / mtool 遊戲庫與手動同步。
