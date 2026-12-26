@@ -169,9 +169,10 @@ class Backups(private val library: Library, private val documents: Documents, pr
       val current = documents.locate(change.location)
       val actual = documents.content(current)
       if (actual != change.old) {
-        val interrupted = actual != null && when (job.writing) {
-          index + 1 -> partial(actual, change.new, stage)
-          -(index + 1) -> partial(actual, change.old, dir)
+        val interrupted = when {
+          actual == null -> false
+          job.writing == index + 1 -> partial(actual, change.new, stage)
+          job.writing == -(index + 1) -> partial(actual, change.old, dir)
           else -> false
         }
         if (actual == change.new || actual == null || interrupted) {
