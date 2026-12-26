@@ -1,6 +1,7 @@
 package io.savehub.android
 
 import org.json.JSONObject
+import java.io.File
 import java.net.URI
 import java.net.URL
 import javax.net.ssl.HttpsURLConnection
@@ -82,6 +83,11 @@ class Api(private val store: SessionStore) {
   fun json(method: String, path: String, body: JSONObject? = null) =
     request(method, path, body?.toString()?.toByteArray()).checked().json()
 
+  fun download(blob: Blob, file: File) {
+    if (blob.matches(file)) return
+    request("GET", "/blobs/${blob.hash}", download = Download(blob, file)).checked()
+  }
+
   fun offset(hash: String): Long? {
     val response = request("HEAD", "/blobs/$hash")
     return if (response.status == 404) response.offset ?: 0L else {
@@ -100,20 +106,21 @@ class Api(private val store: SessionStore) {
   }
 
   private fun request(
-    method: String, path: String, body: ByteArray? = null, blob: Boolean = false, range: String? = null
+    method: String, path: String, body: ByteArray? = null, blob: Boolean = false, range: String? = null,
+    download: Download? = null
   ): Reply {
     val data = checkNotNull(session) { "請重新登入" }
     val server = data.getString("server")
     if (accessToken == null) refresh(data)
-    val reply = send(server, method, path, accessToken, body, blob, range)
+    val reply = send(server, method, path, accessToken, body, blob, range, download)
     if (reply.status != 401) return reply
     refresh(data)
-    return send(server, method, path, accessToken, body, blob, range)
+    return send(server, method, path, accessToken, body, blob, range, download)
   }
 
   private fun send(
     server: String, method: String, path: String, token: String?, body: ByteArray?,
-    blob: Boolean = false, range: String? = null
+    blob: Boolean = false, range: String? = null, download: Download? = null
   ): Reply {
     val connection = URL("$server/api/v1$path").openConnection() as HttpsURLConnection
     try {
@@ -122,6 +129,7 @@ class Api(private val store: SessionStore) {
       connection.connectTimeout = 15_000
       connection.readTimeout = 60_000
       connection.requestMethod = method
+      download?.configure(connection)
       if (token != null) connection.setRequestProperty("Authorization", "Bearer $token")
       if (range != null) connection.setRequestProperty("Content-Range", range)
       if (body != null) {
@@ -132,6 +140,10 @@ class Api(private val store: SessionStore) {
       }
       val status = connection.responseCode
       val text = when {
+        download != null && status in 200..299 -> {
+          download.receive(connection, status)
+          ""
+        }
         method == "HEAD" || status == 204 -> ""
         status in 200..299 -> connection.inputStream.bufferedReader().use { it.readText() }
         else -> connection.errorStream?.bufferedReader()?.use { it.readText() }.orEmpty()

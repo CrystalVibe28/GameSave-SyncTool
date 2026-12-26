@@ -1,7 +1,6 @@
 package io.savehub.android
 
 import org.json.JSONArray
-import java.security.MessageDigest
 import java.time.Instant
 
 data class Entry(val path: String, val hash: String, val size: Long, val modifiedAt: String, val documentId: String)
@@ -91,20 +90,9 @@ class Scanner(private val documents: Documents) {
   }
 
   private fun read(node: Node, path: String): Entry {
-    val digest = MessageDigest.getInstance("SHA-256")
-    var size = 0L
-    documents.open(node.id).use { stream ->
-      val buffer = ByteArray(64 * 1024)
-      while (true) {
-        val read = stream.read(buffer)
-        if (read == -1) break
-        check(read > 0) { "讀取「$path」失敗" }
-        size += read
-        digest.update(buffer, 0, read)
-      }
-    }
-    check((node.size == null || node.size == size) && node == documents.stat(node.id)) { CHANGED }
+    val blob = documents.open(node.id).use { it.digest() }
+    check((node.size == null || node.size == blob.size) && node == documents.stat(node.id)) { CHANGED }
     val time = Instant.ofEpochMilli(maxOf(315_532_800_000L, node.modified ?: 0L))
-    return Entry(path, digest.digest().hex(), size, time.toString(), node.id)
+    return Entry(path, blob.hash, blob.size, time.toString(), node.id)
   }
 }
