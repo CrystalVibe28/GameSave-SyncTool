@@ -84,6 +84,8 @@ private fun SaveHub(model: SaveHubModel) {
         )
         if (state.folder != null) {
           TextButton(onClick = model::cancelBrowser) { Text("取消") }
+        } else if (state.conflicts != null) {
+          TextButton(onClick = model::conflicts) { Text("重新整理") }
         } else if (state.versions != null) {
           TextButton(onClick = { model.versions(state.versions.source) }) { Text("重新整理") }
         } else if (state.account != null && state.pending == null) {
@@ -101,6 +103,7 @@ private fun SaveHub(model: SaveHubModel) {
         when {
           state.account == null -> Login(model)
           state.pending != null -> Recovery(model, state.pending) { picker.launch(Uri.parse(state.pending.root)) }
+          state.conflicts != null -> ConflictList(model, state.conflicts)
           state.versions != null -> Versions(model, state.versions, checkNotNull(state.game))
           state.folder != null -> Browser(model, state.folder)
           state.game == null -> Games(model, state) {
@@ -270,6 +273,9 @@ private fun GameDetail(model: SaveHubModel, state: Screen, game: Game) {
       Panel {
         Heading("手動同步")
         Latest(game)
+        if (game.conflicts > 0) {
+          Button(onClick = model::conflicts, modifier = Modifier.fillMaxWidth()) { Text("處理同步衝突") }
+        }
         if (state.root == null) Hint("請先返回遊戲清單選擇本機遊戲庫。")
         if (state.targets.none { it.hint != null }) Hint("新增或選擇目標，再指定存檔位置。")
         state.scan?.let { scan ->
@@ -510,5 +516,70 @@ private fun Recovery(model: SaveHubModel, job: RestoreJob, authorize: () -> Unit
       Button(onClick = model::recover, enabled = confirmed, modifier = Modifier.fillMaxWidth()) { Text("復原中斷的操作") }
       OutlinedButton(onClick = authorize, modifier = Modifier.fillMaxWidth()) { Text("重新授權原遊戲庫") }
     }
+  }
+}
+
+@Composable
+private fun VersionSummary(title: String, version: Version, fromHere: Boolean, highlight: Boolean = false) {
+  val colors = MaterialTheme.colorScheme
+  Surface(
+    modifier = Modifier.fillMaxWidth(),
+    color = if (highlight) colors.primaryContainer else colors.surfaceVariant,
+    shape = MaterialTheme.shapes.medium
+  ) {
+    Column(Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(5.dp)) {
+      Heading(title)
+      Text("${version.device}${if (fromHere) "（本機）" else ""} · ${version.count} 個檔案")
+      Text("存檔時間　${version.savedAt?.let(::localTime) ?: "無存檔"}", style = MaterialTheme.typography.bodyMedium)
+      Text("上傳時間　${localTime(version.time)}", style = MaterialTheme.typography.bodyMedium)
+    }
+  }
+}
+
+@Composable
+private fun ConflictList(model: SaveHubModel, conflicts: List<Conflict>) {
+  var selection by remember(conflicts) { mutableStateOf<Pair<Conflict, Resolution>?>(null) }
+  LazyColumn(contentPadding = insets, verticalArrangement = spacing) {
+    item {
+      Heading("同步衝突")
+      Hint(if (conflicts.isEmpty()) "目前沒有待處理的衝突。" else
+        "請比較存檔時間與上傳時間。衝突版本是上傳當時的副本，不包含之後的本機變更。")
+    }
+    items(conflicts, key = { it.id }) { conflict ->
+      Panel {
+        Heading("衝突目標 · ${conflict.keys.joinToString("、")}")
+        VersionSummary("衝突版本", conflict.submitted, conflict.fromHere)
+        VersionSummary("伺服器最新版", conflict.latest, conflict.latestFromHere, highlight = true)
+        OutlinedButton(
+          onClick = { selection = conflict to Resolution.SUBMITTED }, modifier = Modifier.fillMaxWidth()
+        ) { Text("採用衝突版本") }
+        OutlinedButton(
+          onClick = { selection = conflict to Resolution.LATEST }, modifier = Modifier.fillMaxWidth()
+        ) { Text("保留伺服器最新版") }
+      }
+    }
+  }
+  selection?.let { (conflict, choice) ->
+    val submitted = choice == Resolution.SUBMITTED
+    AlertDialog(
+      onDismissRequest = { selection = null },
+      title = { Text("確認解決衝突？") },
+      text = {
+        Column(Modifier.verticalScroll(rememberScrollState()), verticalArrangement = spacing) {
+          if (submitted) {
+            VersionSummary("選擇的衝突版本", conflict.submitted, conflict.fromHere)
+            Text("伺服器會將這份副本發布為最新版，其他裝置同步時會收到此版本。本機存檔不會變更。")
+          } else {
+            VersionSummary("保留伺服器最新版", conflict.latest, conflict.latestFromHere, highlight = true)
+            Text("未採用的衝突版本將進入伺服器的清理寬限期。")
+            Hint(if (conflict.fromHere) "接著會比對本機存檔，確認後才會套用。" else "這台裝置的存檔不會變更。")
+          }
+        }
+      },
+      confirmButton = {
+        Button(onClick = { selection = null; model.resolve(conflict, choice) }) { Text("確認選擇") }
+      },
+      dismissButton = { TextButton(onClick = { selection = null }) { Text("取消") } }
+    )
   }
 }
