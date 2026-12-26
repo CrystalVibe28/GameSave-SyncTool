@@ -101,7 +101,7 @@ private fun SaveHub(model: SaveHubModel) {
         when {
           state.account == null -> Login(model)
           state.pending != null -> Recovery(model, state.pending) { picker.launch(Uri.parse(state.pending.root)) }
-          state.versions != null -> Versions(model, state.versions, state.game?.latestId)
+          state.versions != null -> Versions(model, state.versions, checkNotNull(state.game))
           state.folder != null -> Browser(model, state.folder)
           state.game == null -> Games(model, state) {
             picker.launch(state.root?.let { Uri.parse(it) })
@@ -389,8 +389,9 @@ private fun ConfirmUpload(model: SaveHubModel, review: Review) {
 }
 
 @Composable
-private fun Versions(model: SaveHubModel, list: VersionList, latest: String?) {
+private fun Versions(model: SaveHubModel, list: VersionList, game: Game) {
   val local = list.source == Source.BACKUP
+  var publishing by remember(list, game.latestId) { mutableStateOf<Version?>(null) }
   LazyColumn(contentPadding = insets, verticalArrangement = spacing) {
     item {
       Heading(if (local) "本機備份" else "歷史版本")
@@ -399,15 +400,38 @@ private fun Versions(model: SaveHubModel, list: VersionList, latest: String?) {
     if (list.versions.isEmpty()) item { Panel { Hint(if (local) "尚無本機備份" else "尚無歷史版本") } }
     items(list.versions, key = { it.id }) { version ->
       Panel {
-        if (!local && version.id == latest) {
+        if (!local && version.id == game.latestId) {
           Text("伺服器最新版", color = MaterialTheme.colorScheme.primary, fontWeight = FontWeight.Bold)
         }
         Heading("${version.device} · ${version.count} 個檔案")
         version.savedAt?.let { Hint("存檔時間　${localTime(it)}") }
         Hint("${if (local) "備份" else "上傳"}時間　${localTime(version.time)}")
         OutlinedButton(onClick = { model.preview(list.source, version.id) }) { Text("比對本機存檔") }
+        if (!local && game.latestId != null && version.id != game.latestId) {
+          TextButton(onClick = { publishing = version }) { Text("發布為最新版") }
+        }
       }
     }
+  }
+  publishing?.let { version ->
+    AlertDialog(
+      onDismissRequest = { publishing = null },
+      title = { Text("將「${game.name}」的歷史版本發布為最新版？") },
+      text = {
+        Column(Modifier.verticalScroll(rememberScrollState()), verticalArrangement = spacing) {
+          Latest(game)
+          HorizontalDivider()
+          Heading("將發布的版本 · ${version.device}")
+          version.savedAt?.let { Hint("存檔時間　${localTime(it)}") }
+          Hint("上傳時間　${localTime(version.time)} · ${version.count} 個檔案")
+          Text("其他裝置下次同步時會看到這個版本。本機存檔不會被修改。")
+        }
+      },
+      confirmButton = {
+        Button(onClick = { publishing = null; model.publish(version) }) { Text("確認發布") }
+      },
+      dismissButton = { TextButton(onClick = { publishing = null }) { Text("取消") } }
+    )
   }
 }
 

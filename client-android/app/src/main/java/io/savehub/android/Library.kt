@@ -225,6 +225,18 @@ class Library(context: Context, val account: Account, private val api: Api) {
     return versions.distinctBy { it.id }
   }
 
+  fun publish(game: Game, source: Version) {
+    val expected = checkNotNull(game.latestId) { "尚無可取代的最新版" }
+    require(source.id != expected) { "此版本已是最新版" }
+    val body = JSONObject().put("expectedLatestSnapshotId", expected)
+    val result = api.json("POST", "/snapshots/${source.id}/publish", body)
+    check(result.getString("status") == "completed" && result.getString("gameId") == game.id &&
+      result.getString("sourceSnapshotId") == source.id && result.getString("baseSnapshotId") == expected) {
+      "發布結果與所選版本不符，請重新整理"
+    }
+    // 發布只改變伺服器的最新版，本機尚未套用該版本。
+  }
+
   fun setRoot(uri: String) {
     check(settings.edit().putString("root", uri).commit()) { "無法保存遊戲庫位置" }
   }

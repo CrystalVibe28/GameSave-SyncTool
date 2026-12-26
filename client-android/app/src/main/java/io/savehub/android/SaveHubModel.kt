@@ -87,6 +87,7 @@ class SaveHubModel(application: Application) : AndroidViewModel(application) {
       "token_invalid", "token_expired" -> "登入已失效，請回到遊戲庫登出並重新登入"
       "target_link_required" -> "此位置與遠端存檔不同，已停止上傳"
       "empty_target_unconfirmed" -> "為避免清空遠端目標，已停止上傳"
+      "latest_changed" -> "伺服器最新版已變更，請重新比對後再選擇"
       else -> e.message ?: "伺服器無法處理請求"
     }
     is SecurityException -> "無法存取遊戲庫，請重新授權原本的資料夾"
@@ -223,6 +224,21 @@ class SaveHubModel(application: Application) : AndroidViewModel(application) {
   fun preview(source: Source, id: String? = null) = action("掃描並比對本機存檔") {
     val plan = Restore(current, api, documents()).preview(checkNotNull(it.game), source, id)
     cached(plan.scan.game.id).copy(versions = it.versions, restore = plan)
+  }
+
+  fun publish(version: Version) = action("發布歷史版本") { state ->
+    val game = checkNotNull(state.game)
+    val list = checkNotNull(state.versions)
+    check(list.source == Source.HISTORY && version in list.versions)
+    val message = try {
+      current.publish(game, version)
+      "已發布為最新版。本機存檔未變更，如需套用請選擇「下載最新版」。"
+    } catch (e: ApiError) {
+      if (e.code != "latest_changed") throw e
+      explain(e)
+    }
+    val updated = reload(game.id)
+    updated.copy(message = listOfNotNull(message, updated.message).joinToString("\n"))
   }
 
   fun restore(plan: RestorePlan) = action("驗證檔案、備份並套用版本") {
