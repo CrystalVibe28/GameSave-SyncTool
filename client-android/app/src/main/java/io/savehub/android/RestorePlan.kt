@@ -18,7 +18,7 @@ fun versionOf(data: JSONObject) = Version(
   data.getInt("fileCount")
 )
 
-data class Location(val rootPath: String, val rootId: String, val path: String) {
+data class Location(val rootPath: String, val rootId: String, val path: String, val originalMime: String? = null) {
   val display: String get() = if (path == ".") rootPath else childPath(rootPath, path)
 }
 

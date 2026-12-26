@@ -6,6 +6,7 @@ import android.net.Uri
 import android.os.Build
 import android.provider.DocumentsContract
 import android.provider.DocumentsContract.Document
+import android.webkit.MimeTypeMap
 import java.io.File
 import java.io.InputStream
 
@@ -16,7 +17,8 @@ data class Node(
   val size: Long?,
   val modified: Long?,
   val partial: Boolean,
-  val flags: Int
+  val flags: Int,
+  val mime: String
 )
 
 data class Folder(val target: Target, val path: String, val children: List<Node>)
@@ -70,7 +72,7 @@ class Documents(private val resolver: ContentResolver, val root: Uri) {
         val modified = if (cursor.isNull(indices[4])) null else cursor.getLong(indices[4])
         val flags = cursor.getInt(indices[5])
         val partial = Build.VERSION.SDK_INT >= 29 && (flags and Document.FLAG_PARTIAL) != 0
-        nodes += Node(id, name, mime == Document.MIME_TYPE_DIR, size, modified, partial, flags)
+        nodes += Node(id, name, mime == Document.MIME_TYPE_DIR, size, modified, partial, flags, mime)
       }
       val extras = cursor.extras
       check(!extras.getBoolean(DocumentsContract.EXTRA_LOADING) && !extras.containsKey(DocumentsContract.EXTRA_ERROR)) {
@@ -131,9 +133,11 @@ class Documents(private val resolver: ContentResolver, val root: Uri) {
     check((flags and flag) != 0) { "檔案供應者不允許修改「$name」" }
   }
 
-  private fun create(parent: Node, name: String, directory: Boolean): Node {
+  private fun create(parent: Node, name: String, directory: Boolean, originalMime: String?): Node {
     parent.requireFlag(Document.FLAG_DIR_SUPPORTS_CREATE)
-    val type = if (directory) Document.MIME_TYPE_DIR else "application/octet-stream"
+    val type = if (directory) Document.MIME_TYPE_DIR else originalMime
+      ?: MimeTypeMap.getSingleton().getMimeTypeFromExtension(name.substringAfterLast('.', "").lowercase())
+      ?: "application/octet-stream"
     val created = checkNotNull(DocumentsContract.createDocument(resolver, uri(parent.id), type, name)) {
       "無法建立「$name」"
     }
@@ -165,7 +169,7 @@ class Documents(private val resolver: ContentResolver, val root: Uri) {
       check(!createMissing || directory || matches.isEmpty()) { "「${location.display}」已被其他程式建立" }
       val found = when {
         matches.isNotEmpty() -> matches.singleOrNull()
-        createMissing -> create(node, name, directory)
+        createMissing -> create(node, name, directory, location.originalMime)
         else -> {
           if (preflight) node.requireFlag(Document.FLAG_DIR_SUPPORTS_CREATE)
           return null

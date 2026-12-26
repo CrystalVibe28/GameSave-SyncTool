@@ -9,12 +9,14 @@ import java.util.UUID
 private fun Blob.toJson() = JSONObject().put("hash", hash).put("size", size)
 private fun JSONObject.blob(key: String) = optJSONObject(key)?.let { Blob(it.getString("hash"), it.getLong("size")) }
 
-private fun Change.toJson() = JSONObject()
+private fun Change.toJson(documents: Documents) = JSONObject()
   .put("rootPath", location.rootPath).put("rootId", location.rootId).put("path", location.path)
+  .put("originalMime", oldId?.takeIf { new == null }?.let { documents.stat(it).mime })
   .put("old", old?.toJson()).put("new", new?.toJson())
 
 private fun parseChange(item: JSONObject): Change {
-  val location = Location(item.getString("rootPath"), item.getString("rootId"), item.getString("path"))
+  val mime = if (item.has("originalMime")) item.getString("originalMime") else null
+  val location = Location(item.getString("rootPath"), item.getString("rootId"), item.getString("path"), mime)
   return Change(location, item.blob("old"), item.blob("new"), null)
 }
 
@@ -84,7 +86,7 @@ class Backups(private val library: Library, private val documents: Documents, pr
       .put("latestFileModifiedAt", lastModified?.toString()).put("status", "completed")
       .put("fileCount", entries.length()).put("targetKeys", keys).put("targetIds", targetIds)
       .put("manifest", JSONObject().put("entries", entries))
-      .put("changes", JSONArray(plan.changes.map { it.toJson() })).toString()
+      .put("changes", JSONArray(plan.changes.map { it.toJson(documents) })).toString()
     File(dir, "manifest.json").outputStream().use {
       it.write(text.toByteArray())
       it.fd.sync()
