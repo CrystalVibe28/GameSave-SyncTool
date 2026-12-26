@@ -180,7 +180,7 @@ class Documents(private val resolver: ContentResolver, val root: Uri) {
     node?.requireFlag(if (change.new == null) Document.FLAG_SUPPORTS_DELETE else Document.FLAG_SUPPORTS_WRITE)
   }
 
-  fun content(node: Node?): Blob? = node?.let { open(it.id).use { input -> input.digest() } }
+  fun content(node: Node?): Blob? = node?.let { this.open(it.id).use { input -> input.digest() } }
 
   fun replace(location: Location, node: Node?, blob: Blob?, directory: File) {
     if (blob == null) {
