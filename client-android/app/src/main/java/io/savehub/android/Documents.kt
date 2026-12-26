@@ -156,6 +156,7 @@ class Documents(private val resolver: ContentResolver, val root: Uri) {
       require(!name.equals(".savehub", true))
       val directory = index != parts.lastIndex
       val matches = children(node.id).filter { fold(it.name) == fold(name) }
+      check(!createMissing || directory || matches.isEmpty()) { "「${location.display}」已被其他程式建立" }
       val found = when {
         matches.isNotEmpty() -> matches.singleOrNull()
         createMissing -> create(node, name, directory)
@@ -174,7 +175,7 @@ class Documents(private val resolver: ContentResolver, val root: Uri) {
   }
 
   fun preflight(change: Change) {
-    val node = locate(change.location, preflight = true)
+    val node = locate(change.location, preflight = change.old == null || change.new == null)
     check(node?.id == change.oldId) { "存檔位置已改變，請重新比對" }
     node?.requireFlag(if (change.new == null) Document.FLAG_SUPPORTS_DELETE else Document.FLAG_SUPPORTS_WRITE)
   }
