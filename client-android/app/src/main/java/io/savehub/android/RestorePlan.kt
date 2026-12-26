@@ -33,7 +33,7 @@ data class RestorePlan(
   val advanceBase: Boolean
 )
 
-private fun remoteFiles(target: Target, items: List<JSONObject>): Map<String, Blob> {
+internal fun remoteFiles(target: Target, items: List<JSONObject>): Map<String, Blob> {
   val files = mutableMapOf<String, Blob>()
   val rules = TargetRules(target)
   val names = mutableMapOf<String, Pair<String, Boolean>>()
@@ -63,18 +63,24 @@ private fun remoteFiles(target: Target, items: List<JSONObject>): Map<String, Bl
   return files
 }
 
-fun planRestore(scan: Scan, source: Source, data: JSONObject, review: Review? = null): RestorePlan {
-  val version = versionOf(data)
-  require(data.getString("gameId") == scan.game.id && data.getString("status") == "completed") {
+internal fun JSONObject.manifestFor(gameId: String): Map<String, List<JSONObject>> {
+  require(getString("gameId") == gameId && getString("status") == "completed") {
     "只能套用這款遊戲已完成的版本"
   }
-  val keys = data.getJSONArray("targetKeys")
+  val keys = getJSONArray("targetKeys")
   val covered = List(keys.length()) { keys.getString(it) }.toSet()
-  val entries = data.getJSONObject("manifest").getJSONArray("entries").objects()
-  require(entries.size == version.count && entries.all { it.getString("targetKey") in covered }) {
+  val entries = getJSONObject("manifest").getJSONArray("entries").objects()
+  require(entries.size == getInt("fileCount") && entries.all { it.getString("targetKey") in covered }) {
     "檔案清單不完整，已停止還原"
   }
   val byKey = entries.groupBy { it.getString("targetKey") }
+  return covered.associateWith { byKey[it].orEmpty() }
+}
+
+fun planRestore(scan: Scan, source: Source, data: JSONObject, review: Review? = null): RestorePlan {
+  val version = versionOf(data)
+  val byKey = data.manifestFor(scan.game.id)
+  val covered = byKey.keys
   val requested = review?.downloadKeys ?: covered
   require(covered.containsAll(requested)) { "最新版未包含所有選定目標，請重新比對" }
   val selected = scan.targets.filter { it.target.key in requested }

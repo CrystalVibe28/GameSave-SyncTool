@@ -26,19 +26,6 @@ data class Review(
   }
 }
 
-private fun JSONObject.hashesByTarget(gameId: String, snapshotId: String): Map<String, Map<String, String>> {
-  check(getString("gameId") == gameId && getString("id") == snapshotId && getString("status") == "completed") {
-    "版本已變更，請重新比對"
-  }
-  val entries = getJSONObject("manifest").getJSONArray("entries").objects()
-  check(entries.size == getInt("fileCount")) { "遠端檔案清單不完整" }
-  return entries.groupBy { it.getString("targetKey") }.mapValues { (_, rows) ->
-    rows.associate { it.getString("path") to it.getString("hash") }.also {
-      check(it.size == rows.size) { "遠端版本含有重複的存檔路徑" }
-    }
-  }
-}
-
 class Upload(private val library: Library, private val api: Api, private val documents: Documents) {
   private val dao = library.dao
 
@@ -60,11 +47,14 @@ class Upload(private val library: Library, private val api: Api, private val doc
     val (game, unlinked) = verify(scan)
     val base = dao.upload(game.id)?.base
     val latest = game.latestId?.let { api.json("GET", "/games/${game.id}/latest") }
-    val remote = latest?.hashesByTarget(game.id, checkNotNull(game.latestId)).orEmpty()
+    check(latest?.getString("id") == game.latestId) { "版本已變更，請重新比對" }
+    val remote = latest?.manifestFor(game.id).orEmpty()
     // 只有其他裝置推進了版本才讀舊清單。基準已被清除時，不能假定兩邊相同。
     val previous = if (base != null && latest != null && base != game.latestId) {
       try {
-        api.json("GET", "/snapshots/$base").hashesByTarget(game.id, base)
+        val original = api.json("GET", "/snapshots/$base")
+        check(original.getString("id") == base) { "同步基準版本不符" }
+        original.manifestFor(game.id)
       } catch (e: ApiError) {
         if (e.code != "snapshot_not_found") throw e
         null
@@ -80,18 +70,23 @@ class Upload(private val library: Library, private val api: Api, private val doc
     for (part in scan.targets) {
       val key = part.target.key
       val ours = part.entries.associate { it.path to it.hash }
-      val theirs = remote[key].orEmpty()
-      if (ours == theirs) continue
-      changed += ours.count { (path, hash) -> theirs[path] != hash }
-      removed += (theirs.keys - ours.keys).map { "$key/$it" }
+      // 上傳差異使用完整清單（含因新規則停止同步的路徑），三方比對則套用目前的篩選規則。
+      val rows = remote[key].orEmpty()
+      val raw = rows.associate { it.getString("path") to it.getString("hash") }
+      val theirs = remoteFiles(part.target, rows).mapValues { it.value.hash }
+      if (ours == raw) continue
+      changed += ours.count { (path, hash) -> raw[path] != hash }
+      removed += (raw.keys - ours.keys).map { "$key/$it" }
       if (ours.isEmpty()) emptied += key
-      if (theirs.isNotEmpty() && (key in unlinked || base == null)) {
+      if (raw.isNotEmpty() && (key in unlinked || base == null)) {
         first += key
         continue
       }
-      val old = previous?.get(key).orEmpty()
+      if (ours == theirs) continue
+      val old = if (previous === remote) theirs else
+        remoteFiles(part.target, previous?.get(key).orEmpty()).mapValues { it.value.hash }
       if (previous == null || old != ours) localChanges = true
-      if (previous == null || old != theirs) remoteChanges += key
+      if (key in remote && (previous == null || old != theirs)) remoteChanges += key
     }
     val downloadOnly = first.any { it in emptied } ||
       (first.isEmpty() && remoteChanges.isNotEmpty() && !localChanges)
