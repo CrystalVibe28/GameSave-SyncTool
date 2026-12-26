@@ -211,10 +211,13 @@ class SaveHubModel(application: Application) : AndroidViewModel(application) {
       Source.BACKUP -> current.dao.backups(id).map { backup ->
         Version(backup.id, "本機備份", Instant.ofEpochMilli(backup.created).toString(), null, backup.files)
       }
-      Source.HISTORY -> current.history(id)
+      Source.HISTORY -> {
+        current.refreshGame(id)
+        current.history(id)
+      }
       Source.LATEST -> error("請直接選擇下載最新版")
     }
-    it.copy(versions = VersionList(source, items), scan = null)
+    cached(id).copy(versions = VersionList(source, items))
   }
 
   fun preview(source: Source, id: String? = null) = action("掃描並比對本機存檔") {

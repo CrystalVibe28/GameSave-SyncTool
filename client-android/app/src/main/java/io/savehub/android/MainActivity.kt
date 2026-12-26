@@ -419,6 +419,7 @@ private fun ConfirmRestore(model: SaveHubModel, plan: RestorePlan) {
   val removed = changes.count { it.new == null }
   val overwritten = changes.size - added - removed
   val destructive = removed + overwritten > 0
+  val ordered = remember(plan) { changes.sortedBy { it.new != null } }
   var confirmed by remember(plan) { mutableStateOf(false) }
   AlertDialog(
     onDismissRequest = model::back,
@@ -434,16 +435,16 @@ private fun ConfirmRestore(model: SaveHubModel, plan: RestorePlan) {
           Text(if (latest) "內容相同，確認後會記錄同步版本。" else "本機內容已相同，無需還原。")
         } else {
           Text("新增 $added 個、覆寫 $overwritten 個、移除 $removed 個檔案")
-          val preview = changes.sortedBy { it.new != null }.take(10)
-          for (change in preview) {
-            val action = when {
-              change.new == null -> "移除"
-              change.old == null -> "新增"
-              else -> "覆寫"
+          LazyColumn(Modifier.heightIn(max = 180.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+            items(ordered) { change ->
+              val action = when {
+                change.new == null -> "移除"
+                change.old == null -> "新增"
+                else -> "覆寫"
+              }
+              Hint("$action　${change.location.display}")
             }
-            Hint("$action　${change.location.display}")
           }
-          if (changes.size > preview.size) Hint("另有 ${changes.size - preview.size} 個檔案")
           Hint("請先關閉遊戲。套用前會自動備份，保留最近 5 份。")
           if (destructive) {
             Row(verticalAlignment = Alignment.CenterVertically) {
