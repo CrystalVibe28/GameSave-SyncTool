@@ -6,61 +6,116 @@ import java.io.DataInputStream
 import java.util.UUID
 
 data class Scan(val game: Game, val targets: List<ScannedTarget>)
-data class Review(val scan: Scan, val removed: List<String>, val changed: Int, val emptied: Set<String>)
+
+data class Review(
+  val scan: Scan,
+  val removed: List<String>,
+  val changed: Int,
+  val emptied: Set<String>,
+  val latest: Version?,
+  val previousBase: String?,
+  val unlinked: Set<String>,
+  val first: Set<String>,
+  val remoteChanges: Set<String>,
+  val downloadOnly: Boolean
+) {
+  val willConflict get() = remoteChanges.isNotEmpty() && !downloadOnly
+  val downloadKeys: Set<String> get() {
+    val emptyFirst = first.intersect(emptied)
+    return emptyFirst.ifEmpty { first.ifEmpty { remoteChanges } }
+  }
+}
+
+private fun JSONObject.hashesByTarget(gameId: String, snapshotId: String): Map<String, Map<String, String>> {
+  check(getString("gameId") == gameId && getString("id") == snapshotId && getString("status") == "completed") {
+    "版本已變更，請重新比對"
+  }
+  val entries = getJSONObject("manifest").getJSONArray("entries").objects()
+  check(entries.size == getInt("fileCount")) { "遠端檔案清單不完整" }
+  return entries.groupBy { it.getString("targetKey") }.mapValues { (_, rows) ->
+    rows.associate { it.getString("path") to it.getString("hash") }.also {
+      check(it.size == rows.size) { "遠端版本含有重複的存檔路徑" }
+    }
+  }
+}
 
 class Upload(private val library: Library, private val api: Api, private val documents: Documents) {
   private val dao = library.dao
 
   fun scan(game: Game) = Scan(game, Scanner(documents).scan(dao.targets(game.id), dao.bindings()))
 
-  private fun verify(scan: Scan): Game {
-    val game = library.refreshGame(scan.game.id)
-    val bound = dao.targets(game.id).filter { it.hint != null }
-    check(game.configVersion == scan.game.configVersion && bound == scan.targets.map { it.target }) {
+  private fun verify(scan: Scan): SyncConfig {
+    val config = library.refreshConfig(scan.game.id)
+    val bound = dao.targets(scan.game.id).filter { it.hint != null }
+    check(config.game.configVersion == scan.game.configVersion && bound == scan.targets.map { it.target }) {
       "同步目標已變更，請重新掃描"
     }
-    return game
+    if (config.game.conflicts > 0 && Conflicts(library, api).open(scan.game.id).any { it.fromHere }) {
+      throw ApiError(409, "conflict_open", "請先處理這台裝置的衝突")
+    }
+    return config
   }
 
   fun review(scan: Scan): Review {
-    val game = verify(scan)
-    val remote = mutableMapOf<String, String>()
-    val keys = scan.targets.map { it.target.key }.toSet()
-    if (game.latestId != null) {
-      val latest = api.json("GET", "/games/${game.id}/latest")
-      check(latest.getString("id") == game.latestId) { "遠端版本已變更，請重新比較" }
-      for (entry in latest.getJSONObject("manifest").getJSONArray("entries").objects()) {
-        val key = entry.getString("targetKey")
-        if (key in keys) remote["$key/${entry.getString("path")}"] = entry.getString("hash")
-      }
-    }
-    var changed = 0
-    for (part in scan.targets) {
-      for (entry in part.entries) {
-        if (remote.remove("${part.target.key}/${entry.path}") != entry.hash) changed++
-      }
-    }
-    // 當遠端已前進，只有內容相同時才可直接接上新基準。
+    val (game, unlinked) = verify(scan)
     val base = dao.upload(game.id)?.base
-    check(game.latestId == null || game.latestId == base || (changed == 0 && remote.isEmpty())) {
-      "遠端有不同的進度，已停止上傳。可選擇「下載最新版」比對並備份本機存檔。"
+    val latest = game.latestId?.let { api.json("GET", "/games/${game.id}/latest") }
+    val remote = latest?.hashesByTarget(game.id, checkNotNull(game.latestId)).orEmpty()
+    // 只有其他裝置推進了版本才讀舊清單。基準已被清除時，不能假定兩邊相同。
+    val previous = if (base != null && latest != null && base != game.latestId) {
+      try {
+        api.json("GET", "/snapshots/$base").hashesByTarget(game.id, base)
+      } catch (e: ApiError) {
+        if (e.code != "snapshot_not_found") throw e
+        null
+      }
+    } else remote
+
+    val first = mutableSetOf<String>()
+    val remoteChanges = mutableSetOf<String>()
+    val emptied = mutableSetOf<String>()
+    val removed = mutableListOf<String>()
+    var changed = 0
+    var localChanges = false
+    for (part in scan.targets) {
+      val key = part.target.key
+      val ours = part.entries.associate { it.path to it.hash }
+      val theirs = remote[key].orEmpty()
+      if (ours == theirs) continue
+      changed += ours.count { (path, hash) -> theirs[path] != hash }
+      removed += (theirs.keys - ours.keys).map { "$key/$it" }
+      if (ours.isEmpty()) emptied += key
+      if (theirs.isNotEmpty() && (key in unlinked || base == null)) {
+        first += key
+        continue
+      }
+      val old = previous?.get(key).orEmpty()
+      if (previous == null || old != ours) localChanges = true
+      if (previous == null || old != theirs) remoteChanges += key
     }
-    val removedKeys = remote.keys.map { it.substringBefore('/') }.toSet()
-    val emptied = scan.targets.filter { it.entries.isEmpty() && it.target.key in removedKeys }
-      .map { it.target.key }.toSet()
-    return Review(scan.copy(game = game), remote.keys.sorted(), changed, emptied)
+    val downloadOnly = first.any { it in emptied } ||
+      (first.isEmpty() && remoteChanges.isNotEmpty() && !localChanges)
+    return Review(scan.copy(game = game), removed.sorted(), changed, emptied, latest?.let(::versionOf),
+      base, unlinked, first, remoteChanges, downloadOnly)
   }
 
   fun submit(review: Review) {
+    check(!review.downloadOnly) { "請先下載遠端存檔" }
     val expected = review.scan
-    val game = verify(expected)
-    check(game.latestId == expected.game.latestId) { "遠端版本已變更，請重新比較" }
+    val (game, unlinked) = verify(expected)
+    check(game.latestId == expected.game.latestId && unlinked == review.unlinked) {
+      "遠端版本或連結狀態已變更，請重新比對"
+    }
     val current = scan(game)
     check(current.targets == expected.targets) { "本機存檔已變更，請重新掃描" }
 
     val state = dao.upload(game.id) ?: UploadState(game.id)
+    check(state.base == review.previousBase) { "同步基準已變更，請重新比對" }
+    // 首次選本機，或其他已連結目標的遠端內容沒變，才可採用已確認的最新版。
+    // 任一舊目標有未同步進度就保留原基準，讓伺服器保存兩個版本。
+    val base = if (review.willConflict) state.base else expected.game.latestId
     val body = JSONObject().put("configVersion", game.configVersion)
-      .put("baseSnapshotId", state.base ?: JSONObject.NULL)
+      .put("baseSnapshotId", base ?: JSONObject.NULL)
     val targets = JSONArray()
     val blobs = mutableMapOf<String, Entry>()
     for (part in current.targets) {
@@ -80,6 +135,9 @@ class Upload(private val library: Library, private val api: Api, private val doc
     val operation = state.operation?.takeIf { state.digest == digest } ?: UUID.randomUUID().toString()
     body.put("operationId", operation)
     require(body.toString().toByteArray().size <= 16 * 1024 * 1024) { "存檔清單超過 16 MiB" }
+    if (review.first.isNotEmpty()) {
+      library.link(current.targets.filter { it.target.key in review.first })
+    }
     dao.saveUpload(state.copy(operation = operation, digest = digest))
 
     val created = api.json("POST", "/games/${game.id}/snapshots", body)

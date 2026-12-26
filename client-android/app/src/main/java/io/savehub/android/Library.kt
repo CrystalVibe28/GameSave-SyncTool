@@ -177,6 +177,8 @@ private fun parseGame(data: JSONObject): Game {
   )
 }
 
+data class SyncConfig(val game: Game, val unlinked: Set<String>)
+
 class Library(context: Context, val account: Account, private val api: Api) {
   private val scope = "${account.server}/${account.userId}/${account.deviceId}".sha256()
   private val db = Room.databaseBuilder(context, LibraryDatabase::class.java, "library-$scope.db")
@@ -261,15 +263,19 @@ class Library(context: Context, val account: Account, private val api: Api) {
     return game
   }
 
-  fun refreshGame(id: String): Game {
+  fun refreshGame(id: String): Game = refreshConfig(id).game
+
+  fun refreshConfig(id: String): SyncConfig {
     val game = parseGame(api.json("GET", "/games/$id"))
     check(game.id == id)
     val data = api.json("GET", "/games/$id/sync-targets")
+    val unlinked = mutableSetOf<String>()
     val targets = data.getJSONArray("syncTargets").objects().map { item ->
       val binding = item.getJSONArray("bindings").objects().singleOrNull {
         it.getString("deviceId") == account.deviceId
       }
       check(item.getString("gameId") == id)
+      if (binding != null && !binding.getBoolean("linked")) unlinked += item.getString("key")
       val kind = item.getString("kind")
       check(kind == "directory" || kind == "file") { "無法辨識同步目標類型" }
       Target(
@@ -285,7 +291,7 @@ class Library(context: Context, val account: Account, private val api: Api) {
       dao.saveTargets(targets)
       dao.saveGames(listOf(game))
     }
-    return game
+    return SyncConfig(game, unlinked)
   }
 
   fun createTarget(gameId: String, key: String, directory: Boolean) {
