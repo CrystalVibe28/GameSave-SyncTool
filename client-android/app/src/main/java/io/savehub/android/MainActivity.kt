@@ -337,6 +337,7 @@ private fun Browser(model: SaveHubModel, folder: Folder) {
 
 @Composable
 private fun ConfirmUpload(model: SaveHubModel, review: Review) {
+  var confirmed by remember(review) { mutableStateOf(false) }
   AlertDialog(
     onDismissRequest = model::back, title = { Text("確認上傳「${review.scan.game.name}」") },
     text = {
@@ -345,10 +346,18 @@ private fun ConfirmUpload(model: SaveHubModel, review: Review) {
         Text("新增或變更 ${review.changed} 個檔案，從遠端最新版移除 ${review.removed.size} 個檔案。")
         for (path in review.removed.take(8)) Hint(path)
         if (review.removed.size > 8) Hint("另有 ${review.removed.size - 8} 個檔案")
+        if (review.emptied.isNotEmpty()) {
+          Row(verticalAlignment = Alignment.CenterVertically) {
+            Checkbox(checked = confirmed, onCheckedChange = { confirmed = it })
+            Text("我確認要清空遠端目標「${review.emptied.joinToString("、")}」", color = MaterialTheme.colorScheme.error)
+          }
+        }
         Hint("請先關閉遊戲。上傳前會再次檢查本機存檔。")
       }
     },
-    confirmButton = { Button(onClick = { model.upload(review) }) { Text("確認上傳") } },
+    confirmButton = {
+      Button(onClick = { model.upload(review) }, enabled = review.emptied.isEmpty() || confirmed) { Text("確認上傳") }
+    },
     dismissButton = { TextButton(onClick = model::back) { Text("取消") } }
   )
 }

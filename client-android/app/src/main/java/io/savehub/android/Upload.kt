@@ -6,7 +6,7 @@ import java.io.DataInputStream
 import java.util.UUID
 
 data class Scan(val game: Game, val targets: List<ScannedTarget>)
-data class Review(val scan: Scan, val removed: List<String>, val changed: Int)
+data class Review(val scan: Scan, val removed: List<String>, val changed: Int, val emptied: Set<String>)
 
 class Upload(private val library: Library, private val api: Api, private val documents: Documents) {
   private val dao = library.dao
@@ -45,7 +45,10 @@ class Upload(private val library: Library, private val api: Api, private val doc
     check(game.latestId == null || game.latestId == base || (changed == 0 && remote.isEmpty())) {
       "遠端有不同的進度。此版本尚未提供下載與合併，已停止上傳並保留兩邊的存檔。"
     }
-    return Review(scan.copy(game = game), remote.keys.sorted(), changed)
+    val removedKeys = remote.keys.map { it.substringBefore('/') }.toSet()
+    val emptied = scan.targets.filter { it.entries.isEmpty() && it.target.key in removedKeys }
+      .map { it.target.key }.toSet()
+    return Review(scan.copy(game = game), remote.keys.sorted(), changed, emptied)
   }
 
   fun submit(review: Review) {
@@ -67,7 +70,9 @@ class Upload(private val library: Library, private val api: Api, private val doc
           .put("size", entry.size).put("modifiedAt", entry.modifiedAt))
         blobs[entry.hash] = entry
       }
-      targets.put(JSONObject().put("key", part.target.key).put("entries", entries))
+      val target = JSONObject().put("key", part.target.key).put("entries", entries)
+      if (part.target.key in review.emptied) target.put("confirmEmpty", true)
+      targets.put(target)
     }
     body.put("targets", targets)
     // 一定要在送出前記下 operationId，重啟後只有完全相同的請求可以沿用。
