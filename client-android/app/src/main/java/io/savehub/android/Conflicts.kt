@@ -20,19 +20,24 @@ enum class Resolution(val wire: String) {
 class Conflicts(private val library: Library, private val api: Api) {
   private val deviceId = library.account.deviceId
 
-  fun open(gameId: String): List<Conflict> {
-    val ids = linkedSetOf<String>()
+  private fun openIds(gameId: String): Map<String, String> {
+    val ids = linkedMapOf<String, String>()
     var page = 1
     do {
       val data = api.json("GET", "/conflicts?gameId=$gameId&status=open&page=$page&perPage=100")
       for (row in data.getJSONArray("conflicts").objects()) {
         check(row.getString("gameId") == gameId)
-        ids += row.getString("id")
+        ids[row.getString("id")] = row.getString("deviceId")
       }
       page++
     } while (page <= data.getJSONObject("meta").getInt("totalPages"))
-    return ids.mapNotNull { detail(gameId, it) }.sortedByDescending { it.fromHere }
+    return ids
   }
+
+  fun hasOwnConflict(gameId: String) = deviceId in openIds(gameId).values
+
+  fun open(gameId: String): List<Conflict> =
+    openIds(gameId).keys.mapNotNull { detail(gameId, it) }.sortedByDescending { it.fromHere }
 
   private fun detail(gameId: String, id: String): Conflict? {
     val data = api.json("GET", "/conflicts/$id")

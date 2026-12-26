@@ -37,7 +37,7 @@ class Upload(private val library: Library, private val api: Api, private val doc
     check(config.game.configVersion == scan.game.configVersion && bound == scan.targets.map { it.target }) {
       "同步目標已變更，請重新掃描"
     }
-    if (config.game.conflicts > 0 && Conflicts(library, api).open(scan.game.id).any { it.fromHere }) {
+    if (config.game.conflicts > 0 && Conflicts(library, api).hasOwnConflict(scan.game.id)) {
       throw ApiError(409, "conflict_open", "請先處理這台裝置的衝突")
     }
     return config
@@ -85,10 +85,14 @@ class Upload(private val library: Library, private val api: Api, private val doc
         continue
       }
       if (ours == theirs) continue
+      if (key !in remote) {
+        localChanges = true
+        continue
+      }
       val old = if (previous === remote) theirs else
         remoteFiles(part.target, previous?.get(key).orEmpty()).mapValues { it.value.hash }
       if (previous == null || old != ours) localChanges = true
-      if (key in remote && (previous == null || old != theirs)) remoteChanges += key
+      if (previous == null || old != theirs) remoteChanges += key
     }
     val downloadOnly = first.any { it in emptied } ||
       (first.isEmpty() && remoteChanges.isNotEmpty() && !localChanges)

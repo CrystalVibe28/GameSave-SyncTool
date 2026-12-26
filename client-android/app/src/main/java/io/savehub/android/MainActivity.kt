@@ -422,8 +422,11 @@ private fun ConfirmUpload(model: SaveHubModel, review: Review) {
         }
         Text("全部綁定目標與遠端相比，新增或變更 ${review.changed} 個檔案，移除 ${review.removed.size} 個檔案。")
         if (review.willConflict) Hint("上傳後伺服器會保留兩個版本，待你解決衝突。")
-        for (path in review.removed.take(8)) Hint(path)
-        if (review.removed.size > 8) Hint("另有 ${review.removed.size - 8} 個檔案")
+        if (review.removed.isNotEmpty()) {
+          LazyColumn(Modifier.heightIn(max = 180.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+            items(review.removed) { path -> Hint("移除　$path") }
+          }
+        }
         if (review.emptied.isNotEmpty()) {
           Row(verticalAlignment = Alignment.CenterVertically) {
             Checkbox(checked = confirmed, onCheckedChange = { confirmed = it })
