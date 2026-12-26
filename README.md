@@ -9,7 +9,7 @@ SaveHub 是個人自架的遊戲存檔同步管理系統，目標是讓使用者
 - `crates/savehub-core/`：Rust 共用 client core。
 - `client-cli/`：Rust CLI。
 - `client-desktop/`：Windows/Tauri client。
-- `client-android/`：Android/Kotlin client。
+- [`client-android/`](client-android/README.md)：Android/Kotlin 客戶端，支援手動掃描與上傳。
 - `deploy/`：Docker Compose 與 Caddy。
 - `plan/`：產品、架構、平台與交付計劃。
 
