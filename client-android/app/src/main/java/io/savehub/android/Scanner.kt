@@ -8,8 +8,9 @@ data class ScannedTarget(val target: Target, val binding: Binding, val entries: 
 
 private val reserved = Regex("(?i)^(con|prn|aux|nul|com[0-9¹²³]|lpt[0-9¹²³])\\s*(\\.|$)")
 
-private fun portable(name: String, path: String) {
-  require(name.toByteArray().size <= 255 && !name.endsWith(' ') && !name.endsWith('.') &&
+internal fun portable(name: String, path: String) {
+  require(name.isNotEmpty() && name != "." && name != ".." && '/' !in name &&
+    name.toByteArray().size <= 255 && !name.endsWith(' ') && !name.endsWith('.') &&
     name.none { it.isISOControl() || it in "\\<>:\"|?*" } && !reserved.containsMatchIn(name) &&
     path.codePointCount(0, path.length) <= 1024) { "無法跨平台使用的存檔路徑「$path」" }
 }
@@ -37,12 +38,22 @@ private fun patterns(json: String): List<Regex> {
 private const val CHANGED = "掃描期間存檔已變動，請關閉遊戲後重新掃描"
 
 // 與 Go strings.ToLower 一樣逐碼點處理，不套用字串層級的語境規則。
-private fun fold(name: String) = buildString {
+internal fun fold(name: String) = buildString {
   var i = 0
   while (i < name.length) {
     val code = name.codePointAt(i)
     appendCodePoint(Character.toLowerCase(code))
     i += Character.charCount(code)
+  }
+}
+
+class TargetRules(target: Target) {
+  private val includes = if (target.directory) patterns(target.includes) else emptyList()
+  private val excludes = if (target.directory) patterns(target.excludes) else emptyList()
+
+  fun allows(path: String, directory: Boolean): Boolean {
+    if (path.substringAfterLast('/').equals(".savehub", true) || excludes.any { it.matches(path) }) return false
+    return directory || includes.isEmpty() || includes.any { it.matches(path) }
   }
 }
 
@@ -62,8 +73,7 @@ class Scanner(private val documents: Documents) {
       check(root.id == binding.documentId && root.directory == target.directory) {
         "「${target.key}」的位置或類型已改變，請重新指定"
       }
-      val includes = if (root.directory) patterns(target.includes) else emptyList()
-      val excludes = if (root.directory) patterns(target.excludes) else emptyList()
+      val rules = TargetRules(target)
       val entries = mutableListOf<Entry>()
       val pending = ArrayDeque<Pair<Node, String>>()
       pending.add(root to if (root.directory) "" else ".")
@@ -78,8 +88,7 @@ class Scanner(private val documents: Documents) {
         val siblings = mutableSetOf<String>()
         for (child in documents.children(node.id)) {
           val relative = childPath(path, child.name)
-          if (excludes.any { it.matches(relative) }) continue
-          if (!child.directory && includes.isNotEmpty() && includes.none { it.matches(relative) }) continue
+          if (!rules.allows(relative, child.directory)) continue
           portable(child.name, relative)
           require(siblings.add(fold(child.name))) { "同一目錄有只差大小寫的名稱「$relative」" }
           pending.add(child to relative)
