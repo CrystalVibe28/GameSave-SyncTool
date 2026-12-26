@@ -289,7 +289,7 @@ private fun GameDetail(model: SaveHubModel, state: Screen, game: Game) {
           OutlinedButton(
             onClick = model::scan, enabled = state.root != null && state.targets.any { it.hint != null }
           ) { Text(if (state.scan == null) "掃描存檔" else "重新掃描") }
-          Button(onClick = model::compare, enabled = state.scan != null) { Text("比對並上傳") }
+          Button(onClick = model::compare, enabled = state.scan != null) { Text("比對進度") }
         }
         HorizontalDivider()
         OutlinedButton(
@@ -368,20 +368,66 @@ private fun Browser(model: SaveHubModel, folder: Folder) {
 }
 
 @Composable
+private fun ChooseDirection(model: SaveHubModel, review: Review, chooseLocal: () -> Unit) {
+  val latest = checkNotNull(review.latest)
+  val keys = review.downloadKeys
+  val local = remember(review) { review.scan.targets.filter { it.target.key in keys }.flatMap { it.entries } }
+  val saved = remember(review) { local.maxByOrNull { Instant.parse(it.modifiedAt) }?.modifiedAt }
+  AlertDialog(
+    onDismissRequest = model::back,
+    title = { Text(if (review.first.isNotEmpty()) "首次連結存檔" else "遠端已有新進度") },
+    text = {
+      Column(Modifier.verticalScroll(rememberScrollState()), verticalArrangement = spacing) {
+        Heading(review.scan.game.name)
+        Text("比對目標　${keys.joinToString("、")}")
+        Heading("本機選定目標 · ${local.size} 個檔案")
+        Hint("存檔時間　${saved?.let(::localTime) ?: "無存檔"}")
+        VersionSummary("伺服器最新版（整款遊戲）", latest, false, highlight = true)
+        if (review.downloadOnly) {
+          Hint(if (review.first.isNotEmpty()) "本機目標是空的，請先下載存檔，避免清空遠端進度。"
+            else "本機沒有其他變更，建議下載遠端的新進度。")
+        }
+        Button(onClick = { model.chooseRemote(review) }, modifier = Modifier.fillMaxWidth()) {
+          Text("採用遠端 · 預覽下載")
+        }
+        Hint("只會套用上述目標。覆寫前會再次確認並備份本機存檔。")
+        if (!review.downloadOnly) {
+          OutlinedButton(onClick = chooseLocal, modifier = Modifier.fillMaxWidth()) {
+            Text(if (review.willConflict) "上傳本機並保留兩版" else "採用本機 · 預覽上傳")
+          }
+          Hint(if (review.willConflict) "其他進度也有變更。上傳後需在衝突清單選擇要保留的版本。"
+            else "上傳會包含這台裝置所有已綁定的目標。原本的遠端版本會留在歷史中。")
+        }
+      }
+    },
+    confirmButton = { TextButton(onClick = model::back) { Text("取消") } }
+  )
+}
+
+@Composable
 private fun ConfirmUpload(model: SaveHubModel, review: Review) {
+  var choseLocal by remember(review) { mutableStateOf(false) }
+  if (!choseLocal && review.downloadKeys.isNotEmpty()) {
+    ChooseDirection(model, review) { choseLocal = true }
+    return
+  }
   var confirmed by remember(review) { mutableStateOf(false) }
   AlertDialog(
     onDismissRequest = model::back, title = { Text("確認上傳「${review.scan.game.name}」") },
     text = {
       Column(Modifier.verticalScroll(rememberScrollState()), verticalArrangement = spacing) {
         Latest(review.scan.game)
-        Text("新增或變更 ${review.changed} 個檔案，從遠端最新版移除 ${review.removed.size} 個檔案。")
+        if (review.first.isNotEmpty()) {
+          Heading("以本機為準　${review.first.joinToString("、")}")
+        }
+        Text("全部綁定目標與遠端相比，新增或變更 ${review.changed} 個檔案，移除 ${review.removed.size} 個檔案。")
+        if (review.willConflict) Hint("上傳後伺服器會保留兩個版本，待你解決衝突。")
         for (path in review.removed.take(8)) Hint(path)
         if (review.removed.size > 8) Hint("另有 ${review.removed.size - 8} 個檔案")
         if (review.emptied.isNotEmpty()) {
           Row(verticalAlignment = Alignment.CenterVertically) {
             Checkbox(checked = confirmed, onCheckedChange = { confirmed = it })
-            Text("我確認要清空遠端目標「${review.emptied.joinToString("、")}」", color = MaterialTheme.colorScheme.error)
+            Text("我確認上傳的版本會清空目標「${review.emptied.joinToString("、")}」", color = MaterialTheme.colorScheme.error)
           }
         }
         Hint("請先關閉遊戲。上傳前會再次檢查本機存檔。")
@@ -461,6 +507,7 @@ private fun ConfirmRestore(model: SaveHubModel, plan: RestorePlan) {
         plan.version.savedAt?.let { Hint("存檔時間　${localTime(it)}") }
         Hint("套用目標　${plan.selected.joinToString("、") { it.target.key }}")
         if (!latest) Hint("遠端與同步基準都會維持原狀。")
+        if (latest && !plan.advanceBase) Hint("還有其他目標尚未同步，套用後請再比對一次。")
         if (changes.isEmpty()) {
           Text(if (latest) "內容相同，確認後會記錄同步版本。" else "本機內容已相同，無需還原。")
         } else {
