@@ -1,0 +1,74 @@
+package io.savehub.android
+
+import java.io.File
+
+class Restore(private val library: Library, private val api: Api, private val documents: Documents) {
+  private val dao = library.dao
+
+  private fun scan(game: Game): Scan {
+    check(dao.pending() == null) { "請先復原上次中斷的操作" }
+    val targets = Scanner(documents).scan(dao.targets(game.id), dao.bindings())
+    return Scan(game, targets)
+  }
+
+  fun preview(game: Game, source: Source, id: String? = null): RestorePlan {
+    val current = if (source == Source.BACKUP) game else library.refreshGame(game.id)
+    val local = scan(current)
+    val data = when (source) {
+      Source.LATEST -> api.json("GET", "/games/${game.id}/latest")
+      Source.HISTORY -> api.json("GET", "/snapshots/${checkNotNull(id)}")
+      Source.BACKUP -> {
+        val backup = checkNotNull(dao.backups(game.id).find { it.id == id }) { "找不到本機備份" }
+        Backups(library, documents, game.id).manifest(backup)
+      }
+    }
+    val plan = planRestore(local, source, data)
+    val expected = if (source == Source.LATEST) current.latestId else id
+    check(plan.version.id == expected) { "版本已變更，請重新比對" }
+    if (source == Source.BACKUP) {
+      val ids = data.getJSONObject("targetIds")
+      check(plan.selected.all { ids.getString(it.target.key) == it.target.id }) { "同步目標已重建，無法套用舊備份" }
+    }
+    if (plan.changes.isNotEmpty()) {
+      documents.verifyWrite()
+      plan.changes.forEach(documents::preflight)
+    }
+    return plan
+  }
+
+  private fun verify(plan: RestorePlan) {
+    val game = plan.scan.game
+    if (plan.source != Source.BACKUP) {
+      val current = library.refreshGame(game.id)
+      check(current.configVersion == game.configVersion) { "同步設定已變更，請重新比對" }
+      if (plan.source == Source.LATEST) {
+        check(current.latestId == plan.version.id) { "已有新的遠端版本，請重新比對" }
+      }
+    }
+    check(scan(game).targets == plan.scan.targets) { "本機內容或綁定已變更，請重新比對" }
+    if (plan.changes.isNotEmpty()) documents.verifyWrite()
+  }
+
+  fun apply(plan: RestorePlan): String {
+    val gameId = plan.scan.game.id
+    val backups = Backups(library, documents, gameId)
+    val needed = plan.changes.mapNotNull { it.new }.toSet()
+    backups.prepareStage(needed)
+    val backup = if (plan.source == Source.BACKUP) {
+      checkNotNull(dao.backups(gameId).find { it.id == plan.version.id }) { "找不到本機備份" }
+    } else null
+    for (blob in needed) {
+      if (backup != null) backups.stageBackup(backup, blob)
+      else api.download(blob, File(backups.stage, blob.hash))
+    }
+    val latest = plan.version.id.takeIf { plan.source == Source.LATEST }
+    backups.apply(plan, latest) { verify(plan) }
+    if (latest == null) return "本機已還原，遠端版本和同步基準維持不變"
+    try {
+      library.link(plan.selected)
+    } catch (_: Exception) {
+      return "已套用最新版，但未完成裝置連結。請重新選擇下載最新版以重試連結。"
+    }
+    return "已套用遠端最新版"
+  }
+}

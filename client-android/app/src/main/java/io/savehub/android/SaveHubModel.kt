@@ -10,8 +10,14 @@ import androidx.lifecycle.viewModelScope
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.job
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import java.io.IOException
+import java.time.Instant
+
+data class VersionList(val source: Source, val versions: List<Version>)
 
 data class Screen(
   val account: Account? = null,
@@ -23,11 +29,19 @@ data class Screen(
   val folder: Folder? = null,
   val scan: Scan? = null,
   val review: Review? = null,
+  val versions: VersionList? = null,
+  val restore: RestorePlan? = null,
+  val pending: RestoreJob? = null,
   val busy: String? = null,
   val message: String? = null
 )
 
 class SaveHubModel(application: Application) : AndroidViewModel(application) {
+  private companion object {
+    // Activity 被關閉時，既有的檔案 IO 仍可能在執行。
+    val operations = Mutex()
+  }
+
   private val api = Api(SessionStore(application))
   private val resolver = application.contentResolver
   private var library: Library? = null
@@ -37,22 +51,33 @@ class SaveHubModel(application: Application) : AndroidViewModel(application) {
     private set
 
   init {
+    viewModelScope.coroutineContext.job.invokeOnCompletion { library?.close() }
     action("開啟遊戲庫") {
       api.restore()?.let { connect(it) } ?: Screen()
     }
   }
 
-  private fun action(label: String, work: (Screen) -> Screen) {
+  private fun recoveryScreen(job: RestoreJob) =
+    Screen(account = current.account, root = job.root, pending = job)
+
+  private fun action(label: String, recovery: Boolean = false, work: (Screen) -> Screen) {
     if (screen.busy != null) return
-    val before = screen.copy(message = null, review = null)
+    val before = screen.copy(message = null, review = null, restore = null)
     screen = before.copy(busy = label)
     viewModelScope.launch {
-      screen = try {
-        withContext(Dispatchers.IO) { work(before) }
-      } catch (cancelled: CancellationException) {
-        throw cancelled
-      } catch (e: Exception) {
-        before.copy(scan = null, message = explain(e))
+      screen = withContext(Dispatchers.IO) {
+        operations.withLock {
+          try {
+            val job = library?.dao?.pending()
+            if (job != null && !recovery) recoveryScreen(job) else work(before)
+          } catch (cancelled: CancellationException) {
+            throw cancelled
+          } catch (e: Exception) {
+            val job = runCatching { library?.dao?.pending() }.getOrNull()
+            val fallback = job?.let(::recoveryScreen) ?: before.copy(scan = null)
+            fallback.copy(message = explain(e))
+          }
+        }
       }
     }
   }
@@ -64,7 +89,7 @@ class SaveHubModel(application: Application) : AndroidViewModel(application) {
       "empty_target_unconfirmed" -> "為避免清空遠端目標，已停止上傳"
       else -> e.message ?: "伺服器無法處理請求"
     }
-    is SecurityException -> "無法讀取遊戲庫，請重新授權原本的資料夾"
+    is SecurityException -> "無法存取遊戲庫，請重新授權原本的資料夾"
     is IOException -> "讀寫失敗，請檢查網路和存檔位置後重試"
     is IllegalArgumentException, is IllegalStateException -> e.message ?: "操作失敗"
     else -> "無法完成操作，請重新登入或稍後重試"
@@ -83,6 +108,7 @@ class SaveHubModel(application: Application) : AndroidViewModel(application) {
   private fun connect(account: Account): Screen {
     library?.close()
     library = Library(getApplication(), account, api)
+    current.dao.pending()?.let { return recoveryScreen(it) }
     return reload(null)
   }
 
@@ -121,10 +147,13 @@ class SaveHubModel(application: Application) : AndroidViewModel(application) {
     return Documents(resolver, Uri.parse(uri))
   }
 
-  fun authorize(uri: Uri) = action("保存遊戲庫權限") {
+  fun authorize(uri: Uri) = action("保存遊戲庫權限", recovery = true) {
+    val pending = current.dao.pending()
+    check(pending == null || uri.toString() == pending.root) { "請選擇中斷操作所使用的原遊戲庫" }
     Documents(resolver, uri).authorize()
     current.setRoot(uri.toString())
-    cached().copy(message = "已保存遊戲庫。更換根目錄後，請重新指定各遊戲的存檔位置。")
+    if (pending != null) recoveryScreen(pending).copy(message = "已重新授權，請繼續復原")
+    else cached().copy(message = "已保存遊戲庫。更換根目錄後，請重新指定各遊戲的存檔位置。")
   }
 
   fun browse(target: Target, path: String = "") = action("讀取資料夾") {
@@ -145,6 +174,8 @@ class SaveHubModel(application: Application) : AndroidViewModel(application) {
     if (screen.busy != null) return
     val folder = screen.folder
     when {
+      screen.restore != null -> screen = screen.copy(restore = null)
+      screen.versions != null -> screen = screen.copy(versions = null, message = null)
       screen.review != null -> screen = screen.copy(review = null)
       folder != null && folder.path.isNotEmpty() -> browse(folder.target, folder.path.substringBeforeLast('/', ""))
       folder != null -> screen = screen.copy(folder = null, message = null)
@@ -174,8 +205,37 @@ class SaveHubModel(application: Application) : AndroidViewModel(application) {
     updated.copy(message = updated.message ?: "已同步至伺服器")
   }
 
-  override fun onCleared() {
-    library?.close()
-    super.onCleared()
+  fun versions(source: Source) = action("讀取版本清單") {
+    val id = checkNotNull(it.game).id
+    val items = when (source) {
+      Source.BACKUP -> current.dao.backups(id).map { backup ->
+        Version(backup.id, "本機備份", Instant.ofEpochMilli(backup.created).toString(), null, backup.files)
+      }
+      Source.HISTORY -> {
+        current.refreshGame(id)
+        current.history(id)
+      }
+      Source.LATEST -> error("請直接選擇下載最新版")
+    }
+    cached(id).copy(versions = VersionList(source, items))
+  }
+
+  fun preview(source: Source, id: String? = null) = action("掃描並比對本機存檔") {
+    val plan = Restore(current, api, documents()).preview(checkNotNull(it.game), source, id)
+    cached(plan.scan.game.id).copy(versions = it.versions, restore = plan)
+  }
+
+  fun restore(plan: RestorePlan) = action("驗證檔案、備份並套用版本") {
+    val result = Restore(current, api, documents()).apply(plan)
+    cached(plan.scan.game.id).copy(message = result)
+  }
+
+  fun recover() = action("回復中斷前的存檔", recovery = true) {
+    val job = checkNotNull(current.dao.pending())
+    val original = Documents(resolver, Uri.parse(job.root))
+    val preserved = Backups(current, original, job.gameId).recover(job, keepUnknown = true)
+    val message = if (preserved == 0) "已復原中斷前的存檔" else
+      "已保留 $preserved 個無法辨識的變更。請在上傳前檢查存檔，必要時還原本機備份。"
+    cached(job.gameId).copy(message = message)
   }
 }

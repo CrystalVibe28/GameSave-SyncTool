@@ -1,7 +1,6 @@
 package io.savehub.android
 
 import org.json.JSONArray
-import java.security.MessageDigest
 import java.time.Instant
 
 data class Entry(val path: String, val hash: String, val size: Long, val modifiedAt: String, val documentId: String)
@@ -9,8 +8,9 @@ data class ScannedTarget(val target: Target, val binding: Binding, val entries: 
 
 private val reserved = Regex("(?i)^(con|prn|aux|nul|com[0-9¹²³]|lpt[0-9¹²³])\\s*(\\.|$)")
 
-private fun portable(name: String, path: String) {
-  require(name.toByteArray().size <= 255 && !name.endsWith(' ') && !name.endsWith('.') &&
+internal fun portable(name: String, path: String) {
+  require(name.isNotEmpty() && name != "." && name != ".." && '/' !in name &&
+    name.toByteArray().size <= 255 && !name.endsWith(' ') && !name.endsWith('.') &&
     name.none { it.isISOControl() || it in "\\<>:\"|?*" } && !reserved.containsMatchIn(name) &&
     path.codePointCount(0, path.length) <= 1024) { "無法跨平台使用的存檔路徑「$path」" }
 }
@@ -38,12 +38,22 @@ private fun patterns(json: String): List<Regex> {
 private const val CHANGED = "掃描期間存檔已變動，請關閉遊戲後重新掃描"
 
 // 與 Go strings.ToLower 一樣逐碼點處理，不套用字串層級的語境規則。
-private fun fold(name: String) = buildString {
+internal fun fold(name: String) = buildString {
   var i = 0
   while (i < name.length) {
     val code = name.codePointAt(i)
     appendCodePoint(Character.toLowerCase(code))
     i += Character.charCount(code)
+  }
+}
+
+class TargetRules(target: Target) {
+  private val includes = if (target.directory) patterns(target.includes) else emptyList()
+  private val excludes = if (target.directory) patterns(target.excludes) else emptyList()
+
+  fun allows(path: String, directory: Boolean): Boolean {
+    if (path.substringAfterLast('/').equals(".savehub", true) || excludes.any { it.matches(path) }) return false
+    return directory || includes.isEmpty() || includes.any { it.matches(path) }
   }
 }
 
@@ -63,8 +73,7 @@ class Scanner(private val documents: Documents) {
       check(root.id == binding.documentId && root.directory == target.directory) {
         "「${target.key}」的位置或類型已改變，請重新指定"
       }
-      val includes = if (root.directory) patterns(target.includes) else emptyList()
-      val excludes = if (root.directory) patterns(target.excludes) else emptyList()
+      val rules = TargetRules(target)
       val entries = mutableListOf<Entry>()
       val pending = ArrayDeque<Pair<Node, String>>()
       pending.add(root to if (root.directory) "" else ".")
@@ -79,8 +88,7 @@ class Scanner(private val documents: Documents) {
         val siblings = mutableSetOf<String>()
         for (child in documents.children(node.id)) {
           val relative = childPath(path, child.name)
-          if (excludes.any { it.matches(relative) }) continue
-          if (!child.directory && includes.isNotEmpty() && includes.none { it.matches(relative) }) continue
+          if (!rules.allows(relative, child.directory)) continue
           portable(child.name, relative)
           require(siblings.add(fold(child.name))) { "同一目錄有只差大小寫的名稱「$relative」" }
           pending.add(child to relative)
@@ -91,20 +99,9 @@ class Scanner(private val documents: Documents) {
   }
 
   private fun read(node: Node, path: String): Entry {
-    val digest = MessageDigest.getInstance("SHA-256")
-    var size = 0L
-    documents.open(node.id).use { stream ->
-      val buffer = ByteArray(64 * 1024)
-      while (true) {
-        val read = stream.read(buffer)
-        if (read == -1) break
-        check(read > 0) { "讀取「$path」失敗" }
-        size += read
-        digest.update(buffer, 0, read)
-      }
-    }
-    check((node.size == null || node.size == size) && node == documents.stat(node.id)) { CHANGED }
+    val blob = documents.open(node.id).use { it.digest() }
+    check((node.size == null || node.size == blob.size) && node == documents.stat(node.id)) { CHANGED }
     val time = Instant.ofEpochMilli(maxOf(315_532_800_000L, node.modified ?: 0L))
-    return Entry(path, digest.digest().hex(), size, time.toString(), node.id)
+    return Entry(path, blob.hash, blob.size, time.toString(), node.id)
   }
 }

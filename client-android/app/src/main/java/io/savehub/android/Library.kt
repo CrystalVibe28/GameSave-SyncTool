@@ -10,8 +10,11 @@ import androidx.room.PrimaryKey
 import androidx.room.Query
 import androidx.room.Room
 import androidx.room.RoomDatabase
+import androidx.room.migration.Migration
+import androidx.sqlite.db.SupportSQLiteDatabase
 import org.json.JSONArray
 import org.json.JSONObject
+import java.io.File
 import java.security.MessageDigest
 
 @Entity
@@ -55,6 +58,26 @@ data class UploadState(
   val digest: String? = null
 )
 
+@Entity
+data class Backup(
+  @PrimaryKey val id: String,
+  val gameId: String,
+  val created: Long,
+  val files: Int,
+  val digest: String
+)
+
+@Entity
+data class RestoreJob(
+  @PrimaryKey val slot: Int = 1,
+  val gameId: String,
+  val backupId: String,
+  val root: String,
+  val digest: String,
+  val started: Int = 0,
+  val writing: Int = 0
+)
+
 @Dao
 interface LibraryDao {
   @Query("SELECT * FROM Game ORDER BY name COLLATE NOCASE, id")
@@ -94,9 +117,47 @@ interface LibraryDao {
 
   @Insert(onConflict = REPLACE)
   fun saveUpload(state: UploadState)
+
+  @Query("SELECT * FROM RestoreJob WHERE slot = 1")
+  fun pending(): RestoreJob?
+
+  @Insert
+  fun begin(job: RestoreJob)
+
+  @Query("UPDATE RestoreJob SET started = :count, writing = :writing WHERE backupId = :id")
+  fun progress(id: String, count: Int, writing: Int): Int
+
+  @Query("DELETE FROM RestoreJob WHERE backupId = :id")
+  fun end(id: String): Int
+
+  @Insert
+  fun saveBackup(backup: Backup)
+
+  @Query("SELECT * FROM Backup WHERE gameId = :gameId ORDER BY created DESC, id DESC")
+  fun backups(gameId: String): List<Backup>
+
+  @Query("DELETE FROM Backup WHERE id = :id")
+  fun forgetBackup(id: String)
 }
 
-@Database(entities = [Game::class, Target::class, Binding::class, UploadState::class], version = 1, exportSchema = false)
+private val restoreMigration = object : Migration(1, 2) {
+  override fun migrate(db: SupportSQLiteDatabase) {
+    db.execSQL("""
+      CREATE TABLE Backup (id TEXT NOT NULL PRIMARY KEY, gameId TEXT NOT NULL,
+        created INTEGER NOT NULL, files INTEGER NOT NULL, digest TEXT NOT NULL)
+    """)
+    db.execSQL("""
+      CREATE TABLE RestoreJob (slot INTEGER NOT NULL PRIMARY KEY, gameId TEXT NOT NULL,
+        backupId TEXT NOT NULL, root TEXT NOT NULL, digest TEXT NOT NULL, started INTEGER NOT NULL,
+        writing INTEGER NOT NULL)
+    """)
+  }
+}
+
+@Database(
+  entities = [Game::class, Target::class, Binding::class, UploadState::class, Backup::class, RestoreJob::class],
+  version = 2, exportSchema = false
+)
 abstract class LibraryDatabase : RoomDatabase() {
   abstract fun dao(): LibraryDao
 }
@@ -118,12 +179,51 @@ private fun parseGame(data: JSONObject): Game {
 
 class Library(context: Context, val account: Account, private val api: Api) {
   private val scope = "${account.server}/${account.userId}/${account.deviceId}".sha256()
-  private val db = Room.databaseBuilder(context, LibraryDatabase::class.java, "library-$scope.db").build()
+  private val db = Room.databaseBuilder(context, LibraryDatabase::class.java, "library-$scope.db")
+    .addMigrations(restoreMigration).build()
+  private val storage = File(context.noBackupFilesDir, scope)
   private val settings = context.getSharedPreferences("library-$scope", Context.MODE_PRIVATE)
   val dao = db.dao()
   val root: String? get() = settings.getString("root", null)
 
   fun close() = db.close()
+
+  fun gameDirectory(gameId: String) = File(storage, gameId.sha256())
+
+  // 同一筆交易提交版本與備份索引。若當機後 journal 還在，就一定要復原。
+  fun finishRestore(gameId: String, latest: String?, backup: Backup?) {
+    db.runInTransaction {
+      if (backup != null) {
+        check(dao.end(backup.id) == 1)
+        dao.saveBackup(backup)
+      }
+      if (latest != null) dao.saveUpload(UploadState(gameId, latest))
+    }
+  }
+
+  fun link(parts: List<ScannedTarget>) {
+    val targets = api.json("GET", "/games/${parts.first().target.gameId}/sync-targets")
+      .getJSONArray("syncTargets").objects().associateBy { it.getString("id") }
+    for (part in parts) {
+      val target = checkNotNull(targets[part.target.id])
+      val binding = target.getJSONArray("bindings").objects().single { it.getString("deviceId") == account.deviceId }
+      check(binding.getString("localPathHint") == part.binding.hint)
+      if (binding.getBoolean("linked")) continue
+      val body = JSONObject().put("localPathHint", part.binding.hint).put("linked", true)
+      api.json("PUT", "/sync-targets/${part.target.id}/binding", body)
+    }
+  }
+
+  fun history(gameId: String): List<Version> {
+    val versions = mutableListOf<Version>()
+    var page = 1
+    do {
+      val data = api.json("GET", "/games/$gameId/snapshots?page=$page&perPage=100")
+      versions += data.getJSONArray("snapshots").objects().map(::versionOf)
+      page++
+    } while (page <= data.getJSONObject("meta").getInt("totalPages"))
+    return versions.distinctBy { it.id }
+  }
 
   fun setRoot(uri: String) {
     check(settings.edit().putString("root", uri).commit()) { "無法保存遊戲庫位置" }

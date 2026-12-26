@@ -40,10 +40,10 @@ class Upload(private val library: Library, private val api: Api, private val doc
         if (remote.remove("${part.target.key}/${entry.path}") != entry.hash) changed++
       }
     }
-    // 還沒有下載或衝突解決介面時，僅允許接上內容相同的既有版本。
+    // 當遠端已前進，只有內容相同時才可直接接上新基準。
     val base = dao.upload(game.id)?.base
     check(game.latestId == null || game.latestId == base || (changed == 0 && remote.isEmpty())) {
-      "遠端有不同的進度。此版本尚未提供下載與合併，已停止上傳並保留兩邊的存檔。"
+      "遠端有不同的進度，已停止上傳。可選擇「下載最新版」比對並備份本機存檔。"
     }
     val removedKeys = remote.keys.map { it.substringBefore('/') }.toSet()
     val emptied = scan.targets.filter { it.entries.isEmpty() && it.target.key in removedKeys }

@@ -1,0 +1,97 @@
+package io.savehub.android
+
+import org.json.JSONObject
+
+enum class Source { LATEST, HISTORY, BACKUP }
+
+data class Version(
+  val id: String,
+  val device: String,
+  val time: String,
+  val savedAt: String?,
+  val count: Int
+)
+
+fun versionOf(data: JSONObject) = Version(
+  data.getString("id"), data.getString("deviceName"), data.getString("completedAt"),
+  if (data.isNull("latestFileModifiedAt")) null else data.getString("latestFileModifiedAt"),
+  data.getInt("fileCount")
+)
+
+data class Location(val rootPath: String, val rootId: String, val path: String, val originalMime: String? = null) {
+  val display: String get() = if (path == ".") rootPath else childPath(rootPath, path)
+}
+
+data class Change(val location: Location, val old: Blob?, val new: Blob?, val oldId: String?)
+
+data class RestorePlan(
+  val scan: Scan,
+  val source: Source,
+  val version: Version,
+  val selected: List<ScannedTarget>,
+  val changes: List<Change>
+)
+
+private fun remoteFiles(target: Target, items: List<JSONObject>): Map<String, Blob> {
+  val files = mutableMapOf<String, Blob>()
+  val rules = TargetRules(target)
+  val names = mutableMapOf<String, Pair<String, Boolean>>()
+  for (item in items) {
+    val path = item.getString("path")
+    if (!target.directory) {
+      require(path == "." && items.size == 1) { "單檔目標「${target.key}」的清單無效" }
+    } else {
+      require(path.codePointCount(0, path.length) in 1..1024) { "無效的存檔路徑" }
+      val parts = path.split('/')
+      var prefix = ""
+      var allowed = true
+      for ((index, name) in parts.withIndex()) {
+        prefix = childPath(prefix, name)
+        portable(name, prefix)
+        val directory = index != parts.lastIndex
+        val previous = names.put(fold(prefix), prefix to directory)
+        require(previous == null || (directory && previous.first == prefix && previous.second)) {
+          "版本內有重複、僅大小寫不同或類型衝突的路徑「$prefix」"
+        }
+        if (!rules.allows(prefix, directory)) allowed = false
+      }
+      if (!allowed) continue
+    }
+    files[path] = Blob(item.getString("hash"), item.getLong("size"))
+  }
+  return files
+}
+
+fun planRestore(scan: Scan, source: Source, data: JSONObject): RestorePlan {
+  val version = versionOf(data)
+  require(data.getString("gameId") == scan.game.id && data.getString("status") == "completed") {
+    "只能套用這款遊戲已完成的版本"
+  }
+  val keys = data.getJSONArray("targetKeys")
+  val covered = List(keys.length()) { keys.getString(it) }.toSet()
+  val entries = data.getJSONObject("manifest").getJSONArray("entries").objects()
+  require(entries.size == version.count && entries.all { it.getString("targetKey") in covered }) {
+    "檔案清單不完整，已停止還原"
+  }
+  val byKey = entries.groupBy { it.getString("targetKey") }
+  val selected = scan.targets.filter { it.target.key in covered }
+  require(selected.isNotEmpty()) { "此版本未包含這台裝置的任何同步目標" }
+  val changes = mutableListOf<Change>()
+  for (part in selected) {
+    val remote = remoteFiles(part.target, byKey[part.target.key].orEmpty())
+    val local = part.entries.associateBy { it.path }
+    require(part.target.directory || remote.isNotEmpty()) {
+      "版本要求刪除單檔目標「${part.target.key}」，為保留綁定已停止還原"
+    }
+    // 僅比較這台裝置已綁定、版本有收錄且符合現行規則的檔案。
+    for (path in local.keys + remote.keys) {
+      val entry = local[path]
+      val old = entry?.let { Blob(it.hash, it.size) }
+      val new = remote[path]
+      if (old == new) continue
+      val location = Location(part.binding.relativePath, part.binding.documentId, path)
+      changes += Change(location, old, new, entry?.documentId)
+    }
+  }
+  return RestorePlan(scan, source, version, selected, changes.sortedBy { it.new == null })
+}
