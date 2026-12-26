@@ -201,7 +201,13 @@ class Library(context: Context, val account: Account, private val api: Api) {
   }
 
   fun link(parts: List<ScannedTarget>) {
+    val targets = api.json("GET", "/games/${parts.first().target.gameId}/sync-targets")
+      .getJSONArray("syncTargets").objects().associateBy { it.getString("id") }
     for (part in parts) {
+      val target = checkNotNull(targets[part.target.id])
+      val binding = target.getJSONArray("bindings").objects().single { it.getString("deviceId") == account.deviceId }
+      check(binding.getString("localPathHint") == part.binding.hint)
+      if (binding.getBoolean("linked")) continue
       val body = JSONObject().put("localPathHint", part.binding.hint).put("linked", true)
       api.json("PUT", "/sync-targets/${part.target.id}/binding", body)
     }
