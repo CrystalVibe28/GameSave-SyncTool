@@ -11,6 +11,7 @@ import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts.OpenDocumentTree
+import androidx.compose.foundation.Image
 import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
@@ -25,6 +26,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.PasswordVisualTransformation
@@ -70,7 +72,12 @@ private fun SaveHub(model: SaveHubModel) {
         Modifier.widthIn(max = 640.dp).fillMaxWidth().padding(vertical = 8.dp),
         verticalAlignment = Alignment.CenterVertically
       ) {
-        if (state.game != null) TextButton(onClick = model::back) { Text("返回") }
+        if (state.game != null) {
+          TextButton(onClick = model::back) { Text("返回") }
+        } else {
+          Image(painterResource(R.drawable.savehub), contentDescription = null, modifier = Modifier.size(36.dp))
+          Spacer(Modifier.width(10.dp))
+        }
         Text(
           if (state.folder != null) "選取存檔" else state.game?.name ?: "SaveHub",
           Modifier.weight(1f), style = MaterialTheme.typography.headlineSmall, fontWeight = FontWeight.Bold
