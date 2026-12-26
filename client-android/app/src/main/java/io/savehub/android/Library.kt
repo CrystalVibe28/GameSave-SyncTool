@@ -55,7 +55,8 @@ data class UploadState(
   @PrimaryKey val gameId: String,
   val base: String? = null,
   val operation: String? = null,
-  val digest: String? = null
+  val digest: String? = null,
+  val linkingIds: String? = null
 )
 
 @Entity
@@ -154,9 +155,15 @@ private val restoreMigration = object : Migration(1, 2) {
   }
 }
 
+private val linkMigration = object : Migration(2, 3) {
+  override fun migrate(db: SupportSQLiteDatabase) {
+    db.execSQL("ALTER TABLE UploadState ADD COLUMN linkingIds TEXT")
+  }
+}
+
 @Database(
   entities = [Game::class, Target::class, Binding::class, UploadState::class, Backup::class, RestoreJob::class],
-  version = 2, exportSchema = false
+  version = 3, exportSchema = false
 )
 abstract class LibraryDatabase : RoomDatabase() {
   abstract fun dao(): LibraryDao
@@ -177,10 +184,12 @@ private fun parseGame(data: JSONObject): Game {
   )
 }
 
+data class SyncConfig(val game: Game, val unlinked: Set<String>)
+
 class Library(context: Context, val account: Account, private val api: Api) {
   private val scope = "${account.server}/${account.userId}/${account.deviceId}".sha256()
   private val db = Room.databaseBuilder(context, LibraryDatabase::class.java, "library-$scope.db")
-    .addMigrations(restoreMigration).build()
+    .addMigrations(restoreMigration, linkMigration).build()
   private val storage = File(context.noBackupFilesDir, scope)
   private val settings = context.getSharedPreferences("library-$scope", Context.MODE_PRIVATE)
   val dao = db.dao()
@@ -225,6 +234,18 @@ class Library(context: Context, val account: Account, private val api: Api) {
     return versions.distinctBy { it.id }
   }
 
+  fun publish(game: Game, source: Version) {
+    val expected = checkNotNull(game.latestId) { "尚無可取代的最新版" }
+    require(source.id != expected) { "此版本已是最新版" }
+    val body = JSONObject().put("expectedLatestSnapshotId", expected)
+    val result = api.json("POST", "/snapshots/${source.id}/publish", body)
+    check(result.getString("status") == "completed" && result.getString("gameId") == game.id &&
+      result.getString("sourceSnapshotId") == source.id && result.getString("baseSnapshotId") == expected) {
+      "發布結果與所選版本不符，請重新整理"
+    }
+    // 發布只改變伺服器的最新版，本機尚未套用該版本。
+  }
+
   fun setRoot(uri: String) {
     check(settings.edit().putString("root", uri).commit()) { "無法保存遊戲庫位置" }
   }
@@ -249,15 +270,19 @@ class Library(context: Context, val account: Account, private val api: Api) {
     return game
   }
 
-  fun refreshGame(id: String): Game {
+  fun refreshGame(id: String): Game = refreshConfig(id).game
+
+  fun refreshConfig(id: String): SyncConfig {
     val game = parseGame(api.json("GET", "/games/$id"))
     check(game.id == id)
     val data = api.json("GET", "/games/$id/sync-targets")
+    val unlinked = mutableSetOf<String>()
     val targets = data.getJSONArray("syncTargets").objects().map { item ->
       val binding = item.getJSONArray("bindings").objects().singleOrNull {
         it.getString("deviceId") == account.deviceId
       }
       check(item.getString("gameId") == id)
+      if (binding != null && !binding.getBoolean("linked")) unlinked += item.getString("key")
       val kind = item.getString("kind")
       check(kind == "directory" || kind == "file") { "無法辨識同步目標類型" }
       Target(
@@ -273,7 +298,7 @@ class Library(context: Context, val account: Account, private val api: Api) {
       dao.saveTargets(targets)
       dao.saveGames(listOf(game))
     }
-    return game
+    return SyncConfig(game, unlinked)
   }
 
   fun createTarget(gameId: String, key: String, directory: Boolean) {

@@ -29,10 +29,11 @@ data class RestorePlan(
   val source: Source,
   val version: Version,
   val selected: List<ScannedTarget>,
-  val changes: List<Change>
+  val changes: List<Change>,
+  val advanceBase: Boolean
 )
 
-private fun remoteFiles(target: Target, items: List<JSONObject>): Map<String, Blob> {
+internal fun remoteFiles(target: Target, items: List<JSONObject>): Map<String, Blob> {
   val files = mutableMapOf<String, Blob>()
   val rules = TargetRules(target)
   val names = mutableMapOf<String, Pair<String, Boolean>>()
@@ -62,19 +63,27 @@ private fun remoteFiles(target: Target, items: List<JSONObject>): Map<String, Bl
   return files
 }
 
-fun planRestore(scan: Scan, source: Source, data: JSONObject): RestorePlan {
-  val version = versionOf(data)
-  require(data.getString("gameId") == scan.game.id && data.getString("status") == "completed") {
+internal fun JSONObject.manifestFor(gameId: String): Map<String, List<JSONObject>> {
+  require(getString("gameId") == gameId && getString("status") == "completed") {
     "只能套用這款遊戲已完成的版本"
   }
-  val keys = data.getJSONArray("targetKeys")
+  val keys = getJSONArray("targetKeys")
   val covered = List(keys.length()) { keys.getString(it) }.toSet()
-  val entries = data.getJSONObject("manifest").getJSONArray("entries").objects()
-  require(entries.size == version.count && entries.all { it.getString("targetKey") in covered }) {
+  val entries = getJSONObject("manifest").getJSONArray("entries").objects()
+  require(entries.size == getInt("fileCount") && entries.all { it.getString("targetKey") in covered }) {
     "檔案清單不完整，已停止還原"
   }
   val byKey = entries.groupBy { it.getString("targetKey") }
-  val selected = scan.targets.filter { it.target.key in covered }
+  return covered.associateWith { byKey[it].orEmpty() }
+}
+
+fun planRestore(scan: Scan, source: Source, data: JSONObject, review: Review? = null): RestorePlan {
+  val version = versionOf(data)
+  val byKey = data.manifestFor(scan.game.id)
+  val covered = byKey.keys
+  val requested = review?.downloadKeys ?: covered
+  require(covered.containsAll(requested)) { "最新版未包含所有選定目標，請重新比對" }
+  val selected = scan.targets.filter { it.target.key in requested }
   require(selected.isNotEmpty()) { "此版本未包含這台裝置的任何同步目標" }
   val changes = mutableListOf<Change>()
   for (part in selected) {
@@ -93,5 +102,8 @@ fun planRestore(scan: Scan, source: Source, data: JSONObject): RestorePlan {
       changes += Change(location, old, new, entry?.documentId)
     }
   }
-  return RestorePlan(scan, source, version, selected, changes.sortedBy { it.new == null })
+  // 補綁時只採用選定目標，不能順帶認定其他目標的遠端變更也已套用。
+  val advance = source == Source.LATEST &&
+    (review == null || requested.containsAll(review.first + review.remoteChanges))
+  return RestorePlan(scan, source, version, selected, changes.sortedBy { it.new == null }, advance)
 }

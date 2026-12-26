@@ -30,6 +30,7 @@ data class Screen(
   val scan: Scan? = null,
   val review: Review? = null,
   val versions: VersionList? = null,
+  val conflicts: List<Conflict>? = null,
   val restore: RestorePlan? = null,
   val pending: RestoreJob? = null,
   val busy: String? = null,
@@ -87,6 +88,8 @@ class SaveHubModel(application: Application) : AndroidViewModel(application) {
       "token_invalid", "token_expired" -> "登入已失效，請回到遊戲庫登出並重新登入"
       "target_link_required" -> "此位置與遠端存檔不同，已停止上傳"
       "empty_target_unconfirmed" -> "為避免清空遠端目標，已停止上傳"
+      "latest_changed" -> "伺服器最新版已變更，請重新比對後再選擇"
+      "conflict_already_resolved", "conflict_not_found" -> "此衝突已處理或不存在，已重新讀取清單"
       else -> e.message ?: "伺服器無法處理請求"
     }
     is SecurityException -> "無法存取遊戲庫，請重新授權原本的資料夾"
@@ -175,6 +178,7 @@ class SaveHubModel(application: Application) : AndroidViewModel(application) {
     val folder = screen.folder
     when {
       screen.restore != null -> screen = screen.copy(restore = null)
+      screen.conflicts != null -> screen = screen.copy(conflicts = null, message = null)
       screen.versions != null -> screen = screen.copy(versions = null, message = null)
       screen.review != null -> screen = screen.copy(review = null)
       folder != null && folder.path.isNotEmpty() -> browse(folder.target, folder.path.substringBeforeLast('/', ""))
@@ -195,14 +199,68 @@ class SaveHubModel(application: Application) : AndroidViewModel(application) {
   }
 
   fun compare() = action("比對遠端版本") {
-    val review = uploader().review(checkNotNull(it.scan))
+    val scan = checkNotNull(it.scan)
+    val review = try {
+      uploader().review(scan)
+    } catch (e: ApiError) {
+      if (e.code != "conflict_open") throw e
+      return@action conflictList(scan.game.id, e.message)
+    }
     cached(review.scan.game.id).copy(scan = review.scan, review = review)
   }
 
   fun upload(review: Review) = action("複查並上傳存檔") {
-    uploader().submit(review)
+    try {
+      uploader().submit(review)
+    } catch (e: ApiError) {
+      if (e.code != "snapshot_conflict" && e.code != "conflict_open") throw e
+      return@action conflictList(review.scan.game.id, e.message)
+    }
     val updated = reload(review.scan.game.id)
     updated.copy(message = updated.message ?: "已同步至伺服器")
+  }
+
+  fun chooseRemote(review: Review) = action("比對選定目標的遠端版本") {
+    val game = review.scan.game
+    val plan = Restore(current, api, documents()).preview(game, Source.LATEST, review = review)
+    cached(game.id).copy(restore = plan)
+  }
+
+  private fun conflictList(gameId: String, message: String? = null): Screen {
+    current.refreshGame(gameId)
+    val conflicts = Conflicts(current, api).open(gameId)
+    return cached(gameId).copy(conflicts = conflicts, message = message)
+  }
+
+  fun conflicts() = action("讀取衝突版本") {
+    conflictList(checkNotNull(it.game).id)
+  }
+
+  fun resolve(conflict: Conflict, choice: Resolution) = action("處理同步衝突") { state ->
+    val game = checkNotNull(state.game)
+    check(game.id == conflict.gameId && conflict in state.conflicts.orEmpty())
+    val resultId = try {
+      Conflicts(current, api).resolve(conflict, choice)
+    } catch (e: ApiError) {
+      if (e.code !in setOf("latest_changed", "conflict_already_resolved", "conflict_not_found")) throw e
+      return@action conflictList(game.id, explain(e))
+    }
+    val updated = reload(game.id)
+    val message = if (choice == Resolution.SUBMITTED) "已將衝突版本發布為最新版" else "已保留伺服器最新版"
+    if (!conflict.fromHere || choice == Resolution.SUBMITTED) {
+      return@action updated.copy(message = listOfNotNull("$message。本機檔案未變更。", updated.message).joinToString("\n"))
+    }
+    // 已解決的請求重送可能取得較早的結果。絕不將未經確認的新版套用到本機。
+    if (resultId != conflict.latest.id || updated.game?.latestId != resultId) {
+      return@action updated.copy(message = "衝突已解決，最新版本可能已變更。請重新比對後下載。")
+    }
+    try {
+      val plan = Restore(current, api, documents()).preview(game, Source.LATEST)
+      check(plan.version.id == resultId) { "伺服器最新版已變更，請重新下載" }
+      cached(game.id).copy(restore = plan, message = "已解決衝突。請確認是否將此版本套用到本機。")
+    } catch (e: Exception) {
+      updated.copy(message = "衝突已解決，本機尚未套用。請稍後選擇「下載最新版」。\n${explain(e)}")
+    }
   }
 
   fun versions(source: Source) = action("讀取版本清單") {
@@ -223,6 +281,21 @@ class SaveHubModel(application: Application) : AndroidViewModel(application) {
   fun preview(source: Source, id: String? = null) = action("掃描並比對本機存檔") {
     val plan = Restore(current, api, documents()).preview(checkNotNull(it.game), source, id)
     cached(plan.scan.game.id).copy(versions = it.versions, restore = plan)
+  }
+
+  fun publish(version: Version) = action("發布歷史版本") { state ->
+    val game = checkNotNull(state.game)
+    val list = checkNotNull(state.versions)
+    check(list.source == Source.HISTORY && version in list.versions)
+    val message = try {
+      current.publish(game, version)
+      "已發布為最新版。本機存檔未變更，如需套用請選擇「下載最新版」。"
+    } catch (e: ApiError) {
+      if (e.code != "latest_changed") throw e
+      explain(e)
+    }
+    val updated = reload(game.id)
+    updated.copy(message = listOfNotNull(message, updated.message).joinToString("\n"))
   }
 
   fun restore(plan: RestorePlan) = action("驗證檔案、備份並套用版本") {
