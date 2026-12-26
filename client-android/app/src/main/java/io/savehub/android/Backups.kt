@@ -166,8 +166,9 @@ class Backups(private val library: Library, private val documents: Documents, pr
       val actual = documents.content(current)
       when {
         actual == change.old -> Unit
-        actual == change.new || actual == null || partial(actual, change.new, stage) ||
-          partial(actual, change.old, dir) -> documents.replace(change.location, current, change.old, dir)
+        actual == change.new || actual == null -> documents.replace(change.location, current, change.old, dir)
+        !keepUnknown && index == job.started - 1 && partial(actual, change.new, stage) ->
+          documents.replace(change.location, current, change.old, dir)
         keepUnknown -> preserved++
         else -> error("「${change.location.display}」已被其他程式修改")
       }
@@ -176,11 +177,12 @@ class Backups(private val library: Library, private val documents: Documents, pr
       val backup = Backup(job.backupId, gameId, Instant.parse(data.getString("completedAt")).toEpochMilli(),
         data.getInt("fileCount"), job.digest)
       library.finishRestore(gameId, null, backup)
+      cleanup()
     } else {
       check(dao.end(job.backupId) == 1)
       dir.deleteRecursively()
+      stage.deleteRecursively()
     }
-    stage.deleteRecursively()
     return preserved
   }
 

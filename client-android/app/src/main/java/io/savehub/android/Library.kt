@@ -195,8 +195,7 @@ class Library(context: Context, val account: Account, private val api: Api) {
         check(dao.end(backup.id) == 1)
         dao.saveBackup(backup)
       }
-      val base = latest ?: dao.upload(gameId)?.base
-      dao.saveUpload(UploadState(gameId, base))
+      if (latest != null) dao.saveUpload(UploadState(gameId, latest))
     }
   }
 

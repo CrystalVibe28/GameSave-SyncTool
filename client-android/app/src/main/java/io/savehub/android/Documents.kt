@@ -139,8 +139,14 @@ class Documents(private val resolver: ContentResolver, val root: Uri) {
     }
     val id = DocumentsContract.getDocumentId(created)
     val child = children(parent.id).singleOrNull { it.id == id }
-    check(child != null && child.name == name && child.directory == directory && !child.partial) {
-      "檔案供應者未依指定名稱建立「$name」，已停止還原"
+    if (child == null || child.name != name || child.directory != directory || child.partial ||
+      (!directory && (child.flags and Document.FLAG_SUPPORTS_DELETE) == 0)) {
+      // 有些供應者會附加副檔名。只清理由這次建立、尚未寫入的空檔。
+      if (child != null && !child.directory && !child.partial && child.size == 0L &&
+        (child.flags and Document.FLAG_SUPPORTS_DELETE) != 0 && content(child)?.size == 0L) {
+        DocumentsContract.deleteDocument(resolver, created)
+      }
+      error("供應者無法建立可安全復原的「$name」，請檢查存檔位置")
     }
     return child
   }
