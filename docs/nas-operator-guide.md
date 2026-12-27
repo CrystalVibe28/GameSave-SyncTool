@@ -174,7 +174,22 @@ API 依 Caddy 寫入的來源 IP 限制登入次數。代理設定錯誤有兩�
 ### 建議設定
 
 - **巡檢**：`INTEGRITY_CHECK_INTERVAL` 預設 `24h`，會讀完所有 blob 並重算 SHA-256。磁碟慢或資料量大時可調長，例如 `168h`。
-- 第一次巡檢在啟動**滿一個週期後**才執行，重啟會重新計時。如果 NAS 每天重啟，24 小時的巡檢可能永遠不會跑，請改用 NAS 排程執行 `verify --checksum`。
+- 第一次巡檢在啟動**滿一個週期後**才執行，重啟會重新計時。如果 NAS 每天重啟，24 小時的巡檢可能永遠不會跑，請改用 NAS 排程執行 `verify --checksum`。排程中沒有 `dc` 函式，要寫完整指令：
+
+  ```bash
+  docker compose -f /<repo 絕對路徑>/deploy/compose.yaml exec -T savehub-api savehub-api verify --checksum
+  ```
+
+  手動或排程執行的 `verify` 不會送出 Webhook 告警，要以結束代碼判斷，非零就是有問題。
+- **線上執行 `verify` 的限制**：它是另一個程序，目前與執行中 API 的上傳、補傳和清理沒有互斥。同時進行時，可能把剛補傳完成的 blob 又標成遺失，或誤報剛清理掉的 blob。請在離峰執行；回報有問題時先再跑一次。需要確定的結果時，停止 API 後用一次性容器檢查：
+
+  ```bash
+  dc stop savehub-api
+  dc run --rm savehub-api savehub-api verify --checksum
+  dc up -d
+  ```
+
+  API 背景巡檢會避開處理中的 blob，沒有這個限制。
 - **告警**：設定 `ALERT_WEBHOOK_URL` 才會啟用，只接受 `https://`。沒有送測試訊息的指令；設定後請留意 log 的 `alert webhook sent` 或 `alert webhook failed`。
 - **外部監看**：API 停止時無法自己發出告警。請用另一台機器定期檢查 `https://<網域>/api/v1/health/ready` 是否為 200。
 - **指標**：在 Compose 內請設 `METRICS_ADDR=:9090`。設成 `127.0.0.1:9090` 只有容器自己連得到。端點沒有驗證，不可對外公開。先在容器內確認：
@@ -196,7 +211,7 @@ API 依 Caddy 寫入的來源 IP 限制登入次數。代理設定錯誤有兩�
 
 缺檔或損壞時：
 
-1. `dc exec savehub-api savehub-api verify --checksum` 找出範圍。有問題的 blob 會在 log 列出，並標記為遺失。
+1. `dc exec savehub-api savehub-api verify --checksum` 找出範圍。有問題的 blob 會印在當下的終端機，並標記為遺失。先看[線上執行的限制](#建議設定)。
 2. 仍持有相同檔案的 Windows 用戶端會在同步時補傳；Android 要由使用者在遊戲頁手動補傳。
 3. 無法補傳時，從備份把該 blob 複製回原路徑，修正擁有者，再跑一次 `verify --checksum` 清除標記。不加 `--checksum` 不會清除標記。
 
