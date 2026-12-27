@@ -111,6 +111,16 @@ docker run --rm -v deploy_blob_data:/data alpine chown -R 1000:1000 /data
 
 `postgres` 容器不要設定 `user:` 覆寫：官方 entrypoint 會以 root 啟動並自行 `chown` 後降權到容器內 `postgres`（alpine 為 uid 70）。`POSTGRES_VOLUME` 用於讓 PG 大版本升級或還原演練切換到全新的具名 volume，避免動到舊 volume。
 
+Compose 內 `postgres_data` 的實際 volume 名稱是透過 `name:` 插值設定的（預設 `${COMPOSE_PROJECT_NAME}` 對應的專案名 + `_postgres_data`）。升級 Compose、首次使用此設定、或搭配 `-p` 自訂專案名時，請先執行：
+
+```bash
+docker compose -f deploy/compose.yaml config
+# 若啟動時會帶 -p myproj，檢查時也要帶相同參數：
+docker compose -p myproj -f deploy/compose.yaml config
+```
+
+確認輸出中 `volumes.postgres_data.name` 確實是預期的 volume 全名（預設專案未設 `POSTGRES_VOLUME` 時為 `deploy_postgres_data`）。較舊版本的 Compose 對 `-p` 傳遞給插值變數或巢狀預設值的支持可能不同，未核對 `config` 前不要直接 `up`，以免建錯空 volume 或指錯既有 volume。
+
 ## 啟動
 
 ```bash
@@ -142,7 +152,7 @@ docker compose -f deploy/compose.yaml logs savehub-api
 - 建議在 NAS 防火牆限制外部 TCP 80/443 只允許 Cloudflare 官方網段連入（避免有人直接繞過 Cloudflare 連 origin）。Caddy 本身也只會對 `TRUSTED_PROXIES` 內的連線採信 client IP 標頭。
 - **Cloudflare 邊緣限制**：
   - Free / Pro 單次請求 body 上限 **100 MB（十進位 100,000,000 bytes，約 95.4 MiB）**。這限制的是單次 HTTP PUT（`MAX_UPLOAD_BYTES`，預設 64 MiB），不是單檔 `MAX_BLOB_BYTES`（預設 10 GiB，由 client 分段上傳）。`MAX_UPLOAD_BYTES` 請維持預設或不要超過約 90 MiB，超過會收到 Cloudflare 413。
-  - Cloudflare 對來源伺服器的回應等待時間限制（Free/Pro 約 100 秒無回應會回 524）：API 上傳/下載皆為串流，單次 chunk 傳輸若在外網上行過慢導致邊緣逾時，client 可用分段續傳重試該 chunk，不需重傳整檔。
+  - Cloudflare 對來源伺服器的回應時間限制：依專案 ADR-015 與《通訊架構總覽》的約定，origin 必須在 **125 秒內**回應，超時 Cloudflare 會中斷連線（常見 HTTP 524／來源逾時）。API 上傳/下載皆為串流，單次 chunk 傳輸若在外網上行過慢導致邊緣逾時，client 可用分段續傳重試該 chunk，不需重傳整檔。
   - 在 Cloudflare **Cache Rules** 為該網域的 `/api/*`（或直接整個網域）設定 **Bypass cache**，避免 API 回應被邊緣快取。
   - 若改了代理寫入／連線設定，見下方「代理與寫入逾時」。
 
@@ -176,25 +186,33 @@ Cloudflare Zero Trust 後台 Public Hostname 設定：
 先了解 API 與 Caddy 的逾時設計：
 
 - **API server（`server/cmd/savehub-api/main.go` 與 `server/internal/server/server.go`）**：`ReadHeaderTimeout=10s`、`IdleTimeout=2m`，**沒有**全域 `ReadTimeout`/`WriteTimeout`。上傳與下載 handler 會在每次讀寫進度時把期限往後延 `60s`（`ioTimeout`）。也就是說，**中斷 60 秒沒有資料流動才會被 API 切斷；持續有進度的慢速傳輸不會因為總時間超過 60 秒而被切斷**。優雅關機等待上限 30 秒，因此 compose 設 `stop_grace_period: 40s`。
-- **Caddy（`deploy/Caddyfile`）**：`reverse_proxy` 的 `transport http` 明確設定：
+- **Caddy 對 client 的逾時（`deploy/Caddyfile` global `servers.timeouts`）**：Caddy 官方預設 `read_body_idle`（讀取 client 請求 body 的閒置上限）與 `write_idle`（寫給 client 的回應閒置上限）都是 `1m`（60 秒），會與 API 的 60 秒閒置期限差不多同時到期、由 Caddy 搶先中斷。本設定將兩者明確設為 `120s`（仍為閒置性質，每次讀／寫進度會重置），讓 API 的 60 秒閒置判定先運作；`read_header` 保持預設 1m。刻意**不設定** `timeouts.write` 與 `timeouts.read_body`，因為依 Caddy 官方文件這兩項是**整個回應／整個上傳的硬性總時限**，設了會切斷慢速大檔傳輸。
+- **Caddy 對上游 API 的逾時（`reverse_proxy` 的 `transport http`）**：
   - `dial_timeout 10s`（連線到 API 的上限）
-  - `read_timeout 120s`、`write_timeout 120s`：依 Caddy 定義是等待「下一次讀／寫」的上限（閒置性質，**不是整個請求的總時限**），120 秒高於 API 的 60 秒閒置期限，讓 API 先判斷停滯連線，避免代理提早切斷慢客戶端上傳／寫入。
+  - `read_timeout 120s`、`write_timeout 120s`：依 Caddy 定義是等待「下一次讀／寫」的上限（閒置性質，**不是整個請求的總時限**），120 秒高於 API 的 60 秒閒置期限。
   - `response_header_timeout 120s`：等待 API 回應標頭上限。
   - `keepalive 90s`：短於 API 的 `IdleTimeout=2m`，避免重用上游正要關閉的空閒連線造成偶發 502。
-- 請**不要**在 Caddy global `servers` 加上短的 `write_timeout`／`read_timeout`，也不要設整個請求的總 duration 上限，否則大檔或慢速網路上傳會被無差別中斷。
+- 請**不要**自行在 Caddy `servers.timeouts` 加上 `write` 或 `read_body` 硬性總時限，也不要設短的 `write_idle`／`read_body_idle`，否則大檔或慢速網路上傳會被無差別中斷。
 
-若 Caddy **前面還有一層反向代理**（NAS 內建反向代理、Nginx、Nginx Proxy Manager 等負責終止 TLS，再轉 HTTP 到 Caddy 的 `HTTP_PORT`）：
+若 Caddy **前面還有一層反向代理**（NAS 內建反向代理、Nginx、Nginx Proxy Manager 等負責終止 TLS，再轉 HTTP 到 Caddy 的 `HTTP_PORT`），真實 IP 傳遞直接影響 API 的登入次數限制（API 只依 Caddy 寫入的 `X-Real-IP` 計算限流）：
 
 1. Caddy 端：
    - `CADDY_SITE_ADDRESS=:80`（由前置代理終止 TLS，Caddy 只收內網 HTTP；若仍要維持網域 Host 檢查也可填 `http://savehub.example.com`）。
-   - `TRUSTED_PROXIES` 加上前置代理的來源 IP／網段（例如 Docker bridge 或 NAS 本機位址，依實際連入 Caddy 的來源 IP 為準）。
-   - 非 Cloudflare 前置代理若傳 `X-Forwarded-For`，設 `CLIENT_IP_HEADERS=X-Forwarded-For`（若前置是 Cloudflare 代理且保留原始 `CF-Connecting-IP` 則維持預設）。Caddy 只會在對方屬於 `TRUSTED_PROXIES` 時才讀這些標頭，之後仍以 `{client_ip}` 覆寫 `X-Real-IP` 給 API。
+   - `TRUSTED_PROXIES` 加上前置代理的來源 IP／網段（例如 Docker bridge 或 NAS 本機位址，依實際連入 Caddy 的來源 IP 為準）。**絕不可設成 `0.0.0.0/0` 等包含所有來源的網段**，否則任何人都能偽造轉送標頭。
+   - 非 Cloudflare 前置代理若傳 `X-Forwarded-For`，設 `CLIENT_IP_HEADERS=X-Forwarded-For`（若前置是 Cloudflare 代理且保留原始 `CF-Connecting-IP` 則維持預設）。Caddy 只會在直接連入對方屬於 `TRUSTED_PROXIES` 時才讀這些標頭，之後仍以 `{client_ip}` 覆寫 `X-Real-IP` 給 API。
+   - `deploy/Caddyfile` 已加入 **`trusted_proxies_strict`**（Caddy v2.8 以上支援，`caddy:2-alpine` 符合）：依官方說明，預設對標頭 IP 串列是由左往右解析，左側最前面是 client 自帶的偽造 IP 時會先被選中；開啟 strict 後改為**由右往左**找第一個不可信 IP（從被信任代理那一側往回推），並在官方文件中明確建議搭配會 append 的代理使用。單一 IP 的 `CF-Connecting-IP` 不受左右方向影響。
 2. 前置代理（以 Nginx 為例）對應 location／server 設定：
    - `client_max_body_size` 必須 **>= `MAX_UPLOAD_BYTES`**（例如設 `100m` 或更大；Nginx 預設 `1m` 會直接回 413，上傳完全失敗）。
    - `proxy_request_buffering off;`：避免前置代理先把整個 chunk 寫到暫存磁碟再轉給 Caddy/API，造成慢速上行時上游長時間收不到資料、額外磁碟寫入與記憶體壓力。
    - `proxy_connect_timeout 10s;`、`proxy_read_timeout 300s;`、`proxy_send_timeout 300s;`：Nginx 的 `proxy_read_timeout` / `proxy_send_timeout` 是**兩次讀寫之間的等待上限**（非總傳輸時間），設 300 秒足以涵蓋 API 的 60 秒閒置期限與外網波動；不要維持過短的自訂寫入逾時（例如把 `proxy_send_timeout` 改成幾秒鐘）。
-   - `proxy_http_version 1.1;`、`proxy_set_header Host $host;`、`proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;`。
-3. Cloudflare 代理 → NAS 前置代理 → Caddy → API 的多層鏈路：每一層都只能把「緊鄰自己的上一層代理 IP」放進 `TRUSTED_PROXIES`，並確保 `CF-Connecting-IP` 在鏈路中被正確傳遞（前置代理不要清掉 `CF-Connecting-IP`，並維持 `CLIENT_IP_HEADERS=CF-Connecting-IP`）。
+   - **IP 標頭設定（單層前置代理直接對外）**：
+     ```nginx
+     proxy_http_version 1.1;
+     proxy_set_header Host $host;
+     proxy_set_header X-Forwarded-For $remote_addr;
+     ```
+     請用 **`$remote_addr`**（與 Nginx 直接建立 TCP 連線的客戶端 IP）而不是 `$proxy_add_x_forwarded_for`：`$proxy_add_x_forwarded_for` 會把 client 原本送來的 `X-Forwarded-For` 保留在左側再追加，若不當搭配代理設定容易讓偽造值混入；`$remote_addr` 完全覆寫掉 client 自帶的標頭，單層前置代理下最明確，再加上 Caddy 的 `trusted_proxies_strict` 雙重防護。若 Nginx 本身位於另一層**可信**代理之後（多層可信鏈），才考慮 `$proxy_add_x_forwarded_for` 搭配 strict 模式，並確認 `TRUSTED_PROXIES` 精確涵蓋所有可信代理網段且右側順序正確；**不要**因為開了 strict 就在 `CLIENT_IP_HEADERS` 同時列多個標頭（Caddy 官方定義 `client_ip_headers` 是「取第一個非空標頭的值」，多標頭不是合併鏈）。
+3. Cloudflare 代理 → NAS 前置代理 → Caddy → API 的多層鏈路：每一層都只能把「緊鄰自己的上一層代理 IP」放進 `TRUSTED_PROXIES`，並確保 `CF-Connecting-IP` 在鏈路中被正確傳遞（前置代理不要清掉或覆寫錯誤 `CF-Connecting-IP`，並維持 `CLIENT_IP_HEADERS=CF-Connecting-IP`；不要改用 `X-Forwarded-For` 取代 `CF-Connecting-IP`，除非確認 Nginx 也傳遞正確值）。
 
 ## Backup（線上備份）
 
@@ -208,24 +226,93 @@ Cloudflare Zero Trust 後台 Public Hostname 設定：
 | `blobs/` | API 實際掛載的 `/data/blobs` 來源（host bind path 或具名 volume 的 `_data` 路徑） | `rsync -a` 完整複製，**含 `.savehub-storage`**，排除根目錄下的 `/.tmp`（上傳暫存區）與 `/.ready-*` |
 | `env` | `deploy/.env` | **注意檔名是 `env`，不是 `.env`**；還原時必須複製回 `deploy/.env` |
 
-備份不會修改或刪除線上資料，也不需要停機；目的地原本的其他無關檔案不會被清除，但同名三項目會在整份新備份完成後才被整批換新。
+備份不會修改或刪除線上資料，也不需要停機；目的地原本的其他無關檔案不會被清除，但同名三項目會在整份新備份完整落盤後才被整批換新。
+
+### 保留多代備份：建議每次使用新的日期目錄
+
+腳本相容固定 `<目的地>` 的重複用法，但**固定同一個 `<目的地>` 只會保留最新一代**（舊版累積在 `blobs/` 裡的多餘檔案也會隨整批換新而消失）。若線上某個 blob 早已遺失或損壞，之後才跑的備份同樣「成功」時，固定路徑會連最後一份好副本一起淘汰掉。
+
+因此正式排程與日常操作建議每次指定**新的日期時間目錄**，保留多代歷史副本（並盡量有一份在不同主機／外接碟）：
+
+```bash
+# 範例：每次產出獨立的時間戳目錄，例如 /volume1/savehub-backups/20261227-030015
+sudo deploy/backup.sh "/volume1/savehub-backups/$(date +%Y%m%d-%H%M%S)"
+```
+
+保留策略由操作者自行排程決定（例如保留最近 7 天每日、再保留每月 1 份）；清理舊備份時只用明確的日期目錄名稱刪除，並先確認該代備份已被更新的可用備份取代。`backup.sh` 本身**不會**幫忙輪替或刪除其他日期目錄，也不會替來源跑 `verify`；要確認線上來源 blob 本身沒有損壞，需另外依第「完整性驗證」章節安排 `verify --checksum`。
 
 ### 安全與一致性行為（新版腳本保證的範圍）
 
-- **需要 root 與 `rsync`**：腳本一開始就檢查 root、`rsync`、`deploy/.env` 存在，以及 `savehub-api` 只有一個運行中容器，不符合就立刻結束，不會動到任何既有備份。
-- **先完整暫存、最後才置換**：
-  - 所有新檔案先寫入 `<目的地>/.staging.<隨機>`（與目的地同一檔案系統，所以之後是原子 `rename`）。
-  - 過程採 `umask 077`，且 `savehub.dump` 與 `env` 在置換前就設好 `chmod 600`（擁有者為 root），不會出現新檔先以 644 暴露一段時間的問題。暫存目錄本身為 `700`。
-  - `pg_dump` 先寫 `savehub.dump.tmp` 再改名；`blobs/` 是每次從零複製的全新暫存目錄（不依賴舊檔增量殘留）。`pg_dump` 或 `rsync` 任何非零回傳碼都會立即中止。
-  - 只有三個項目都完成後才開始置換：先把舊項目 `mv` 到暫存區的 `old/`，再把新項目 `mv` 到目的地；若置換過程本身被錯誤或訊號中斷，EXIT trap 會把舊項目還原回去；全部置換成功後才刪除舊項目與暫存區。
-  - 因此**不會再發生「新 dump 已覆蓋舊 dump、但 blobs 還是舊的或只複製一半」的不一致**，也不會因重複備份失敗而毀掉上一份可用備份。置換完成前，舊備份與暫存新備份會同時存在，請確保目的地磁碟至少有「上一份備份大小 + 新備份大小」的可用空間。
-- **並行鎖**：在 `<目的地>/.backup.lock` 以 `mkdir` 原子建立鎖目錄，避免同時跑兩次備份互相覆蓋暫存或交叉置換。正常結束或一般錯誤會自動移除；若遇強制斷電／`kill -9` 留下鎖目錄，腳本會拒絕執行並提示，確認系統上確實沒有備份在跑後，手動 `rmdir` 該空目錄再重跑即可。
+- **前置檢查與需求**：腳本一開始就檢查 root、`rsync`、`sync`、`stat`（後兩者為 GNU coreutils）、`deploy/.env` 存在，以及 `savehub-api` 只有一個運行中容器，不符合就立刻結束，不會動到任何既有備份。
+- **先完整暫存、驗標記、`sync -f` 落盤，最後才置換**：
+  - 所有新檔案先寫入 `<目的地>/.staging.<隨機>`（與目的地同一檔案系統，所以之後是原子 `rename`）。暫存目錄本身為 `700`，過程採 `umask 077`，`savehub.dump` 與 `env` 在置換前就設好 `chmod 600`（擁有者為 root）。
+  - `pg_dump` 先寫 `savehub.dump.tmp` 再改名；`blobs/` 是每次從零複製的全新暫存目錄。`pg_dump` 或 `rsync` 任何非零回傳碼都會立即中止。
+  - **rsync 後的來源空窗檢查**：確認 `$src` 所在檔案系統裝置 ID（`stat -c %d`）與複製前相同（沒有被卸載／換掛）、來源 `.savehub-storage` 仍存在，且暫存區 `$stage/blobs/.savehub-storage` 也存在並與複製前記錄的 `storage_id`（以及查到的 DB `storage_id`）相符，才繼續。若 NAS 在 `pg_dump` 期間卸載導致 rsync 複製到空目錄，這關就會擋下並保留舊備份。
+  - **置換前 `sync -f "$stage"`**：先把新檔的資料與中繼資料同步到持久儲存；失敗即中止，不開始換檔。
+  - 置換全程使用 `mv -T`（明確視目的地為單一目標，絕不把來源目錄塞成 `blobs/blobs` 巢狀結構）：先把舊項目移到 `stage/old/`，再把新項目移入目的地；之後再執行 `sync -f "$dest"`，確認新檔與 rename 結果落盤後，才刪除 `stage/old/` 裡的舊項目。
+  - 置換前或置換中的任何失敗（含置換後 `sync -f` 失敗）會觸發 EXIT trap 回滾：對已移入目的地的新項目，先用 `mv -T` 移回暫存區空位騰出 `$dest` 位置，再把 `old/` 的舊項目 `mv -T` 移回目的地；最後落盤並清掉暫存區。因此**不會出現新舊混雜的最終備份**，也不會用半套新檔覆蓋舊檔。
+  - **回滾優先保護舊備份**：回滾期間會忽略後續 `INT`/`TERM`/`HUP` 訊號（防止重複按 Ctrl-C 打斷回滾；正常執行階段本身有攔截 `HUP`/`INT`/`TERM` 轉為優雅中止）。若回滾中任何 `mv -T` 失敗（例如 NAS I/O 錯誤），腳本**絕不執行 `rm -rf` 暫存區或移除鎖**，而是原樣保留 `.staging.*`（含剩餘 `old/` 舊項目）、鎖目錄與回傳非零狀態，並在 stderr 印出所有確切路徑供人工救援。置換完成前新舊備份會短暫共存，目的地磁碟須有「上一份備份大小 + 新備份大小」的可用空間。
+- **並行鎖**：在 `<目的地>/.backup.lock` 以 `mkdir` 原子建立鎖目錄。正常結束或一般錯誤會自動移除；若遇斷電、`SIGKILL` 或回滾失敗留下鎖目錄，腳本會拒絕執行並警告**不要直接刪除 `.staging.*`**，必須先依下方救援流程處理。
 - **來源目錄與掛載檢查**（防止把系統根目錄 `/` 或錯誤磁碟備份回去）：
-  - 從實際運行中 `savehub-api` 容器的 `Mounts` 取得 `/data/blobs` 來源，若容器數量不是 1、沒有該掛載、來源為空、`/` 或目錄不存在，直接中止（**空來源絕不會被當成 `/` 去 rsync**）。
+  - 從實際運行中 `savehub-api` 容器的 `Mounts` 取得 `/data/blobs` 來源。解析時利用命令替換去除結尾換行的特性，並拒絕空字串或內部多於一行（`docker inspect -f` 每個物件後固定補換行，模板本身不再輸出換行，不會產生多餘空白元素）。若容器數量不是 1、沒有該掛載、來源為空、`/` 或目錄不存在，直接中止（**空來源絕不會被當成 `/` 去 rsync**）。
   - 檢查備份目的地與來源目錄沒有互相包含（避免 rsync 遞迴複製自己或覆寫線上 blob）。
   - 檢查來源下有非空的 `.savehub-storage` 標記，且其內容與資料庫 `instance.storage_id` 一致（查詢 `storage_id` 的 SQL／容器指令本身失敗時會直接中止；只有查詢成功但回傳空字串時才只驗證標記非空）。若 NAS 沒掛載而容器掛到本地空目錄、或掛到另一套儲存區，這裡就會擋下。
   - 若 bind mount 來源與系統根目錄 `/` 位於同一個檔案系統裝置（`stat -c %d` 相同），會在 stderr 印出**警告**（不強制中止，因為確實可能有人刻意把 blob 放系統碟），提醒確認 NAS 是否未掛載。
-- **目的地檔案系統要求**：建議目的地為支援 POSIX 權限與原子 rename 的本機／NAS 檔案系統（ext4、Btrfs、XFS、ZFS 等）。`rsync -a` 以 root 執行會保留 blob 原本的 numeric UID/GID（也就是 `PUID:PGID`）與權限；若備份到 FAT32/exFAT 或不支援 chown 的 SMB/CIFS 掛載，`rsync` 保留權限失敗時會回傳非零，腳本會安全中止並保留舊備份，不會硬寫出權限錯亂的新版本。
+- **目的地檔案系統要求**：建議目的地為支援 POSIX 權限與原子 rename 的本機／NAS 檔案系統（ext4、Btrfs、XFS、ZFS 等）。`rsync -a` 以 root 執行會保留 blob 原本的 numeric UID/GID（也就是 `PUID:PGID`）與權限；若備份到 FAT32/exFAT 或不支援 chown 的 SMB/CIFS 掛載，`rsync` 保留權限失敗時會回傳非零，腳本會安全中止並保留舊備份。另外需支援 `mv -T` 與 `sync -f` 的使用者空間工具（標準 Linux／GNU coreutils；`sync -f` 對不支援 `syncfs` 的特殊掛載若回傳錯誤，腳本會視為落盤失敗而保留舊備份中止）。
+
+### 斷電／強制終止後的救援步驟（看到 `.backup.lock` 或 `.staging.*` 時）
+
+斷電或 `kill -9` 無法執行 shell trap。若斷電發生在置換的兩輪 `mv` 之間，`<目的地>` 可能暫時缺某些項目或新舊混雜，而**上一代完整舊備份還在 `<目的地>/.staging.*/old/` 裡**。請依照下列順序救援，**絕不要一開始就 `rm -rf` 刪掉 `.staging.*` 或 `old/`**：
+
+1. 確認目前系統上沒有任何備份腳本正在執行：
+
+   ```bash
+   ps aux | grep '[b]ackup.sh'
+   ```
+
+   若有正在執行的正常備份，請讓它跑完或優雅終止後等它自行回滾清理，不要動手刪目錄。若無，先查看目的地內容與殘留暫存區：
+
+   ```bash
+   D=/volume1/savehub-backups/你的備份目錄   # 換成實際絕對路徑
+   sudo ls -la "$D"
+   sudo ls -lad "$D"/.staging.* "$D"/.staging.*/old 2>/dev/null
+   ```
+
+2. **若存在 `old/` 且裡面還有檔案**：先將這個 `old/` 目錄完整複製一份到目的地旁邊的救援目錄（多留一份保險）：
+
+   ```bash
+   S="$D/.staging.實際隨機碼"     # 若有超過一個 .staging.*，請一次只針對一個（依修改時間最新且含 old/ 項目的優先）單獨處理
+   sudo cp -a "$S/old" "$D.rescued-old"
+   ```
+
+   接著把上一代的項目移回 `$D`。對 `savehub.dump`、`blobs`、`env` 三項分別檢查：只要 `"$S/old/<名稱>"` 存在，就先把目的地目前的同名項（可能是新一代或殘留項）移開到另一個暫存救援位置（例如 `$D.rescued-new/<名稱>`），再把舊項目用 `mv -T` 移回原位（不要巢狀覆蓋）：
+
+   ```bash
+   sudo mkdir -p "$D.rescued-new"
+   for name in savehub.dump blobs env; do
+     if sudo test -e "$S/old/$name"; then
+       if sudo test -e "$D/$name"; then
+         sudo mv -T -- "$D/$name" "$D.rescued-new/$name"
+       fi
+       sudo mv -T -- "$S/old/$name" "$D/$name"
+     fi
+   done
+   sudo ls -la "$D"
+   ```
+
+   - 上面每一段 `if` 移動後若失敗，先停下來看錯誤訊息，不要繼續往下硬搬；原始資料都還在 `$S/old` 或 `$D.rescued-new` 中。
+   - 若有多個 `.staging.*`，只處理其中一個世代的 `old/`，**不要**把不同 `.staging.*` 裡的 dump 和 blobs 拼湊在一起；其餘 `.staging.*` 先原樣留著（或先 `cp -a` 封存到旁邊），等確認選定的備份完整可用後再清理。
+   - 還原後 `$D` 應具備彼此同一代的 `savehub.dump`、`blobs/`（含 `.savehub-storage`）與 `env`；不確定是否同代時，請以 `$D.rescued-old` 的整批三項目為準（它是原始 `old/` 的完整複本），可整批還原回 `$D` 後再驗證。
+
+3. **確認救援完成後才移除鎖**：
+
+   ```bash
+   sudo rmdir -- "$D/.backup.lock"
+   ```
+
+   然後對救援後的 `$D` 依下方 Restore Drill 的驗證精神（或先複製到隔離環境還原）確認 `pg_restore` 與 `verify` 可通過；確認可用之前，請保留 `$D.rescued-old` 與 `$D.rescued-new`，不要急著刪除。
+
+4. **若完全沒有 `.staging.*`，或所有 `old/` 都已空**：代表中斷發生在置換開始前（舊備份根本還沒被搬動），或新備份已置換完成但舊檔已清。直接檢查 `$D` 三項目是否齊全，確認無誤後 `sudo rmdir -- "$D/.backup.lock"` 即可；若 `$D` 有缺項又沒有 `old/` 可還原，代表中斷點非腳本預期（例如檔案系統本身異常），請保留現場並改用其他備份代或原始 NAS 資料評估復原。
 
 ### 線上 dump 與清理競爭（不要宣稱無條件原子一致）
 
@@ -295,18 +382,24 @@ Compose 的 `savehub-api` 同時設有 `build` 與 `image: ${SAVEHUB_API_IMAGE:-
 
 ### 升級步驟
 
-1. **先跑完整備份**，並確認 `<目的地>` 的 `savehub.dump`、`blobs/`、`env` 都是這次新產生的完整備份：
+1. **先跑完整備份**，並使用獨立的日期目錄（保留升級前那一代，不被後續備份覆寫），確認產出 `savehub.dump`、`blobs/`、`env` 完整：
 
    ```bash
-   sudo deploy/backup.sh /volume1/savehub-backups/latest
+   sudo deploy/backup.sh "/volume1/savehub-backups/$(date +%Y%m%d-%H%M%S)"
    ```
 
-2. **保留目前可運行的舊 image 作為回退路徑**（若目前用預設 tag）：
+2. **保留目前可運行的舊 image 作為回退路徑**：
+
+   注意：**第一次從本分支之前的基準版本升級**時，原本 `compose.yaml` 的 `savehub-api` 只有 `build` 沒有 `image:`，Compose 預設建的 image 名稱是 `<專案名>-savehub-api`（預設專案 `deploy` 就是 `deploy-savehub-api`），此時本機**還沒有** `savehub-api:local`，直接 `docker tag savehub-api:local ...` 會報找不到 image。請改由「目前執行中的容器實際使用的 image ID」來 tag，最準確且不受舊 image 名稱影響：
 
    ```bash
-   docker compose -f deploy/compose.yaml images savehub-api
-   docker tag savehub-api:local savehub-api:prev
+   cid=$(docker compose -f deploy/compose.yaml ps -q savehub-api)
+   old_img=$(docker inspect -f '{{.Image}}' "$cid")
+   docker tag "$old_img" savehub-api:prev
+   docker image inspect savehub-api:prev --format '{{.Id}}'   # 確認已存在且 ID 正確
    ```
+
+   若目前本來就已用 `savehub-api:local` 運行，也可用這個 ID 方法（`savehub-api:local` 之後被 build 覆寫時，`savehub-api:prev` 仍指向原 image ID）。
 
 3. 切換 repo 到目標版本（tag 或 commit），並在 `deploy/.env` 把 `SAVEHUB_API_IMAGE` 設為明確的新版本 tag（例如 `savehub-api:2026.12.27`），方便日後辨識與回退。
 4. 建置並更新：
@@ -375,16 +468,38 @@ PG 大版本（例如 18 → 19）**不能用改 `POSTGRES_IMAGE` tag 後直接�
 
    確認 postgres healthy（`docker compose -f deploy/compose.yaml exec postgres pg_isready -h 127.0.0.1 -U savehub` 回傳 accepting connections）。
 
-3. 在 API 未運行的狀態下產生一份一致性 dump 到主機安全路徑，並另存一份 blob 複製到另一個位置（若 `BLOB_HOST_DIR` 不變且 API 未啟動，原 blob 目錄本身也不會被修改；多存一份是防操作失誤的保險）：
+3. 在 API 未運行的狀態下產生一份一致性 dump 到主機安全路徑，並另存一份 blob 複製到另一個位置（若 `BLOB_HOST_DIR` 不變且 API 未啟動，原 blob 目錄本身也不會被修改；多存一份是防操作失誤的保險）。
+
+   注意：shell 的 `>` 重導向是由**目前登入的一般使用者 shell** 開檔，不是由 root 或容器開檔；若目錄只用 `sudo mkdir` 建成 `root:root`（755），一般使用者無法在裡面建立檔案。因此先把該輸出子目錄 `chown` 給目前使用者：
 
    ```bash
-   # 目標目錄請先建好，並確認所在磁碟空間足夠
-   sudo mkdir -p /volume1/savehub-backups/pg-migration
-   docker compose -f deploy/compose.yaml exec -T postgres pg_dump -U savehub -Fc savehub \
-     > /volume1/savehub-backups/pg-migration/pg18.dump
+   MIGDIR=/volume1/savehub-backups/pg-migration
+   sudo mkdir -p "$MIGDIR"
+   sudo chown "$(id -u):$(id -g)" "$MIGDIR"
+   docker compose -f deploy/compose.yaml exec -T postgres pg_dump -U savehub -Fc savehub > "$MIGDIR/pg18.dump"
+   test -s "$MIGDIR/pg18.dump" && ls -lh "$MIGDIR/pg18.dump"
    ```
 
-   確認指令 exit code 為 0 且 `pg18.dump` 檔案大小明顯大於 0（若失敗，這個 redirect 會留下空或不完整的檔案，不可拿去還原，修好問題後重新產生）。
+   確認 `pg_dump` exit code 為 0 且 `pg18.dump` 檔案大小明顯大於 0（若失敗，這個 redirect 會留下空或不完整的檔案，不可拿去還原，修好問題後重新產生）。這份 `pg18.dump` 因為由目前使用者建立，後續一般使用者直接 `docker compose cp` 即可讀取。
+
+   同時把 blob 複製到 `$MIGDIR/blobs/`（以 root 保留擁有者與權限）：
+
+   - **主機路徑模式**（`BLOB_HOST_DIR` 填 NAS 絕對路徑；以下以 `/volume1/savehub/blobs` 為例，請換成與 `.env` 相同的實際路徑）：
+
+     ```bash
+     sudo mkdir -p "$MIGDIR/blobs"
+     sudo rsync -a --exclude=/.tmp --exclude=/.ready-* /volume1/savehub/blobs/ "$MIGDIR/blobs/"
+     sudo ls -la "$MIGDIR/blobs/.savehub-storage"
+     ```
+
+   - **具名 volume 模式**（`BLOB_HOST_DIR` 留空；volume 全名預設 `deploy_blob_data`，請用 `docker volume ls` 確認）：
+
+     ```bash
+     sudo mkdir -p "$MIGDIR/blobs"
+     sudo docker run --rm -v deploy_blob_data:/source:ro -v "$MIGDIR/blobs":/target alpine \
+       sh -c 'cp -a /source/. /target/'
+     sudo ls -la "$MIGDIR/blobs/.savehub-storage"
+     ```
 
 4. 編輯 `deploy/.env`（或備份後修改 `.env` 對應兩行）：
 
@@ -395,6 +510,7 @@ PG 大版本（例如 18 → 19）**不能用改 `POSTGRES_IMAGE` tag 後直接�
 
    - `POSTGRES_VOLUME` 填入的字串就是 **實際的 Docker volume 完整名稱**（透過 Compose volume 的 `name:` 屬性指定，**不會**自動加 `<專案名>_` 前綴；只有留空時才用預設的 `<專案名>_postgres_data`）。因此上面範例建立的是名為 `postgres_data_pg19` 的全新 volume，舊的預設 volume（`deploy_postgres_data` 或 `<專案名>_postgres_data`）完全不動。
    - 填入前請先用 `docker volume ls` 確認這個名字**尚未存在**（或確實是你指定要啟動的目標空 volume），絕不可誤填成還在使用的舊資料庫 volume 名稱。volume 名稱字元須符合 Docker 規則（英數字、`_`、`-`、`.`）。
+   - 啟動前先執行 `docker compose -f deploy/compose.yaml config`（有自訂 `-p` 就加相同 `-p`），核對輸出的 `volumes.postgres_data.name` 確為 `postgres_data_pg19`、`postgres.image` 確為新 tag。
    - 新 volume 第一次啟動時，entrypoint 會以 `.env` 的 `POSTGRES_PASSWORD` 建立 superuser `savehub` 與空資料庫 `savehub`，所以 API 之後連線用的密碼與 `.env` 自動一致。
    - 這裡不要額外指定 `POSTGRES_DB`／`POSTGRES_USER` 的 compose 覆寫（compose.yaml 已固定 `POSTGRES_DB: savehub`、`POSTGRES_USER: savehub`，與 `pg_dump` 來源一致）。
 
@@ -412,6 +528,7 @@ PG 大版本（例如 18 → 19）**不能用改 `POSTGRES_IMAGE` tag 後直接�
 
    ```bash
    # 1) 把主機檔案複製到容器內，讓 pg_restore 讀一般可 seek 檔案（比 stdin pipe 更不易受格式／TTY 限制）
+   #    若 pg18.dump 所在目錄或檔案本身讀不到（例如由 root 建立），請在這條 cp 前加 sudo
    docker compose -f deploy/compose.yaml cp /volume1/savehub-backups/pg-migration/pg18.dump postgres:/tmp/pg-restore.dump
 
    # 2) 還原；--single-transaction 會自動啟用 --exit-on-error，任何錯誤都整批 rollback
@@ -459,13 +576,15 @@ PG 大版本（例如 18 → 19）**不能用改 `POSTGRES_IMAGE` tag 後直接�
 
 建議至少每季在**隔離環境**實際演練一次。演練時務必避免與正式環境搶網域憑證、對外流量或正式 volume：可修改 `.env` 的 `HTTP_PORT` / `HTTPS_PORT`（例如 `127.0.0.1:18080` / `127.0.0.1:18443`）、`CADDY_SITE_ADDRESS`（例如 `:80`）、`POSTGRES_VOLUME`（指向新的演練用 volume 名稱）與 `BLOB_HOST_DIR`（指向新的專用測試目錄），並在隔離網路或暫停 client 連線下進行。
 
-以下以還原一份備份到乾淨狀態為例。假設 shell 變數 `BK` 指向備份目錄（請換成實際絕對路徑；避免用 `source deploy/.env` 載入變數，因為 `.env` 字串在 shell 下可能被特殊字元解析）：
+以下以還原一份備份到乾淨狀態為例。假設 shell 變數 `BK` 指向**選定的其中一代**備份目錄（請換成實際絕對路徑；避免用 `source deploy/.env` 載入變數，因為 `.env` 字串在 shell 下可能被特殊字元解析）：
 
 ```bash
-BK=/volume1/savehub-backups/latest
+BK=/volume1/savehub-backups/20261227-030015
 ```
 
-並先確認 `$BK` 內三項目齊全：`savehub.dump`、`blobs/`（含隱藏檔 `.savehub-storage`）、`env`。
+**備份檔案權限提醒**：`backup.sh` 以 root 配合 `umask 077` 建立暫存區，`$BK` 內的 `savehub.dump` 與 `env` 是 `0600 root:root`（若曾重跑同一目錄，產出同樣為 root 600）。因此：
+- 讀取或複製這些檔案到主機的指令都要加 `sudo`；只用 `sudo ls -la "$BK"` 確認三項目齊全（`savehub.dump`、`blobs/`（含隱藏檔 `.savehub-storage`）、`env`），一般使用者的 `ls` 可能連讀權限都沒有。
+- 相對地，`docker compose` 會由**一般使用者**讀取 `deploy/.env`，所以還原回來的 `deploy/.env` 必須設回一般使用者可讀（見步驟 2）。
 
 ### 步驟
 
@@ -475,17 +594,21 @@ BK=/volume1/savehub-backups/latest
    docker compose -f deploy/compose.yaml down          # 絕不加 -v
    ```
 
-2. **還原環境檔到正確的檔名 `deploy/.env`**
+2. **先另存現有環境檔，再還原到正確檔名 `deploy/.env`**
 
-   備份檔名是 `env`，而 Docker Compose 預設讀取的是 `deploy/.env`：
+   備份檔名是 `env`，而 Docker Compose 預設讀取的是 `deploy/.env`。先備份原本設定，再用 `sudo` 讀取備份中的 `env` 並把擁有者設回目前的一般使用者、權限 600：
 
    ```bash
-   cp "$BK/env" deploy/.env
-   chmod 600 deploy/.env
+   if [ -f deploy/.env ]; then
+     sudo cp -p deploy/.env deploy/.env.before-restore
+   fi
+   sudo install -m 600 -o "$(id -u)" -g "$(id -g)" "$BK/env" deploy/.env
+   ls -la deploy/.env deploy/.env.before-restore 2>/dev/null || ls -la deploy/.env
    ```
 
-   - **不要**命名成 `deploy/env` 或 `.env.example`，否則 Compose 不會讀到它（沒有 `POSTGRES_PASSWORD` 時 Compose 會拒絕執行，若只是某個非強制變數沒讀到則會悄悄用預設值啟動，風險更高）。
-   - 若這是演練環境、另一台 NAS，或為了不覆蓋舊資料而使用全新 volume：請先檢查並修改這份 `deploy/.env` 的 `BLOB_HOST_DIR`、`POSTGRES_VOLUME`、`PUID`/`PGID`、`HTTP_PORT`/`HTTPS_PORT`、`CADDY_SITE_ADDRESS`、`COMPOSE_PROJECT_NAME` 等，使其符合目前這台主機的實際情況。
+   - **不要**用一般 `cp` 去讀 root 600 的 `$BK/env`（會 permission denied），也**不要**複製後讓檔案變成 `root:root` 0600（否則後面一般使用者執行 `docker compose` 時讀不到 `deploy/.env`）。
+   - **不要**命名成 `deploy/env` 或 `.env.example`，否則 Compose 不會讀到它（沒有 `POSTGRES_PASSWORD` 時 Compose 會拒絕執行，若只是某個非強制變數沒讀到則會悄悄用預設值啟動，風險更高）。如需回退本次還原前的 `.env`，可參考 `deploy/.env.before-restore`。
+   - 若這是演練環境、另一台 NAS，或為了不覆蓋舊資料而使用全新 volume：請以目前使用者身分編輯這份 `deploy/.env`，檢查並修改 `BLOB_HOST_DIR`、`POSTGRES_VOLUME`、`PUID`/`PGID`、`HTTP_PORT`/`HTTPS_PORT`、`CADDY_SITE_ADDRESS`、`COMPOSE_PROJECT_NAME` 等，使其符合目前這台主機的實際情況；修改後照步驟 4 執行 `docker compose config` 核對 volume 名稱。
    - 密碼提醒：若使用全新的 postgres volume，初始化時 `savehub` 角色密碼就是 `.env` 裡的 `POSTGRES_PASSWORD`，與備份當時一致；若刻意沿用原本已初始化過的 postgres volume，postgres entrypoint **不會**因為 `.env` 改了 `POSTGRES_PASSWORD` 就去更新密碼。
 
 3. **還原 blob 目錄（含 `.savehub-storage`）**
@@ -518,6 +641,8 @@ BK=/volume1/savehub-backups/latest
 
    推薦使用**全新的 postgres volume**：在 `deploy/.env` 把 `POSTGRES_VOLUME` 設成一個尚未使用過的完整名字（先用 `docker volume ls` 確認不存在），例如 `postgres_data_restore_2026q4`（實際 volume 名稱就是 `postgres_data_restore_2026q4`），原舊 volume 完整保留：
 
+   啟動前先用 `docker compose -f deploy/compose.yaml config` 核對 `volumes.postgres_data.name` 確為新的完整名稱（若有 `-p` 要加相同 `-p`），確認無誤後再執行：
+
    ```bash
    docker compose -f deploy/compose.yaml up -d postgres
    docker compose -f deploy/compose.yaml exec postgres pg_isready -h 127.0.0.1 -U savehub
@@ -527,11 +652,11 @@ BK=/volume1/savehub-backups/latest
 
 5. **使用 `pg_restore` 還原 dump**
 
-   分三步依序執行，**前一步成功（exit code 0）才繼續下一步**：
+   分三步依序執行，**前一步成功（exit code 0）才繼續下一步**。因為 `savehub.dump` 是 root `0600` 檔案，第 1 步 `docker compose cp` 由本機 CLI 讀取主機檔案，必須加 `sudo`（第 2、3 步只在容器內操作已複製進去的檔案，不需加 `sudo`）：
 
    ```bash
-   # 1) 複製 dump 進容器（避免用 stdin pipe 造成 custom format 讀取或終端 TTY 問題）
-   docker compose -f deploy/compose.yaml cp "$BK/savehub.dump" postgres:/tmp/savehub.restore.dump
+   # 1) 以 root 讀取主機 dump 並複製進容器（避免用 stdin pipe 造成 custom format 讀取或終端 TTY 問題）
+   sudo docker compose -f deploy/compose.yaml cp "$BK/savehub.dump" postgres:/tmp/savehub.restore.dump
 
    # 2) 單一交易還原到空的 savehub DB（--single-transaction 隱含 --exit-on-error，失敗整批回滾）
    docker compose -f deploy/compose.yaml exec postgres pg_restore -U savehub -d savehub --single-transaction --no-owner --no-privileges /tmp/savehub.restore.dump
