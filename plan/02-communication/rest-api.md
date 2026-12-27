@@ -29,6 +29,8 @@ GET    /api/v1/games/{gameId}
 PUT    /api/v1/games/{gameId}
 DELETE /api/v1/games/{gameId}     軟刪除
 POST   /api/v1/games/{gameId}/restore
+POST   /api/v1/games/{gameId}/archive      唯讀且不清理，與刪除互斥
+POST   /api/v1/games/{gameId}/unarchive
 ```
 
 ## Sync Target
@@ -52,6 +54,8 @@ GET  /api/v1/snapshots/{snapshotId}
 POST /api/v1/snapshots/{snapshotId}/complete
 POST /api/v1/snapshots/{snapshotId}/fail
 PUT  /api/v1/snapshots/{snapshotId}/pin
+PUT  /api/v1/snapshots/{snapshotId}/note         空字串表示清空
+GET  /api/v1/snapshots/{snapshotId}/export       整款遊戲的 ZIP 串流
 POST /api/v1/snapshots/{snapshotId}/publish      發布為新的最新版
 ```
 
