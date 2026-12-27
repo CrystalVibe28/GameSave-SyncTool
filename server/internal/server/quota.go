@@ -1,0 +1,353 @@
+package server
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"log/slog"
+	"math"
+	"sync"
+
+	"github.com/jackc/pgx/v5"
+
+	"savehub/server/internal/blobstore"
+)
+
+var errQuotaExceeded = fail(403, "quota_exceeded", "已超過使用者儲存配額")
+
+// UserQuota 表示指定使用者的儲存配額與目前已計入配額的去重容量。
+type UserQuota struct {
+	UserID         string
+	Username       string
+	QuotaBytes     *int64
+	QuotaUsedBytes int64
+}
+
+// quotaTracker 追蹤每位使用者進行中的上傳預留量，防止並行上傳在落盤前同時通過配額檢查。
+// 零值即可使用；不同使用者持有各自鎖，彼此隔離不互相阻塞。
+type quotaTracker struct {
+	mu    sync.Mutex
+	users map[string]*userQuotaState
+}
+
+type userQuotaState struct {
+	mu       sync.Mutex
+	inFlight map[string]int64 // hash -> 這次上傳預計新增的位元組數
+}
+
+func (q *quotaTracker) user(userID string) *userQuotaState {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	if q.users == nil {
+		q.users = map[string]*userQuotaState{}
+	}
+	u, ok := q.users[userID]
+	if !ok {
+		u = &userQuotaState{inFlight: map[string]int64{}}
+		q.users[userID] = u
+	}
+	return u
+}
+
+func (u *userQuotaState) reservedOtherLocked(excludeHash string) int64 {
+	var total int64
+	for h, n := range u.inFlight {
+		if h == excludeHash {
+			continue
+		}
+		if total > math.MaxInt64-n {
+			return math.MaxInt64
+		}
+		total += n
+	}
+	return total
+}
+
+func (q *quotaTracker) inFlightBytes(userID string) int64 {
+	return q.inFlightExcluding(userID, nil)
+}
+
+func (q *quotaTracker) inFlightExcluding(userID string, exclude map[string]int64) int64 {
+	u := q.user(userID)
+	u.mu.Lock()
+	defer u.mu.Unlock()
+	var total int64
+	for h, n := range u.inFlight {
+		if _, skip := exclude[h]; skip {
+			continue
+		}
+		if total > math.MaxInt64-n {
+			return math.MaxInt64
+		}
+		total += n
+	}
+	return total
+}
+
+type quotaReservation struct {
+	user     *userQuotaState
+	hash     string
+	released bool
+}
+
+func (r *quotaReservation) releaseLocked() {
+	if r == nil || r.released {
+		return
+	}
+	r.released = true
+	delete(r.user.inFlight, r.hash)
+}
+
+func (r *quotaReservation) release() {
+	if r == nil {
+		return
+	}
+	r.user.mu.Lock()
+	r.releaseLocked()
+	r.user.mu.Unlock()
+}
+
+func exceedsQuota(quotaBytes *int64, usedBytes, inFlightBytes, delta int64) bool {
+	if quotaBytes == nil || delta <= 0 {
+		return false
+	}
+	if usedBytes > *quotaBytes {
+		return true
+	}
+	remaining := *quotaBytes - usedBytes
+	if inFlightBytes > remaining {
+		return true
+	}
+	return delta > remaining-inFlightBytes
+}
+
+func blobQuotaDelta(total int64, existingSize *int64, existingMissing *bool) int64 {
+	if total < 0 {
+		total = 0
+	}
+	if existingSize == nil {
+		return total
+	}
+	if existingMissing != nil && !*existingMissing {
+		return 0
+	}
+	// 既有 missing = true 的 blob 記錄原大小已計入 quotaUsedBytes，修復不重複扣算。
+	if total > *existingSize {
+		return total - *existingSize
+	}
+	return 0
+}
+
+// userQuotaStatus 查詢使用者的儲存配額上限與計入配額的實際去重容量。
+// 計入範圍包含該使用者在 blobs 表中的所有去重記錄（含現行版本、歷史版本、衝突版本、
+// 軟刪除遊戲與 trashed snapshot 寬限期內的 blob、未過寬限期的無引用 blob，以及待修復的 missing blob）。
+func (s *Server) userQuotaStatus(ctx context.Context, q querier, userID string) (quotaBytes *int64, quotaUsedBytes int64, err error) {
+	err = q.QueryRow(ctx, `
+		SELECT u.quota_bytes,
+		       coalesce((SELECT sum(b.size) FROM blobs b WHERE b.user_id = u.id), 0)::bigint
+		FROM users u
+		WHERE u.id = $1`, userID).Scan(&quotaBytes, &quotaUsedBytes)
+	return quotaBytes, quotaUsedBytes, err
+}
+
+// GetUserQuota 供本機管理指令查詢指定使用者的儲存配額與計入配額的去重容量。
+func (s *Server) GetUserQuota(ctx context.Context, username string) (UserQuota, error) {
+	var q UserQuota
+	err := s.db.QueryRow(ctx, `
+		SELECT u.id, u.username, u.quota_bytes,
+		       coalesce((SELECT sum(b.size) FROM blobs b WHERE b.user_id = u.id), 0)::bigint
+		FROM users u
+		WHERE lower(u.username) = lower($1)`, username).
+		Scan(&q.UserID, &q.Username, &q.QuotaBytes, &q.QuotaUsedBytes)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return q, fmt.Errorf("找不到使用者 %q", username)
+	}
+	return q, err
+}
+
+// SetUserQuota 供本機管理指令設定指定使用者的儲存配額（bytes，不可為負數）。
+func (s *Server) SetUserQuota(ctx context.Context, username string, quotaBytes int64) (UserQuota, error) {
+	if quotaBytes < 0 {
+		return UserQuota{}, errors.New("儲存配額不可為負數")
+	}
+	return s.updateUserQuota(ctx, username, &quotaBytes)
+}
+
+// ClearUserQuota 供本機管理指令解除指定使用者的儲存配額（設為無限制）。
+func (s *Server) ClearUserQuota(ctx context.Context, username string) (UserQuota, error) {
+	return s.updateUserQuota(ctx, username, nil)
+}
+
+func (s *Server) updateUserQuota(ctx context.Context, username string, quotaBytes *int64) (UserQuota, error) {
+	var q UserQuota
+	err := s.tx(ctx, func(tx pgx.Tx) error {
+		err := tx.QueryRow(ctx, `
+			UPDATE users SET quota_bytes = $2
+			WHERE lower(username) = lower($1)
+			RETURNING id, username, quota_bytes`, username, quotaBytes).
+			Scan(&q.UserID, &q.Username, &q.QuotaBytes)
+		if errors.Is(err, pgx.ErrNoRows) {
+			return fmt.Errorf("找不到使用者 %q", username)
+		}
+		if err != nil {
+			return err
+		}
+		return tx.QueryRow(ctx, `SELECT coalesce(sum(size), 0)::bigint FROM blobs WHERE user_id = $1`, q.UserID).
+			Scan(&q.QuotaUsedBytes)
+	})
+	if err != nil {
+		return q, err
+	}
+	if q.QuotaBytes == nil {
+		slog.Info("audit", "event", "user_quota_cleared", "user_id", q.UserID)
+	} else {
+		slog.Info("audit", "event", "user_quota_updated", "user_id", q.UserID, "quota_bytes", *q.QuotaBytes)
+	}
+	return q, nil
+}
+
+// reserveBlobQuota 在寫入暫存檔前檢查並預留此次 blob 上傳所需的新增配額。
+// 呼叫端必須持有 s.blobs.TryLock(k)，並在請求結束前呼叫回傳預留物件的 release()。
+func (s *Server) reserveBlobQuota(ctx context.Context, k blobstore.Key, total int64) (*quotaReservation, error) {
+	u := s.quota.user(k.User)
+	u.mu.Lock()
+	defer u.mu.Unlock()
+
+	var quotaBytes *int64
+	var usedBytes int64
+	var existingSize *int64
+	var existingMissing *bool
+	err := s.db.QueryRow(ctx, `
+		SELECT u.quota_bytes,
+		       coalesce((SELECT sum(b.size) FROM blobs b WHERE b.user_id = u.id), 0)::bigint,
+		       eb.size,
+		       eb.missing
+		FROM users u
+		LEFT JOIN blobs eb ON eb.user_id = u.id AND eb.hash = $2
+		WHERE u.id = $1`, k.User, k.Hash).Scan(&quotaBytes, &usedBytes, &existingSize, &existingMissing)
+	if err != nil {
+		return nil, err
+	}
+
+	delta := blobQuotaDelta(total, existingSize, existingMissing)
+	if exceedsQuota(quotaBytes, usedBytes, u.reservedOtherLocked(k.Hash), delta) {
+		return nil, errQuotaExceeded
+	}
+	res := &quotaReservation{user: u, hash: k.Hash}
+	if delta > 0 {
+		u.inFlight[k.Hash] = delta
+	} else {
+		res.released = true
+	}
+	return res, nil
+}
+
+// commitBlobWithQuota 在同一把 per-user 配額鎖與 users FOR UPDATE 交易內複驗配額、
+// 寫入 blobs 並釋放進行中預留，消除重複扣算與並發超額視窗。
+func (s *Server) commitBlobWithQuota(ctx context.Context, k blobstore.Key, total int64, res *quotaReservation) error {
+	u := s.quota.user(k.User)
+	u.mu.Lock()
+	defer u.mu.Unlock()
+
+	err := s.tx(ctx, func(tx pgx.Tx) error {
+		var quotaBytes *int64
+		if err := tx.QueryRow(ctx, `SELECT quota_bytes FROM users WHERE id = $1 FOR UPDATE`, k.User).Scan(&quotaBytes); err != nil {
+			return err
+		}
+		var usedBytes int64
+		var existingSize *int64
+		var existingMissing *bool
+		if err := tx.QueryRow(ctx, `
+			SELECT coalesce((SELECT sum(b.size) FROM blobs b WHERE b.user_id = u.id), 0)::bigint,
+			       eb.size,
+			       eb.missing
+			FROM users u
+			LEFT JOIN blobs eb ON eb.user_id = u.id AND eb.hash = $2
+			WHERE u.id = $1`, k.User, k.Hash).
+			Scan(&usedBytes, &existingSize, &existingMissing); err != nil {
+			return err
+		}
+		delta := blobQuotaDelta(total, existingSize, existingMissing)
+		if exceedsQuota(quotaBytes, usedBytes, 0, delta) {
+			return errQuotaExceeded
+		}
+		_, err := tx.Exec(ctx, `INSERT INTO blobs (user_id, hash, size) VALUES ($1, $2, $3)
+			ON CONFLICT (user_id, hash) DO UPDATE SET size = excluded.size, missing = false`, k.User, k.Hash, total)
+		return err
+	})
+	res.releaseLocked()
+	return err
+}
+
+// checkSnapshotQuota 在建立 pending snapshot 前預檢所有去重新增 blob 是否會超過配額。
+// 已存在於 blobs 的 hash（含 missing = true 待修復）不重複扣算；新增為 0 時直接放行。
+func (s *Server) checkSnapshotQuota(ctx context.Context, tx pgx.Tx, userID string, targets []snapshotTarget) error {
+	hashes := make([]string, 0)
+	sizes := make(map[string]int64)
+	for _, t := range targets {
+		for _, e := range t.Entries {
+			if prev, ok := sizes[e.Hash]; !ok {
+				hashes = append(hashes, e.Hash)
+				sizes[e.Hash] = e.Size
+			} else if e.Size > prev {
+				sizes[e.Hash] = e.Size
+			}
+		}
+	}
+	if len(hashes) == 0 {
+		return nil
+	}
+
+	quotaBytes, usedBytes, err := s.userQuotaStatus(ctx, tx, userID)
+	if err != nil {
+		return err
+	}
+	if quotaBytes == nil {
+		return nil
+	}
+
+	rows, err := tx.Query(ctx, `SELECT hash, size, missing FROM blobs WHERE user_id = $1 AND hash = ANY($2)`, userID, hashes)
+	if err != nil {
+		return err
+	}
+	type existingBlob struct {
+		Hash    string
+		Size    int64
+		Missing bool
+	}
+	existing, err := pgx.CollectRows(rows, pgx.RowToStructByPos[existingBlob])
+	if err != nil {
+		return err
+	}
+	existingMap := make(map[string]existingBlob, len(existing))
+	for _, b := range existing {
+		existingMap[b.Hash] = b
+	}
+
+	var needed int64
+	for _, h := range hashes {
+		sz := sizes[h]
+		if eb, ok := existingMap[h]; ok {
+			if eb.Missing && sz > eb.Size {
+				diff := sz - eb.Size
+				if needed > math.MaxInt64-diff {
+					return errQuotaExceeded
+				}
+				needed += diff
+			}
+			continue
+		}
+		if needed > math.MaxInt64-sz {
+			return errQuotaExceeded
+		}
+		needed += sz
+	}
+	if needed == 0 {
+		return nil
+	}
+	inFlight := s.quota.inFlightExcluding(userID, sizes)
+	if exceedsQuota(quotaBytes, usedBytes, inFlight, needed) {
+		return errQuotaExceeded
+	}
+	return nil
+}

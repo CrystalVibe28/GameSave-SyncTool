@@ -313,6 +313,9 @@ func (s *Server) createSnapshot(w http.ResponseWriter, r *request) error {
 			out.SnapshotID, out.Status = *g.latest, "completed"
 			return linkBindings(ctx, tx, gameID, r.deviceID)
 		}
+		if err := s.checkSnapshotQuota(ctx, tx, r.userID, in.Targets); err != nil {
+			return err
+		}
 
 		if _, err := tx.Exec(ctx, `UPDATE snapshots SET status = 'failed' WHERE game_id = $1 AND device_id = $2 AND status = 'pending'`, gameID, r.deviceID); err != nil {
 			return err

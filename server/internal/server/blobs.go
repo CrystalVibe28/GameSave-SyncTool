@@ -177,6 +177,15 @@ func (s *Server) putBlob(w http.ResponseWriter, r *request) error {
 		return fail(503, "server_busy", "同時上傳數已滿，請稍後再試")
 	}
 
+	quotaRes, err := s.reserveBlobQuota(r.Context(), k, total)
+	if err != nil {
+		if errors.Is(err, errQuotaExceeded) {
+			s.blobs.Discard(k)
+		}
+		return err
+	}
+	defer quotaRes.release()
+
 	offset, done, err := s.blobs.Append(k, start, r.ContentLength, total, whole, body)
 	var wrong *blobstore.OffsetError
 	switch {
@@ -194,8 +203,10 @@ func (s *Server) putBlob(w http.ResponseWriter, r *request) error {
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(r.Context()), 10*time.Second)
 	defer cancel()
 	if done {
-		if _, err := s.db.Exec(ctx, `INSERT INTO blobs (user_id, hash, size) VALUES ($1, $2, $3)
-			ON CONFLICT (user_id, hash) DO UPDATE SET size = excluded.size, missing = false`, k.User, k.Hash, total); err != nil {
+		if err := s.commitBlobWithQuota(ctx, k, total, quotaRes); err != nil {
+			if errors.Is(err, errQuotaExceeded) {
+				_ = s.blobs.Remove(k)
+			}
 			return err
 		}
 	}
@@ -217,19 +228,24 @@ func (s *Server) putBlob(w http.ResponseWriter, r *request) error {
 
 func (s *Server) getStorage(w http.ResponseWriter, r *request) error {
 	out := struct {
-		Status     string `json:"status"`
-		UsedBytes  int64  `json:"usedBytes"`
-		FreeBytes  int64  `json:"freeBytes"`
-		TotalBytes int64  `json:"totalBytes"`
+		Status         string `json:"status"`
+		UsedBytes      int64  `json:"usedBytes"`
+		FreeBytes      int64  `json:"freeBytes"`
+		TotalBytes     int64  `json:"totalBytes"`
+		QuotaBytes     *int64 `json:"quotaBytes"`
+		QuotaUsedBytes int64  `json:"quotaUsedBytes"`
 	}{Status: "ok"}
 	if err := s.db.QueryRow(r.Context(), `SELECT coalesce(sum(size), 0)::bigint FROM blobs WHERE user_id = $1 AND NOT missing`, r.userID).Scan(&out.UsedBytes); err != nil {
+		return err
+	}
+	var err error
+	if out.QuotaBytes, out.QuotaUsedBytes, err = s.userQuotaStatus(r.Context(), s.db, r.userID); err != nil {
 		return err
 	}
 	if err := s.blobs.Check(); err != nil {
 		out.Status = "unavailable"
 		return writeJSON(w, 200, out)
 	}
-	var err error
 	if out.FreeBytes, out.TotalBytes, err = s.blobs.Space(); err != nil {
 		return err
 	}
