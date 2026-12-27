@@ -230,6 +230,27 @@ class VersionExportNotesTest {
   }
 
   @Test
+  fun cancellingStopsVerificationInsteadOfReportingADamagedArchive() {
+    val file = TestFileSpec("dir-save/a.sav", "save", "a.sav", "payload".toByteArray())
+    val zip = writeZipFile(
+      "cancel.zip",
+      listOf(
+        "manifest.json" to buildManifestJson(targetKeys = listOf("save"), files = listOf(file)),
+        file.archivePath to file.content
+      )
+    )
+    val transfer = Transfer("匯出", resumable = false)
+    transfer.begin(100)
+    assertThrowsMessage(TransferCancelled::class.java) {
+      verifyExportZip(zip, gameId, snapshotId) {
+        transfer.cancel()
+        transfer.advance(it.toLong())
+      }
+    }
+    assertEquals(file.content.size.toLong(), transfer.progress.value.done)
+  }
+
+  @Test
   fun rejectTruncatedZipWithoutCentralDirectory() {
     val files = listOf(TestFileSpec("dir-save/a.sav", "save", "a.sav", "payload".toByteArray()))
     val manifestBytes = buildManifestJson(targetKeys = listOf("save"), files = files)
