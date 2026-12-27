@@ -131,7 +131,6 @@ fun loadBuiltinCatalog(context: Context): CatalogBundle {
   return bundle
 }
 
-@Volatile
 private var builtinCache: CatalogBundle? = null
 
 enum class CatalogOrigin { NAS_APPROVED, CACHE, BUILTIN }

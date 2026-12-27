@@ -448,7 +448,7 @@ private fun validateMetadataText(value: String, maxRunes: Int, label: String, er
       errors.add("$label 不可為絕對路徑或含反斜線")
     catalogDriveRegex.containsMatchIn(value) ->
       errors.add("$label 不可為磁碟機路徑（如 C:/）")
-    '`' in value || "$(" in value ->
+    '`' in value || "\$(" in value ->
       errors.add("$label 不可包含反引號或 \$( 指令替換語法")
     else -> Unit
   }
@@ -622,8 +622,8 @@ fun validateCatalogGame(rawGame: CatalogGame): List<String> {
       if (!seenKeys.add(t.key)) errors.add("$label 有重複的目標 key「${t.key}」")
       if (t.kind != "file" && t.kind != "directory") errors.add("$tLabel kind 必須是 file 或 directory")
       checkCatalogTargetPath(t.kind, t.relativePath)?.let { errors.add("$tLabel relativePath：$it") }
-      checkCatalogPatterns("includePatterns", t.includePatterns, allowEmpty = false, tLabel, errors)
-      checkCatalogPatterns("excludePatterns", t.excludePatterns, allowEmpty = true, tLabel, errors)
+      checkCatalogPatterns("includePatterns", t.includePatterns, allowEmpty = false, label = tLabel, errors = errors)
+      checkCatalogPatterns("excludePatterns", t.excludePatterns, allowEmpty = true, label = tLabel, errors = errors)
     }
     for (i in p.targets.indices) {
       for (j in i + 1 until p.targets.size) {
