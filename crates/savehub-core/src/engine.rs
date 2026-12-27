@@ -176,8 +176,20 @@ impl Engine {
 
     /// 執行一個操作後接著同步。操作失敗時回傳錯誤；同步的錯誤只反映在狀態上。
     fn run(&self, game_id: &str, confirm_empty: Option<&str>, action: impl FnOnce() -> Result<()>) -> Result<Status> {
+        self.run_with_repair(game_id, confirm_empty, false, action)
+    }
+
+    fn run_with_repair(
+        &self,
+        game_id: &str,
+        confirm_empty: Option<&str>,
+        force_repair: bool,
+        action: impl FnOnce() -> Result<()>,
+    ) -> Result<Status> {
         let game_lock = self.game_lock(game_id);
         let _guard = lock(&game_lock);
+        // 手動 force 必須在同一把遊戲鎖之後才生效，避免背景同步搶先重填快取。
+        apply_repair_force(&mut lock(&self.repair_misses), game_id, force_repair);
         let before = self.status(game_id);
         self.set_status(game_id, Status::Syncing { done: 0, total: 0 });
         let ready = self.recover(game_id).and_then(|()| self.finish_pending(game_id));
@@ -190,7 +202,7 @@ impl Engine {
                     self.set_status(game_id, status.unwrap_or(Status::Error { message: e.to_string() }));
                     return Err(e);
                 }
-                self.sync_locked(game_id, confirm_empty)
+                self.sync_locked(game_id, confirm_empty, force_repair)
             }
         };
         let status = result.unwrap_or_else(|e| match e {
@@ -207,11 +219,10 @@ impl Engine {
         self.run(game_id, None, || Ok(()))
     }
 
-    /// 使用者明確要求重新檢查缺檔。只略過這一款遊戲的補傳快取；背景同步仍沿用防重試，
-    /// 且後續判斷仍走 held、排除規則與一般同步保護。
+    /// 使用者明確要求重新檢查缺檔。force 在取得同一遊戲鎖後才生效，並傳到
+    /// `skip_cached_repair`；背景同步維持 false。後續判斷仍走 held、排除規則與 UpToDate 保護。
     pub fn sync_repair(&self, game_id: &str) -> Result<Status> {
-        lock(&self.repair_misses).remove(game_id);
-        self.sync(game_id)
+        self.run_with_repair(game_id, None, true, || Ok(()))
     }
 
     /// 使用者確認要清空遠端目標。`seen` 是 `ConfirmEmpty` 的 token，已過期時會重新詢問。
@@ -368,10 +379,10 @@ impl Engine {
         Ok(out)
     }
 
-    fn sync_locked(&self, game_id: &str, confirm_empty: Option<&str>) -> Result<Status> {
+    fn sync_locked(&self, game_id: &str, confirm_empty: Option<&str>, force_repair: bool) -> Result<Status> {
         // 每一輪只做一個動作再重新判斷；檔案或遠端持續變動時留給下次
         for _ in 0..8 {
-            match self.step(game_id, confirm_empty) {
+            match self.step(game_id, confirm_empty, force_repair) {
                 Ok(Some(status)) => return Ok(status),
                 Ok(None) | Err(Error::LocalChanged) => {}
                 Err(e) if e.code() == "config_outdated" => {}
@@ -459,7 +470,7 @@ impl Engine {
     }
 
     /// 執行一個動作。回傳 None 表示需要重新判斷。
-    fn step(&self, game_id: &str, confirm_empty: Option<&str>) -> Result<Option<Status>> {
+    fn step(&self, game_id: &str, confirm_empty: Option<&str>, force_repair: bool) -> Result<Option<Status>> {
         // 上一輪可能替換到一半才失敗，不可拿途中的內容來判斷
         self.recover(game_id)?;
         if let Some(status) = self.interrupted(game_id)? {
@@ -565,7 +576,9 @@ impl Engine {
         }
 
         match action {
-            Plan::UpToDate if game.has_missing_blobs => self.repair_missing(&game, &bound, &local).map(Some),
+            Plan::UpToDate if game.has_missing_blobs => {
+                self.repair_missing(&game, &bound, &local, force_repair).map(Some)
+            }
             Plan::UpToDate => Ok(Some(Status::Synced)),
             Plan::Choose(keys) => Ok(Some(Status::Choose { keys })),
             Plan::Adopt(keys) => {
@@ -870,15 +883,15 @@ impl Engine {
     /// 最新版缺 blob、但本機與遠端沒有一般變更時的安全補傳。
     /// 一律直接按 hash 補傳 blob（不建立或 complete snapshot），因此多台裝置同時補傳不會假衝突，
     /// 也不改動本機 base、pending 或遠端 manifest。
-    fn repair_missing(&self, game: &Game, bound: &[Bound], local: &Files) -> Result<Status> {
+    fn repair_missing(&self, game: &Game, bound: &[Bound], local: &Files, force: bool) -> Result<Status> {
         let Some(latest_id) = game.latest.as_ref().map(|s| s.id.as_str()) else {
             return Ok(Status::Synced);
         };
         let attempt = (latest_id.to_string(), token(local), game.config_version);
         // 同一版本、設定與本機內容已試過仍缺檔時不重發整批 HEAD；旗標變 false 由輪詢直接帶來 Synced。
-        // 手動重新檢查會先清掉該遊戲快取，因此這裡仍只服務背景防重試。
+        // 手動 force 即使背景已重填快取也不可略過；背景呼叫維持 force=false。
         let cached = lock(&self.repair_misses);
-        if skip_cached_repair(cached.get(&game.id), &attempt, false) {
+        if skip_cached_repair(cached.get(&game.id), &attempt, force) {
             return Ok(Status::MissingBlobs {
                 message: missing_message(false),
             });
@@ -1418,6 +1431,34 @@ mod tests {
         assert!(!skip_cached_repair(Some(&attempt), &attempt, true));
         let changed = ("latest".to_string(), "other".to_string(), 3);
         assert!(!skip_cached_repair(Some(&attempt), &changed, false));
+    }
+
+    #[test]
+    fn manual_force_still_retries_after_background_refills_cache() {
+        let attempt = ("latest".to_string(), "token".to_string(), 3);
+        let mut cache = HashMap::from([("g".to_string(), attempt.clone())]);
+        // 若手動在取鎖前清快取，背景可在手動取得遊戲鎖前重填。
+        cache.insert("g".into(), attempt.clone());
+        assert!(skip_cached_repair(cache.get("g"), &attempt, false), "背景必須維持防重試");
+        assert!(
+            !skip_cached_repair(cache.get("g"), &attempt, true),
+            "手動 force 即使快取仍在也不可略過"
+        );
+        apply_repair_force(&mut cache, "g", true);
+        assert!(cache.get("g").is_none());
+        cache.insert("g".into(), attempt.clone());
+        assert!(!skip_cached_repair(cache.get("g"), &attempt, true));
+    }
+}
+
+/// 手動補傳的 force 只在呼叫端已持有該遊戲鎖之後套用。
+fn apply_repair_force(
+    cache: &mut HashMap<String, (String, String, i64)>,
+    game_id: &str,
+    force: bool,
+) {
+    if force {
+        cache.remove(game_id);
     }
 }
 
