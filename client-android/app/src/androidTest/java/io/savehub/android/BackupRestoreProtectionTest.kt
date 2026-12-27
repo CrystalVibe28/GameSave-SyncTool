@@ -116,13 +116,14 @@ class BackupRestoreProtectionTest {
     stage(backups, "new")
     backups.apply(plan, latest = null) { }
     val backup = library.dao.backups(game.id).single()
+    library.dao.clearTargets(game.id)
     library.dao.saveTargets(listOf(directoryTarget().copy(id = "t-rebuilt")))
     library.dao.bind(directoryBinding().copy(targetId = "t-rebuilt"))
     try {
       Restore(library, Api(SessionStore(app)), documents).preview(game, Source.BACKUP, backup.id)
       fail("重建目標後不可套用舊備份")
     } catch (e: Exception) {
-      assertTrue(e.message!!.contains("同步目標已重建") || e.message!!.contains("重新指定"))
+      assertTrue(e.message!!.contains("同步目標已重建"))
     }
   }
 
