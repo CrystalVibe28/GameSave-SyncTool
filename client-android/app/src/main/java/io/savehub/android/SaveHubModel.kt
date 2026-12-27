@@ -191,18 +191,30 @@ class SaveHubModel(application: Application) : AndroidViewModel(application) {
     val id = before.game?.id ?: return before.copy(games = library.dao.games())
     if (library.dao.games().none { it.id == id }) return cached().copy(message = "這款遊戲已從伺服器移除", storage = before.storage)
     library.refreshGame(id)
-    val fresh = cached(id)
-    // 封存或解封後，先前的掃描與比對一律作廢，必須重新掃描。
-    val same = before.game?.isArchived == fresh.game?.isArchived
-    return before.copy(
-      scan = before.scan.takeIf { same }, review = before.review.takeIf { same },
-      games = fresh.games, game = fresh.game, targets = fresh.targets, bindings = fresh.bindings,
+    return before.withGame(cached(id)).copy(
       versions = before.versions?.let {
         if (it.source == Source.HISTORY) it.copy(versions = library.history(id, it.filter), cachedAt = null) else it
       },
       conflicts = before.conflicts?.let { Conflicts(library, api).open(id) }
     )
   }
+
+  // 保留目前畫面，只換上剛讀到的遊戲與目標。
+  private fun Screen.withGame(fresh: Screen): Screen {
+    // 封存或解封後，先前的掃描與比對一律作廢，必須重新掃描。
+    val same = game?.isArchived == fresh.game?.isArchived
+    return copy(
+      scan = scan.takeIf { same }, review = review.takeIf { same },
+      games = fresh.games, game = fresh.game, targets = fresh.targets, bindings = fresh.bindings
+    )
+  }
+
+  // 無法重新讀取時沿用原畫面。
+  private fun latestOr(state: Screen): Screen = runCatching {
+    val id = checkNotNull(state.game).id
+    current.refreshGame(id)
+    state.withGame(cached(id))
+  }.getOrDefault(state)
 
   fun setBackground(enabled: Boolean, unmetered: Boolean, charging: Boolean) {
     val account = screen.account ?: return
@@ -623,7 +635,14 @@ class SaveHubModel(application: Application) : AndroidViewModel(application) {
     val game = checkNotNull(state.game)
     val list = checkNotNull(state.versions)
     check(list.source == Source.HISTORY) // 編輯期間清單可能已被動重讀，版本是否仍存在由伺服器判定
-    val updated = snapshotNotes.update(game.id, version.id, rawNote)
+    game.requireActive()
+    val updated = try {
+      snapshotNotes.update(game.id, version.id, rawNote)
+    } catch (e: VersionActionException) {
+      if ((e.cause as? ApiError)?.code != "game_archived") throw e
+      // 剛被其他裝置封存：帶回最新狀態以停用儲存，草稿仍留在編輯視窗。
+      return@action latestOr(state).copy(message = explain(e))
+    }
     val success = if (updated.note.isEmpty()) "已清空版本備註。" else "已更新版本備註。"
     try {
       current.refreshGame(game.id)
@@ -640,15 +659,11 @@ class SaveHubModel(application: Application) : AndroidViewModel(application) {
   }
 
   fun prepareExport(version: Version) = action("下載並驗證版本匯出檔", transfer = true, resumable = false) { state ->
-    val game = checkNotNull(state.game)
     val list = checkNotNull(state.versions)
     check(list.source == Source.HISTORY && version in list.versions)
-    val targets = runCatching {
-      current.refreshGame(game.id)
-      current.dao.targets(game.id)
-    }.getOrElse { state.targets }
-    val staged = snapshotExporter.downloadAndVerify(game, version, targets)
-    state.copy(targets = targets, stagedExport = staged)
+    val latest = latestOr(state)
+    val staged = snapshotExporter.downloadAndVerify(checkNotNull(latest.game), version, latest.targets)
+    latest.copy(stagedExport = staged)
   }
 
   fun saveExport(uri: Uri) {

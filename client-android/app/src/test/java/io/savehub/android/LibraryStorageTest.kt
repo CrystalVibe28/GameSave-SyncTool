@@ -214,6 +214,30 @@ class LibraryStorageTest {
   }
 
   @Test
+  fun archivedGamesAllowExportButNotNotes() {
+    for (status in listOf("completed", "conflicted")) {
+      val version = Version("v1", "desktop", "2026-01-01T00:00:00Z", null, 1, status)
+      assertTrue(noteWritable(game, version))
+      assertFalse(noteWritable(archived, version))
+      assertTrue(exportable(version))
+    }
+    val trashed = Version("v1", "desktop", "2026-01-01T00:00:00Z", null, 1, "trashed")
+    assertFalse(noteWritable(game, trashed))
+    assertFalse(exportable(trashed))
+  }
+
+  // 畫面依原始錯誤代碼判斷是否剛被封存，以重讀遊戲並停用儲存。
+  @Test
+  fun noteRejectedByArchivingKeepsTheServerCode() {
+    val server = object : Api(SessionStore(app)) {
+      override fun json(method: String, path: String, body: JSONObject?): JSONObject =
+        throw ApiError(409, "game_archived", "遊戲已封存")
+    }
+    val error = assertThrows(VersionActionException::class.java) { SnapshotNotes(server).update("g1", "v1", "草稿") }
+    assertEquals("game_archived", (error.cause as ApiError).code)
+  }
+
+  @Test
   fun pinnedBackupsAreNeverPrunedNorCounted() {
     val backups = List(5) { Backup("b$it", "g1", 100L - it, 1, "digest", pinned = it == 1 || it == 4) }
     assertEquals(listOf("b3"), backupsToPrune(backups, 2).map { it.id })

@@ -402,7 +402,7 @@ private fun GameDetail(model: SaveHubModel, state: Screen, game: Game, pickRoot:
         Latest(game)
         game.archivedAt?.let {
           Text("已封存 · ${localTime(it)}", color = MaterialTheme.colorScheme.primary, fontWeight = FontWeight.Bold)
-          Hint("所有裝置都已停止同步，伺服器不會清理歷史版本。仍可手動下載、還原到本機或查看歷史版本。")
+          Hint("所有裝置都已停止同步，伺服器不會清理歷史版本。仍可手動下載、還原到本機，或查看與匯出歷史版本。")
           Button(onClick = { model.setArchived(false) }, modifier = Modifier.fillMaxWidth()) { Text("解封遊戲") }
         }
         if (game.conflicts > 0) {
@@ -645,7 +645,7 @@ private fun ConfirmUpload(model: SaveHubModel, review: Review) {
 private fun Versions(model: SaveHubModel, list: VersionList, game: Game) {
   val local = list.source == Source.BACKUP
   val trashed = !local && list.filter == HistoryFilter.TRASHED
-  // 離線快取只有摘要；還原、釘選與發布都需要伺服器確認。
+  // 離線快取只有摘要；還原、匯出、編輯備註、釘選與發布都需要伺服器。
   val online = list.cachedAt == null
   // 封存期間不可改動伺服器上的版本，本機備份不受影響。
   val writable = local || !game.isArchived
@@ -666,7 +666,7 @@ private fun Versions(model: SaveHubModel, list: VersionList, game: Game) {
           }
         }
         val subtitle = when {
-          !local && game.isArchived -> "遊戲已封存，伺服器不會清理這些版本。仍可還原到本機；釘選與發布需先解封。"
+          !local && game.isArchived -> "遊戲已封存，伺服器不會清理這些版本。仍可還原到本機或匯出 ZIP；編輯備註、釘選與發布需先解封。"
           local -> "還原前自動建立，可離線使用。每款遊戲保留最近 ${model.screen.backupLimit} 份，釘選的備份另外保留。"
           list.filter == HistoryFilter.COMPLETED -> "選擇版本以比對差異。從這裡還原只會影響本機；釘選的版本不會被自動清理。"
           list.filter == HistoryFilter.CONFLICTED ->
@@ -676,7 +676,7 @@ private fun Versions(model: SaveHubModel, list: VersionList, game: Game) {
         Hint(subtitle)
         list.cachedAt?.let {
           Text(
-            "目前顯示離線快取，讀取時間 ${localTime(Instant.ofEpochMilli(it).toString())}，可能不是最新狀態。連線後按「重新整理」才能還原、釘選或發布。",
+            "目前顯示離線快取，讀取時間 ${localTime(Instant.ofEpochMilli(it).toString())}，可能不是最新狀態。連線後按「重新整理」才能還原、匯出、編輯備註、釘選或發布。",
             color = MaterialTheme.colorScheme.error
           )
         }

@@ -105,6 +105,8 @@ fun EditVersionNoteDialog(
   var draft by remember(edit) { mutableStateOf(edit.draft) }
   val validationError = validateNoteInput(draft)
   val count = noteCodePointCount(draft)
+  // 編輯期間可能被其他裝置封存。只停用編輯與儲存，保留草稿供複製或解封後送出。
+  val writable = noteWritable(game, version)
   AlertDialog(
     onDismissRequest = onDismiss,
     properties = DialogProperties(dismissOnClickOutside = false),
@@ -114,7 +116,9 @@ fun EditVersionNoteDialog(
         Modifier.verticalScroll(rememberScrollState()),
         verticalArrangement = Arrangement.spacedBy(10.dp)
       ) {
-        if (!notice.isNullOrBlank()) DialogNotice(notice)
+        if (game.isArchived) {
+          DialogNotice("遊戲已封存，無法編輯或儲存備註。內容會保留到關閉此視窗為止，可先複製；若由其他裝置解封，即可在此繼續編輯與儲存。")
+        } else if (!notice.isNullOrBlank()) DialogNotice(notice)
         Text(game.name, style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.Bold)
         Text(
           "${version.device} · ${formatVersionTimestamp(version.time)} · ${version.count} 個檔案",
@@ -124,6 +128,7 @@ fun EditVersionNoteDialog(
         OutlinedTextField(
           value = draft,
           onValueChange = { draft = it },
+          readOnly = !writable,
           label = { Text("備註內容（可換行，留空可清空）") },
           minLines = 3,
           maxLines = 6,
@@ -143,13 +148,13 @@ fun EditVersionNoteDialog(
             color = MaterialTheme.colorScheme.onSurfaceVariant
           )
         }
-        if (draft.isNotEmpty()) {
+        if (writable && draft.isNotEmpty()) {
           TextButton(onClick = { draft = "" }) { Text("清空內容") }
         }
       }
     },
     confirmButton = {
-      Button(onClick = { onSave(draft) }, enabled = validationError == null) { Text("儲存") }
+      Button(onClick = { onSave(draft) }, enabled = writable && validationError == null) { Text("儲存") }
     },
     dismissButton = {
       TextButton(onClick = onDismiss) { Text("取消") }
