@@ -57,6 +57,7 @@ fn fixture() -> Fixture {
                 id: "s1".into(),
                 device_id: "d1".into(),
                 device_name: "桌機".into(),
+                status: "completed".into(),
                 pinned: false,
                 file_count,
                 total_bytes,

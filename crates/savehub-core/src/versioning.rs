@@ -547,6 +547,7 @@ mod tests {
             "id": id,
             "deviceId": "d1",
             "deviceName": "桌機",
+            "status": "completed",
             "pinned": false,
             "fileCount": 0,
             "totalBytes": 0,
@@ -563,6 +564,7 @@ mod tests {
 
     fn snapshot_json(note: Option<&str>) -> Vec<u8> {
         let mut value = summary_json("s1", note);
+        value["gameId"] = json!("g1");
         value["targetKeys"] = json!(["save"]);
         value["manifest"] = json!({ "entries": [] });
         serde_json::to_vec(&value).unwrap()
