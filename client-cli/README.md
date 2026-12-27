@@ -135,12 +135,13 @@ journalctl --user -u savehubd -f
 ### 控制
 
 ```bash
-savehub daemon status                    # 連線、變更偵測方式與各遊戲狀態
+savehub daemon status                    # 連線、變更偵測方式與各遊戲狀態（封存顯示「已封存，暫停同步」）
 savehub daemon sync ["Hollow Knight"]    # 要求立即同步；省略時為所有開啟自動同步的遊戲
 savehub daemon stop                      # 等目前的同步結束後停止
 ```
 
 - `sync` 只送出要求，不等待結果。明確指定的遊戲即使關閉自動同步也會同步一次；已封存的遊戲會拒絕，不會上傳或下載。
+- `status` 列出各遊戲狀態。遊戲已封存，或剛解封但核心狀態仍是 `archived` 時，顯示「已封存，暫停同步」；若本機還有未上傳變更，會一併說明。
 - 其他 `savehub` 命令需要獨占資料目錄，`savehubd` 執行期間會被拒絕。處理衝突的步驟：
 
   ```bash

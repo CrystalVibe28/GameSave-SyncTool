@@ -22,7 +22,7 @@ savehub restore
 savehub history
 ```
 
-已接上共用核心的版本管理功能（用法見 [`client-cli/README.md`](../../client-cli/README.md)）：儲存配額、遊戲封存／解封、版本備註、整版 ZIP 匯出，以及以 `restore --path` 還原單一檔案。整版還原在預覽沒有可套用目標時會拒絕，避免沒換任何檔案卻回報成功或進入 Held。
+已接上共用核心的版本管理功能（用法見 [`client-cli/README.md`](../../client-cli/README.md)）：儲存配額、遊戲封存／解封、版本備註、整版 ZIP 匯出，以及以 `restore --path` 還原單一檔案。整版還原在預覽沒有可套用目標時會拒絕，避免沒換任何檔案卻回報成功或進入 Held。`savehub daemon status` 以中文顯示封存狀態。
 
 遊戲清單不在 CLI 第一版。WebSocket 即時通知與 `savehubd` 於 Phase 6 加入，規則見下方同步策略。
 
