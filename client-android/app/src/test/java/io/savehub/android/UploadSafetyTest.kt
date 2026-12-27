@@ -21,6 +21,22 @@ class UploadSafetyTest {
   fun uploadConflictRetriesResetAfterSuccessfulChunk() {
     assertEquals(0, uploadConflictRetriesAfterProgress(3, true))
     assertEquals(3, uploadConflictRetriesAfterProgress(3, false))
+    assertEquals(1, nextUploadConflictRetry(5, true, true))
+    assertEquals(4, nextUploadConflictRetry(3, false, true))
+    assertNull(nextUploadConflictRetry(5, false, true))
+    assertNull(nextUploadConflictRetry(1, false, false))
+  }
+
+  @Test
+  fun configChangeWithoutLatestCannotPreviewRemote() {
+    val game = Game("g", "遊戲", 2, 0, null, null, null, 0)
+    val review = Review(
+      scan = Scan(game, emptyList()), removed = emptyList(), changed = 1, emptied = emptySet(),
+      latest = null, previousBase = "v1", unlinked = emptySet(), first = emptySet(),
+      remoteChanges = setOf("save"), downloadOnly = false, configChanged = true
+    )
+    assertFalse(canPreviewRemote(review))
+    assertTrue(review.downloadKeys.isNotEmpty())
   }
 
   @Test

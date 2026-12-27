@@ -495,7 +495,7 @@ private fun Browser(model: SaveHubModel, folder: Folder) {
 
 @Composable
 private fun ChooseDirection(model: SaveHubModel, review: Review, chooseLocal: () -> Unit) {
-  val latest = checkNotNull(review.latest)
+  val latest = review.latest
   val keys = review.downloadKeys
   val local = remember(review) { review.scan.targets.filter { it.target.key in keys }.flatMap { it.entries } }
   val saved = remember(review) { local.maxByOrNull { Instant.parse(it.modifiedAt) }?.modifiedAt }
@@ -512,7 +512,11 @@ private fun ChooseDirection(model: SaveHubModel, review: Review, chooseLocal: ()
         Text("比對目標　${keys.joinToString("、")}")
         Heading("本機選定目標 · ${local.size} 個檔案")
         Hint("存檔時間　${saved?.let(::localTime) ?: "無存檔"}")
-        VersionSummary("伺服器最新版（整款遊戲）", latest, false, highlight = true)
+        if (latest != null) {
+          VersionSummary("伺服器最新版（整款遊戲）", latest, false, highlight = true)
+        } else {
+          Hint("伺服器目前沒有最新版，無法改用遠端內容。")
+        }
         if (review.downloadOnly) {
           Hint(if (review.first.isNotEmpty()) "本機目標是空的，請先下載存檔，避免清空遠端進度。"
             else "本機沒有其他變更，建議下載遠端的新進度。")
@@ -541,10 +545,12 @@ private fun ChooseDirection(model: SaveHubModel, review: Review, chooseLocal: ()
             items(review.removed) { path -> Hint("遠端移除　$path") }
           }
         }
-        Button(onClick = { model.chooseRemote(review) }, modifier = Modifier.fillMaxWidth()) {
-          Text("採用遠端 · 預覽下載")
+        if (canPreviewRemote(review)) {
+          Button(onClick = { model.chooseRemote(review) }, modifier = Modifier.fillMaxWidth()) {
+            Text("採用遠端 · 預覽下載")
+          }
+          Hint("只會套用上述目標。覆寫前會再次確認並備份本機存檔。")
         }
-        Hint("只會套用上述目標。覆寫前會再次確認並備份本機存檔。")
         if (!review.downloadOnly) {
           OutlinedButton(onClick = chooseLocal, modifier = Modifier.fillMaxWidth()) {
             Text(if (review.willConflict) "上傳本機並保留兩版" else "採用本機 · 預覽上傳")

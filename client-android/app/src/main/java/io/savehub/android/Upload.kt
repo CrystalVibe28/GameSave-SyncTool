@@ -32,10 +32,9 @@ data class Review(
     downloadKeys.flatMap { remoteRemoved[it].orEmpty() }.sorted()
 }
 
+internal const val MAX_UPLOAD_CONFLICT_RETRIES = 5
+
 class Upload(private val library: Library, private val api: Api, private val documents: Documents) {
-  private companion object {
-    const val MAX_UPLOAD_CONFLICT_RETRIES = 5
-  }
 
   private val dao = library.dao
 
@@ -255,18 +254,16 @@ class Upload(private val library: Library, private val api: Api, private val doc
             if (api.putBlob(entry.hash, chunk, offset, entry.size)) return
             offset += chunk.size
             progressed = true
-            conflicts = 0
+            conflicts = uploadConflictRetriesAfterProgress(conflicts, true)
           } while (offset < entry.size)
         }
         error("伺服器未確認檔案上傳完成")
       } catch (e: ApiError) {
-        if (progressed) {
-          conflicts = 0
-          progressed = false
-        }
         val retryable = e.status == 409 &&
           (e.code == "upload_offset_mismatch" || e.code == "upload_in_progress")
-        if (!retryable || ++conflicts > MAX_UPLOAD_CONFLICT_RETRIES) throw e
+        val next = nextUploadConflictRetry(conflicts, progressed, retryable) ?: throw e
+        conflicts = next
+        progressed = false
         if (e.code == "upload_in_progress") {
           try {
             Thread.sleep(minOf(500L * conflicts, 2_000L))
@@ -287,6 +284,14 @@ internal fun missingLocalUploads(missingHashes: List<String>, blobs: Map<String,
 
 internal fun uploadConflictRetriesAfterProgress(conflicts: Int, progressed: Boolean) =
   if (progressed) 0 else conflicts
+
+internal fun nextUploadConflictRetry(conflicts: Int, progressed: Boolean, retryable: Boolean): Int? {
+  if (!retryable) return null
+  val next = uploadConflictRetriesAfterProgress(conflicts, progressed) + 1
+  return next.takeIf { it <= MAX_UPLOAD_CONFLICT_RETRIES }
+}
+
+internal fun canPreviewRemote(review: Review) = review.latest != null
 
 internal fun isConfigSettled(confirmed: Int?, current: Int, base: String?) =
   confirmed == current || (confirmed == null && base == null)
