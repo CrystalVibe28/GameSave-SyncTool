@@ -359,6 +359,14 @@ func (s *Server) putBlob(w http.ResponseWriter, r *request) error {
 		},
 	}
 
+	if start+r.ContentLength == total {
+		// 這段收滿後檔案會先改名、才登記到 blobs。先記下待刪項目，登記前崩潰或失敗時由清理回收；
+		// 登記成功會在同一個 transaction 移除它，期間持有 TryLock，清理不會碰到
+		if _, err := s.db.Exec(r.Context(), `INSERT INTO blob_deletions (user_id, hash) VALUES ($1, $2) ON CONFLICT DO NOTHING`, k.User, k.Hash); err != nil {
+			return err
+		}
+	}
+
 	offset, done, err := s.blobs.Append(k, start, r.ContentLength, total, whole, uploadBody)
 	var wrong *blobstore.OffsetError
 	switch {
@@ -386,7 +394,7 @@ func (s *Server) putBlob(w http.ResponseWriter, r *request) error {
 					SET size = excluded.size, missing = false, unreferenced_since = NULL`, k.User, k.Hash, total); err != nil {
 				return err
 			}
-			// 清除先前可能殘留的待刪記錄，避免重傳後被舊 GC 佇列誤刪
+			// 清除上傳前記下的（或先前 GC 殘留的）待刪記錄，避免新檔案被回收
 			_, err := tx.Exec(ctx, `DELETE FROM blob_deletions WHERE user_id = $1 AND hash = $2`, k.User, k.Hash)
 			return err
 		}); dbErr != nil {

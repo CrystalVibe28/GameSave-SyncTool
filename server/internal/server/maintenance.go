@@ -261,23 +261,29 @@ func (s *Server) purgeBlobDeletionLocked(ctx context.Context, k blobstore.Key) e
 	if err := s.checkStorage(); err != nil {
 		return err
 	}
-	// 若同一個 hash 已被重新寫入 blobs，絕不刪磁碟檔，只清除過時的待刪記錄
-	var exists bool
-	if err := s.db.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM blobs WHERE user_id = $1 AND hash = $2)`, k.User, k.Hash).Scan(&exists); err != nil {
-		return err
-	}
-	if exists {
-		_, err := s.db.Exec(ctx, `DELETE FROM blob_deletions WHERE user_id = $1 AND hash = $2`, k.User, k.Hash)
-		return err
-	}
-	if err := s.blobs.Remove(k); err != nil {
-		if errors.Is(err, blobstore.ErrUnavailable) {
-			return errStorageUnavailable
+	return s.tx(ctx, func(tx pgx.Tx) error {
+		// 上傳請求逾時後，登記 blob 的 COMMIT 仍可能在進行；先鎖定待刪記錄等它結束，記錄已消失就代表登記成功
+		tag, err := tx.Exec(ctx, `SELECT 1 FROM blob_deletions WHERE user_id = $1 AND hash = $2 FOR UPDATE`, k.User, k.Hash)
+		if err != nil || tag.RowsAffected() == 0 {
+			return err
 		}
+		// 若同一個 hash 已在 blobs（含標記遺失者），絕不刪磁碟檔，只清除過時的待刪記錄。
+		// 必須是獨立的一句，才看得到等待鎖期間提交的登記
+		var exists bool
+		if err := tx.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM blobs WHERE user_id = $1 AND hash = $2)`, k.User, k.Hash).Scan(&exists); err != nil {
+			return err
+		}
+		if !exists {
+			if err := s.blobs.Remove(k); err != nil {
+				if errors.Is(err, blobstore.ErrUnavailable) {
+					return errStorageUnavailable
+				}
+				return err
+			}
+		}
+		_, err = tx.Exec(ctx, `DELETE FROM blob_deletions WHERE user_id = $1 AND hash = $2`, k.User, k.Hash)
 		return err
-	}
-	_, err := s.db.Exec(ctx, `DELETE FROM blob_deletions WHERE user_id = $1 AND hash = $2`, k.User, k.Hash)
-	return err
+	})
 }
 
 // Verify 比對資料庫與磁碟，更新每個 blob 的遺失標記，回傳檢查數與問題數。

@@ -713,6 +713,51 @@ func TestBlobDeletionRetryAndReuploadSafety(t *testing.T) {
 	c.send("GET", "/api/v1/blobs/"+reupHash, nil).want(200)
 }
 
+// 檔案已改名但登記 blobs 失敗：沒有對應列的檔案要能回收，已有對應列的檔案不可刪除。
+func TestUnregisteredBlobFileIsReclaimed(t *testing.T) {
+	e := newEnv(t)
+	e.user("alice")
+	c := e.login("alice", "pc")
+	uid := e.userID("alice")
+	path := func(content string) string {
+		return filepath.Join(e.dir, uid, sum(content)[:2], sum(content))
+	}
+
+	c.put("repaired").want(204)
+	if err := os.Remove(path("repaired")); err != nil {
+		t.Fatal(err)
+	}
+	e.exec(`UPDATE blobs SET missing = true`)
+	e.exec(`ALTER TABLE blobs ADD CONSTRAINT reject_register CHECK (missing)`)
+	for _, content := range []string{"unregistered", "repaired"} {
+		c.put(content).want(500)
+		if _, err := os.Stat(path(content)); err != nil {
+			t.Fatalf("setup: %s was not finalized: %v", content, err)
+		}
+	}
+	if n := e.count(`SELECT count(*) FROM blob_deletions`); n != 2 {
+		t.Fatalf("%d files queued, want 2", n)
+	}
+	e.exec(`ALTER TABLE blobs DROP CONSTRAINT reject_register`)
+
+	e.cleanup()
+	if _, err := os.Stat(path("unregistered")); !os.IsNotExist(err) {
+		t.Fatalf("unregistered file still exists: %v", err)
+	}
+	if _, err := os.Stat(path("repaired")); err != nil {
+		t.Fatalf("file with a blobs row was removed: %v", err)
+	}
+	for _, content := range []string{"unregistered", "repaired"} {
+		c.put(content).want(204)
+	}
+	if n := e.count(`SELECT count(*) FROM blob_deletions`); n != 0 {
+		t.Fatalf("%d queue entries left", n)
+	}
+	e.cleanup()
+	c.send("GET", "/api/v1/blobs/"+sum("unregistered"), nil).want(200)
+	c.send("GET", "/api/v1/blobs/"+sum("repaired"), nil).want(200)
+}
+
 // 清理與建立 snapshot 同時搶同一個 blob：server 說存在的 blob 就必須真的存在。
 func TestCleanupNeverRemovesReferencedBlob(t *testing.T) {
 	e := newEnv(t)
