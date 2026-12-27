@@ -271,6 +271,7 @@ class Library(context: Context, val account: Account, private val api: Api) {
     (e.status in 400..499 && e.status !in setOf(401, 408, 429) && e.code.isNotEmpty())
 
   // 回應遺失時，在下次比對、下載或改綁前重送同一請求以取得原結果，避免和自己的版本衝突。
+  // 請求可能以舊設定建立，而快取的遊戲已是新設定，因此重送成功只更新基準，不確認設定版本。
   fun reconcilePendingUpload(gameId: String) {
     val state = dao.upload(gameId) ?: return
     try {
@@ -319,10 +320,7 @@ class Library(context: Context, val account: Account, private val api: Api) {
       throw e
     }
     dao.saveUpload(when (created.getString("status")) {
-      "completed" -> {
-        dao.games().find { it.id == gameId }?.let { confirmConfig(gameId, it.configVersion) }
-        state.settled(created.getString("snapshotId"))
-      }
+      "completed" -> state.settled(created.getString("snapshotId"))
       // 保留 operationId，相同內容再次上傳時可接續缺少的檔案。
       "pending" -> state.copy(pendingCreateDigest = null)
       "conflicted" -> state.settled()
@@ -350,7 +348,6 @@ class Library(context: Context, val account: Account, private val api: Api) {
       "無法確認上傳結果，請重新整理"
     }
     dao.saveUpload(state.settled(snapshot))
-    dao.games().find { it.id == state.gameId }?.let { confirmConfig(state.gameId, it.configVersion) }
   }
 
   fun link(parts: List<ScannedTarget>) {

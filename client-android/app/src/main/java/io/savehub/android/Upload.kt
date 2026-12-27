@@ -142,7 +142,8 @@ class Upload(private val library: Library, private val api: Api, private val doc
       configChanged)
   }
 
-  fun submit(review: Review) {
+  // 背景同步必須傳入 settleConfig = false，只有使用者操作才能確認設定版本。
+  fun submit(review: Review, settleConfig: Boolean = true) {
     check(!review.downloadOnly) { "請先下載遠端存檔" }
     val expected = review.scan
     val (game, unlinked) = verify(expected)
@@ -199,7 +200,10 @@ class Upload(private val library: Library, private val api: Api, private val doc
     dao.saveUpload(pending)
     val created = library.create(pending, body)
     when (created.getString("status")) {
-      "completed" -> return
+      "completed" -> {
+        if (settleConfig) library.confirmConfig(game.id, game.configVersion)
+        return
+      }
       "failed" -> error("上傳已逾時，請重新比較後再上傳")
       "conflicted" -> throw ApiError(409, "snapshot_conflict", "兩個版本都已保存，請先處理同步衝突")
     }
@@ -219,6 +223,7 @@ class Upload(private val library: Library, private val api: Api, private val doc
     val ready = prepared.copy(pendingSnapshot = created.getString("snapshotId"))
     dao.saveUpload(ready)
     library.complete(ready)
+    if (settleConfig) library.confirmConfig(game.id, game.configVersion)
   }
 
   private fun abandonMissingRemoteBlobs(gameId: String, snapshotId: String) {

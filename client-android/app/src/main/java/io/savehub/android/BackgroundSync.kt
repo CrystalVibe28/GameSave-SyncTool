@@ -266,7 +266,7 @@ class BackgroundSyncWorker(context: Context, params: WorkerParameters) : Corouti
       AutoStep.NOTHING -> return
       AutoStep.UPLOAD -> {
         requireActive(gameId)
-        upload.submit(review)
+        upload.submit(review, settleConfig = false)
       }
       AutoStep.DOWNLOAD -> {
         val restore = Restore(library, api, documents)
