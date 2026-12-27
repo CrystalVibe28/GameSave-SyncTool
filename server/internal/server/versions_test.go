@@ -94,7 +94,7 @@ func TestArchiveMakesGameReadOnly(t *testing.T) {
 		t.Fatal("archived game missing from the list")
 	}
 	for _, path := range []string{"/games/" + game + "/snapshots", "/games/" + game + "/sync-targets", "/games/" + game + "/retention",
-		"/snapshots/" + v1, "/conflicts/" + conflict, "/blobs/" + sum("v1")} {
+		"/snapshots/" + v1, "/snapshots/" + v1 + "/export", "/conflicts/" + conflict, "/blobs/" + sum("v1")} {
 		a.do("GET", path, nil).want(200)
 	}
 	b.bind(target, true)

@@ -298,7 +298,7 @@ func (s *Store) Verify(k Key, size int64, checksum bool) error {
 		return err
 	}
 	if fi.Size() != size {
-		return fmt.Errorf("size is %d, expected %d", fi.Size(), size)
+		return fmt.Errorf("%w: size is %d, expected %d", ErrHashMismatch, fi.Size(), size)
 	}
 	if !checksum {
 		return nil

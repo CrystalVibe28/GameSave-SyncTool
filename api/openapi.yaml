@@ -970,6 +970,73 @@ paths:
               schema:
                 $ref: "#/components/schemas/Error"
 
+  /api/v1/snapshots/{snapshotId}/export:
+    get:
+      operationId: exportSnapshot
+      tags: [snapshots]
+      summary: 匯出指定版本的整款遊戲
+      description: |
+        把此版本涵蓋的所有目標串流成一個 ZIP。唯讀：不改變最新版、綁定或裝置的 base，封存的遊戲也可匯出。
+        可匯出 completed 與 conflicted；conflicted 只含該裝置提交的目標（見 `targetKeys`）。
+
+        ZIP 內容：
+
+        - `manifest.json`：第一個項目，格式見 `ExportManifest`。
+        - `dir-<targetKey>/<path>`：`kind=directory` 目標的檔案。
+        - `file-<targetKey>`：`kind=file` 目標的檔案；server 不知道原始檔名。
+
+        **沒有 `Content-Length`，也不支援 `Range`**，失敗時需從頭下載。
+        開始傳送前能預知的問題會以下列錯誤碼回報；傳送途中才發現的損壞或讀取失敗，server 會中斷連線且不寫入 ZIP 的中央目錄。
+
+        Client 必須先寫入暫存檔，以下全部通過後才可當作成功：
+
+        1. HTTP 回應正常結束，沒有傳輸錯誤。
+        2. 能以中央目錄開啟 ZIP，且支援此 `formatVersion`。
+        3. 除了 `manifest.json`，項目名稱與 `files[].archivePath` 完全相同，沒有缺少、多餘或重複。
+        4. 每個項目解壓後的長度與 SHA-256 符合 `size` 與 `hash`。
+      parameters:
+        - $ref: "#/components/parameters/SnapshotId"
+      responses:
+        "200":
+          description: ZIP 串流
+          headers:
+            Content-Disposition:
+              schema:
+                type: string
+              description: 建議檔名 `savehub-<snapshotId>.zip`
+          content:
+            application/zip: {}
+        "400":
+          description: 引用的 blob 已遺失或損壞（snapshot_blobs_missing），或版本含有無法安全解壓縮的路徑（validation_error）
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "401":
+          description: 未授權
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "404":
+          description: Snapshot 不存在
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "409":
+          description: Snapshot 尚未完成或已失敗（snapshot_not_completed）
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "503":
+          description: 儲存區無法使用（storage_unavailable）
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+
   /api/v1/snapshots/{snapshotId}/complete:
     post:
       operationId: completeSnapshot
@@ -2177,6 +2244,54 @@ components:
                 $ref: "#/components/schemas/SyncTargetKey"
             manifest:
               $ref: "#/components/schemas/Manifest"
+
+    ExportManifest:
+      type: object
+      description: 匯出 ZIP 內 `manifest.json` 的內容。遇到不認得的 `formatVersion` 應拒絕，不認得的欄位應忽略
+      required:
+        - formatVersion
+        - exportedAt
+        - game
+        - snapshot
+        - targetKeys
+        - files
+      properties:
+        formatVersion:
+          type: integer
+          const: 1
+        exportedAt:
+          type: string
+          format: date-time
+        game:
+          type: object
+          required:
+            - id
+            - name
+          properties:
+            id:
+              type: string
+              format: uuid
+            name:
+              type: string
+        snapshot:
+          $ref: "#/components/schemas/SnapshotSummary"
+        targetKeys:
+          type: array
+          description: 此版本涵蓋的目標，包括沒有任何檔案的目標
+          items:
+            $ref: "#/components/schemas/SyncTargetKey"
+        files:
+          type: array
+          items:
+            allOf:
+              - type: object
+                required:
+                  - archivePath
+                properties:
+                  archivePath:
+                    type: string
+                    description: 檔案在 ZIP 內的路徑，使用 `/` 分隔
+              - $ref: "#/components/schemas/ManifestEntry"
 
     Conflict:
       type: object

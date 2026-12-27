@@ -366,7 +366,7 @@ func (s *Server) createSnapshot(w http.ResponseWriter, r *request) error {
 	return writeJSON(w, status, out)
 }
 
-func missingBlobs(ctx context.Context, tx pgx.Tx, userID, snapshotID string) ([]string, error) {
+func missingBlobs(ctx context.Context, tx querier, userID, snapshotID string) ([]string, error) {
 	rows, err := tx.Query(ctx, `SELECT DISTINCT f.hash FROM snapshot_files f
 		LEFT JOIN blobs b ON b.user_id = $1 AND b.hash = f.hash AND NOT b.missing
 		WHERE f.snapshot_id = $2 AND b.hash IS NULL ORDER BY f.hash`, userID, snapshotID)

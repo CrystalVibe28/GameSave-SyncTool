@@ -99,6 +99,7 @@ func (s *Server) routes() []route {
 		{"GET /api/v1/games/{gameId}/snapshots", false, s.listSnapshots},
 		{"POST /api/v1/games/{gameId}/snapshots", false, s.createSnapshot},
 		{"GET /api/v1/snapshots/{snapshotId}", false, s.getSnapshot},
+		{"GET /api/v1/snapshots/{snapshotId}/export", false, s.exportSnapshot},
 		{"POST /api/v1/snapshots/{snapshotId}/complete", false, s.completeSnapshot},
 		{"POST /api/v1/snapshots/{snapshotId}/fail", false, s.failSnapshot},
 		{"PUT /api/v1/snapshots/{snapshotId}/pin", false, s.pinSnapshot},
