@@ -4,12 +4,15 @@ use std::process::ExitCode;
 
 use savehub_cli::app;
 use savehub_cli::cli::{self, CliError, Command};
+use savehub_cli::ui::emit_error;
 
 fn main() -> ExitCode {
-    match cli::parse_daemon_args(std::env::args().skip(1)).and_then(start) {
+    let raw_args: Vec<String> = std::env::args().skip(1).collect();
+    let json_mode = raw_args.iter().any(|a| a == "--json");
+    match cli::parse_daemon_args(raw_args).and_then(start) {
         Ok(()) => ExitCode::SUCCESS,
         Err(err) => {
-            eprintln!("錯誤：{}", err.message);
+            emit_error(&err, json_mode);
             ExitCode::from(err.code)
         }
     }
