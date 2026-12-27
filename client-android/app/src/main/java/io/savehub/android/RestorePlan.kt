@@ -1,6 +1,8 @@
 package io.savehub.android
 
 import org.json.JSONObject
+import java.time.Instant
+import java.time.OffsetDateTime
 
 enum class Source { LATEST, HISTORY, BACKUP }
 
@@ -16,6 +18,9 @@ data class Version(
   val note: String = "",
   val totalBytes: Long = 0
 )
+
+// 較舊 Android 的 Instant.parse 只接受 Z；伺服器時戳可能帶有其他時區。
+fun instantOf(value: String): Instant = OffsetDateTime.parse(value).toInstant()
 
 fun versionOf(data: JSONObject) = Version(
   id = data.getString("id"),

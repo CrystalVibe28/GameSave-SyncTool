@@ -26,12 +26,11 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
-import java.time.Instant
 import java.time.ZoneId
 import java.time.format.DateTimeFormatter
 
 private fun formatVersionTimestamp(value: String): String = runCatching {
-  val time = Instant.parse(value).atZone(ZoneId.systemDefault())
+  val time = instantOf(value).atZone(ZoneId.systemDefault())
   DateTimeFormatter.ofPattern("yyyy/MM/dd HH:mm:ss").format(time)
 }.getOrDefault(value)
 

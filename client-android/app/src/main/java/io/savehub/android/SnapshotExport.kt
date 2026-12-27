@@ -19,7 +19,6 @@ import java.nio.ByteBuffer
 import java.nio.charset.CharacterCodingException
 import java.nio.charset.CodingErrorAction
 import java.security.MessageDigest
-import java.time.Instant
 import java.util.UUID
 import java.util.zip.GZIPInputStream
 import java.util.zip.ZipEntry
@@ -346,7 +345,7 @@ fun verifyExportZip(
       }
       val exportedAt = requireStrictString(root, "exportedAt", "manifest.json 缺少 exportedAt")
       try {
-        Instant.parse(exportedAt)
+        instantOf(exportedAt)
       } catch (e: Exception) {
         throw VersionActionException("manifest.json 的 exportedAt 格式無效", e)
       }
@@ -413,7 +412,7 @@ fun verifyExportZip(
         val size = requireExactLong(item, "size", "manifest.json 缺少 files[$i].size")
         val modifiedAt = requireStrictString(item, "modifiedAt", "manifest.json 缺少 files[$i].modifiedAt")
         try {
-          Instant.parse(modifiedAt)
+          instantOf(modifiedAt)
         } catch (e: Exception) {
           throw VersionActionException("manifest.json 的 files[$i].modifiedAt 格式無效", e)
         }

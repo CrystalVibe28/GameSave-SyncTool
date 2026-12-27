@@ -330,7 +330,7 @@ private fun Games(model: SaveHubModel, state: Screen, pickRoot: () -> Unit) {
 }
 
 private fun localTime(value: String) = runCatching {
-  val time = Instant.parse(value).atZone(ZoneId.systemDefault())
+  val time = instantOf(value).atZone(ZoneId.systemDefault())
   DateTimeFormatter.ofPattern("yyyy/MM/dd HH:mm:ss").format(time)
 }.getOrDefault(value)
 
