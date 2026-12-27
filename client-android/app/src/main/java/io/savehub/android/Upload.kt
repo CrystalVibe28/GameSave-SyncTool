@@ -159,89 +159,27 @@ class Upload(private val library: Library, private val api: Api, private val doc
     dao.saveUpload(prepared)
     if (linking.isNotEmpty()) library.link(linking)
 
-    // 送出建立快照前先持久化完整請求（含 operationId），即使無變更回應遺失且其他裝置推進最新版，也能原樣重送。
-    val createDigest = library.savePendingCreate(game.id, payload)
-    dao.saveUpload(prepared.copy(pendingCreateDigest = createDigest))
-    val created = try {
-      api.json("POST", "/games/${game.id}/snapshots", body)
-    } catch (e: ApiError) {
-      if (library.isTerminalClientError(e)) {
-        library.clearPendingCreateFile(game.id)
-        val resetOp = e.code == "operation_id_reused"
-        dao.saveUpload(prepared.copy(
-          operation = if (resetOp) null else operation,
-          digest = if (resetOp) null else digest,
-          pendingCreateDigest = null
-        ))
-      }
-      throw e
-    }
-    val snapshot = created.getString("snapshotId")
-    library.clearPendingCreateFile(game.id)
+    // 送出前先保存完整請求。即使內容無變更而回應遺失，且其他裝置已推進最新版，也能原樣重送。
+    val pending = prepared.copy(pendingCreateDigest = library.savePendingCreate(game.id, payload))
+    dao.saveUpload(pending)
+    val created = library.create(pending, body)
     when (created.getString("status")) {
-      "completed" -> Unit
-      "pending" -> {
-        dao.saveUpload(prepared.copy(pendingCreateDigest = null))
-        val missing = created.getJSONArray("missingBlobHashes")
-        val limit = created.getLong("maxUploadBytes").coerceAtMost(2L * 1024 * 1024)
-        check(limit > 0)
-        for (i in 0 until missing.length()) {
-          val entry = checkNotNull(blobs[missing.getString(i)]) { "伺服器要求了清單以外的檔案" }
-          transfer(entry, limit)
-        }
-        check(scan(game).targets == current.targets) { "上傳期間存檔已變更，請重新掃描" }
-        // 送出 complete 前先持久化 snapshotId，即使回應遺失或中斷也能於下次比對前協調。
-        dao.saveUpload(prepared.copy(pendingCreateDigest = null, pendingSnapshot = snapshot))
-        val completed = try {
-          api.json("POST", "/snapshots/$snapshot/complete")
-        } catch (e: ApiError) {
-          when (e.code) {
-            "snapshot_conflict" -> dao.saveUpload(UploadState(
-              gameId = game.id,
-              base = state.base,
-              pendingPublishSource = state.pendingPublishSource,
-              pendingPublishExpected = state.pendingPublishExpected
-            ))
-            "snapshot_already_failed", "snapshot_not_found", "snapshot_blobs_missing" ->
-              dao.saveUpload(UploadState(
-                gameId = game.id,
-                base = state.base,
-                linkingIds = linkingIds,
-                pendingPublishSource = state.pendingPublishSource,
-                pendingPublishExpected = state.pendingPublishExpected
-              ))
-          }
-          throw e
-        }
-        check(completed.getString("status") == "completed" && completed.getString("id") == snapshot)
-      }
-      "failed" -> {
-        dao.saveUpload(UploadState(
-          gameId = game.id,
-          base = state.base,
-          linkingIds = linkingIds,
-          pendingPublishSource = state.pendingPublishSource,
-          pendingPublishExpected = state.pendingPublishExpected
-        ))
-        error("上傳已逾時，請重新比較後再上傳")
-      }
-      "conflicted" -> {
-        dao.saveUpload(UploadState(
-          gameId = game.id,
-          base = state.base,
-          pendingPublishSource = state.pendingPublishSource,
-          pendingPublishExpected = state.pendingPublishExpected
-        ))
-        throw ApiError(409, "snapshot_conflict", "兩個版本都已保存，請先處理同步衝突")
-      }
-      else -> error("無法辨識上傳狀態")
+      "completed" -> return
+      "failed" -> error("上傳已逾時，請重新比較後再上傳")
+      "conflicted" -> throw ApiError(409, "snapshot_conflict", "兩個版本都已保存，請先處理同步衝突")
     }
-    dao.saveUpload(UploadState(
-      gameId = game.id,
-      base = snapshot,
-      pendingPublishSource = state.pendingPublishSource,
-      pendingPublishExpected = state.pendingPublishExpected
-    ))
+    val hashes = created.getJSONArray("missingBlobHashes")
+    val missing = List(hashes.length()) { i ->
+      checkNotNull(blobs[hashes.getString(i)]) { "伺服器要求了清單以外的檔案" }
+    }
+    val limit = created.getLong("maxUploadBytes").coerceAtMost(2L * 1024 * 1024)
+    check(limit > 0)
+    for (entry in missing) transfer(entry, limit)
+    check(scan(game).targets == current.targets) { "上傳期間存檔已變更，請重新掃描" }
+    // 送出 complete 前先保存 snapshotId，回應遺失時才能確認結果。
+    val ready = prepared.copy(pendingSnapshot = created.getString("snapshotId"))
+    dao.saveUpload(ready)
+    library.complete(ready)
   }
 
   private fun transfer(entry: Entry, limit: Long) {

@@ -61,7 +61,13 @@ data class UploadState(
   val pendingCreateDigest: String? = null,
   val pendingPublishSource: String? = null,
   val pendingPublishExpected: String? = null
-)
+) {
+  // 上傳已有結果時清除作業記錄。發布是另一項操作，尚未確認的請求必須保留。
+  fun settled(base: String? = this.base, linkingIds: String? = null) = UploadState(
+    gameId, base, linkingIds = linkingIds,
+    pendingPublishSource = pendingPublishSource, pendingPublishExpected = pendingPublishExpected
+  )
+}
 
 @Entity
 data class Backup(
@@ -225,16 +231,7 @@ class Library(context: Context, val account: Account, private val api: Api) {
         check(dao.end(backup.id) == 1)
         dao.saveBackup(backup)
       }
-      if (latest != null) {
-        val existing = dao.upload(gameId)
-        dao.saveUpload(UploadState(
-          gameId = gameId,
-          base = latest,
-          pendingPublishSource = existing?.pendingPublishSource,
-          pendingPublishExpected = existing?.pendingPublishExpected
-        ))
-        clearPendingCreateFile(gameId)
-      }
+      if (latest != null) dao.saveUpload((dao.upload(gameId) ?: UploadState(gameId)).settled(latest))
     }
   }
 
@@ -252,161 +249,72 @@ class Library(context: Context, val account: Account, private val api: Api) {
     return payload.sha256()
   }
 
-  fun clearPendingCreateFile(gameId: String) {
-    pendingCreateFile(gameId).delete()
-    File(gameDirectory(gameId), "pending-create.json.tmp").delete()
-  }
+  // 只有伺服器明確拒絕才代表請求未生效；代理或驗證錯誤時原請求可能已成功。
+  private fun isFinal(e: ApiError) = e.status == 413 ||
+    (e.status in 400..499 && e.status !in setOf(401, 408, 429) && e.code.isNotEmpty())
 
-  private fun loadPendingCreate(gameId: String, expectedDigest: String): JSONObject {
-    val file = pendingCreateFile(gameId)
-    check(file.isFile) { "遺失待確認上傳請求，請先確認遠端版本與衝突清單" }
-    val text = file.readText()
-    check(text.sha256() == expectedDigest) { "待確認上傳請求已損毀，請先確認遠端版本與衝突清單" }
-    return JSONObject(text)
-  }
-
-  internal fun isTerminalClientError(e: ApiError) =
-    e.status in 400..499 && e.status !in setOf(401, 408, 429)
-
-  // 建立快照或 complete 若回應遺失，在下次比對或下載前以原請求／原 ID 協調伺服器最終狀態，避免自我衝突或覆寫後續更新。
+  // 回應遺失時，在下次比對、下載或改綁前重送同一請求以取得原結果，避免和自己的版本衝突。
   fun reconcilePendingUpload(gameId: String) {
-    reconcilePendingCreate(gameId)
-    reconcilePendingSnapshot(gameId)
+    val state = dao.upload(gameId) ?: return
+    try {
+      when {
+        state.pendingCreateDigest != null -> {
+          val body = pendingCreateFile(gameId).takeIf { it.isFile }?.readText()
+            ?.takeIf { it.sha256() == state.pendingCreateDigest }
+          // 請求檔損毀就無法原樣重送。保留舊基準，最壞只會成為衝突，不會覆寫其他裝置的進度。
+          if (body == null) dao.saveUpload(state.settled(linkingIds = state.linkingIds))
+          else create(state, JSONObject(body))
+        }
+        state.pendingSnapshot != null -> complete(state)
+      }
+    } catch (e: ApiError) {
+      // 明確拒絕時作業記錄已清除，後續依伺服器現況重新比對。
+      if (!isFinal(e)) throw e
+    }
   }
 
-  private fun reconcilePendingCreate(gameId: String) {
-    val state = dao.upload(gameId) ?: return
-    val createDigest = state.pendingCreateDigest ?: return
-    val body = loadPendingCreate(gameId, createDigest)
+  // state 必須已記下 body 的摘要。伺服器會先依 operationId 回傳原結果，因此首次送出與重送走同一流程。
+  fun create(state: UploadState, body: JSONObject): JSONObject {
+    val gameId = state.gameId
     val created = try {
       api.json("POST", "/games/$gameId/snapshots", body)
     } catch (e: ApiError) {
-      if (!isTerminalClientError(e)) throw e
-      // 若原請求已生效（含無變更上傳），伺服器會優先依 operationId 回傳原結果；確定性 4xx 表示原請求未生效。
-      if (e.status == 404) api.json("GET", "/games/$gameId")
-      clearPendingCreateFile(gameId)
-      dao.saveUpload(UploadState(
-        gameId = gameId,
-        base = state.base,
-        linkingIds = state.linkingIds,
-        pendingPublishSource = state.pendingPublishSource,
-        pendingPublishExpected = state.pendingPublishExpected
-      ))
-      return
-    }
-    val snapshot = created.getString("snapshotId")
-    clearPendingCreateFile(gameId)
-    when (created.getString("status")) {
-      "completed" -> dao.saveUpload(UploadState(
-        gameId = gameId,
-        base = snapshot,
-        pendingPublishSource = state.pendingPublishSource,
-        pendingPublishExpected = state.pendingPublishExpected
-      ))
-      "conflicted" -> dao.saveUpload(UploadState(
-        gameId = gameId,
-        base = state.base,
-        pendingPublishSource = state.pendingPublishSource,
-        pendingPublishExpected = state.pendingPublishExpected
-      ))
-      "failed" -> dao.saveUpload(UploadState(
-        gameId = gameId,
-        base = state.base,
-        linkingIds = state.linkingIds,
-        pendingPublishSource = state.pendingPublishSource,
-        pendingPublishExpected = state.pendingPublishExpected
-      ))
-      "pending" -> {
-        dao.saveUpload(state.copy(pendingCreateDigest = null, pendingSnapshot = snapshot))
-        reconcilePendingSnapshot(gameId)
+      if (isFinal(e)) {
+        // 遊戲可能只是暫時刪除，還原後仍須確認原請求。
+        if (e.status == 404) api.json("GET", "/games/$gameId")
+        dao.saveUpload(state.settled(linkingIds = state.linkingIds))
       }
-      else -> error("無法辨識待確認建立狀態")
+      throw e
     }
+    dao.saveUpload(when (created.getString("status")) {
+      "completed" -> state.settled(created.getString("snapshotId"))
+      // 保留 operationId，相同內容再次上傳時可接續缺少的檔案。
+      "pending" -> state.copy(pendingCreateDigest = null)
+      "conflicted" -> state.settled()
+      "failed" -> state.settled(linkingIds = state.linkingIds)
+      else -> error("無法辨識上傳狀態")
+    })
+    // 必須先更新資料庫再刪檔，中斷時才不會只剩摘要。
+    pendingCreateFile(gameId).delete()
+    return created
   }
 
-  private fun reconcilePendingSnapshot(gameId: String) {
-    val state = dao.upload(gameId) ?: return
-    val pending = state.pendingSnapshot ?: return
-    val snapshot = try {
-      api.json("GET", "/snapshots/$pending")
+  // 只能重送 complete 來確認結果：衝突落選後被釘選的版本，查詢時會回報為 completed。
+  fun complete(state: UploadState) {
+    val snapshot = checkNotNull(state.pendingSnapshot)
+    val completed = try {
+      api.json("POST", "/snapshots/$snapshot/complete")
     } catch (e: ApiError) {
-      if (e.code != "snapshot_not_found") throw e
-      // 先確認遊戲未被刪除，避免誤清待確認紀錄。
-      api.json("GET", "/games/$gameId")
-      dao.saveUpload(UploadState(
-        gameId = gameId,
-        base = state.base,
-        linkingIds = state.linkingIds,
-        pendingPublishSource = state.pendingPublishSource,
-        pendingPublishExpected = state.pendingPublishExpected
-      ))
-      return
-    }
-    check(snapshot.getString("id") == pending &&
-      snapshot.getString("gameId") == gameId &&
-      snapshot.getString("deviceId") == account.deviceId) {
-      "待確認版本與目前裝置或遊戲不符"
-    }
-    when (snapshot.getString("status")) {
-      "completed" -> dao.saveUpload(UploadState(
-        gameId = gameId,
-        base = pending,
-        pendingPublishSource = state.pendingPublishSource,
-        pendingPublishExpected = state.pendingPublishExpected
-      ))
-      "conflicted" -> dao.saveUpload(UploadState(
-        gameId = gameId,
-        base = state.base,
-        pendingPublishSource = state.pendingPublishSource,
-        pendingPublishExpected = state.pendingPublishExpected
-      ))
-      "failed" -> dao.saveUpload(UploadState(
-        gameId = gameId,
-        base = state.base,
-        linkingIds = state.linkingIds,
-        pendingPublishSource = state.pendingPublishSource,
-        pendingPublishExpected = state.pendingPublishExpected
-      ))
-      "pending" -> {
-        try {
-          api.json("POST", "/snapshots/$pending/fail")
-          dao.saveUpload(UploadState(
-            gameId = gameId,
-            base = state.base,
-            linkingIds = state.linkingIds,
-            pendingPublishSource = state.pendingPublishSource,
-            pendingPublishExpected = state.pendingPublishExpected
-          ))
-        } catch (e: ApiError) {
-          when (e.code) {
-            "snapshot_already_completed" -> dao.saveUpload(UploadState(
-              gameId = gameId,
-              base = pending,
-              pendingPublishSource = state.pendingPublishSource,
-              pendingPublishExpected = state.pendingPublishExpected
-            ))
-            "snapshot_already_conflicted" -> dao.saveUpload(UploadState(
-              gameId = gameId,
-              base = state.base,
-              pendingPublishSource = state.pendingPublishSource,
-              pendingPublishExpected = state.pendingPublishExpected
-            ))
-            "snapshot_not_found" -> {
-              api.json("GET", "/games/$gameId")
-              dao.saveUpload(UploadState(
-                gameId = gameId,
-                base = state.base,
-                linkingIds = state.linkingIds,
-                pendingPublishSource = state.pendingPublishSource,
-                pendingPublishExpected = state.pendingPublishExpected
-              ))
-            }
-            else -> throw e
-          }
-        }
+      if (isFinal(e)) {
+        if (e.status == 404) api.json("GET", "/games/${state.gameId}")
+        dao.saveUpload(state.settled(linkingIds = state.linkingIds.takeIf { e.code != "snapshot_conflict" }))
       }
-      else -> error("無法辨識待確認版本狀態")
+      throw e
     }
+    check(completed.getString("status") == "completed" && completed.getString("id") == snapshot) {
+      "無法確認上傳結果，請重新整理"
+    }
+    dao.saveUpload(state.settled(snapshot))
   }
 
   fun link(parts: List<ScannedTarget>) {
@@ -526,6 +434,8 @@ class Library(context: Context, val account: Account, private val api: Api) {
         "這個位置和其他同步目標重疊，請改選其他位置"
       }
     }
+    // 重送的舊請求會標記目前綁定為已連結，必須在改綁前完成。
+    reconcilePendingUpload(target.gameId)
     val body = JSONObject().put("localPathHint", binding.hint)
     if (binding !in bindings) body.put("linked", false)
     api.json("PUT", "/sync-targets/${target.id}/binding", body)
