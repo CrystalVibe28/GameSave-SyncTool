@@ -14,8 +14,10 @@ class DiagnosticsTest {
     latestDevice = "private-device", latestAt = "private-time", fileCount = 5, hasMissingBlobs = true
   )
 
-  private fun attention(text: String) =
-    backgroundDiagnostics(BackgroundState(enabled = true, attention = text)).getJSONArray("attention").toList()
+  // JSONArray.toList 不在 Android 的 org.json 內，逐項讀取。
+  private fun attention(text: String): List<String> =
+    backgroundDiagnostics(BackgroundState(enabled = true, attention = text)).getJSONArray("attention")
+      .let { items -> List(items.length()) { items.getString(it) } }
 
   @Test
   fun failuresKeepCodesButNeverMessages() {
@@ -69,7 +71,7 @@ class DiagnosticsTest {
 
   @Test
   fun backgroundAttentionDropsGameNames() {
-    assertEquals(emptyList<Any>(), attention(""))
+    assertEquals(emptyList<String>(), attention(""))
     assertEquals(
       listOf("ARCHIVED", "CONFLICT"),
       attention("private：${Attention.CONFLICT.text}\nprivate：${Attention.ARCHIVED.text}")
