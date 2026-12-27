@@ -113,7 +113,10 @@ class Api(private val store: SessionStore) {
     val server = data.getString("server")
     if (accessToken == null) refresh(data)
     val reply = send(server, method, path, accessToken, body, blob, range, download)
-    if (reply.status != 401) return reply
+    val code = if (reply.status == 401) {
+      runCatching { reply.json().getJSONObject("error").optString("code") }.getOrNull()
+    } else null
+    if (reply.status != 401 || code == "invalid_credentials") return reply
     refresh(data)
     return send(server, method, path, accessToken, body, blob, range, download)
   }
