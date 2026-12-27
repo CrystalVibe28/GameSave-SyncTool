@@ -2866,22 +2866,6 @@ components:
       pattern: "^[a-z0-9][a-z0-9-]{0,63}$"
       description: 清單識別 slug（小寫英數字開頭，其餘為小寫英數字或 `-`），對應 Rust `CatalogGame.id` 或 `RuleProfile.id`
 
-    CatalogGlobPattern:
-      type: string
-      minLength: 1
-      maxLength: 256
-      pattern: '^(?!/|.*//|.*/$)(\*\*/)?[^*?\[\]{}\\/]*\*?[^*?\[\]{}\\/]*(/[^*?\[\]{}\\/]*\*?[^*?\[\]{}\\/]*)*(/\*\*)?$'
-      description: |
-        跨平台解讀一致的 glob 子集（與 `fix/server-snapshot-integrity` 的同步目標 `GlobPattern` 約定一致），
-        對相對於目標根目錄的路徑比對，不分大小寫，`*` 不跨越 `/`：
-
-        - 一般名稱與 `/`；開頭不可為 `/`，也不可有空片段或 `..` 片段。
-        - 每段最多一個 `*`。
-        - `**` 只可用於開頭的 `**/`（任意層目錄，含零層）與結尾的 `/**`（目錄內的所有內容），兩者之間不可為空。
-
-        不支援 `?`、`[]`、`{}` 與反斜線；例如 `*.{sav,dat}` 請拆成 `*.sav` 與 `*.dat` 兩筆。
-        不符時回 400 `validation_error`。
-
     CatalogSourceKind:
       type: string
       enum:
@@ -2941,7 +2925,7 @@ components:
           maxLength: 1024
           description: |
             相對於 profile anchor 的 POSIX 相對路徑；`kind=directory` 時可用空字串 `""` 代表 anchor 本身。
-            拒絕：開頭或結尾 `/`、空片段、`.`、`..`、反斜線、控制字元、`< > : " | ? *`、第一層任一層 `.savehub`，
+            拒絕：開頭或結尾 `/`、空片段、`.`、`..`、以空白或 `.` 結尾的片段、反斜線、控制字元、`< > : " | ? *`、任一層 `.savehub`，
             以及 `~`、`$`、`%`；每段最多 255 bytes，全長最多 1024 bytes。
             `kind=file` 時不可為空，且副檔名不可為 `.exe`、`.bat`、`.cmd`、`.ps1`、`.sh`、`.bash`、`.msi`、`.dll`、`.com`、`.scr`。
             同一 profile 內各 target 的 `relativePath` 不可互相重疊（前綴目錄關係視為重疊，大小寫不敏感）。
@@ -2951,15 +2935,15 @@ components:
           maxItems: 100
           default:
             - "**/*"
-          description: 省略時預設 `["**/*"]`；不可為空陣列 `[]`
+          description: 省略時預設 `["**/*"]`；不可為空陣列 `[]`，也不可以 `./` 開頭或含 `..` 片段
           items:
-            $ref: "#/components/schemas/CatalogGlobPattern"
+            $ref: "#/components/schemas/GlobPattern"
         excludePatterns:
           type: array
           maxItems: 100
           default: []
           items:
-            $ref: "#/components/schemas/CatalogGlobPattern"
+            $ref: "#/components/schemas/GlobPattern"
 
     CatalogProfile:
       type: object

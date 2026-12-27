@@ -12,20 +12,7 @@ import (
 
 func catalogTestPtr[T any](v T) *T { return &v }
 
-func TestCatalogPortableGlob(t *testing.T) {
-	for _, p := range []string{"**/*", ".savehub/**", "*.sav", "**/*.tmp", "Save*.rvdata2", "www/save/*", "**/cache/**", "a*/b*", "存檔 01.dat"} {
-		if !catalogPortableGlob(p) {
-			t.Errorf("%q rejected", p)
-		}
-	}
-	for _, p := range []string{"", "**", "/**", "**/", "**/**", "a/**/b", "a**", "*a*", "a?", "[ab]", "*.{a,b}", `a\b`, "/a", "a/", "a//b"} {
-		if catalogPortableGlob(p) {
-			t.Errorf("%q accepted", p)
-		}
-	}
-}
-
-func TestCheckCatalogPatternsIntersection(t *testing.T) {
+func TestCheckCatalogPatterns(t *testing.T) {
 	if err := checkCatalogPatterns("includePatterns", []string{"*.sav", "Save*.rvdata2", "**/*.tmp"}, false); err != nil {
 		t.Fatalf("valid portable patterns rejected: %v", err)
 	}
@@ -59,7 +46,7 @@ func TestCheckCatalogRelPath(t *testing.T) {
 			t.Errorf("valid relative path %q rejected: %v", p, err)
 		}
 	}
-	for _, p := range []string{".", "..", "a/./b", "a/../b", "/abs/save", `C:\Users\x`, "C:/Users/x", "~/save", "%APPDATA%/save", "$HOME/save", ".savehub/x", "sub/.SaveHub/y", "a/", "/a"} {
+	for _, p := range []string{".", "..", "a/./b", "a/../b", "/abs/save", `C:\Users\x`, "C:/Users/x", "~/save", "%APPDATA%/save", "$HOME/save", ".savehub/x", "sub/.SaveHub/y", "a/", "/a", "name.", "name ", "dir./save"} {
 		if err := checkCatalogRelPath(p, true); err == nil {
 			t.Errorf("unsafe path %q accepted", p)
 		}
@@ -67,13 +54,13 @@ func TestCheckCatalogRelPath(t *testing.T) {
 }
 
 func TestCatalogMetadataAndURLSecurity(t *testing.T) {
-	for _, s := range []string{"The Witcher 3: Wild Hunt — Remastered", "自訂 C++ 引擎", "RPG Maker MV"} {
+	for _, s := range []string{"The Witcher 3: Wild Hunt — Remastered", "自訂 C++ 引擎", "RPG Maker MV", "D: The Game"} {
 		if err := checkCatalogMetadataText("name", s, 128); err != nil {
 			t.Errorf("valid name %q rejected: %v", s, err)
 		}
 	}
 	for _, s := range []string{
-		"/home/alice/save", `C:\Users\alice`, "~/save", "-----BEGIN PRIVATE KEY-----", "token=abc",
+		"/home/alice/save", `C:\Users\alice`, "C:/Users/alice", "~/save", "-----BEGIN PRIVATE KEY-----", "token=abc",
 		"password=x", "`whoami`", "$(id)", "bad\x00null",
 	} {
 		if err := checkCatalogMetadataText("name", s, 128); err == nil {

@@ -42,7 +42,7 @@ var (
 	errCatalogEntryNotFound      = fail(404, "game_catalog_entry_not_found", "遊戲清單規則不存在")
 	errCatalogSubmissionNotFound = fail(404, "game_catalog_submission_not_found", "投稿不存在")
 
-	catalogDriveRE = regexp.MustCompile(`^[A-Za-z]:`)
+	catalogDriveRE = regexp.MustCompile(`^[A-Za-z]:/`)
 	// 明顯的可執行或腳本副檔名不應作為存檔檔案目標。
 	catalogExecutableSuffixes = []string{".exe", ".bat", ".cmd", ".ps1", ".sh", ".bash", ".msi", ".dll", ".com", ".scr"}
 	catalogSecretMarkers      = []string{
@@ -277,8 +277,8 @@ func checkCatalogRelPath(p string, allowEmpty bool) error {
 		switch {
 		case seg == "" || seg == "." || seg == "..":
 			return invalid("路徑 %q 含空片段、. 或 ..", p)
-		case len(seg) > 255 || strings.ContainsFunc(seg, unicode.IsControl):
-			return invalid("路徑 %q 的片段過長或含控制字元", p)
+		case len(seg) > 255 || strings.ContainsFunc(seg, unicode.IsControl) || strings.HasSuffix(seg, " ") || strings.HasSuffix(seg, "."):
+			return invalid("路徑 %q 的片段過長、以空白或 . 結尾，或含控制字元", p)
 		case strings.ContainsAny(seg, "\\<>:\"|?*"):
 			return invalid("路徑 %q 含有無法跨平台使用的字元", p)
 		case strings.ToLower(seg) == ".savehub":
@@ -291,24 +291,7 @@ func checkCatalogRelPath(p string, allowEmpty bool) error {
 	return nil
 }
 
-// catalogPortableGlob 與 fix/server-snapshot-integrity 的 portableGlob 約定一致：
-// 每段最多一個 *、開頭的 **/、結尾的 /**，不可含 ? [ ] { } 與反斜線，也不可有空片段。
-// 獨立實作以避免跨分支函式命名衝突；保證產出的規則同時符合 master 與該分支的 CreateSyncTargetRequest。
-func catalogPortableGlob(p string) bool {
-	body := strings.TrimSuffix(strings.TrimPrefix(p, "**/"), "/**")
-	if strings.ContainsAny(body, `?[]{}\`) {
-		return false
-	}
-	for _, seg := range strings.Split(body, "/") {
-		if seg == "" || strings.Count(seg, "*") > 1 {
-			return false
-		}
-	}
-	return true
-}
-
-// checkCatalogPatterns 取 Rust catalog::validate_patterns 與跨平台 portable glob 子集的交集：
-// 既符合 Rust Scanner 規則，也保證之後轉成 server sync target 時不會被拒絕。
+// checkCatalogPatterns 與 Rust catalog::validate_patterns 一致；通過的規則一定能寫入同步目標。
 func checkCatalogPatterns(field string, list []string, allowEmpty bool) error {
 	if !allowEmpty && len(list) == 0 {
 		return invalid("%s 不可為空；若要全部涵蓋請明確填 [\"**/*\"]", field)
@@ -320,16 +303,8 @@ func checkCatalogPatterns(field string, list []string, allowEmpty bool) error {
 		if err := validateCatalogText(p, 1, maxCatalogPatternRunes, field); err != nil {
 			return err
 		}
-		if strings.Contains(p, "\\") || strings.HasPrefix(p, "/") || strings.HasPrefix(p, "./") {
-			return invalid("%s 的規則 %q 必須是使用 / 的相對 glob", field, p)
-		}
-		for _, part := range strings.Split(p, "/") {
-			if part == "" || part == ".." {
-				return invalid("%s 的規則 %q 不可含 .. 或空片段", field, p)
-			}
-		}
-		if !catalogPortableGlob(p) {
-			return invalid("%s 的規則 %q 超出跨平台 glob 子集；只支援名稱、每段最多一個 *、開頭的 **/ 與結尾的 /**", field, p)
+		if !portableGlob(p) || strings.HasPrefix(p, "./") || slices.Contains(strings.Split(p, "/"), "..") {
+			return invalid("%s 的規則 %q 無法使用；只支援相對名稱、每段最多一個 *、開頭的 **/ 與結尾的 /**，且不可含 ..", field, p)
 		}
 	}
 	return nil
