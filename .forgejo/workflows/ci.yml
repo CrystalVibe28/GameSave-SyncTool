@@ -40,4 +40,5 @@ jobs:
     steps:
       - uses: https://data.forgejo.org/actions/checkout@v7
       - run: curl -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal
+      # 未設定 SAVEHUB_TEST_URL 時，savehub-core 同步測試會靜默略過；此 job 成功不代表 E2E 已跑過。
       - run: ~/.cargo/bin/cargo test --workspace --locked
