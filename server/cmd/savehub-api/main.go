@@ -24,7 +24,9 @@ const usage = `用法：
   savehub-api user create <名稱>            建立帳號，印出隨機密碼
   savehub-api user reset-password <名稱>    重設密碼並登出所有裝置
   savehub-api migrate                       只套用 migration
-  savehub-api verify [--checksum]           比對資料庫與磁碟上的 blob`
+  savehub-api verify [--checksum]           比對資料庫與磁碟上的 blob
+  savehub-api catalog list|show|approve|reject|import|export
+                                            遊戲規則清單本機審核與匯入匯出（詳見 docs/game-catalog-server.md）`
 
 func main() {
 	slog.SetDefault(slog.New(slog.NewJSONHandler(os.Stderr, nil)))
@@ -46,6 +48,7 @@ func run(ctx context.Context, args []string) error {
 		cmd, args = args[0], args[1:]
 	}
 	isUser := cmd == "user" && len(args) == 2 && (args[0] == "create" || args[0] == "reset-password")
+	isCatalog := cmd == "catalog"
 	flags := flag.NewFlagSet(cmd, flag.ContinueOnError)
 	checksum := flags.Bool("checksum", false, "重算每個檔案的 SHA-256")
 	if cmd == "verify" {
@@ -54,7 +57,7 @@ func run(ctx context.Context, args []string) error {
 		}
 		args = flags.Args()
 	}
-	if !isUser && (len(args) > 0 || (cmd != "serve" && cmd != "migrate" && cmd != "verify")) {
+	if !isUser && !isCatalog && (len(args) > 0 || (cmd != "serve" && cmd != "migrate" && cmd != "verify")) {
 		return errors.New(usage)
 	}
 
@@ -87,6 +90,9 @@ func run(ctx context.Context, args []string) error {
 		}
 		return err
 	}
+	if isCatalog {
+		return srv.RunCatalogAdmin(ctx, args, os.Stdin, os.Stdout)
+	}
 	if err := server.AttachStorage(ctx, db, blobs); err != nil {
 		return err
 	}
@@ -97,7 +103,7 @@ func run(ctx context.Context, args []string) error {
 		}
 		fmt.Printf("已檢查 %d 個 blob，%d 個有問題\n", checked, bad)
 		if bad > 0 {
-			return errors.New("有 blob 遺失或損壞；仍持有相同檔案的裝置下次同步時會補傳")
+			return errors.New("有 blob 遺失或損壞；僅當裝置已綁定路徑、符合篩選且持有相同內容時可由同步或手動補傳修復，否則請從備份還原")
 		}
 		return nil
 	}
@@ -113,6 +119,11 @@ func serve(ctx context.Context, srv *server.Server) error {
 		// 讀寫期限由 handler 依進度延長；全域逾時會中斷大檔傳輸
 	}
 	go srv.RunCleanup(ctx)
+	eventsDone := make(chan struct{})
+	go func() {
+		defer close(eventsDone)
+		srv.RunEvents(ctx)
+	}()
 	failed := make(chan error, 1)
 	go func() { failed <- hs.ListenAndServe() }()
 	slog.Info("listening", "addr", hs.Addr, "version", server.Version)
@@ -124,7 +135,12 @@ func serve(ctx context.Context, srv *server.Server) error {
 	slog.Info("shutting down")
 	shutdown, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
-	return hs.Shutdown(shutdown)
+	err := hs.Shutdown(shutdown)
+	select {
+	case <-eventsDone: // Shutdown 不等待 WebSocket 連線
+	case <-shutdown.Done():
+	}
+	return err
 }
 
 func waitForDB(ctx context.Context, db *pgxpool.Pool) error {

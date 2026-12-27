@@ -83,6 +83,8 @@ GET  /api/v1/blobs/{hash}
 PUT  /api/v1/blobs/{hash}     可帶 Content-Range 分段
 ```
 
+`GET /games/{gameId}` 的 `hasMissingBlobs` 為 true 時，持有相同內容的 client 應對已綁定、符合篩選且與最新版同 hash／大小的本機檔案按 hash 補傳 blob，不建立或 complete snapshot。`createSnapshot` 仍保留「內容相同但提交目標有缺檔」時回 201 修復版本的相容行為，供一般上傳與舊 client 使用。細節見 [同步流程](sync-flows.md) 與 `api/openapi.yaml`。
+
 ## Retention
 
 ```http
@@ -97,6 +99,19 @@ GET  /api/v1/conflicts
 GET  /api/v1/conflicts/{conflictId}
 POST /api/v1/conflicts/{conflictId}/resolve
 ```
+
+## Game Catalog
+
+```http
+GET  /api/v1/game-catalog/entries                        搜尋已核准規則
+GET  /api/v1/game-catalog/entries/{entryId}
+GET  /api/v1/game-catalog/bundle                         完整清單，供 client 離線快取
+POST /api/v1/game-catalog/submissions                    投稿，一律待審
+GET  /api/v1/game-catalog/submissions                    本人的投稿
+GET  /api/v1/game-catalog/submissions/{submissionId}
+```
+
+審核與匯入沒有 HTTP 端點，只能在 NAS 以 `savehub-api catalog` 執行。
 
 ## 錯誤格式
 
