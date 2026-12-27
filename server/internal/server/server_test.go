@@ -40,12 +40,13 @@ func TestRoutesMatchOpenAPI(t *testing.T) {
 }
 
 func TestCheckEntries(t *testing.T) {
-	ok := [][]string{{"a.sav", "dir/b.sav", "dir/c/d"}, {"存檔 01.rpgsave", "console.txt", "com10", ".hidden"}, {"sub/.savehub/x"}}
+	ok := [][]string{{"a.sav", "dir/b.sav", "dir/c/d"}, {"存檔 01.rpgsave", "console.txt", "com10", ".hidden"}, {"sub/.savehub/x"}, {"Dir/a", "Dir/b", "Dir/Sub/c"}, {"\u212aDir/a", "\u212aDir/b"}}
 	bad := [][]string{
 		{"../x"}, {"a/../b"}, {"/abs"}, {"a/"}, {"a//b"}, {"."}, {"./a"}, {""}, {`C:\x`}, {`a\b`}, {"C:/x"}, {"a:stream"},
 		{"x\x00y"}, {"x\ny"}, {"a?"}, {"name."}, {"name "}, {"CON"}, {"nul.txt"}, {"a/Lpt1.sav"}, {"con .txt"},
 		{".savehub/metadata.db"}, {".SaveHub/x"}, {strings.Repeat("a", 256)},
 		{"Save.dat", "save.dat"}, {"a", "a"}, {"foo", "foo/bar"}, {"foo/bar", "Foo"},
+		{"Dir/a", "dir/b"}, {"x/Dir/a", "x/dir/b"}, {"Dir/x/a", "dir/x/b"}, {"\u212adir/a", "kdir/b"},
 	}
 	check := func(paths []string) error {
 		var list []fileEntry
