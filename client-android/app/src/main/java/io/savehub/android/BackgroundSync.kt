@@ -36,6 +36,7 @@ enum class Attention(val text: String) {
   EMPTIES("上傳會清空遠端目標，請確認"),
   REMOVES("上傳會從遠端移除檔案，請確認"),
   OVERWRITES("遠端有新進度，下載會取代或移除本機存檔，請確認"),
+  CONFIG("同步設定已變更，請開啟 app 確認要保留的內容"),
   LARGE("傳輸量較大，請開啟 app 手動同步")
 }
 
@@ -50,6 +51,11 @@ internal fun autoStep(review: Review): AutoStep {
     game.conflicts > 0 -> Attention.CONFLICT
     review.previousBase == null || review.unlinked.isNotEmpty() || review.first.isNotEmpty() -> Attention.FIRST_LINK
     game.hasMissingBlobs -> Attention.MISSING_BLOBS
+    // 設定未確認時，背景不可把差異、移除或清空當成已確認進度，也不可代為確認設定。
+    review.configChanged && (
+      review.changed > 0 || review.changedPaths.isNotEmpty() || review.removed.isNotEmpty() ||
+        review.emptied.isNotEmpty() || review.remoteChanges.isNotEmpty()
+      ) -> Attention.CONFIG
     review.remoteChanges.isNotEmpty() -> if (review.downloadOnly) return AutoStep.DOWNLOAD else Attention.CONFLICT
     review.emptied.isNotEmpty() -> Attention.EMPTIES
     review.removed.isNotEmpty() -> Attention.REMOVES
@@ -255,7 +261,7 @@ class BackgroundSyncWorker(context: Context, params: WorkerParameters) : Corouti
     if (game.conflicts > 0) throw NeedsUser(Attention.CONFLICT)
 
     val upload = Upload(library, api, documents)
-    val review = upload.review(upload.scan(game))
+    val review = upload.review(upload.scan(game), settleConfig = false)
     when (autoStep(review)) {
       AutoStep.NOTHING -> return
       AutoStep.UPLOAD -> {

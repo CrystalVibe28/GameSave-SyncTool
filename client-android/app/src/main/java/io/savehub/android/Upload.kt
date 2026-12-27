@@ -53,7 +53,7 @@ class Upload(private val library: Library, private val api: Api, private val doc
     return config
   }
 
-  fun review(scan: Scan): Review {
+  fun review(scan: Scan, settleConfig: Boolean = true): Review {
     library.reconcilePendingUpload(scan.game.id)
     val (game, unlinked) = verify(scan)
     val upload = dao.upload(game.id)
@@ -128,10 +128,10 @@ class Upload(private val library: Library, private val api: Api, private val doc
         }
       }
     }
-    if (!configChanged || scan.targets.all { part ->
+    if (settleConfig && (!configChanged || scan.targets.all { part ->
         part.entries.associate { it.path to it.hash } ==
           remoteFiles(part.target, remote[part.target.key].orEmpty()).mapValues { it.value.hash }
-      }) {
+      })) {
       library.confirmConfig(game.id, game.configVersion)
     }
     // 遠端缺少本機現有檔案（例如先前排除、現已重新納入同步規則的檔案）時，不強制僅下載，保留上傳選擇。

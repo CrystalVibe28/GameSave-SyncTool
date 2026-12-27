@@ -62,6 +62,18 @@ class BackgroundSyncTest {
   }
 
   @Test
+  fun configChangeWithDifferencesMustWaitForTheUser() {
+    needs(Attention.CONFIG, normal.copy(configChanged = true, changed = 1, changedPaths = listOf("save/a")))
+    needs(Attention.CONFIG, normal.copy(configChanged = true, changed = 0, removed = listOf("save/a")))
+    needs(Attention.CONFIG, normal.copy(configChanged = true, emptied = setOf("save"), removed = listOf("save/a")))
+    needs(
+      Attention.CONFIG,
+      normal.copy(configChanged = true, previousBase = "v0", remoteChanges = setOf("save"), downloadOnly = true)
+    )
+    assertEquals(AutoStep.NOTHING, autoStep(normal.copy(configChanged = true, changed = 0)))
+  }
+
+  @Test
   fun onlyTemporaryFailuresAreRetried() {
     for (status in listOf(408, 429, 500, 503)) assertTrue(isTransient(ApiError(status, "", "")))
     assertTrue(isTransient(SocketTimeoutException()))
