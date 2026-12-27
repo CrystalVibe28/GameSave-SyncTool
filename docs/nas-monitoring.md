@@ -98,6 +98,8 @@
 | `login` | `POST /api/v1/auth/login` | `user_id`, `device_id` |
 | `device_revoked` | `DELETE /api/v1/devices/{deviceId}` | `user_id`, `device_id` |
 | `game_deleted` | `DELETE /api/v1/games/{gameId}` | `user_id`, `device_id`, `game_id` |
+| `game_archived`／`game_unarchived` | `POST /api/v1/games/{gameId}/archive`、`/unarchive`；狀態實際改變時才記錄。封存使上傳中的 snapshot 失敗時不另外記錄 `snapshot_failed`，也不計入 `sync_job_failed_total` | `user_id`, `device_id`, `game_id` |
+| `snapshot_exported` | `GET /api/v1/snapshots/{snapshotId}/export` 完整傳送後 | `user_id`, `device_id`, `game_id`, `snapshot_id` |
 | `snapshot_created` | `POST /api/v1/games/{gameId}/snapshots` 建立新 pending snapshot | `user_id`, `device_id`, `game_id`, `snapshot_id` |
 | `snapshot_completed` | `POST /api/v1/snapshots/{snapshotId}/complete` | `user_id`, `device_id`, `game_id`, `snapshot_id` |
 | `snapshot_published` | `POST /api/v1/snapshots/{snapshotId}/publish` | `user_id`, `device_id`, `game_id`, `snapshot_id`, `source_id` |
@@ -124,7 +126,7 @@
   - `api_request_total{route="..."}`（僅使用靜態路由樣板；未知路徑一律歸類為 `unmatched`）
   - `api_error_total{route="...",class="4xx|5xx"}`
   - `blob_upload_bytes_total`
-  - `blob_download_bytes_total`
+  - `blob_download_bytes_total`（blob 下載與版本匯出實際送出的位元組；匯出以 ZIP 壓縮後計算）
 - **Snapshot 與同步工作**：
   - `snapshot_created_total`
   - `snapshot_deleted_total{stage="trashed|purged"}`（移入寬限期／永久刪除；資料庫提交成功後才計數）
