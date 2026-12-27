@@ -1,10 +1,11 @@
 #!/usr/bin/env bash
 # 線上備份資料庫、blob 與環境設定。用法：sudo deploy/backup.sh <目的地>
 # 產出：<目的地>/{savehub.dump,blobs/,env}（還原時 env 須複製回 deploy/.env）。
-# 需要 root 與 rsync；相對路徑的目的地以呼叫者所在目錄為準，與原用法相同。
+# 需要 root、rsync 與支援 mv -T、sync -f、stat -c 的工具（GNU coreutils）；相對路徑的目的地以呼叫者所在目錄為準。
+# 建議每次指定新的日期目錄作為目的地以保留多代備份；同一目的地重複執行時，只有新備份完整且落盤後才會取代舊備份。
 # 一致性說明：pg_dump 本身是單一交易快照，blob 在之後才複製，並非同一瞬間的原子快照。
 # dump 引用的 blob 只有被取消引用且超過 PURGE_GRACE_DAYS 後才會被清理；複製須遠快於這段寬限期。
-# 所有項目先寫入目的地同檔案系統的暫存目錄，全部成功後才置換舊項目；失敗時保留上一份完整備份。
+# 任何置換前失敗都不會改動目的地既有備份；置換中失敗會嘗試回滾，回滾若失敗則保留暫存區（含舊項目）與鎖，絕不刪除最後一份舊備份。
 set -euo pipefail
 umask 077
 
@@ -16,10 +17,12 @@ if [[ ${EUID:-$(id -u)} -ne 0 ]]; then
   echo "請以 root（sudo）執行，才能讀取 blob 並保留擁有者。" >&2
   exit 1
 fi
-if ! command -v rsync >/dev/null 2>&1; then
-  echo "找不到 rsync，請先安裝 rsync。" >&2
-  exit 1
-fi
+for cmd in rsync sync stat; do
+  if ! command -v "$cmd" >/dev/null 2>&1; then
+    echo "找不到指令：$cmd，請先安裝 rsync 與 GNU coreutils。" >&2
+    exit 1
+  fi
+done
 
 dest=$(mkdir -p -- "$1" && cd -- "$1" && pwd -P)
 if [[ "$dest" == "/" ]]; then
@@ -34,37 +37,72 @@ if [[ ! -f .env ]]; then
   exit 1
 fi
 
-# 防止並行或重複執行寫入同一目的地；異常斷電留下的空鎖目錄須人工確認後移除
+# 防止並行或重複執行寫入同一目的地
 lock_dir="$dest/.backup.lock"
 if ! mkdir "$lock_dir" 2>/dev/null; then
-  echo "已有備份正在寫入 $dest（或留有鎖目錄）。請確認無備份執行中；若為異常中斷殘留，再移除 $lock_dir。" >&2
+  echo "已有備份正在寫入 $dest（或留有鎖目錄）。" >&2
+  echo "若為斷電／強制終止後的殘留，請先檢查 $dest/.staging.* 下的 old/ 子目錄是否留有上一代備份；先救援還原舊項目，確認後才可移除鎖並重跑，切勿直接刪除整個 .staging.*！" >&2
   exit 1
 fi
 
 stage=""
+rollback_incomplete=0
 cleanup() {
   local rc=$?
-  trap - EXIT INT TERM
+  # 回滾進行中忽略後續訊號，避免第二次 Ctrl-C 或 TERM 中斷回滾；回滾失敗時保留舊備份所在的 stage
+  trap - EXIT
+  trap '' INT TERM HUP
   set +eu
+
   if [[ -n "$stage" && "$stage" == "$dest"/.staging.* && -d "$stage" ]]; then
-    # 只有開始置換（.swapping 存在）才需要把舊項目還原回目的地
     if [[ -f "$stage/.swapping" ]]; then
+      # 若新項目已移入目的地（暫存區中已消失），先用 mv -T 把它移回暫存區空位；
+      # 確認目的地該項目已騰空後，才用 mv -T 把舊項目從 old/ 移回，避免巢狀移動或覆寫不乾淨。
       for name in savehub.dump blobs env; do
-        # 暫存區中的新項目已被移走，代表目的地目前是新版本，先移除再還原舊版
         if [[ ! -e "$stage/$name" && -e "$dest/$name" ]]; then
-          rm -rf -- "$dest/$name"
+          if ! mv -T -- "$dest/$name" "$stage/$name"; then
+            rollback_incomplete=1
+            echo "回滾失敗：無法將 $dest/$name 移回暫存區，該項舊檔仍保留在 $stage/old/。" >&2
+            continue
+          fi
         fi
         if [[ -e "$stage/old/$name" ]]; then
-          mv -- "$stage/old/$name" "$dest/$name"
+          if ! mv -T -- "$stage/old/$name" "$dest/$name"; then
+            rollback_incomplete=1
+            echo "回滾失敗：無法將舊項目 $stage/old/$name 移回 $dest/$name。" >&2
+          fi
         fi
       done
     fi
+
+    if [[ "$rollback_incomplete" -ne 0 ]]; then
+      if [[ "$rc" -eq 0 ]]; then
+        rc=1
+      fi
+      echo "======================================================================" >&2
+      echo "嚴重錯誤：回滾未完全成功。為保護最後一份舊備份，已保留暫存區與鎖目錄，不執行刪除。" >&2
+      echo "請勿刪除暫存區或鎖，手動救援完成前也不要重跑備份：" >&2
+      echo "  剩餘舊項目位置：$stage/old/" >&2
+      echo "  暫存區路徑：$stage" >&2
+      echo "  備份目的地：$dest" >&2
+      echo "  鎖目錄路徑：$lock_dir" >&2
+      echo "請檢查 $stage/old/ 中剩餘的 savehub.dump、blobs、env，用 sudo mv -T 逐一移回 $dest/ 對應名稱（覆蓋新舊混雜項目前請先確認），確認三項目齊全後再移除鎖目錄。" >&2
+      echo "======================================================================" >&2
+      exit "$rc"
+    fi
+
+    # 此時所有舊項目已移回 $dest（或原本就不在目的地），stage/old 已空；落盤後才清掉暫存區
+    sync -f "$dest" || true
     rm -rf -- "$stage"
   fi
   rmdir -- "$lock_dir" 2>/dev/null || true
+  if [[ "$rc" -eq 0 ]]; then
+    rc=1
+  fi
   exit "$rc"
 }
 trap cleanup EXIT
+trap 'exit 129' HUP
 trap 'exit 130' INT
 trap 'exit 143' TERM
 
@@ -74,22 +112,20 @@ if [[ -z "$api_ids" || $(wc -l <<<"$api_ids") -ne 1 ]]; then
   echo "savehub-api 執行中的容器數量不是 1，請確認服務已啟動且未有多個副本。" >&2
   exit 1
 fi
-mapfile -t mounts < <(docker inspect -f '{{range .Mounts}}{{if eq .Destination "/data/blobs"}}{{.Type}}|{{.Source}}{{"\n"}}{{end}}{{end}}' "$api_ids")
-if [[ ${#mounts[@]} -ne 1 ]]; then
-  echo "savehub-api 缺少 /data/blobs 掛載或掛載數量異常，中止。" >&2
+# docker inspect -f 會在每個物件結果後自動加一個換行；模板內不要再輸出換行，以免多出空白行元素
+mount_info=$(docker inspect -f '{{range .Mounts}}{{if eq .Destination "/data/blobs"}}{{.Type}}|{{.Source}}{{end}}{{end}}' "$api_ids")
+if [[ -z "$mount_info" || "$mount_info" == *$'\n'* || "$mount_info" != *"|"* ]]; then
+  echo "savehub-api 的 /data/blobs 掛載不存在或數量異常，中止。" >&2
   exit 1
 fi
-if [[ "${mounts[0]}" != *"|"* ]]; then
-  echo "無法解析 /data/blobs 掛載資訊，中止。" >&2
-  exit 1
-fi
-mount_type=${mounts[0]%%|*}
-raw_src=${mounts[0]#*|}
-if [[ -z "$raw_src" || "$raw_src" == "/" || ! -d "$raw_src" ]]; then
+mount_type=${mount_info%%|*}
+raw_src=${mount_info#*|}
+if [[ -z "$mount_type" || -z "$raw_src" || "$raw_src" == "/" || ! -d "$raw_src" ]]; then
   echo "blob 來源目錄不存在或不合法（${raw_src:-空}）；若使用 NAS 目錄，請確認 NAS 已掛載。" >&2
   exit 1
 fi
 src=$(cd -- "$raw_src" && pwd -P)
+src_dev=$(stat -c %d "$src")
 
 case "$dest" in
   "$src" | "$src/"*)
@@ -113,7 +149,7 @@ if [[ -z "$disk_storage_id" || ( -n "$db_storage_id" && "$db_storage_id" != "$di
   echo "blob 標記與資料庫 storage_id 不符，疑似掛載到錯誤的儲存區，中止。" >&2
   exit 1
 fi
-if [[ "$mount_type" == "bind" && $(stat -c %d "$src") == $(stat -c %d /) ]]; then
+if [[ "$mount_type" == "bind" && "$src_dev" == $(stat -c %d /) ]]; then
   echo "警告：blob bind mount（$src）與系統根目錄在同一檔案系統，請確認這不是 NAS 未掛載時建立的本地目錄。" >&2
 fi
 
@@ -126,25 +162,55 @@ docker compose exec -T postgres pg_dump -U savehub -Fc savehub >"$stage/savehub.
 mv -- "$stage/savehub.dump.tmp" "$stage/savehub.dump"
 chmod 600 "$stage/savehub.dump"
 
-# 複製到全新的暫存 blobs（含 .savehub-storage，排除上傳暫存區）；來源檔案若在複製中消失，
-# rsync 會回傳非零並觸發中止，不會拿半套 blob 搭配新 dump 覆蓋舊備份。
+# 複製到全新的暫存 blobs；來源檔案若在複製中消失或讀取錯誤，rsync 回傳非零即中止，不碰舊備份
 rsync -a --exclude=/.tmp --exclude=/.ready-* "$src/" "$stage/blobs/"
+
+# 關閉「標記檢查後 NAS 在 pg_dump 期間卸載」的空窗：複製後同時核對來源與暫存區的標記與檔案系統裝置
+if [[ $(stat -c %d "$src") != "$src_dev" ]]; then
+  echo "複製期間 blob 來源的檔案系統裝置改變（疑似 NAS 卸載／重新掛載），中止置換。" >&2
+  exit 1
+fi
+if [[ ! -s "$src/.savehub-storage" ]]; then
+  echo "複製後來源的 .savehub-storage 已不存在，疑似 NAS 卸載或儲存異常，中止置換。" >&2
+  exit 1
+fi
+if [[ ! -s "$stage/blobs/.savehub-storage" ]]; then
+  echo "暫存 blobs 缺少 .savehub-storage 標記，複製來源不是預期的儲存區，中止置換。" >&2
+  exit 1
+fi
+staged_storage_id=$(tr -d '[:space:]' < "$stage/blobs/.savehub-storage")
+if [[ "$staged_storage_id" != "$disk_storage_id" || ( -n "$db_storage_id" && "$staged_storage_id" != "$db_storage_id" ) ]]; then
+  echo "暫存 blobs 的 storage_id 與資料庫／來源標記不符，中止置換。" >&2
+  exit 1
+fi
 
 cp -- .env "$stage/env"
 chmod 600 "$stage/env"
 
-# 同一檔案系統 rename 置換；舊項目先保留在暫存區，全部置換成功後才刪除
+# 置換前先把暫存新檔的資料與中繼資料落盤，避免斷電時目錄已換、新檔內容未寫入
 touch "$stage/.swapping"
+if ! sync -f "$stage"; then
+  echo "置換前 sync 落盤失敗，中止置換以保留舊備份。" >&2
+  exit 1
+fi
+
+# 同一檔案系統 rename 置換（-T 確保目的地不被當成目錄巢狀移入）；舊項目先保留到落盤確認後才刪除
 for name in savehub.dump blobs env; do
   if [[ -e "$dest/$name" ]]; then
-    mv -- "$dest/$name" "$stage/old/$name"
+    mv -T -- "$dest/$name" "$stage/old/$name"
   fi
 done
 for name in savehub.dump blobs env; do
-  mv -- "$stage/$name" "$dest/$name"
+  mv -T -- "$stage/$name" "$dest/$name"
 done
 
-trap - EXIT INT TERM
-rm -rf -- "$stage" || true
+# 確認目錄重新命名的結果也已落盤，才允許刪除舊備份（若失敗會觸發 cleanup 回滾）
+if ! sync -f "$dest"; then
+  echo "置換後 sync 落盤失敗，嘗試回滾至舊備份。" >&2
+  exit 1
+fi
+
+trap - EXIT INT TERM HUP
+rm -rf -- "$stage" || echo "警告：舊項目已換下，但暫存目錄清理未完全成功，可稍後確認無備份執行後移除：$stage" >&2
 rmdir -- "$lock_dir" 2>/dev/null || true
 echo "備份完成：$dest"
