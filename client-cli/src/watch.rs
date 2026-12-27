@@ -28,7 +28,7 @@ use savehub_core::{APP_DIR, Error as CoreError};
 use serde::Serialize;
 
 use crate::app::{AppContext, resolve_game_from_list};
-use crate::cli::CliError;
+use crate::cli::{CliError, exit_code};
 use crate::ui;
 
 const FULL_SCAN_INTERVAL: Duration = Duration::from_secs(600);
@@ -108,6 +108,14 @@ pub enum WatchEvent {
         message: String,
     },
     Stopping,
+    /// 無論成功、失敗或取消，一定是最後一個事件；`checked_games` 只在沒有錯誤時提供。
+    #[serde(rename_all = "camelCase")]
+    Finished {
+        exit_code: u8,
+        error: Option<String>,
+        cancelled: bool,
+        checked_games: Option<usize>,
+    },
 }
 
 /// 事件輸出介面，與終端機格式解耦以便後期 daemon 重用。
@@ -213,6 +221,12 @@ impl WatchEventSink for TerminalSink {
             WatchEvent::Stopping => {
                 println!("收到結束訊號，已安全停止前景監看。");
             }
+            // 錯誤由 main 統一輸出到 stderr
+            WatchEvent::Finished { checked_games, .. } => match checked_games {
+                Some(0) => println!("沒有可監看的遊戲：需先綁定本機路徑並開啟自動同步（或加上 --include-disabled）。"),
+                Some(n) => println!("監看結束，共檢查 {n} 款遊戲。"),
+                None => {}
+            },
         }
     }
 }
@@ -380,13 +394,41 @@ fn record_once_err(slot: &mut Option<CliError>, candidate: CliError) {
 
 /// 啟動前景監看迴圈（或 `--once` 單輪同步）。
 pub fn run(ctx: &AppContext, config: WatchConfig) -> Result<(), CliError> {
-    ctx.require_logged_in()?;
     signals::install();
     let mut sink = TerminalSink { json: ctx.global.json };
-    run_with_sink(ctx, config, &mut sink)
+    let result = ctx
+        .require_logged_in()
+        .and_then(|()| run_with_sink(ctx, config, &mut sink));
+    sink.emit(&finished_event(&result, signals::requested()));
+    match result {
+        Ok(_) => Ok(()),
+        // 錯誤已包含在 Finished 事件，不可再輸出第二份 JSON
+        Err(err) if ctx.global.json => Err(err.with_json_emitted()),
+        Err(err) => Err(err),
+    }
 }
 
-fn run_with_sink(ctx: &AppContext, config: WatchConfig, sink: &mut dyn WatchEventSink) -> Result<(), CliError> {
+fn finished_event(result: &Result<usize, CliError>, cancelled: bool) -> WatchEvent {
+    let err = result.as_ref().err();
+    WatchEvent::Finished {
+        exit_code: err.map_or(exit_code::OK, |e| e.code),
+        error: err.map(|e| e.message.clone()),
+        cancelled,
+        checked_games: result.as_ref().ok().copied(),
+    }
+}
+
+/// 收到結束訊號時的結果：持續監看屬正常結束；單輪同步沒有做完，不可回報成功。
+fn stopped(once: bool, checked: usize) -> Result<usize, CliError> {
+    if once {
+        Err(CliError::general("已取消單輪監看，尚有遊戲未檢查"))
+    } else {
+        Ok(checked)
+    }
+}
+
+/// 回傳已檢查過的遊戲數。
+fn run_with_sink(ctx: &AppContext, config: WatchConfig, sink: &mut dyn WatchEventSink) -> Result<usize, CliError> {
     sink.emit(&WatchEvent::Started {
         data_dir: ctx.paths.root.display().to_string(),
         daemon_socket_reserved: ctx.paths.daemon_socket_path().display().to_string(),
@@ -409,10 +451,10 @@ fn run_with_sink(ctx: &AppContext, config: WatchConfig, sink: &mut dyn WatchEven
     loop {
         if signals::requested() {
             sink.emit(&WatchEvent::Stopping);
-            return Ok(());
+            return stopped(config.once, last.len());
         }
 
-        // 1. 定期輪詢伺服器遊戲清單與版本標記
+        // 1.定期輪詢伺服器遊戲清單與版本標記
         if Instant::now() >= next_poll {
             next_poll = Instant::now() + config.poll;
             let was_online = online;
@@ -451,7 +493,8 @@ fn run_with_sink(ctx: &AppContext, config: WatchConfig, sink: &mut dyn WatchEven
         }
 
         // 2. 掃描本機已綁定目標的中繼資料指紋
-        let paths_by_game = group_watch_paths(ctx.engine.watch_paths().unwrap_or_default());
+        // 讀不到綁定時必須失敗，否則會安靜地不監看任何遊戲
+        let paths_by_game = group_watch_paths(ctx.engine.watch_paths()?);
         for game in &games {
             if !should_watch_game(ctx, game, &paths_by_game, config.include_disabled) {
                 continue;
@@ -480,7 +523,7 @@ fn run_with_sink(ctx: &AppContext, config: WatchConfig, sink: &mut dyn WatchEven
         for game in &games {
             if signals::requested() {
                 sink.emit(&WatchEvent::Stopping);
-                return Ok(());
+                return stopped(config.once, last.len());
             }
             if !should_watch_game(ctx, game, &paths_by_game, config.include_disabled) {
                 continue;
@@ -586,14 +629,10 @@ fn run_with_sink(ctx: &AppContext, config: WatchConfig, sink: &mut dyn WatchEven
         }
 
         if config.once {
-            if let Some(err) = once_err {
-                return Err(if ctx.global.json {
-                    err.with_json_emitted()
-                } else {
-                    err
-                });
-            }
-            return Ok(());
+            return match once_err {
+                Some(err) => Err(err),
+                None => Ok(last.len()),
+            };
         }
 
         sleep_interruptible(config.interval);
@@ -815,9 +854,27 @@ mod tests {
     }
 
     #[test]
-    fn once_error_maps_non_synced_states_to_non_zero_exit_codes() {
-        use crate::cli::exit_code;
+    fn finished_event_always_reports_exit_code_error_and_cancellation() {
+        let line = |result: Result<usize, CliError>, cancelled| {
+            serde_json::to_value(finished_event(&result, cancelled)).unwrap()
+        };
+        assert_eq!(
+            line(Ok(0), false),
+            serde_json::json!({
+                "event": "finished", "exitCode": 0, "error": null, "cancelled": false, "checkedGames": 0
+            })
+        );
+        let failed = line(Err(CliError::offline("離線")), false);
+        assert_eq!(failed["exitCode"], 4);
+        assert_eq!(failed["error"], "離線");
+        let cancelled = line(stopped(true, 1), true);
+        assert_eq!(cancelled["exitCode"], 1);
+        assert_eq!(cancelled["cancelled"], true);
+        assert_eq!(line(stopped(false, 1), true)["exitCode"], 0);
+    }
 
+    #[test]
+    fn once_error_maps_non_synced_states_to_non_zero_exit_codes() {
         assert!(once_error_for_status("g", &Status::Synced).is_none());
         assert!(once_error_for_status("g", &Status::NoTargets).is_none());
         assert_eq!(
