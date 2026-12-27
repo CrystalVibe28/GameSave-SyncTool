@@ -579,6 +579,8 @@ impl Engine {
         };
         if let Err(e) = restore::backup(&changes, &backup.id) {
             let _ = remove_backup_files(&backup);
+            // 可能是大小與時間都沒變但內容變了，沿用快取會一直失敗
+            self.store.clear_cache(game_id)?;
             return Err(e);
         }
         let has_files = changes.iter().any(|c| !c.local.is_empty());

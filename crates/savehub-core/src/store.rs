@@ -50,6 +50,11 @@ CREATE TABLE IF NOT EXISTS backups (
 );
 ";
 
+/// 替換與回復存檔都會設定修改時間，大小與時間剛好相同時，舊快取會把內容誤認成替換前的樣子，
+/// 接著被當成本機變更上傳而蓋掉新內容。
+const FORGET_HASHES: &str =
+    "DELETE FROM hash_cache WHERE target_id IN (SELECT target_id FROM game_paths WHERE game_id = ?)";
+
 /// 一款遊戲在本裝置的同步狀態。
 pub struct GameRow {
     pub auto_sync: bool,
@@ -208,7 +213,11 @@ impl Store {
     }
 
     pub fn clear_journal(&self, id: &str) -> Result<()> {
-        self.set_game(id, "journal", None)
+        let mut db = self.db();
+        let tx = db.transaction()?;
+        tx.execute("UPDATE games SET journal = NULL WHERE id = ?", [id])?;
+        tx.execute(FORGET_HASHES, [id])?;
+        Ok(tx.commit()?)
     }
 
     pub fn paths(&self, game_id: &str) -> Result<Vec<PathRow>> {
@@ -297,6 +306,7 @@ impl Store {
             "UPDATE games SET journal = ? WHERE id = ?",
             params![serde_json::to_string(journal)?, game_id],
         )?;
+        tx.execute(FORGET_HASHES, [game_id])?;
         Ok(tx.commit()?)
     }
 
@@ -350,6 +360,12 @@ impl Store {
             }
         }
         Ok(tx.commit()?)
+    }
+
+    /// 下次掃描重新計算這款遊戲所有檔案的 hash。
+    pub fn clear_cache(&self, game_id: &str) -> Result<()> {
+        self.db().execute(FORGET_HASHES, [game_id])?;
+        Ok(())
     }
 
     pub fn backups(&self, game_id: &str) -> Result<Vec<Backup>> {

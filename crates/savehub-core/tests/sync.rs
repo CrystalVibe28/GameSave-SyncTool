@@ -3,12 +3,13 @@
 use std::fs;
 use std::path::PathBuf;
 use std::sync::Mutex;
+use std::time::{Duration, SystemTime};
 
 use savehub_core::Error;
 use savehub_core::api::{Api, TokenStore};
 use savehub_core::backup_restore::{self as restore, Change};
 use savehub_core::engine::{Engine, Source, Status};
-use savehub_core::scanner::{HashCache, Kind, Rules, Target, scan};
+use savehub_core::scanner::{Cached, HashCache, Kind, Rules, Target, scan};
 use savehub_core::store::{Pending, Store};
 use serde_json::json;
 use uuid::Uuid;
@@ -514,6 +515,51 @@ fn crash_during_swap_is_rolled_back_before_sync() {
     assert_eq!((one.read("a").as_str(), one.read("b").as_str()), ("1", "keep"));
     two.sync();
     assert_eq!(two.read("a"), "1");
+}
+
+#[test]
+fn replacing_and_recovering_forget_cached_hashes() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::open(&dir.path().join("client.db")).unwrap();
+    let path = dir.path().to_str().unwrap();
+    store.set_path("game", "mine", path, "{}").unwrap();
+    store.set_path("other", "theirs", path, "{}").unwrap();
+    let cached = Cached {
+        size: 1,
+        modified_ns: 1,
+        hash: "old".into(),
+    };
+    let cache: HashCache = [("a".to_string(), cached)].into();
+    store.set_cache("theirs", &cache).unwrap();
+    store.set_cache("mine", &cache).unwrap();
+    store.begin_apply("game", None, &restore::journal(&[], "id")).unwrap();
+    assert!(store.cache("mine").unwrap().is_empty());
+    store.set_cache("mine", &cache).unwrap();
+    store.clear_journal("game").unwrap();
+    assert!(store.cache("mine").unwrap().is_empty());
+    assert_eq!(store.cache("theirs").unwrap(), cache);
+}
+
+#[test]
+fn download_with_same_size_and_time_is_not_rolled_back() {
+    let Some((one, two)) = pair() else { return };
+    let time = SystemTime::now() - Duration::from_secs(1000);
+    let write = |text: &str| {
+        one.write("a", text);
+        let file = fs::File::options().write(true).open(one.path("a")).unwrap();
+        file.set_modified(time).unwrap();
+        let target = one.engine.api.targets(&one.game).unwrap().remove(0);
+        one.engine.store.set_cache(&target.id, &HashCache::new()).unwrap();
+        assert_eq!(one.sync(), Status::Synced);
+    };
+    write("2");
+    // 第二次同步確保內容 2 已進入快取
+    assert_eq!((two.sync(), two.sync()), (Status::Synced, Status::Synced));
+    write("3");
+    let versions = one.versions();
+    assert_eq!((two.sync(), two.sync(), one.sync()), (Status::Synced, Status::Synced, Status::Synced));
+    assert_eq!((one.read("a").as_str(), two.read("a").as_str()), ("3", "3"));
+    assert_eq!(one.versions(), versions);
 }
 
 #[test]

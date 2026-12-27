@@ -66,7 +66,7 @@ path + size + mtime
 SHA-256
 ```
 
-size / mtime 未變可用 cache；任一變更必須重新 hash。
+size / mtime 未變可用 cache；任一變更必須重新 hash。替換或回復存檔會改變內容並設定 mtime，開始替換與回復完成時都要清除該遊戲的 cache。
 
 ## Sync Planner
 
