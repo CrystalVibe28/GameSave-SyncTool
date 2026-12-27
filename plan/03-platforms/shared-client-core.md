@@ -115,4 +115,4 @@ engine.restore_file(&game_id, &source, &preview.token)?                       //
 3. 使用者確認後，以同一個 `FileSource` 與 token 呼叫 `restore_file`。得到 `LocalChanged` 時重新預覽，不可自動重試。
 4. 其餘沿用還原整個版本的畫面：`held` 狀態提供「上傳為最新版」（`upload_held`），還原前的內容在本機備份中。`interrupted` 狀態時停用單檔還原。
 
-`publish` 得到網路錯誤時，core 會在該遊戲的下一個操作前確認結果。介面應提示「結果尚未確認」並觸發一次 `sync`，不要換成新的最新版自動重試。
+`publish` 得到網路錯誤時結果不明，介面應提示「結果尚未確認」並重新整理版本清單，不要自動重試。使用者再次發布同一版本時，core 會沿用第一次的最新版；得到 `latest_changed` 就重新顯示最新版再讓使用者決定。成功後也要重新讀取最新版，因為那次發布之後可能已有其他裝置的新進度。
