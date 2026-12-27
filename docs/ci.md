@@ -8,14 +8,16 @@ SaveHub 的 Forgejo Actions 定義放在 [`.forgejo/workflows/`](../.forgejo/wor
 
 | 檔案 | 用途 | 觸發 |
 | --- | --- | --- |
-| [`ci.yml`](../.forgejo/workflows/ci.yml) | OpenAPI lint、Go server 測試、Rust workspace 測試 | 僅手動 |
+| [`ci.yml`](../.forgejo/workflows/ci.yml) | 單一版本對齊檢查、OpenAPI lint、Go server 測試、Rust workspace 測試 | 僅手動 |
 | [`e2e.yml`](../.forgejo/workflows/e2e.yml) | 自備 PostgreSQL 與測試 server 的 Rust 同步 E2E | 僅手動 |
 | [`desktop.yml`](../.forgejo/workflows/desktop.yml) | Windows/Tauri 前端建置與桌面端測試 | 僅手動 |
 | [`android.yml`](../.forgejo/workflows/android.yml) | 明確使用 JDK 17 與 Android SDK 35 組裝 debug APK、執行 JVM 單元測試，並組裝裝置測試 APK | 僅手動 |
 | [`cli.yml`](../.forgejo/workflows/cli.yml) | Linux CLI 測試與 release 建置 | 僅手動 |
 | [`image.yml`](../.forgejo/workflows/image.yml) | 依 `server/Dockerfile` 本機建置映像且不推送 | 僅手動 |
 | [`compose.yml`](../.forgejo/workflows/compose.yml) | 以 `deploy/.env.example` 檢查 Compose 設定，不印出解析結果 | 僅手動 |
-| [`package.yml`](../.forgejo/workflows/package.yml) | 產生 server 執行檔、Linux CLI 壓縮檔、Android debug APK，以及 Windows NSIS | 僅手動 |
+| [`package.yml`](../.forgejo/workflows/package.yml) | 單一版本檢查，並產生 server 執行檔、Linux CLI 壓縮檔、Android debug APK，以及 Windows NSIS（含選用簽章更新產物） | 僅手動 |
+
+只跑測試的 `e2e.yml` 與只檢查設定的 `compose.yml` 不核對版本。其餘 workflow 都會以 `.forgejo/scripts/check-version.mjs` 核對版本：`package.yml` 與 `image.yml` 的建置 job 以 `needs: version-check` 等待檢查通過；`android.yml`、`cli.yml` 與 `desktop.yml` 在建置前先檢查；`ci.yml` 則有獨立的 `version` job。版本不一致時不會產出產物。
 
 各 job 的工作區彼此獨立。手動流程若有產物，會上傳成 **Forgejo 站內 artifact**，只供該次執行在站內取回。這不是公開 Release，也不會推到套件庫或映像庫。
 
@@ -67,9 +69,13 @@ SaveHub 的 Forgejo Actions 定義放在 [`.forgejo/workflows/`](../.forgejo/wor
 
 此 workflow 尚未在 runner 上跑過，不能當成已驗證的部署結果。
 
-## Windows NSIS
+## Windows NSIS 與選用簽章更新
 
-[`package.yml`](../.forgejo/workflows/package.yml) 的 `windows-nsis` job 使用 `runs-on: windows`，執行 `npm run tauri build`，再把 NSIS 輸出收成站內 artifact。目前沒有 Windows runner。該 job 需要 Node 24、Rust、MSVC 與 WebView2，且不做程式碼簽章。Linux container job 不能代替它。
+[`package.yml`](../.forgejo/workflows/package.yml) 的 `windows-nsis` job 使用 `runs-on: windows`，先核對 `VERSION` 與所有元件版本對齊，再執行 Tauri 建置並把輸出收成站內 artifact `savehub-windows-nsis`。目前沒有 Windows runner。該 job 需要 Node 24、Rust、MSVC 與 WebView2，且不做 Windows Authenticode 程式碼簽章。Linux container job 不能代替它。
+
+- **預設模式**（`enable_windows_updater = false`）：執行標準 `npm run tauri build`，不需要簽章金鑰，產出的安裝檔預設停用簽章更新。
+- **選用簽章更新模式**（`enable_windows_updater = true`）：需先於 Forgejo secrets 設定 `TAURI_SIGNING_PRIVATE_KEY`（私鑰）、選填 `TAURI_SIGNING_PRIVATE_KEY_PASSWORD`、以及 `SAVEHUB_UPDATER_PUBKEY`（Base64 公鑰），並在手動觸發時填入受信任 `https://` 的 `windows_updater_endpoint` 與 `windows_updater_download_base_url`。建置期會在 runner 暫存目錄寫入 Tauri `--config` 覆寫檔並於結束時清理，最後把 `*-setup.exe`、`*-setup.exe.sig` 與 `latest.json` 一併收入站內 artifact，不會對外自動發布或建立 tag。
+- **鎖檔**：`client-desktop/src-tauri/Cargo.lock` 已納入 `tauri-plugin-updater`。之後變更 `client-desktop/src-tauri/Cargo.toml` 或 `crates/savehub-core/Cargo.toml` 的相依或版本時，兩份鎖檔都要一起更新並提交，見 [發行與封裝](release.md#鎖檔更新)。
 
 ## 手動觸發
 
@@ -85,7 +91,7 @@ SaveHub 的 Forgejo Actions 定義放在 [`.forgejo/workflows/`](../.forgejo/wor
 
 確認已有可用 runner 後，才把需要的 workflow 加回自動觸發，並依計劃加上 path filter，避免只改文件也建置：
 
-- `ci.yml`：`api/`、`server/`、`crates/`、`client-cli/`、`Cargo.toml`、`Cargo.lock`、`.spectral.yaml`
+- `ci.yml`：`VERSION`、`.forgejo/scripts/check-version.mjs`、`api/`、`server/`、`crates/`、`client-cli/`、`Cargo.toml`、`Cargo.lock`、`.spectral.yaml`、`client-desktop/package.json`、`client-desktop/package-lock.json`、`client-desktop/src-tauri/Cargo.toml`、`client-desktop/src-tauri/Cargo.lock`、`client-desktop/src-tauri/tauri.conf.json`、`client-android/app/build.gradle.kts`
 - `e2e.yml`：維持手動，避免在沒有測試 server 時誤判成功
 - `desktop.yml`：`client-desktop/`、`crates/`
 - `android.yml`：`client-android/`
@@ -100,6 +106,6 @@ SaveHub 的 Forgejo Actions 定義放在 [`.forgejo/workflows/`](../.forgejo/wor
 - `ci.yml` 的 server job 需要 PostgreSQL 服務與 `TEST_DATABASE_URL`。
 - `e2e.yml` 需要另一組獨立 PostgreSQL、可寫入的 blob 目錄，以及已啟動的測試 server。
 - Linux 的 Cargo 套件名為 `savehub-cli`，執行檔為 `savehub` 與 `savehubd`（位於 `target/release/`）。
-- 不要把 secret、keystore、`.env` 或真實存檔寫進 workflow。
+- 不要把 secret、私鑰、keystore、`.env` 或真實存檔寫進 workflow 或倉庫。
 - `compose.yml` 只使用 `deploy/.env.example` 與檢查用佔位密碼；不要改成讀取 runner 或 NAS 上的真實 `deploy/.env`，也不要拿掉 `config -q`。
-- 安裝包簽章、自動更新與對外發布不在目前範圍。
+- Windows Authenticode 程式碼簽章、自動對外發布與非 Windows 自動更新不在目前範圍。

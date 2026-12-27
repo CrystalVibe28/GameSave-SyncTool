@@ -13,6 +13,9 @@ jobs:
       image: node:24-bookworm
     steps:
       - uses: https://data.forgejo.org/actions/checkout@v7
+      - name: 核對單一版本對齊
+        working-directory: .
+        run: node .forgejo/scripts/check-version.mjs
       - run: curl -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal
       - run: ~/.cargo/bin/cargo test -p savehub-cli --locked
       - run: ~/.cargo/bin/cargo build --release -p savehub-cli --locked

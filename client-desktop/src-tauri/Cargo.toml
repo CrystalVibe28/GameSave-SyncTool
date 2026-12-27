@@ -7,6 +7,8 @@ edition = "2024"
 tauri-build = "2"
 
 [dependencies]
+base64 = "0.23"
+minisign-verify = "0.3"
 notify = "9"
 savehub-core = { path = "../../crates/savehub-core" }
 serde = { version = "1", features = ["derive"] }
@@ -16,10 +18,14 @@ tauri-plugin-autostart = "2"
 tauri-plugin-dialog = "2"
 tauri-plugin-notification = "2"
 tauri-plugin-single-instance = "2"
+tauri-plugin-updater = "2"
 uuid = { version = "1", features = ["v4"] }
 
 [target.'cfg(windows)'.dependencies]
 keyring = "4"
+
+[dev-dependencies]
+tauri = { version = "2", features = ["test"] }
 
 [profile.release]
 strip = true
