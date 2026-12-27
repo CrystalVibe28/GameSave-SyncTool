@@ -74,6 +74,22 @@ pub fn token(files: &Files) -> String {
     hash_bytes(text.as_bytes())
 }
 
+/// 讓只差大小寫的目錄都採用先出現的寫法；server 會拒絕混用，因為它們在 Windows 上會合併。
+pub fn align_dirs(entries: &mut [FileEntry]) {
+    let mut seen: HashMap<String, String> = HashMap::new();
+    for entry in entries {
+        let Some((parent, name)) = entry.path.rsplit_once('/') else {
+            continue;
+        };
+        let mut dir = String::new();
+        for part in parent.split('/') {
+            let next = if dir.is_empty() { part.into() } else { format!("{dir}/{part}") };
+            dir = seen.entry(fold(&next)).or_insert(next).clone();
+        }
+        entry.path = format!("{dir}/{name}");
+    }
+}
+
 /// 檢查目錄目標的清單能否安全寫入各平台。規則與 server 的 paths.go 相同，
 /// 另外拒絕只差大小寫的目錄，因為它們在 Windows 上會合併。
 pub fn check_paths(entries: &[FileEntry]) -> Result<()> {
@@ -182,6 +198,18 @@ mod tests {
             assert!(check_paths(&pair.map(|p| entry(p, ""))).is_err(), "{pair:?}");
         }
         assert!(check_paths(&[entry("a/x", ""), entry("a/y", ""), entry("b/x", "")]).is_ok());
+    }
+
+    #[test]
+    fn aligned_directories_follow_the_first_spelling() {
+        let mut entries = ["Save/a", "save/Sub/X.tmp", "SAVE/sub/y.tmp", "b"].map(|p| entry(p, ""));
+        assert!(check_paths(&entries).is_err());
+        align_dirs(&mut entries);
+        assert_eq!(
+            entries.each_ref().map(|e| e.path.as_str()),
+            ["Save/a", "Save/Sub/X.tmp", "Save/Sub/y.tmp", "b"]
+        );
+        assert!(check_paths(&entries).is_ok());
     }
 
     #[test]

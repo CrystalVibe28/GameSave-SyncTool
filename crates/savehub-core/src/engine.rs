@@ -12,8 +12,9 @@ use uuid::Uuid;
 
 use crate::api::{Api, Game, Summary, SyncTarget, normalize_server};
 use crate::backup_restore::{self as restore, Change};
-use crate::manifest::{Diff, FileEntry, Files, diff, same, token};
-use crate::scanner::{Kind, Rules, Target, scan};
+use crate::hashing::hash_bytes;
+use crate::manifest::{Diff, FileEntry, Files, align_dirs, diff, fold, same, token};
+use crate::scanner::{HashCache, Kind, Rules, Target, scan};
 use crate::store::{Backup, BackupTarget, PathRow, Pending, Store};
 use crate::sync_planner::{Plan, State, plan};
 use crate::{Error, Result};
@@ -33,8 +34,15 @@ pub enum Status {
     Offline {
         pending: bool,
     },
-    /// 目前是只還原到本機的內容。
+    /// 目前是只還原到本機的內容。檔案改變後才上傳；還原後同步設定改變過時，
+    /// 只新增檔案不算改變，因為無法與規則放寬後才納入的既有檔案區分。
     Held,
+    /// 替換存檔中斷，回復後仍有中斷期間的變更，內容可能新舊混合。使用者選擇前不同步。
+    /// `backup_id` 是替換前的備份；當時沒有檔案時為 None。
+    #[serde(rename_all = "camelCase")]
+    Interrupted {
+        backup_id: Option<String>,
+    },
     #[serde(rename_all = "camelCase")]
     Conflict {
         conflict_id: String,
@@ -42,8 +50,10 @@ pub enum Status {
     Choose {
         keys: Vec<String>,
     },
+    /// `token` 代表使用者看到的這次清空；內容或遠端版本改變後就不能再用來確認。
     ConfirmEmpty {
         keys: Vec<String>,
+        token: String,
     },
     Error {
         message: String,
@@ -139,7 +149,7 @@ impl Engine {
     }
 
     /// 執行一個操作後接著同步。操作失敗時回傳錯誤；同步的錯誤只反映在狀態上。
-    fn run(&self, game_id: &str, confirm_empty: bool, action: impl FnOnce() -> Result<()>) -> Result<Status> {
+    fn run(&self, game_id: &str, confirm_empty: Option<&str>, action: impl FnOnce() -> Result<()>) -> Result<Status> {
         let game_lock = self.game_lock(game_id);
         let _guard = lock(&game_lock);
         let before = self.status(game_id);
@@ -149,8 +159,9 @@ impl Engine {
             Err(e) => Err(e),
             Ok(()) => {
                 if let Err(e) = action() {
-                    // 操作本身失敗時由呼叫端顯示錯誤，同步狀態不變
-                    self.set_status(game_id, before.unwrap_or(Status::Error { message: e.to_string() }));
+                    // 操作本身失敗時由呼叫端顯示錯誤，同步狀態不變；除非替換到一半而需要使用者處理
+                    let status = self.interrupted(game_id).ok().flatten().or(before);
+                    self.set_status(game_id, status.unwrap_or(Status::Error { message: e.to_string() }));
                     return Err(e);
                 }
                 self.sync_locked(game_id, confirm_empty)
@@ -167,26 +178,62 @@ impl Engine {
     }
 
     pub fn sync(&self, game_id: &str) -> Result<Status> {
-        self.run(game_id, false, || Ok(()))
+        self.run(game_id, None, || Ok(()))
     }
 
-    /// 使用者確認要清空遠端目標。
-    pub fn sync_confirm_empty(&self, game_id: &str) -> Result<Status> {
-        self.run(game_id, true, || Ok(()))
+    /// 使用者確認要清空遠端目標。`seen` 是 `ConfirmEmpty` 的 token，已過期時會重新詢問。
+    pub fn sync_confirm_empty(&self, game_id: &str, seen: &str) -> Result<Status> {
+        self.run(game_id, Some(seen), || Ok(()))
     }
 
     /// 把只還原到本機的內容當成新變更上傳。
     pub fn upload_held(&self, game_id: &str) -> Result<Status> {
-        self.run(game_id, false, || self.store.set_held(game_id, None))
+        self.run(game_id, None, || self.store.set_held(game_id, None))
     }
 
     /// 上次替換存檔中斷時先回復，否則半新半舊的內容會被當成本機變更上傳。
+    /// 回復會保留中斷期間的其他變更，此時內容仍可能新舊混合，因此暫停到使用者選擇為止。
     fn recover(&self, game_id: &str) -> Result<()> {
-        if let Some(journal) = self.store.game(game_id)?.journal {
-            restore::recover(&journal)?;
-            self.store.clear_journal(game_id)?;
+        let journal = self.store.game(game_id)?.journal;
+        let Some(mut journal) = journal.filter(|j| !j.targets.is_empty()) else {
+            return Ok(());
+        };
+        restore::recover(&journal)?;
+        let rows = self.store.paths(game_id)?;
+        let mut mixed = false;
+        for t in std::mem::take(&mut journal.targets) {
+            let Some(row) = rows.iter().find(|r| r.path == t.root) else {
+                continue;
+            };
+            let target = local_target(row, &serde_json::from_str(&row.target)?)?;
+            // 快取可能是替換途中的內容，不可使用
+            let now = scan(&target, &mut HashCache::new())?;
+            mixed |= !same(&now, &target.covered(&t.before));
         }
-        Ok(())
+        if mixed && journal.paused.is_none() {
+            journal.paused = Some(journal.backup_id.clone());
+        }
+        self.store
+            .set_journal(game_id, journal.paused.is_some().then_some(&journal))
+    }
+
+    /// 中斷後的內容仍在等待使用者選擇時的狀態。
+    fn interrupted(&self, game_id: &str) -> Result<Option<Status>> {
+        let Some(id) = self.store.game(game_id)?.journal.and_then(|j| j.paused) else {
+            return Ok(None);
+        };
+        let saved = self.store.backups(game_id)?.iter().any(|b| b.id == id);
+        Ok(Some(Status::Interrupted {
+            backup_id: saved.then_some(id),
+        }))
+    }
+
+    /// 使用者確認以中斷後的目前內容繼續同步。要改用其他內容時使用 `restore`。
+    pub fn keep_interrupted(&self, game_id: &str, seen: &str) -> Result<Status> {
+        self.run(game_id, None, || {
+            self.confirmed(game_id, seen)?;
+            self.store.set_journal(game_id, None)
+        })
     }
 
     /// 登入並記住帳號。換成另一個帳號時清除先前的綁定，備份檔案保留。
@@ -274,17 +321,21 @@ impl Engine {
                 bindings: vec![],
                 ..target.clone()
             };
-            self.store.set_target(&target.id, &serde_json::to_string(&config)?)?;
+            let local = local_target(row, &target)?;
+            // 被排除的檔案不再追蹤；之後放寬規則時當成新檔案，不會誤認為任何一邊刪除了它
+            let base = row.base.as_deref().map(|b| local.covered(b));
+            self.store
+                .set_target(&target.id, &serde_json::to_string(&config)?, base.as_deref())?;
             out.push(Bound {
-                target: local_target(row, &target)?,
-                base: row.base.clone(),
+                target: local,
+                base,
                 linked: binding.linked,
             });
         }
         Ok(out)
     }
 
-    fn sync_locked(&self, game_id: &str, confirm_empty: bool) -> Result<Status> {
+    fn sync_locked(&self, game_id: &str, confirm_empty: Option<&str>) -> Result<Status> {
         // 每一輪只做一個動作再重新判斷；檔案或遠端持續變動時留給下次
         for _ in 0..8 {
             match self.step(game_id, confirm_empty) {
@@ -340,7 +391,12 @@ impl Engine {
     }
 
     /// 執行一個動作。回傳 None 表示需要重新判斷。
-    fn step(&self, game_id: &str, confirm_empty: bool) -> Result<Option<Status>> {
+    fn step(&self, game_id: &str, confirm_empty: Option<&str>) -> Result<Option<Status>> {
+        // 上一輪可能替換到一半才失敗，不可拿途中的內容來判斷
+        self.recover(game_id)?;
+        if let Some(status) = self.interrupted(game_id)? {
+            return Ok(Some(status));
+        }
         let game = self.api.game(game_id)?;
         let bound = self.bound(game_id)?;
         if bound.is_empty() {
@@ -357,9 +413,13 @@ impl Engine {
         let mut row = self.store.game(game_id)?;
         let local = self.scan_all(&bound)?;
         let latest = game.latest.as_ref().map(|s| s.id.as_str());
+        let settled = row.config_version == Some(game.config_version);
+        // base 只含當時規則涵蓋的檔案，規則改變後或尚未連結時不能代替最新版
+        let from_base =
+            settled && row.base_id.as_deref() == latest && bound.iter().all(|b| b.linked && b.base.is_some());
         let remote: Files = match latest {
             None => Files::new(),
-            Some(id) if row.base_id.as_deref() == Some(id) && bound.iter().all(|b| b.base.is_some()) => bound
+            Some(_) if from_base => bound
                 .iter()
                 .map(|b| (b.target.key.clone(), b.base.clone().unwrap_or_default()))
                 .collect(),
@@ -367,9 +427,14 @@ impl Engine {
         };
 
         if let Some(held) = &row.held {
-            let unchanged = bound
-                .iter()
-                .all(|b| covered(&b.target, held).is_none_or(|h| same(&h, &local[&b.target.key])));
+            let unchanged = bound.iter().all(|b| {
+                covered(&b.target, held).is_none_or(|h| {
+                    let d = diff(&h, &local[&b.target.key]);
+                    // 放寬規則會讓原有的檔案看起來像新增，不代表使用者有新進度
+                    // shortcut: 此時真正新增的檔案也不會自動上傳，需要時改為記錄還原當下的規則
+                    d.changed.is_empty() && d.removed.is_empty() && (d.added.is_empty() || !settled)
+                })
+            });
             let is_latest = bound
                 .iter()
                 .all(|b| covered(&b.target, &remote).is_some_and(|r| same(&r, &local[&b.target.key])));
@@ -386,18 +451,40 @@ impl Engine {
                 local: local[&b.target.key].clone(),
                 base: b.base.as_deref().map(|e| b.target.covered(e)),
                 remote: covered(&b.target, &remote),
+                remote_exists: remote.get(&b.target.key).is_some_and(|r| !r.is_empty()),
                 linked: b.linked,
             })
             .collect();
         let mut action = plan(&states);
-        if confirm_empty && matches!(action, Plan::ConfirmEmpty(_)) {
-            let remote_changed = states.iter().any(|s| {
-                let base = s.base.as_deref().unwrap_or_default();
-                s.remote
-                    .as_deref()
-                    .is_some_and(|r| !same(r, base) && !same(r, &s.local))
+        if !settled && let Plan::Download(keys) = &action {
+            // 曾被排除的檔案也會從遠端消失，無法與刪除區分時由使用者看過差異再決定
+            let unsure = states.iter().filter(|s| {
+                let removes = |r| !diff(&s.local, r).removed.is_empty();
+                keys.contains(&s.key) && s.remote.as_deref().is_some_and(removes)
             });
-            action = if remote_changed { Plan::Conflict } else { Plan::Upload };
+            let unsure: Vec<_> = unsure.map(|s| s.key.clone()).collect();
+            if !unsure.is_empty() {
+                action = Plan::Choose(unsure);
+            }
+        }
+        if !settled
+            && states.iter().all(|s| match (&s.base, &s.remote) {
+                (Some(base), Some(remote)) => same(base, remote),
+                (None, Some(_)) => false,
+                (_, None) => true,
+            })
+        {
+            self.store.set_config_version(game_id, game.config_version)?;
+        }
+        if let Plan::ConfirmEmpty(keys) = &action {
+            let now = json!([latest, game.config_version, keys, token(&local)]).to_string();
+            let now = hash_bytes(now.as_bytes());
+            if confirm_empty != Some(now.as_str()) {
+                return Ok(Some(Status::ConfirmEmpty {
+                    keys: keys.clone(),
+                    token: now,
+                }));
+            }
         }
 
         // 遠端版本較新但本裝置的目標都沒變：依據的內容相同，可以推進 base
@@ -412,7 +499,6 @@ impl Engine {
         match action {
             Plan::UpToDate => Ok(Some(Status::Synced)),
             Plan::Choose(keys) => Ok(Some(Status::Choose { keys })),
-            Plan::ConfirmEmpty(keys) => Ok(Some(Status::ConfirmEmpty { keys })),
             Plan::Adopt(keys) => {
                 self.take(game_id, &bound, &keys, &remote, latest, None)?;
                 Ok(None)
@@ -421,14 +507,21 @@ impl Engine {
                 self.take(game_id, &bound, &keys, &remote, latest, Some(&local))?;
                 Ok(None)
             }
-            Plan::Upload => {
-                self.upload(&game, &bound, &local, row.base_id, confirm_empty)?;
-                Ok(None)
-            }
-            Plan::Conflict => {
-                // base 若等於最新版，server 會直接接受而蓋掉遠端變更
-                let base = row.base_id.filter(|id| Some(id.as_str()) != latest);
-                self.upload(&game, &bound, &local, base, confirm_empty)?;
+            Plan::Upload | Plan::Conflict | Plan::ConfirmEmpty(_) => {
+                let remote_changed = states.iter().any(|s| {
+                    let base = s.base.as_deref().unwrap_or_default();
+                    s.remote
+                        .as_deref()
+                        .is_some_and(|r| !same(r, base) && !same(r, &s.local))
+                });
+                // 兩邊都改過時只能建立衝突。base 若等於最新版，server 會直接接受而蓋掉遠端變更
+                let base = row.base_id.filter(|id| !remote_changed || Some(id.as_str()) != latest);
+                // 上傳需要遠端的完整清單，base 不含被排除的檔案
+                let remote = match latest {
+                    Some(id) if from_base => self.api.snapshot(id)?.files(),
+                    _ => remote,
+                };
+                self.upload(&game, &bound, &local, &remote, base)?;
                 Ok(None)
             }
         }
@@ -465,7 +558,17 @@ impl Engine {
         }
         // 使用者已就這份內容做出選擇，因此以它作為 base：
         // 選本機時它就是結果；選遠端時本機沒再改過就會下載，改過則重新比對。
-        let files = detail.local_snapshot.files();
+        let mut files = detail.local_snapshot.files();
+        // 衝突版本也帶有上傳時被排除的遠端檔案，它們不是本機內容。之後改過設定就分不出是哪些，
+        // 只保留本機仍有的檔案，否則會誤認為本機刪除了它們
+        let settled = row.config_version == Some(game.config_version);
+        for b in bound {
+            let Some(entries) = files.get_mut(&b.target.key) else {
+                continue;
+            };
+            let here: HashSet<_> = self.scan(&b.target)?.iter().map(|e| fold(&e.path)).collect();
+            entries.retain(|e| b.target.covers(e) && (settled || here.contains(&fold(&e.path))));
+        }
         for b in bound.iter().filter(|b| !b.linked && files.contains_key(&b.target.key)) {
             self.link(&b.target)?;
         }
@@ -498,7 +601,7 @@ impl Engine {
         let chosen: Vec<_> = bound.iter().filter(|b| keys.contains(&b.target.key)).collect();
         let bases: Vec<_> = chosen
             .iter()
-            .filter_map(|b| Some((b.target.id.clone(), remote.get(&b.target.key)?.clone())))
+            .filter_map(|b| Some((b.target.id.clone(), covered(&b.target, remote)?)))
             .collect();
         let taken = chosen.iter().map(|b| b.target.key.as_str()).collect();
         let base_id = latest.filter(|_| advances(bound, remote, &taken));
@@ -574,14 +677,16 @@ impl Engine {
         };
         if let Err(e) = restore::backup(&changes, &backup.id) {
             let _ = remove_backup_files(&backup);
+            // 可能是大小與時間都沒變但內容變了，沿用快取會一直失敗
+            self.store.clear_cache(game_id)?;
             return Err(e);
         }
         let has_files = changes.iter().any(|c| !c.local.is_empty());
-        self.store.begin_apply(
-            game_id,
-            has_files.then_some(&backup),
-            &restore::journal(&staged, &backup.id),
-        )?;
+        let mut journal = restore::journal(&staged, &backup.id);
+        // 這次若也失敗，回復後仍是使用者還沒處理的內容
+        journal.paused = self.store.game(game_id)?.journal.and_then(|j| j.paused);
+        self.store
+            .begin_apply(game_id, has_files.then_some(&backup), &journal)?;
         if let Err(e) = restore::swap(&staged) {
             self.recover(game_id)?;
             // 完全回復時這份備份沒有用處；反覆重試不應擠掉較早的備份
@@ -610,17 +715,28 @@ impl Engine {
         Ok(())
     }
 
+    /// 呼叫端必須已確認清空。其餘的空目標一律帶 `confirmEmpty`：遠端在 base 之後新增的檔案
+    /// 只會讓這次上傳成為衝突而不會被清除，不帶的話 server 會先拒絕，衝突就無法建立。
+    ///
+    /// Server 把沒列出的檔案當成刪除，因此原樣帶上 `remote` 中被排除的檔案，使排除只停止同步而不清除遠端內容。
     fn upload(
         &self,
         game: &Game,
         bound: &[Bound],
         local: &Files,
+        remote: &Files,
         base_id: Option<String>,
-        confirm_empty: bool,
     ) -> Result<()> {
-        let targets: Vec<_> = local
+        let mut full = local.clone();
+        for b in bound {
+            let theirs = remote.get(&b.target.key).into_iter().flatten();
+            let entries = full.entry(b.target.key.clone()).or_default();
+            entries.extend(theirs.filter(|e| !b.target.covers(e)).cloned());
+            align_dirs(entries);
+        }
+        let targets: Vec<_> = full
             .iter()
-            .map(|(key, entries)| json!({ "key": key, "entries": entries, "confirmEmpty": confirm_empty && entries.is_empty() }))
+            .map(|(key, entries)| json!({ "key": key, "entries": entries, "confirmEmpty": entries.is_empty() }))
             .collect();
         let created = self.api.create_snapshot(
             &game.id,
@@ -721,6 +837,17 @@ impl Engine {
         })
     }
 
+    /// 列出目前的本機內容（全部視為新增）。沒有備份也沒有遠端版本可比較時，供 `keep_interrupted` 確認。
+    pub fn preview_current(&self, game_id: &str) -> Result<Preview> {
+        let game_lock = self.game_lock(game_id);
+        let _guard = lock(&game_lock);
+        let local = self.scan_all(&self.bound(game_id)?)?;
+        Ok(Preview {
+            token: token(&local),
+            targets: local.iter().map(|(key, files)| (key.clone(), diff(&[], files))).collect(),
+        })
+    }
+
     /// 首次連結的選擇，或放棄本機內容改回指定的遠端版本。
     pub fn choose(
         &self,
@@ -730,7 +857,10 @@ impl Engine {
         snapshot_id: &str,
         seen: &str,
     ) -> Result<Status> {
-        self.run(game_id, false, || {
+        self.run(game_id, None, || {
+            if self.interrupted(game_id)?.is_some() {
+                return Err(Error::Invalid("請先選擇中斷後要使用的存檔".into()));
+            }
             let (bound, local) = self.confirmed(game_id, seen)?;
             let snapshot = self.api.snapshot(snapshot_id)?;
             let local = use_remote.then_some(&local);
@@ -740,7 +870,7 @@ impl Engine {
 
     /// 只還原到本機，不改動 base。
     pub fn restore(&self, game_id: &str, source: &Source, seen: &str) -> Result<Status> {
-        self.run(game_id, false, || {
+        self.run(game_id, None, || {
             let (bound, mut local) = self.confirmed(game_id, seen)?;
             let (files, backup) = self.source_files(game_id, source)?;
             let changes: Vec<_> = bound
@@ -754,6 +884,15 @@ impl Engine {
                     })
                 })
                 .collect();
+            // 沒有換掉的目標可能仍是新舊混合的內容，不能就此恢復同步
+            if let Some(paused) = self.store.game(game_id)?.journal.and_then(|j| j.paused)
+                && changes.len() < bound.len()
+                && backup.as_ref().is_none_or(|b| b.id != paused)
+            {
+                return Err(Error::Invalid(
+                    "這個版本沒有包含所有存檔位置，無法取代中斷後的存檔".into(),
+                ));
+            }
             let after: Vec<_> = changes
                 .iter()
                 .map(|c| (c.target.key.clone(), c.remote.clone()))
@@ -781,7 +920,7 @@ impl Engine {
     }
 
     pub fn publish(&self, game_id: &str, snapshot_id: &str, expected_latest: &str) -> Result<Status> {
-        self.run(game_id, false, || self.api.publish(snapshot_id, expected_latest))
+        self.run(game_id, None, || self.api.publish(snapshot_id, expected_latest))
     }
 
     pub fn conflict(&self, id: &str) -> Result<ConflictView> {
@@ -806,7 +945,7 @@ impl Engine {
 
     pub fn resolve(&self, game_id: &str, conflict_id: &str, keep_local: bool, expected_latest: &str) -> Result<Status> {
         let resolution = if keep_local { "keep_local" } else { "keep_remote" };
-        self.run(game_id, false, || {
+        self.run(game_id, None, || {
             self.api.resolve(conflict_id, resolution, expected_latest)
         })
     }
@@ -859,7 +998,8 @@ impl Engine {
             Err(e) if e.code() == "game_not_found" => true,
             Err(e) => return Err(e),
         };
-        Ok(gone && self.store.game(game_id)?.journal.is_none())
+        let journal = self.store.game(game_id)?.journal;
+        Ok(gone && journal.is_none_or(|j| j.targets.is_empty()))
     }
 
     pub fn bind(&self, game_id: &str, target: &SyncTarget, path: &str) -> Result<()> {
@@ -925,8 +1065,8 @@ fn advances(bound: &[Bound], remote: &Files, taken: &HashSet<&str>) -> bool {
     bound
         .iter()
         .filter(|b| !taken.contains(b.target.key.as_str()))
-        .all(|b| match (&b.base, remote.get(&b.target.key)) {
-            (Some(base), Some(remote)) => same(base, remote),
+        .all(|b| match (&b.base, covered(&b.target, remote)) {
+            (Some(base), Some(remote)) => same(base, &remote),
             _ => true,
         })
 }

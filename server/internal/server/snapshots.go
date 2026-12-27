@@ -66,9 +66,15 @@ type snapshot struct {
 	} `json:"manifest"`
 }
 
+// rescued 是衝突解決後落選、但被釘選保留的版本。對外視為一般歷史版本；
+// 資料庫仍存 conflicted，重送的 create 與 complete 才能得到原本的衝突，而不會誤以為上傳成功。
+const rescued = `(s.status = 'conflicted' AND s.pinned AND NOT EXISTS (
+	SELECT 1 FROM conflicts c WHERE c.local_snapshot_id = s.id AND c.resolved_at IS NULL))`
+
 func (s *Server) summaries(ctx context.Context, q querier, tail string, args ...any) ([]summary, error) {
 	list, err := collect[summary](ctx, q, `
-		SELECT s.id, s.game_id, s.device_id, d.name, s.base_snapshot_id, s.source_snapshot_id, s.status, s.pinned,
+		SELECT s.id, s.game_id, s.device_id, d.name, s.base_snapshot_id, s.source_snapshot_id,
+			CASE WHEN `+rescued+` THEN 'completed' ELSE s.status END, s.pinned,
 			f.n, f.bytes, f.modified, s.created_at, s.completed_at, s.deleted_at, s.target_keys
 		FROM snapshots s JOIN devices d ON d.id = s.device_id
 		CROSS JOIN LATERAL (SELECT count(*)::int n, coalesce(sum(size), 0)::bigint bytes, max(modified_at) modified
@@ -157,9 +163,9 @@ func (s *Server) listSnapshots(w http.ResponseWriter, r *request) error {
 	where := `WHERE s.game_id = $1 AND `
 	switch r.URL.Query().Get("status") {
 	case "", "completed":
-		where += `s.status = 'completed' AND s.deleted_at IS NULL`
+		where += `(s.status = 'completed' OR ` + rescued + `) AND s.deleted_at IS NULL`
 	case "conflicted":
-		where += `s.status = 'conflicted' AND s.deleted_at IS NULL`
+		where += `s.status = 'conflicted' AND NOT ` + rescued + ` AND s.deleted_at IS NULL`
 	case "trashed":
 		where += `s.deleted_at IS NOT NULL`
 	default:
@@ -271,10 +277,16 @@ func (s *Server) createSnapshot(w http.ResponseWriter, r *request) error {
 			return err
 		}
 
-		// 重送：回傳原本的 snapshot
+		// 遊戲鎖擋不住同一裝置對另一款遊戲重用 operationId，而兩張表的唯一約束互不相干。
+		// 固定先鎖遊戲再取此鎖，之後不再鎖其他遊戲，因此不會死結；必須是獨立的一句，才看得到等待期間提交的結果
+		if _, err := tx.Exec(ctx, `SELECT pg_advisory_xact_lock(hashtext($1), hashtext($2))`, r.deviceID, in.OperationID); err != nil {
+			return err
+		}
+		// 重送：回傳原本的結果，即使最新版之後又推進
 		var prevHash []byte
 		var prevGame string
-		err = tx.QueryRow(ctx, `SELECT id, game_id, status, request_hash FROM snapshots WHERE device_id = $1 AND operation_id = $2`,
+		err = tx.QueryRow(ctx, `SELECT id, game_id, status, request_hash FROM snapshots WHERE device_id = $1 AND operation_id = $2
+			UNION ALL SELECT snapshot_id, game_id, 'completed', request_hash FROM unchanged_operations WHERE device_id = $1 AND operation_id = $2`,
 			r.deviceID, in.OperationID).Scan(&out.SnapshotID, &prevGame, &out.Status, &prevHash)
 		if err == nil {
 			if prevGame != gameID || !slices.Equal(prevHash, digest[:]) {
@@ -305,13 +317,21 @@ func (s *Server) createSnapshot(w http.ResponseWriter, r *request) error {
 		if err := checkBase(ctx, tx, r.userID, gameID, base); err != nil {
 			return err
 		}
-		unchanged, err := checkTargets(ctx, tx, gameID, r.deviceID, g.latest, in.Targets)
+		same, missing, err := checkTargets(ctx, tx, gameID, r.deviceID, g.latest, in.Targets)
 		if err != nil {
 			return err
 		}
-		if unchanged {
+		if same && !missing {
 			out.SnapshotID, out.Status = *g.latest, "completed"
+			if _, err := tx.Exec(ctx, `INSERT INTO unchanged_operations (device_id, operation_id, game_id, request_hash, snapshot_id)
+				VALUES ($1, $2, $3, $4, $5)`, r.deviceID, in.OperationID, gameID, digest[:], *g.latest); err != nil {
+				return err
+			}
 			return linkBindings(ctx, tx, gameID, r.deviceID)
+		}
+		if same {
+			// 只為補傳遺失的 blob：裝置內容就是最新版，舊 base 不該讓修復變成衝突
+			base = g.latest
 		}
 
 		if _, err := tx.Exec(ctx, `UPDATE snapshots SET status = 'failed' WHERE game_id = $1 AND device_id = $2 AND status = 'pending'`, gameID, r.deviceID); err != nil {
@@ -323,8 +343,9 @@ func (s *Server) createSnapshot(w http.ResponseWriter, r *request) error {
 			keys = append(keys, t.Key)
 		}
 		status, out.Status = 201, "pending"
-		err = tx.QueryRow(ctx, `INSERT INTO snapshots (user_id, game_id, device_id, base_snapshot_id, operation_id, request_hash, status, target_keys, expires_at)
-			VALUES ($1, $2, $3, $4, $5, $6, 'pending', $7, $8) RETURNING id`,
+		err = tx.QueryRow(ctx, `INSERT INTO snapshots (user_id, game_id, device_id, base_snapshot_id, operation_id, request_hash, status, target_keys, expires_at, binding_revisions)
+			VALUES ($1, $2, $3, $4, $5, $6, 'pending', $7, $8, (SELECT array_agg(b.revision) FROM target_bindings b
+				JOIN sync_targets t ON t.id = b.target_id WHERE t.game_id = $2 AND b.device_id = $3)) RETURNING id`,
 			r.userID, gameID, r.deviceID, base, in.OperationID, digest[:], keys, time.Now().Add(pendingTTL)).Scan(&out.SnapshotID)
 		if err != nil {
 			return err
@@ -396,8 +417,8 @@ func checkBase(ctx context.Context, tx pgx.Tx, userID, gameID string, base *stri
 	return nil
 }
 
-// checkTargets 驗證提交的目標，並回報內容是否與最新版相同。
-func checkTargets(ctx context.Context, tx pgx.Tx, gameID, deviceID string, latest *string, targets []snapshotTarget) (unchanged bool, err error) {
+// checkTargets 驗證提交的目標，並回報內容是否與最新版相同，以及這些目標在最新版中是否有遺失的 blob。
+func checkTargets(ctx context.Context, tx pgx.Tx, gameID, deviceID string, latest *string, targets []snapshotTarget) (same, missing bool, err error) {
 	type bound struct {
 		Key, Kind string
 		Linked    bool
@@ -405,13 +426,13 @@ func checkTargets(ctx context.Context, tx pgx.Tx, gameID, deviceID string, lates
 	list, err := collect[bound](ctx, tx, `SELECT t.key, t.kind, b.linked FROM sync_targets t
 		JOIN target_bindings b ON b.target_id = t.id AND b.device_id = $2 WHERE t.game_id = $1 ORDER BY t.key COLLATE "C"`, gameID, deviceID)
 	if err != nil {
-		return false, err
+		return false, false, err
 	}
 	if len(list) == 0 {
-		return false, invalid("此裝置尚未綁定任何同步目標")
+		return false, false, invalid("此裝置尚未綁定任何同步目標")
 	}
 	if !slices.EqualFunc(list, targets, func(b bound, t snapshotTarget) bool { return b.Key == t.Key }) {
-		return false, invalid("targets 必須剛好是此裝置所有已綁定的目標")
+		return false, false, invalid("targets 必須剛好是此裝置所有已綁定的目標")
 	}
 
 	type remoteFile struct {
@@ -424,43 +445,44 @@ func checkTargets(ctx context.Context, tx pgx.Tx, gameID, deviceID string, lates
 		LEFT JOIN blobs b ON b.user_id = s.user_id AND b.hash = f.hash AND NOT b.missing
 		WHERE f.snapshot_id = $1`, latest)
 	if err != nil {
-		return false, err
+		return false, false, err
 	}
 	remote := map[string]map[string]string{}
-	missing := map[string]bool{}
+	lost := map[string]bool{}
 	for _, f := range files {
 		if remote[f.Key] == nil {
 			remote[f.Key] = map[string]string{}
 		}
 		remote[f.Key][f.Path] = f.Hash
-		missing[f.Key] = missing[f.Key] || f.Missing
+		lost[f.Key] = lost[f.Key] || f.Missing
 	}
 
-	unchanged = latest != nil
+	same = latest != nil
 	for i, t := range targets {
 		if err := checkEntries(list[i].Kind, t.Entries); err != nil {
-			return false, err
+			return false, false, err
 		}
 		theirs := remote[t.Key]
-		same := len(theirs) == len(t.Entries)
+		equal := len(theirs) == len(t.Entries)
 		for _, e := range t.Entries {
-			same = same && theirs[e.Path] == e.Hash
+			equal = equal && theirs[e.Path] == e.Hash
 		}
-		if !same && len(theirs) > 0 {
+		if !equal && len(theirs) > 0 {
 			if !list[i].Linked {
-				return false, fail(409, "target_link_required", "目標 %s 在遠端已有不同內容，請先選擇要保留哪一邊", t.Key)
+				return false, false, fail(409, "target_link_required", "目標 %s 在遠端已有不同內容，請先選擇要保留哪一邊", t.Key)
 			}
 			if len(t.Entries) == 0 && !t.ConfirmEmpty {
-				return false, fail(409, "empty_target_unconfirmed", "目標 %s 將被清空，請確認後再送出", t.Key)
+				return false, false, fail(409, "empty_target_unconfirmed", "目標 %s 將被清空，請確認後再送出", t.Key)
 			}
 		}
-		// 遠端有遺失的 blob 時仍建立新版本，讓 client 補傳
-		unchanged = unchanged && same && !missing[t.Key]
+		same = same && equal
+		// 只看提交的目標；其他目標的檔案這台裝置無法補傳
+		missing = missing || lost[t.Key]
 	}
-	return unchanged, nil
+	return same, missing, nil
 }
 
-// linkBindings 在裝置的內容成為（或等於）最新版後，標記其所有綁定已連結。
+// linkBindings 在裝置目前所有綁定的內容都等於最新版時，標記它們已連結。
 func linkBindings(ctx context.Context, tx pgx.Tx, gameID, deviceID string) error {
 	_, err := tx.Exec(ctx, `UPDATE target_bindings b SET linked = true FROM sync_targets t
 		WHERE t.id = b.target_id AND t.game_id = $1 AND b.device_id = $2 AND NOT b.linked`, gameID, deviceID)
@@ -522,7 +544,9 @@ func (s *Server) completeSnapshot(w http.ResponseWriter, r *request) error {
 		if err := makeLatest(ctx, tx, gameID, id, g.latest); err != nil {
 			return err
 		}
-		if err := linkBindings(ctx, tx, gameID, deviceID); err != nil {
+		// 只連結這次實際上傳的綁定；上傳途中新增或換路徑的綁定仍須處理遠端內容
+		if _, err := tx.Exec(ctx, `UPDATE target_bindings b SET linked = true FROM snapshots s
+			WHERE s.id = $1 AND b.device_id = s.device_id AND b.revision = ANY(s.binding_revisions) AND NOT b.linked`, id); err != nil {
 			return err
 		}
 		return applyRetention(ctx, tx, gameID)
@@ -623,7 +647,7 @@ func (s *Server) pinSnapshot(w http.ResponseWriter, r *request) error {
 		if _, err := lockGame(ctx, tx, r.userID, gameID); err != nil {
 			return err
 		}
-		// 釘選寬限期內的版本等於救回
+		// 釘選寬限期內的版本等於救回；落選的衝突版本見 rescued
 		tag, err := tx.Exec(ctx, `UPDATE snapshots SET pinned = $2, deleted_at = CASE WHEN $2 THEN NULL ELSE deleted_at END
 			WHERE id = $1 AND status IN ('completed', 'conflicted')`, id, *in.Pinned)
 		if err != nil {
@@ -697,8 +721,9 @@ func (s *Server) publishSnapshot(w http.ResponseWriter, r *request) error {
 			return err
 		}
 		if g.latest == nil || *g.latest != expected {
-			// 重送：前一次已成功，最新版就是它的結果
-			err := tx.QueryRow(ctx, `SELECT id FROM snapshots WHERE id = $1 AND source_snapshot_id = $2 AND base_snapshot_id = $3`, g.latest, id, expected).Scan(&result)
+			// 重送：前一次已成功。同一個 base 只會有一個後繼版本；最新版又推進後，只有原本發布的裝置算重送
+			err := tx.QueryRow(ctx, `SELECT id FROM snapshots WHERE game_id = $1 AND source_snapshot_id = $2 AND base_snapshot_id = $3
+				AND status = 'completed' AND (id = $4 OR device_id = $5)`, gameID, id, expected, g.latest, r.deviceID).Scan(&result)
 			if errors.Is(err, pgx.ErrNoRows) {
 				return errLatestChanged
 			}
