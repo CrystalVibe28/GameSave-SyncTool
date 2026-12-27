@@ -308,6 +308,14 @@ private fun GameDetail(model: SaveHubModel, state: Screen, game: Game, pickRoot:
         if (game.conflicts > 0) {
           Button(onClick = model::conflicts, modifier = Modifier.fillMaxWidth()) { Text("處理同步衝突") }
         }
+        if (game.hasMissingBlobs) {
+          Hint("伺服器最新版缺少部分存檔內容。可用這台裝置相同內容的檔案手動補傳，維持手動操作、不會自動重試。")
+          OutlinedButton(
+            onClick = model::repairMissing,
+            enabled = state.root != null && state.targets.any { it.hint != null },
+            modifier = Modifier.fillMaxWidth()
+          ) { Text("補傳遺失的存檔") }
+        }
         if (state.root == null) Hint("請先返回遊戲清單選擇本機遊戲庫。")
         if (state.rootAccess == RootAccess.REVOKED || state.rootAccess == RootAccess.READ_ONLY) {
           Text(
