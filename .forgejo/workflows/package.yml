@@ -5,7 +5,8 @@ name: package
 # 不上傳套件庫、不建立 Release、不推送映像、不做公開發布。
 # 沒有 runner 或站內 artifact 儲存不可用時，無法取回產物。
 # Linux CLI 產物檔名待後續確認，目前暫用 savehub-cli / savehub-cli-linux.tar.gz。
-# Windows NSIS 安裝檔見獨立 Windows runner job，不在此 Linux container job 內建置。
+# Windows NSIS 由 windows-nsis job 在標籤為 windows 的 runner 上手動建置；目前沒有此 runner。
+# 該 job 需要 Node 24、Rust、MSVC 與 WebView2 等 Tauri Windows 前置需求，且不做程式碼簽章。
 on:
   workflow_dispatch:
 
@@ -86,4 +87,46 @@ jobs:
         with:
           name: savehub-android-debug
           path: dist/savehub-android-debug.apk
+          if-no-files-found: error
+
+  windows-nsis:
+    runs-on: windows
+    defaults:
+      run:
+        working-directory: client-desktop
+    steps:
+      - uses: https://data.forgejo.org/actions/checkout@v7
+      - uses: https://data.forgejo.org/actions/setup-node@v4
+        with:
+          node-version: 24
+      - name: 確認 Windows 封裝前置需求
+        working-directory: .
+        shell: bash
+        run: |
+          set -eu
+          node -v
+          npm -v
+          rustc -V
+          cargo -V
+      - run: npm ci
+      - run: npm run tauri build
+      - name: 收集 NSIS 安裝檔
+        working-directory: .
+        shell: bash
+        run: |
+          set -eu
+          mkdir -p dist
+          found=0
+          for f in client-desktop/src-tauri/target/release/bundle/nsis/*; do
+            if [ -f "$f" ]; then
+              cp "$f" dist/
+              found=1
+            fi
+          done
+          test "$found" -eq 1
+          ls -l dist
+      - uses: https://data.forgejo.org/actions/upload-artifact@v4
+        with:
+          name: savehub-windows-nsis
+          path: dist/*
           if-no-files-found: error
