@@ -303,13 +303,10 @@ async fn delete_target(app: State<'_, App>, game_id: String, target_id: String) 
 }
 
 #[tauri::command]
-async fn sync(app: State<'_, App>, game_id: String, confirm_empty: bool) -> Reply<Status> {
-    blocking(&app, move |e| {
-        if confirm_empty {
-            e.sync_confirm_empty(&game_id)
-        } else {
-            e.sync(&game_id)
-        }
+async fn sync(app: State<'_, App>, game_id: String, confirm_empty: Option<String>) -> Reply<Status> {
+    blocking(&app, move |e| match confirm_empty {
+        Some(seen) => e.sync_confirm_empty(&game_id, &seen),
+        None => e.sync(&game_id),
     })
     .await
 }

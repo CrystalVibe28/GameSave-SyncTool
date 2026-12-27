@@ -148,7 +148,7 @@ function statusPanel(g: Game, s: Status | null): (Node | string)[] {
       return line(
         `「${s.keys.join("」「")}」在這台電腦上是空的`,
         "伺服器上還有存檔。如果不是你刪除的，請從伺服器取回。",
-        button("清空伺服器上的存檔", () => confirmEmpty(g)),
+        button("清空伺服器上的存檔", () => confirmEmpty(g, s.keys, s.token)),
         button("從伺服器取回", () => backToLatest(g, s.keys), { class: "primary" }),
       );
     case "error":
@@ -213,13 +213,15 @@ async function backToLatest(g: Game, keys?: string[]) {
   if (answer) await api.choose(g.id, keys ?? Object.keys(preview.targets), true, g.latest.id, preview.token);
 }
 
-async function confirmEmpty(g: Game) {
+async function confirmEmpty(g: Game, keys: string[], token: string) {
   const answer = await ask(
-    "清空伺服器上的存檔？",
+    `清空伺服器上的「${keys.join("」「")}」？`,
     [h("p", {}, "其他裝置上的這些檔案也會移除。舊版本仍會留在歷史中，之後可以還原。")],
     [{ value: "yes", label: "清空伺服器上的存檔" }],
   );
-  if (answer) await api.sync(g.id, true);
+  if (!answer) return;
+  const status = await api.sync(g.id, token);
+  if (status.state === "confirmEmpty") throw "存檔或伺服器版本在確認期間有變動，請重新確認。";
 }
 
 function slot(summary: Summary, title: string, latest: boolean, ...extra: Node[]) {

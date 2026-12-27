@@ -83,6 +83,14 @@ impl Device {
         self.engine.sync(&self.game).unwrap()
     }
 
+    /// 同步後應詢問是否清空 `keys`，回傳確認用的 token。
+    fn confirm_empty(&self, keys: &[&str]) -> String {
+        match self.sync() {
+            Status::ConfirmEmpty { keys: asked, token } if asked == keys => token,
+            other => panic!("應要求確認清空，卻是 {other:?}"),
+        }
+    }
+
     fn latest(&self) -> String {
         self.engine.api.game(&self.game).unwrap().latest.unwrap().id
     }
@@ -313,16 +321,75 @@ fn emptying_needs_confirmation_and_missing_folder_is_an_error() {
     fs::rename(one.path(""), one.dir.path().join("moved")).unwrap();
     assert!(matches!(one.sync(), Status::Error { .. }));
     fs::create_dir(one.path("")).unwrap();
-    assert_eq!(
-        one.sync(),
-        Status::ConfirmEmpty {
-            keys: vec!["save".into()]
-        }
-    );
+    let token = one.confirm_empty(&["save"]);
     assert_eq!((two.sync(), two.read("a").as_str()), (Status::Synced, "1"));
-    assert_eq!(one.engine.sync_confirm_empty(&one.game).unwrap(), Status::Synced);
+    assert_eq!(one.engine.sync_confirm_empty(&one.game, &token).unwrap(), Status::Synced);
     two.sync();
     assert!(!two.path("a").exists());
+}
+
+#[test]
+fn empty_confirmation_does_not_cover_later_changes() {
+    let Some((one, two)) = pair() else { return };
+    let file = |d: &Device| d.dir.path().join("a.cfg");
+    fs::write(file(&one), "cfg").unwrap();
+    one.engine
+        .add_target(&one.game, "config", Kind::File, file(&one).to_str().unwrap())
+        .unwrap();
+    assert_eq!(one.sync(), Status::Synced);
+    fs::remove_file(one.path("a")).unwrap();
+    let seen = one.confirm_empty(&["save"]);
+    let confirm = |token: &str| one.engine.sync_confirm_empty(&one.game, token).unwrap();
+    let versions = one.versions();
+
+    // 確認視窗開著時，另一個目標也變空
+    fs::remove_file(file(&one)).unwrap();
+    assert!(matches!(confirm(&seen), Status::ConfirmEmpty { keys, .. } if keys == ["config", "save"]));
+    let seen = one.confirm_empty(&["config", "save"]);
+    // 遠端版本改變
+    two.write("b", "new");
+    assert_eq!(two.sync(), Status::Synced);
+    assert!(matches!(confirm(&seen), Status::ConfirmEmpty { .. }));
+    assert_eq!(one.versions(), versions + 1, "過期的確認不可清空任何目標");
+    assert_eq!(two.read("a"), "1");
+
+    // 重新確認後，遠端的新進度仍不可被覆蓋
+    let seen = one.confirm_empty(&["config", "save"]);
+    assert!(matches!(confirm(&seen), Status::Conflict { .. }));
+    assert_eq!((two.sync(), two.read("b").as_str()), (Status::Synced, "new"));
+}
+
+#[test]
+fn local_change_conflicts_with_files_added_to_an_empty_target() {
+    let Some((one, two)) = pair() else { return };
+    for d in [&one, &two] {
+        fs::create_dir(d.dir.path().join("extra")).unwrap();
+    }
+    let extra = |d: &Device| d.dir.path().join("extra").to_str().unwrap().to_string();
+    one.engine
+        .add_target(&one.game, "extra", Kind::Directory, &extra(&one))
+        .unwrap();
+    one.write("a", "2");
+    assert_eq!(one.sync(), Status::Synced);
+    let targets = two.engine.api.targets(&two.game).unwrap();
+    let target = targets.iter().find(|t| t.key == "extra").unwrap();
+    two.engine.bind(&two.game, target, &extra(&two)).unwrap();
+    assert_eq!(two.sync(), Status::Synced);
+    two.write("a", "3");
+    assert_eq!((two.sync(), one.sync()), (Status::Synced, Status::Synced));
+
+    // 兩邊的 extra 都已同步為空。one 新增檔案，two 改了另一個目標
+    fs::write(one.dir.path().join("extra/new"), "remote").unwrap();
+    assert_eq!(one.sync(), Status::Synced);
+    two.write("a", "4");
+    let Status::Conflict { conflict_id } = two.sync() else {
+        panic!("應為衝突")
+    };
+    let latest = two.latest();
+    let status = two.engine.resolve(&two.game, &conflict_id, false, &latest).unwrap();
+    assert_eq!(status, Status::Synced);
+    assert_eq!(two.read("a"), "3");
+    assert_eq!(fs::read_to_string(two.dir.path().join("extra/new")).unwrap(), "remote");
 }
 
 #[test]

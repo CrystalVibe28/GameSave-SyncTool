@@ -12,6 +12,7 @@ use uuid::Uuid;
 
 use crate::api::{Api, Game, Summary, SyncTarget, normalize_server};
 use crate::backup_restore::{self as restore, Change};
+use crate::hashing::hash_bytes;
 use crate::manifest::{Diff, FileEntry, Files, diff, same, token};
 use crate::scanner::{Kind, Rules, Target, scan};
 use crate::store::{Backup, BackupTarget, PathRow, Pending, Store};
@@ -42,8 +43,10 @@ pub enum Status {
     Choose {
         keys: Vec<String>,
     },
+    /// `token` 代表使用者看到的這次清空；內容或遠端版本改變後就不能再用來確認。
     ConfirmEmpty {
         keys: Vec<String>,
+        token: String,
     },
     Error {
         message: String,
@@ -139,7 +142,7 @@ impl Engine {
     }
 
     /// 執行一個操作後接著同步。操作失敗時回傳錯誤；同步的錯誤只反映在狀態上。
-    fn run(&self, game_id: &str, confirm_empty: bool, action: impl FnOnce() -> Result<()>) -> Result<Status> {
+    fn run(&self, game_id: &str, confirm_empty: Option<&str>, action: impl FnOnce() -> Result<()>) -> Result<Status> {
         let game_lock = self.game_lock(game_id);
         let _guard = lock(&game_lock);
         let before = self.status(game_id);
@@ -167,17 +170,17 @@ impl Engine {
     }
 
     pub fn sync(&self, game_id: &str) -> Result<Status> {
-        self.run(game_id, false, || Ok(()))
+        self.run(game_id, None, || Ok(()))
     }
 
-    /// 使用者確認要清空遠端目標。
-    pub fn sync_confirm_empty(&self, game_id: &str) -> Result<Status> {
-        self.run(game_id, true, || Ok(()))
+    /// 使用者確認要清空遠端目標。`seen` 是 `ConfirmEmpty` 的 token，已過期時會重新詢問。
+    pub fn sync_confirm_empty(&self, game_id: &str, seen: &str) -> Result<Status> {
+        self.run(game_id, Some(seen), || Ok(()))
     }
 
     /// 把只還原到本機的內容當成新變更上傳。
     pub fn upload_held(&self, game_id: &str) -> Result<Status> {
-        self.run(game_id, false, || self.store.set_held(game_id, None))
+        self.run(game_id, None, || self.store.set_held(game_id, None))
     }
 
     /// 上次替換存檔中斷時先回復，否則半新半舊的內容會被當成本機變更上傳。
@@ -284,7 +287,7 @@ impl Engine {
         Ok(out)
     }
 
-    fn sync_locked(&self, game_id: &str, confirm_empty: bool) -> Result<Status> {
+    fn sync_locked(&self, game_id: &str, confirm_empty: Option<&str>) -> Result<Status> {
         // 每一輪只做一個動作再重新判斷；檔案或遠端持續變動時留給下次
         for _ in 0..8 {
             match self.step(game_id, confirm_empty) {
@@ -340,7 +343,7 @@ impl Engine {
     }
 
     /// 執行一個動作。回傳 None 表示需要重新判斷。
-    fn step(&self, game_id: &str, confirm_empty: bool) -> Result<Option<Status>> {
+    fn step(&self, game_id: &str, confirm_empty: Option<&str>) -> Result<Option<Status>> {
         let game = self.api.game(game_id)?;
         let bound = self.bound(game_id)?;
         if bound.is_empty() {
@@ -389,15 +392,16 @@ impl Engine {
                 linked: b.linked,
             })
             .collect();
-        let mut action = plan(&states);
-        if confirm_empty && matches!(action, Plan::ConfirmEmpty(_)) {
-            let remote_changed = states.iter().any(|s| {
-                let base = s.base.as_deref().unwrap_or_default();
-                s.remote
-                    .as_deref()
-                    .is_some_and(|r| !same(r, base) && !same(r, &s.local))
-            });
-            action = if remote_changed { Plan::Conflict } else { Plan::Upload };
+        let action = plan(&states);
+        if let Plan::ConfirmEmpty(keys) = &action {
+            let now = json!([latest, game.config_version, keys, token(&local)]).to_string();
+            let now = hash_bytes(now.as_bytes());
+            if confirm_empty != Some(now.as_str()) {
+                return Ok(Some(Status::ConfirmEmpty {
+                    keys: keys.clone(),
+                    token: now,
+                }));
+            }
         }
 
         // 遠端版本較新但本裝置的目標都沒變：依據的內容相同，可以推進 base
@@ -412,7 +416,6 @@ impl Engine {
         match action {
             Plan::UpToDate => Ok(Some(Status::Synced)),
             Plan::Choose(keys) => Ok(Some(Status::Choose { keys })),
-            Plan::ConfirmEmpty(keys) => Ok(Some(Status::ConfirmEmpty { keys })),
             Plan::Adopt(keys) => {
                 self.take(game_id, &bound, &keys, &remote, latest, None)?;
                 Ok(None)
@@ -421,14 +424,16 @@ impl Engine {
                 self.take(game_id, &bound, &keys, &remote, latest, Some(&local))?;
                 Ok(None)
             }
-            Plan::Upload => {
-                self.upload(&game, &bound, &local, row.base_id, confirm_empty)?;
-                Ok(None)
-            }
-            Plan::Conflict => {
-                // base 若等於最新版，server 會直接接受而蓋掉遠端變更
-                let base = row.base_id.filter(|id| Some(id.as_str()) != latest);
-                self.upload(&game, &bound, &local, base, confirm_empty)?;
+            Plan::Upload | Plan::Conflict | Plan::ConfirmEmpty(_) => {
+                let remote_changed = states.iter().any(|s| {
+                    let base = s.base.as_deref().unwrap_or_default();
+                    s.remote
+                        .as_deref()
+                        .is_some_and(|r| !same(r, base) && !same(r, &s.local))
+                });
+                // 兩邊都改過時只能建立衝突。base 若等於最新版，server 會直接接受而蓋掉遠端變更
+                let base = row.base_id.filter(|id| !remote_changed || Some(id.as_str()) != latest);
+                self.upload(&game, &bound, &local, base)?;
                 Ok(None)
             }
         }
@@ -610,17 +615,12 @@ impl Engine {
         Ok(())
     }
 
-    fn upload(
-        &self,
-        game: &Game,
-        bound: &[Bound],
-        local: &Files,
-        base_id: Option<String>,
-        confirm_empty: bool,
-    ) -> Result<()> {
+    /// 呼叫端必須已確認清空。其餘的空目標一律帶 `confirmEmpty`：遠端在 base 之後新增的檔案
+    /// 只會讓這次上傳成為衝突而不會被清除，不帶的話 server 會先拒絕，衝突就無法建立。
+    fn upload(&self, game: &Game, bound: &[Bound], local: &Files, base_id: Option<String>) -> Result<()> {
         let targets: Vec<_> = local
             .iter()
-            .map(|(key, entries)| json!({ "key": key, "entries": entries, "confirmEmpty": confirm_empty && entries.is_empty() }))
+            .map(|(key, entries)| json!({ "key": key, "entries": entries, "confirmEmpty": entries.is_empty() }))
             .collect();
         let created = self.api.create_snapshot(
             &game.id,
@@ -730,7 +730,7 @@ impl Engine {
         snapshot_id: &str,
         seen: &str,
     ) -> Result<Status> {
-        self.run(game_id, false, || {
+        self.run(game_id, None, || {
             let (bound, local) = self.confirmed(game_id, seen)?;
             let snapshot = self.api.snapshot(snapshot_id)?;
             let local = use_remote.then_some(&local);
@@ -740,7 +740,7 @@ impl Engine {
 
     /// 只還原到本機，不改動 base。
     pub fn restore(&self, game_id: &str, source: &Source, seen: &str) -> Result<Status> {
-        self.run(game_id, false, || {
+        self.run(game_id, None, || {
             let (bound, mut local) = self.confirmed(game_id, seen)?;
             let (files, backup) = self.source_files(game_id, source)?;
             let changes: Vec<_> = bound
@@ -781,7 +781,7 @@ impl Engine {
     }
 
     pub fn publish(&self, game_id: &str, snapshot_id: &str, expected_latest: &str) -> Result<Status> {
-        self.run(game_id, false, || self.api.publish(snapshot_id, expected_latest))
+        self.run(game_id, None, || self.api.publish(snapshot_id, expected_latest))
     }
 
     pub fn conflict(&self, id: &str) -> Result<ConflictView> {
@@ -806,7 +806,7 @@ impl Engine {
 
     pub fn resolve(&self, game_id: &str, conflict_id: &str, keep_local: bool, expected_latest: &str) -> Result<Status> {
         let resolution = if keep_local { "keep_local" } else { "keep_remote" };
-        self.run(game_id, false, || {
+        self.run(game_id, None, || {
             self.api.resolve(conflict_id, resolution, expected_latest)
         })
     }
