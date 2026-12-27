@@ -1,9 +1,9 @@
 # SaveHub Linux CLI（`savehub`）
 
-Linux 第一版為純命令列工具，直接共用 [`crates/savehub-core`](../crates/savehub-core) 的掃描、manifest、hash cache、三方同步規劃、備份還原與 REST API 邏輯，不包含常駐 daemon / systemd service。
+Linux 客戶端包含命令列工具 `savehub` 與常駐同步 `savehubd`，直接共用 [`crates/savehub-core`](../crates/savehub-core) 的掃描、manifest、hash cache、三方同步規劃、備份還原與 REST API 邏輯。
 
 - Cargo 套件名稱：`savehub-cli`
-- 執行檔名稱：`savehub`
+- 執行檔名稱：`savehub`、`savehubd`
 
 ## 資料目錄（XDG Base Directory）
 
@@ -79,9 +79,62 @@ savehub watch ["Hollow Knight"...] [--interval 5] [--debounce 10] [--poll 60] [-
 - **遠端缺檔補傳（`MissingBlobs`）**：`app.rs` 與 `watch.rs` 皆已相容 `Status::MissingBlobs` 與 `Game.has_missing_blobs` 輪詢標記，偵測到缺檔時會提示使用者於保有完整檔案的裝置執行同步補傳，並於前景 `watch` 避免重複洗版。
 - **退出碼**：`0` 成功、`1` 一般錯誤、`2` 參數錯誤、`3` 需使用者選擇或確認、`4` 離線／網路失敗、`5` 未登入或憑證失效。
 
-## 後期 Linux Daemon（`savehubd`）交界
+## 常駐同步 `savehubd`
 
-第一版刻意不做常駐背景服務，但在架構上已預留後期 `savehubd` + `systemd --user` 擴充交界：
+`savehubd` 與 `savehub watch` 共用同一個監看迴圈，同步所有開啟自動同步且已綁定本機路徑的遊戲。它不會代替使用者選擇版本：遇到衝突、首次連結、空目標確認、中斷復原或只還原到本機的內容時，會暫停該遊戲並在 journal 提示一次。
 
-- `paths::DataPaths` 與 `paths::InstanceLock`：CLI 與未來 daemon 共用 `$XDG_DATA_HOME/savehub/client.db` 與 `savehub.lock`，並預留 `$XDG_RUNTIME_DIR/savehub/savehubd.sock` 作為本機 IPC socket 路徑。
-- `watch::WatchConfig`、`watch::WatchEvent` 與 `watch::WatchEventSink`：排程參數、重試退避與結構化事件已與終端輸出解耦，後期 daemon 可改以 `inotify` + 定期全掃描驅動相同同步流程，並透過 IPC 將狀態與衝突通知轉交 CLI 或桌面通知。
+### 安裝與啟動
+
+```bash
+install -Dm755 savehub savehubd -t ~/.local/bin
+install -Dm644 savehubd.service -t ~/.config/systemd/user   # 原始碼位於 client-cli/systemd/
+savehub login --server https://savehub.example.com --username player
+systemctl --user daemon-reload
+systemctl --user enable --now savehubd
+journalctl --user -u savehubd -f
+```
+
+- 執行檔放在其他位置時，以 `systemctl --user edit savehubd` 改寫 `ExecStart`。
+- systemd 使用者服務讀不到 shell 設定檔中的環境變數。若平常以 `SAVEHUB_DATA_DIR`、`XDG_DATA_HOME` 或 `SAVEHUB_DAEMON_SOCKET` 執行 `savehub`，須在同一個 override 以 `Environment=` 設定相同的值，否則會使用不同的資料目錄。
+- 預設在使用者登入後執行、登出後停止。無人登入的主機需另行執行 `loginctl enable-linger`；此時通常沒有已解鎖的金鑰圈，須以 `--token-store file` 登入。
+
+### 控制
+
+```bash
+savehub daemon status                    # 連線、變更偵測方式與各遊戲狀態
+savehub daemon sync ["Hollow Knight"]    # 要求立即同步；省略時為所有開啟自動同步的遊戲
+savehub daemon stop                      # 等目前的同步結束後停止
+```
+
+- `sync` 只送出要求，不等待結果。明確指定的遊戲即使關閉自動同步也會同步一次。
+- 其他 `savehub` 命令需要獨占資料目錄，`savehubd` 執行期間會被拒絕。處理衝突的步驟：
+
+  ```bash
+  systemctl --user stop savehubd
+  savehub conflict resolve "Hollow Knight"
+  systemctl --user start savehubd
+  ```
+
+- 登入失效時 `savehubd` 以結束碼 5 結束，由 systemd 逐步拉長間隔重試。重新登入後以 `systemctl --user restart savehubd` 立即恢復。
+
+### 變更偵測
+
+- 以 inotify 監看已綁定的目錄，收到事件後重新比對檔案大小與修改時間，靜止 `--debounce` 秒後才同步。
+- inotify 事件只用來喚醒掃描。即使沒有事件，仍每 30 秒掃描一次，涵蓋網路磁碟、mmap 寫入與以符號連結綁定的檔案。
+- 無法監看任一目錄時（例如超過 `fs.inotify.max_user_watches`，或磁碟尚未掛載），改為每 `--interval` 秒掃描，`savehub daemon status` 會顯示「定期掃描」。
+- 伺服器端變更以 `--poll` 秒輪詢（ADR-016）。
+
+### 安全性
+
+- `savehub.lock` 由 CLI、`watch` 與 `savehubd` 共用，同一資料目錄同時只有一個程序能同步或換發 refresh token。
+- 控制 socket 預設為 `$XDG_RUNTIME_DIR/savehub/savehubd.sock`；沒有 `XDG_RUNTIME_DIR` 時放在資料目錄。所在目錄必須是目前使用者擁有的 `0700` 目錄，socket 權限為 `0600`，雙方並以 `SO_PEERCRED` 確認屬於同一個使用者。
+- 多個資料目錄同時執行時，須以 `SAVEHUB_DAEMON_SOCKET` 指定不同的絕對路徑。要求會附上資料目錄，不符時 `savehubd` 會拒絕。
+- socket 不接受也不回傳帳密、access token 或 refresh token。
+
+### WebSocket 接線（尚未整合）
+
+即時提示在另一個分支。整合時在 `daemon::run` 建立 `EventSubscriber::start_for_engine`，由獨立執行緒讀取 receiver：
+
+- `Reload`：呼叫 `WatchControl::request_poll()`。遊戲清單的版本標記已涵蓋最新版、設定、衝突與缺檔，不需要依事件類型分別處理，也不可由該執行緒直接同步。
+- `StateChanged`：可依 `recommended_poll_interval()` 放寬輪詢。`WatchConfig::poll` 目前在啟動後固定，需在 `WatchControl` 增加一個可更新的值。
+- 結束前呼叫 `shutdown()`。`start_for_engine` 需要 `Arc<Engine>` 時，將 `AppContext::engine` 改為 `Arc<Engine>`；現有呼叫都透過解參考，不需跟著修改。

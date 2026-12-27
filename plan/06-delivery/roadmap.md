@@ -67,7 +67,7 @@
 
 ## Phase 6：後期強化
 
-- Linux daemon。
+- Linux daemon（`savehubd`，見 [Linux 客戶端計劃](../03-platforms/client-linux.md)）。
 - Android WorkManager。
 - WebSocket 即時通知（server 與契約見 ADR-019，各平台 client 另行串接）。
 - Snapshot 備註、單檔還原、遊戲封存、整款匯出。
