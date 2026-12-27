@@ -206,7 +206,7 @@ API 依 Caddy 寫入的來源 IP 限制登入次數。代理設定錯誤有兩�
 | 事件 | 處理 |
 | --- | --- |
 | `storage_unavailable` | 確認 NAS 已掛載、`BLOB_HOST_DIR` 正確、`PUID:PGID` 可讀寫。修好掛載後重建容器：`dc up -d --force-recreate savehub-api` |
-| `storage_low_space` | 清出空間。刪除遊戲或版本後，要等 `PURGE_GRACE_DAYS` 屆滿並完成清理才會釋放 |
+| `storage_low_space` | 清出空間。刪除遊戲或調降保留版數不會立即釋放，見[儲存配額](#儲存配額)的釋放時間 |
 | `blob_corruption` | 見下方缺檔處理，並檢查磁碟健康狀態 |
 | `blob_unreadable` | 狀態未知，沒有標記遺失。先檢查磁碟與檔案系統，再跑一次 `verify --checksum` |
 
@@ -241,7 +241,7 @@ dc exec savehub-api savehub-api user clear-quota alice
 - `set-quota … 0` 是禁止新增內容，不是解除限制。解除要用 `clear-quota`。
 - 用量包含歷史版本、釘選版本與寬限期內的資料。設定前先用 `user quota` 看目前用量。
 - 可以設得比目前用量低，不會刪除資料，但會擋下新的上傳。
-- 使用者刪除內容後，要等寬限期屆滿並完成清理，用量才會下降。急用時先調高配額。
+- 刪除遊戲或調降保留版數後，版本先經過一次 `PURGE_GRACE_DAYS` 寬限期才移除；不再被引用的 blob 再經過一次寬限期才刪檔。預設約需 14 天，用量與磁碟空間才會下降。急用時先調高配額。
 
 計算方式與邊界見[使用者儲存配額](storage-quota.md)。
 
