@@ -211,6 +211,12 @@ pub enum Command {
         snapshot_id: String,
         note: String,
     },
+    /// 未指定 `snapshot_id` 時匯出伺服器最新版。
+    Export {
+        game: String,
+        snapshot_id: Option<String>,
+        output: String,
+    },
     Conflict(ConflictCommand),
     Watch {
         games: Vec<String>,
@@ -418,6 +424,7 @@ where
         "publish" => parse_publish(sub)?,
         "pin" => parse_pin(sub)?,
         "note" => parse_note(sub)?,
+        "export" => parse_export(sub)?,
         "conflict" | "conflicts" => Command::Conflict(parse_conflict(sub)?),
         "watch" => parse_watch(sub)?,
         other => {
@@ -1401,6 +1408,39 @@ fn parse_note(args: &[String]) -> Result<Command, CliError> {
     Ok(Command::Note { snapshot_id, note })
 }
 
+fn parse_export(args: &[String]) -> Result<Command, CliError> {
+    let mut game = None;
+    let mut snapshot_id = None;
+    let mut output = None;
+    let mut i = 0;
+    while i < args.len() {
+        let (flag, inline) = split_flag(&args[i]);
+        match flag {
+            "--output" | "-o" => output = Some(take_val(args, &mut i, "--output", inline)?.to_string()),
+            "--snapshot" => snapshot_id = Some(take_val(args, &mut i, "--snapshot", inline)?.to_string()),
+            other if other.starts_with('-') => {
+                return Err(CliError::usage(format!("`savehub export` 不認識參數「{other}」")));
+            }
+            pos if game.is_none() => game = Some(pos.to_string()),
+            pos if snapshot_id.is_none() => snapshot_id = Some(pos.to_string()),
+            pos => {
+                return Err(CliError::usage(format!("`savehub export` 多餘的位置參數「{pos}」")));
+            }
+        }
+        i += 1;
+    }
+    let (Some(game), Some(output)) = (game, output) else {
+        return Err(CliError::usage(
+            "用法：savehub export <遊戲> [--snapshot <ID>] --output <檔案.zip>",
+        ));
+    };
+    Ok(Command::Export {
+        game,
+        snapshot_id,
+        output,
+    })
+}
+
 fn parse_conflict(args: &[String]) -> Result<ConflictCommand, CliError> {
     let Some((first, rest)) = args.split_first() else {
         return Ok(ConflictCommand::List { game: None });
@@ -1607,6 +1647,7 @@ pub fn help_text(topic: Option<&str>) -> &'static str {
         Some("publish") => HELP_PUBLISH,
         Some("pin") => HELP_PIN,
         Some("note") => HELP_NOTE,
+        Some("export") => HELP_EXPORT,
         Some("conflict")
         | Some("conflict list")
         | Some("conflict show")
@@ -1653,6 +1694,7 @@ SaveHub Linux CLI — 個人自架遊戲存檔同步管理工具
   publish <遊戲> <ID>   將歷史 snapshot 發布為新的伺服器最新版
   pin <Snapshot ID>     釘選或取消釘選伺服器 snapshot
   note <Snapshot ID> .. 設定或清除伺服器 snapshot 的備註
+  export <遊戲> ...     將整款遊戲的指定版本匯出成驗證過的 ZIP（不覆寫既有檔案）
   conflict list|show|resolve
                         檢視並解決跨裝置衝突（顯示雙方時間與裝置，高亮伺服器最新版）
   watch [<遊戲>...]     前景監看本機變更並定時輪詢伺服器自動同步（不含 daemon）
@@ -1835,6 +1877,17 @@ const HELP_NOTE: &str = "\
   既有備註會被取代；備註顯示於 `savehub history`，不影響保留策略，要長期保留版本請用 `savehub pin`。
   文字以 - 開頭時請使用 --text。";
 
+const HELP_EXPORT: &str = "\
+用法：
+  savehub export <遊戲> [--snapshot <ID>] --output <檔案.zip>
+
+說明：
+  將整款遊戲的一個版本匯出成 ZIP；省略 --snapshot 時匯出伺服器最新版。已封存的遊戲也可匯出。
+  先下載到目的地旁的暫存檔，逐項核對清單、大小與 SHA-256 全部通過後才產生檔案。
+  - 絕不覆寫既有檔案，也拒絕寫進同步中的存檔位置（否則 ZIP 會被當成存檔上傳）。
+  - 版本沒有涵蓋目前所有同步目標時會提出警告。
+  - 匯出不影響本機存檔、同步狀態與伺服器最新版；不支援續傳，中斷後請重新執行。";
+
 const HELP_CONFLICT: &str = "\
 用法：
   savehub conflict list [<遊戲>]
@@ -2006,6 +2059,24 @@ mod tests {
         ] {
             assert_eq!(note(&bad).unwrap_err().code, exit_code::USAGE, "{bad:?}");
         }
+    }
+
+    #[test]
+    fn export_requires_output_and_defaults_to_latest() {
+        assert_eq!(
+            parse(&["export", "g1", "-o", "a.zip"]).unwrap().command,
+            Command::Export {
+                game: "g1".into(),
+                snapshot_id: None,
+                output: "a.zip".into(),
+            }
+        );
+        assert!(matches!(
+            parse(&["export", "g1", "s1", "--output=a.zip"]).unwrap().command,
+            Command::Export { snapshot_id: Some(_), .. }
+        ));
+        assert!(parse(&["export", "g1", "s1"]).is_err());
+        assert!(parse(&["export", "g1", "s1", "a.zip", "-o", "b.zip"]).is_err());
     }
 
     #[test]

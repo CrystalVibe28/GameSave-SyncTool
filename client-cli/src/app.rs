@@ -1,6 +1,7 @@
 //! SaveHub Linux CLI 命令執行與與 `savehub-core` 整合層。
 
 use std::collections::{BTreeMap, HashSet};
+use std::path::{Path, PathBuf};
 
 use savehub_core::Error as CoreError;
 use savehub_core::api::{Api, Conflict, Game, Retention, Summary, SyncTarget, normalize_server};
@@ -311,6 +312,14 @@ pub fn execute(inv: Invocation) -> Result<(), CliError> {
         Command::Note { snapshot_id, note } => {
             let ctx = AppContext::open(inv.global, None)?;
             cmd_note(&ctx, &snapshot_id, &note)
+        }
+        Command::Export {
+            game,
+            snapshot_id,
+            output,
+        } => {
+            let ctx = AppContext::open(inv.global, None)?;
+            cmd_export(&ctx, &game, snapshot_id, &output)
         }
         Command::Conflict(sub) => {
             let ctx = AppContext::open(inv.global, None)?;
@@ -2244,6 +2253,84 @@ fn cmd_note(ctx: &AppContext, snapshot_id: &str, note: &str) -> Result<(), CliEr
     Ok(())
 }
 
+/// 匯出檔會落在同步中的存檔位置，之後會被當成存檔上傳。
+fn inside_target(output: &Path, targets: &[(String, PathBuf, Kind)]) -> bool {
+    let real = |p: &Path| p.canonicalize().unwrap_or_else(|_| p.to_path_buf());
+    let parent = real(output.parent().unwrap_or(output));
+    targets.iter().any(|(_, path, kind)| match kind {
+        Kind::Directory => parent.starts_with(real(path)),
+        Kind::File => output == path,
+    })
+}
+
+fn cmd_export(
+    ctx: &AppContext,
+    game_query: &str,
+    snapshot_id: Option<String>,
+    output: &str,
+) -> Result<(), CliError> {
+    ctx.require_logged_in()?;
+    let output = resolve_user_path(output).map_err(CliError::usage)?;
+    if inside_target(&output, &ctx.engine.watch_paths()?) {
+        return Err(CliError::usage(
+            "匯出檔不可放在同步中的存檔位置，否則會被當成存檔上傳；請改用其他資料夾",
+        ));
+    }
+    let game = resolve_game(ctx, game_query)?;
+    let id = match (snapshot_id, &game.latest) {
+        (Some(id), _) => id,
+        (None, Some(latest)) => latest.id.clone(),
+        (None, None) => return Err(CliError::general("此遊戲尚無任何版本可匯出")),
+    };
+    let snapshot = ctx.engine.api.snapshot(&id)?;
+    if snapshot.game_id != game.id {
+        return Err(CliError::usage(format!("snapshot {id} 不屬於遊戲「{}」", game.name)));
+    }
+    let covered = snapshot.files();
+    let missing: Vec<String> = ctx
+        .engine
+        .api
+        .targets(&game.id)?
+        .into_iter()
+        .map(|t| t.key)
+        .filter(|key| !covered.contains_key(key))
+        .collect();
+
+    if !ctx.global.json {
+        println!("正在下載並驗證遊戲「{}」的版本 {id}…", game.name);
+    }
+    let manifest = ctx
+        .engine
+        .api
+        .export_snapshot(&id, &output)
+        .map_err(|e| unsupported_or(e, "匯出版本"))?;
+    if ctx.global.json {
+        return ui::print_json(&json!({
+            "gameId": game.id,
+            "snapshotId": id,
+            "output": output,
+            "fileCount": manifest.snapshot.file_count,
+            "totalBytes": manifest.snapshot.total_bytes,
+            "targetKeys": manifest.target_keys,
+            "uncoveredTargetKeys": missing,
+        }));
+    }
+    println!(
+        "{}：{}（{} 檔 / {}）",
+        ui::ok_badge("匯出完成並通過驗證"),
+        output.display(),
+        manifest.snapshot.file_count,
+        ui::format_bytes(manifest.snapshot.total_bytes)
+    );
+    if !missing.is_empty() {
+        println!(
+            "{}",
+            ui::warn_badge(&format!("注意：這個版本不含目前的同步目標「{}」", missing.join("」「")))
+        );
+    }
+    Ok(())
+}
+
 // ── 衝突檢視與解決 ────────────────────────────
 
 fn cmd_conflict(ctx: &AppContext, sub: ConflictCommand) -> Result<(), CliError> {
@@ -2584,6 +2671,28 @@ mod tests {
             include_patterns: vec![],
             exclude_patterns: vec![],
             bindings: vec![],
+        }
+    }
+
+    #[test]
+    fn export_refuses_synced_save_locations() {
+        let dir = tempfile::tempdir().unwrap();
+        let save = dir.path().join("save");
+        std::fs::create_dir_all(save.join("sub")).unwrap();
+        let cfg = dir.path().join("game.cfg");
+        let targets = [
+            ("g1".to_string(), save.clone(), Kind::Directory),
+            ("g1".to_string(), cfg.clone(), Kind::File),
+        ];
+        assert!(inside_target(&save.join("a.zip"), &targets));
+        assert!(inside_target(&save.join("sub/a.zip"), &targets));
+        assert!(inside_target(&cfg, &targets));
+        assert!(!inside_target(&dir.path().join("a.zip"), &targets));
+        #[cfg(unix)]
+        {
+            let link = dir.path().join("link");
+            std::os::unix::fs::symlink(&save, &link).unwrap();
+            assert!(inside_target(&link.join("a.zip"), &targets), "不可藉由符號連結繞過");
         }
     }
 
