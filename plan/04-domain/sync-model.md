@@ -87,7 +87,7 @@ Server 不要求 base 仍然存在。離線很久的裝置，其 base 可能已�
 
 ```text
 settings
-games        自動同步、base 版本與確認過的設定版本、還原狀態、未確認的上傳、替換 journal 與中斷暫停
+games        自動同步、base 版本與確認過的設定版本、還原狀態、未確認的上傳或發布、替換 journal 與中斷暫停
 game_paths   本機路徑與該目標的 base 清單
 hash_cache
 backups
