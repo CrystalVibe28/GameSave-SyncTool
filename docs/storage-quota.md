@@ -114,8 +114,13 @@ docker compose -f deploy/compose.yaml exec savehub-api savehub-api user clear-qu
 
 ### 5. 清理釋放
 
-- 刪除遊戲、調降保留版數或版本淘汰只會標記 `deleted_at`；需待寬限期屆滿且清理任務（`Cleanup` -> `collectBlobs` -> `removeBlob`）實際刪除 `blobs` 資料列後，`quotaUsedBytes` 才會下降並釋放可用配額。
-- `missing = true` 且失去所有引用的 blob 在寬限期滿後同樣會由 `removeBlob` 清除並釋放配額。
+刪除遊戲、調降保留版數或版本淘汰不會立即釋放配額，要依序經過兩段寬限期，各為一個 `PURGE_GRACE_DAYS`（預設 7 天）：
+
+1. **版本寬限期**：遊戲或 snapshot 先標記 `deleted_at`，期滿後由清理任務（`Cleanup`）永久刪除。這段期間仍可救回，也仍引用其 blob。
+2. **blob 寬限期**：清理任務發現 blob 已沒有任何 snapshot 引用時，才標記 `unreferenced_since` 並重新起算；期滿且仍無引用，才由 `collectBlobs` -> `removeBlob` 刪除 `blobs` 資料列與檔案。
+
+- `quotaUsedBytes` 在第二段結束、`blobs` 資料列刪除後才下降，因此預設約需 14 天（清理每小時執行一次）。仍被其他版本引用的 blob 不會釋放。
+- `missing = true` 且失去所有引用的 blob 同樣要經過 blob 寬限期，才由 `removeBlob` 清除並釋放配額。
 
 ## 錯誤回應格式
 
