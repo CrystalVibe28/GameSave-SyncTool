@@ -7,6 +7,7 @@ use std::time::Duration;
 use jiff::Timestamp;
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 
 use crate::backup_restore::Journal;
 use crate::manifest::{FileEntry, Files};
@@ -65,7 +66,7 @@ pub struct GameRow {
     /// 只還原到本機的內容；檔案再次改變前不上傳。
     pub held: Option<Files>,
     pub conflict_id: Option<String>,
-    /// 已建立但不確定是否完成的上傳。
+    /// 已送出但結果不明的操作。
     pub pending: Option<Pending>,
     pub journal: Option<Journal>,
     /// 最近一次確認所有 base 都與最新版相同時的設定版本。與目前不同時，
@@ -73,10 +74,18 @@ pub struct GameRow {
     pub config_version: Option<i64>,
 }
 
-#[derive(Serialize, Deserialize)]
-pub struct Pending {
-    pub snapshot_id: String,
-    pub files: Files,
+/// 結果不明的操作。送出前先保存，之後原樣重送，server 才會回傳原本的結果而不是再做一次。
+#[derive(Debug, PartialEq, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum Pending {
+    /// `request` 是含 `operationId` 的完整請求；`files` 只有本機內容，不含帶入的遠端檔案。
+    Create { request: Value, files: Files },
+    /// Blob 都已上傳。格式與較早的資料庫相同。
+    Complete { snapshot_id: String, files: Files },
+    Publish {
+        snapshot_id: String,
+        expected_latest: String,
+    },
 }
 
 /// 目標在本裝置的路徑。`target` 是最後一次取得的目標設定，供離線掃描使用。

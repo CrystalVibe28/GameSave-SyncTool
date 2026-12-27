@@ -1,8 +1,11 @@
 //! 對真正的 server 執行同步流程。需設定 `SAVEHUB_TEST_URL`，且 server 開放註冊；見 README。
 
 use std::fs;
+use std::io::{BufRead, BufReader, Read, Write};
+use std::net::{TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
+use std::thread;
 use std::time::{Duration, SystemTime};
 
 use jiff::Timestamp;
@@ -11,7 +14,7 @@ use savehub_core::api::{Api, TokenStore};
 use savehub_core::backup_restore::{self as restore, Change};
 use savehub_core::engine::{Engine, Source, Status};
 use savehub_core::hashing::hash_bytes;
-use savehub_core::manifest::FileEntry;
+use savehub_core::manifest::{FileEntry, Files};
 use savehub_core::scanner::{Cached, HashCache, Kind, Rules, Target, scan};
 use savehub_core::store::{Backup, BackupTarget, Pending, Store};
 use serde_json::json;
@@ -55,15 +58,41 @@ impl Device {
     fn new((url, user): &(String, String), name: &str) -> Device {
         let dir = tempfile::tempdir().unwrap();
         fs::create_dir(dir.path().join("save")).unwrap();
-        let store = Store::open(&dir.path().join("client.db")).unwrap();
-        let api = Api::new(String::new(), Box::<Memory>::default());
-        let engine = Engine::new(store, api, Box::new(|| {}));
+        let engine = open(dir.path());
         engine.login(url, user, PASSWORD, name).unwrap();
         Device {
             dir,
             engine,
             game: String::new(),
         }
+    }
+
+    /// 重新啟動：只留下磁碟上的資料，並登入回同一台裝置。
+    fn restart(&mut self, (url, user): &(String, String)) {
+        self.engine = open(self.dir.path());
+        self.engine.login(url, user, PASSWORD, "restarted").unwrap();
+    }
+
+    fn pending(&self) -> Option<Pending> {
+        self.engine.store.game(&self.game).unwrap().pending
+    }
+
+    /// 目前內容的清單，以及以 `base` 上傳它的完整請求。
+    fn create_request(&self, base: &str) -> (serde_json::Value, Files) {
+        let target = Target {
+            id: String::new(),
+            key: "save".into(),
+            kind: Kind::Directory,
+            path: self.path(""),
+            rules: Rules::new(&[], &[]).unwrap(),
+        };
+        let entries = scan(&target, &mut HashCache::new()).unwrap();
+        let version = self.engine.api.game(&self.game).unwrap().config_version;
+        let request = json!({
+            "operationId": Uuid::new_v4().to_string(), "baseSnapshotId": base,
+            "configVersion": version, "targets": [{ "key": "save", "entries": entries, "confirmEmpty": false }],
+        });
+        (request, [("save".to_string(), entries)].into())
     }
 
     fn path(&self, rel: &str) -> PathBuf {
@@ -128,6 +157,93 @@ impl Device {
     }
 }
 
+fn open(dir: &Path) -> Engine {
+    let store = Store::open(&dir.join("client.db")).unwrap();
+    let api = Api::new(String::new(), Box::<Memory>::default());
+    Engine::new(store, api, Box::new(|| {}))
+}
+
+/// 轉送到真正的 server，可丟掉指定請求的回應：server 已處理，client 卻沒收到。
+struct Lossy {
+    url: String,
+    /// 下一個路徑以此結尾的 POST 要丟掉回應。
+    lose: Arc<Mutex<Option<&'static str>>>,
+    /// 收到的 POST：路徑與內容。
+    posts: Arc<Mutex<Vec<(String, String)>>>,
+}
+
+impl Lossy {
+    fn new(upstream: &str) -> Lossy {
+        let upstream = upstream.strip_prefix("http://").unwrap().to_string();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let proxy = Lossy {
+            url: format!("http://{}", listener.local_addr().unwrap()),
+            lose: Arc::default(),
+            posts: Arc::default(),
+        };
+        let (lose, posts) = (proxy.lose.clone(), proxy.posts.clone());
+        thread::spawn(move || {
+            for client in listener.incoming() {
+                let mut client = client.unwrap();
+                let mut reader = BufReader::new(client.try_clone().unwrap());
+                let mut first = String::new();
+                if reader.read_line(&mut first).unwrap() == 0 {
+                    continue;
+                }
+                let mut head = format!("{first}Connection: close\r\n");
+                let mut length = 0;
+                loop {
+                    let mut line = String::new();
+                    reader.read_line(&mut line).unwrap();
+                    let lower = line.to_ascii_lowercase();
+                    if let Some(value) = lower.strip_prefix("content-length:") {
+                        length = value.trim().parse().unwrap();
+                    }
+                    if !lower.starts_with("connection:") {
+                        head.push_str(&line);
+                    }
+                    if line.trim().is_empty() {
+                        break;
+                    }
+                }
+                let mut body = vec![0; length];
+                reader.read_exact(&mut body).unwrap();
+                let mut server = TcpStream::connect(&upstream).unwrap();
+                server.write_all(head.as_bytes()).unwrap();
+                server.write_all(&body).unwrap();
+                let mut reply = Vec::new();
+                server.read_to_end(&mut reply).unwrap();
+                let mut words = first.split(' ');
+                if words.next() == Some("POST") {
+                    let path = words.next().unwrap().to_string();
+                    let mut lose = lose.lock().unwrap();
+                    let lost = lose.is_some_and(|end| path.ends_with(end));
+                    posts.lock().unwrap().push((path, String::from_utf8(body).unwrap()));
+                    if lost {
+                        *lose = None;
+                        continue;
+                    }
+                }
+                let _ = client.write_all(&reply);
+            }
+        });
+        proxy
+    }
+
+    fn lose(&self, end: &'static str) {
+        *self.lose.lock().unwrap() = Some(end);
+    }
+
+    fn posts(&self, end: &str) -> Vec<String> {
+        let posts = self.posts.lock().unwrap();
+        posts
+            .iter()
+            .filter(|(path, _)| path.ends_with(end))
+            .map(|(_, body)| body.clone())
+            .collect()
+    }
+}
+
 /// 使用 `dir` 內的本機資料，但連不到 server。
 fn offline(dir: &Path) -> Engine {
     let store = Store::open(&dir.join("client.db")).unwrap();
@@ -181,19 +297,32 @@ fn crash_after_swap(store: &Store, game: &str, save: &Path, new: &[(&str, &str)]
 /// 兩台已同步的裝置，檔案 `a` 的內容為 1。
 fn pair() -> Option<(Device, Device)> {
     let user = user()?;
-    let mut one = Device::new(&user, "one");
+    Some(pair_of(&user, &user))
+}
+
+/// 同 `pair`，但第一台經由 `Lossy` 連線。
+fn lossy_pair() -> Option<(Device, Device, Lossy, (String, String))> {
+    let user = user()?;
+    let proxy = Lossy::new(&user.0);
+    let through = (proxy.url.clone(), user.1.clone());
+    let (one, two) = pair_of(&through, &user);
+    Some((one, two, proxy, through))
+}
+
+fn pair_of(first: &(String, String), second: &(String, String)) -> (Device, Device) {
+    let mut one = Device::new(first, "one");
     one.game = one.engine.api.create_game("game").unwrap().id;
     one.write("a", "1");
     one.engine
         .add_target(&one.game, "save", Kind::Directory, &one.save_dir())
         .unwrap();
     assert_eq!(one.sync(), Status::Synced);
-    let mut two = Device::new(&user, "two");
+    let mut two = Device::new(second, "two");
     two.game = one.game.clone();
     two.bind();
     assert_eq!(two.sync(), Status::Synced);
     assert_eq!(two.read("a"), "1");
-    Some((one, two))
+    (one, two)
 }
 
 #[test]
@@ -708,40 +837,161 @@ fn file_target_uses_a_different_name_on_each_device() {
 
 #[test]
 fn lost_complete_response_is_not_a_conflict() {
-    let Some((one, _two)) = pair() else { return };
-    let target = Target {
-        id: String::new(),
-        key: "save".into(),
-        kind: Kind::Directory,
-        path: one.path(""),
-        rules: Rules::new(&[], &[]).unwrap(),
+    let Some((mut one, _two, proxy, user)) = lossy_pair() else {
+        return;
     };
     one.write("a", "2");
-    let entries = scan(&target, &mut HashCache::new()).unwrap();
-    let game = one.engine.api.game(&one.game).unwrap();
-    let body = json!({
-        "operationId": Uuid::new_v4().to_string(), "baseSnapshotId": game.latest.unwrap().id,
-        "configVersion": game.config_version, "targets": [{ "key": "save", "entries": entries }],
-    });
-    let created = one.engine.api.create_snapshot(&one.game, body).unwrap();
-    one.engine
-        .api
-        .upload(&entries[0].hash, &one.path("a"), 1, created.max_upload_bytes)
-        .unwrap();
-    let files = [("save".to_string(), entries)].into();
+    proxy.lose("/complete");
+    assert!(matches!(one.sync(), Status::Offline { .. }));
+    assert!(matches!(one.pending(), Some(Pending::Complete { .. })));
+    one.write("a", "3");
+    one.restart(&user);
+    assert_eq!((one.sync(), one.versions()), (Status::Synced, 3));
+    assert_eq!(one.pending(), None);
+}
+
+#[test]
+fn lost_create_response_is_resent_as_is_and_keeps_newer_remote() {
+    let Some((mut one, two, proxy, user)) = lossy_pair() else {
+        return;
+    };
+    one.write("a", "from one");
+    proxy.lose("/snapshots");
+    assert!(matches!(one.sync(), Status::Offline { .. }));
+    two.write("a", "from two");
+    assert_eq!(two.sync(), Status::Synced);
+    let latest = two.latest();
+
+    // 檔案又改變也必須先原樣重送；尚未完成的那一筆由目前內容取代，base 不變
+    one.write("a", "played on");
+    one.restart(&user);
+    assert!(matches!(one.sync(), Status::Conflict { .. }));
+    let sent = proxy.posts("/snapshots");
+    let sent = &sent[sent.len() - 3..];
+    assert_eq!(sent[0], sent[1]);
+    let field = |body: &str, key: &str| serde_json::from_str::<serde_json::Value>(body).unwrap()[key].clone();
+    assert_ne!(field(&sent[1], "operationId"), field(&sent[2], "operationId"));
+    assert_eq!(field(&sent[1], "baseSnapshotId"), field(&sent[2], "baseSnapshotId"));
+    assert_eq!((two.latest(), one.read("a").as_str()), (latest, "played on"));
+}
+
+/// 兩台各自改成相同內容，one 的建立請求得到「與最新版相同」但沒收到回應，之後 two 又有新進度。
+fn unanswered_unchanged_create() -> Option<(Device, Device)> {
+    let (one, two) = pair()?;
+    let base = one.latest();
+    two.write("a", "2");
+    assert_eq!(two.sync(), Status::Synced);
+    one.write("a", "2");
+    let (request, files) = one.create_request(&base);
+    let created = one.engine.api.create_snapshot(&one.game, request.clone()).unwrap();
+    assert_eq!((created.status.as_str(), created.snapshot_id), ("completed", two.latest()));
     one.engine
         .store
-        .set_pending(
-            &one.game,
-            Some(&Pending {
-                snapshot_id: created.snapshot_id.clone(),
-                files,
-            }),
-        )
+        .set_pending(&one.game, Some(&Pending::Create { request, files }))
         .unwrap();
-    one.engine.api.complete(&created.snapshot_id).unwrap();
-    one.write("a", "3");
+    two.write("a", "3");
+    assert_eq!(two.sync(), Status::Synced);
+    Some((one, two))
+}
+
+#[test]
+fn lost_unchanged_response_is_not_a_conflict() {
+    let Some((one, _two)) = unanswered_unchanged_create() else {
+        return;
+    };
     assert_eq!((one.sync(), one.versions()), (Status::Synced, 3));
+    assert_eq!((one.read("a").as_str(), one.pending()), ("3", None));
+}
+
+#[test]
+fn lost_unchanged_response_does_not_link_a_new_path() {
+    let Some((one, _two)) = unanswered_unchanged_create() else {
+        return;
+    };
+    let moved = one.dir.path().join("moved");
+    fs::create_dir(&moved).unwrap();
+    fs::write(moved.join("a"), "other").unwrap();
+    let target = one.engine.api.targets(&one.game).unwrap().remove(0);
+    one.engine.bind(&one.game, &target, moved.to_str().unwrap()).unwrap();
+    assert_eq!(one.pending(), None);
+    assert!(one.engine.store.paths(&one.game).unwrap()[0].base.is_none());
+    assert_eq!(one.sync(), Status::Choose { keys: vec!["save".into()] });
+    assert_eq!(one.versions(), 3);
+    assert_eq!(fs::read_to_string(moved.join("a")).unwrap(), "other");
+}
+
+#[test]
+fn lost_publish_response_does_not_publish_again() {
+    let Some((mut one, two, proxy, user)) = lossy_pair() else {
+        return;
+    };
+    let first = one.latest();
+    one.write("a", "2");
+    assert_eq!(one.sync(), Status::Synced);
+    let latest = one.latest();
+    proxy.lose("/publish");
+    assert!(matches!(
+        one.engine.publish(&one.game, &first, &latest),
+        Err(Error::Network(_))
+    ));
+    assert_eq!((two.sync(), two.read("a").as_str()), (Status::Synced, "1"));
+    two.write("a", "newer");
+    assert_eq!(two.sync(), Status::Synced);
+    let newest = two.latest();
+
+    one.restart(&user);
+    assert_eq!((one.sync(), one.versions()), (Status::Synced, 4));
+    assert_eq!((one.read("a").as_str(), one.latest()), ("newer", newest.clone()));
+    let sent = proxy.posts("/publish");
+    assert_eq!((sent.len(), &sent[0]), (2, &sent[1]));
+
+    // 從未送達、最新版又已改變：放棄而不改用新的最新版
+    let never_sent = Pending::Publish {
+        snapshot_id: first,
+        expected_latest: latest,
+    };
+    two.engine.store.set_pending(&two.game, Some(&never_sent)).unwrap();
+    assert_eq!((two.sync(), two.latest(), two.pending()), (Status::Synced, newest, None));
+}
+
+#[test]
+fn unanswered_operations_survive_restart() {
+    let dir = tempfile::tempdir().unwrap();
+    let engine = offline(dir.path());
+    assert!(matches!(engine.publish("game", "old", "latest"), Err(Error::Network(_))));
+    // 還連不上時繼續保留
+    assert!(matches!(engine.sync("game").unwrap(), Status::Offline { .. }));
+    drop(engine);
+    let store = offline(dir.path()).store;
+    let publish = Pending::Publish {
+        snapshot_id: "old".into(),
+        expected_latest: "latest".into(),
+    };
+    assert_eq!(store.game("game").unwrap().pending, Some(publish));
+
+    let entry = FileEntry {
+        path: "a".into(),
+        hash: hash_bytes(b"1"),
+        size: 1,
+        modified_at: Timestamp::now(),
+    };
+    let create = Pending::Create {
+        request: json!({ "operationId": "id", "baseSnapshotId": null, "targets": [{ "entries": [&entry] }] }),
+        files: [("save".to_string(), vec![entry])].into(),
+    };
+    store.set_pending("game", Some(&create)).unwrap();
+    assert_eq!(store.game("game").unwrap().pending, Some(create));
+
+    // 較早的版本只記錄等待完成的上傳
+    rusqlite::Connection::open(dir.path().join("client.db"))
+        .unwrap()
+        .execute("UPDATE games SET pending = ?", [r#"{"snapshot_id":"s","files":{}}"#])
+        .unwrap();
+    let complete = Pending::Complete {
+        snapshot_id: "s".into(),
+        files: Files::new(),
+    };
+    assert_eq!(store.game("game").unwrap().pending, Some(complete));
 }
 
 #[test]
