@@ -298,6 +298,70 @@ func TestConflictResolution(t *testing.T) {
 	}
 }
 
+// 落選的本地版本釘選後要能在預設歷史中找到並發布，但不可改變原本的衝突與上傳結果。
+func TestRescueConflictLoser(t *testing.T) {
+	e := newEnv(t)
+	a, b, game, _ := pair(e)
+	a.sync(game, map[string]files{"save": {"f": "a2"}}).want(200)
+	saves := map[string]files{"save": {"f": "b2"}}
+	in := b.snapshotBody(game, saves)
+	r := b.do("POST", "/games/"+game+"/snapshots", in).want(201)
+	b.uploadMissing(r, saves)
+	local := r.str("snapshotId")
+	id := b.do("POST", "/snapshots/"+local+"/complete", nil).want(409, "snapshot_conflict").str("error.conflictId")
+
+	// 未解決前釘選不影響衝突的呈現
+	pin := "/snapshots/" + local + "/pin"
+	if r := b.do("PUT", pin, obj{"pinned": true}).want(200); r.str("status") != "conflicted" {
+		t.Fatalf("%s", r.raw)
+	}
+	if got := a.history(game, "conflicted"); !equal(got, []string{local}) {
+		t.Fatalf("conflicted = %v", got)
+	}
+	b.do("PUT", pin, obj{"pinned": false}).want(200)
+	b.do("POST", "/conflicts/"+id+"/resolve", obj{"resolution": "keep_remote", "expectedLatestSnapshotId": a.base}).want(200)
+	if got := a.history(game, "trashed"); !equal(got, []string{local}) {
+		t.Fatalf("trashed = %v", got)
+	}
+
+	r = a.do("PUT", pin, obj{"pinned": true}).want(200)
+	if r.str("status") != "completed" || r.get("purgeAt") != nil {
+		t.Fatalf("%s", r.raw)
+	}
+	e.exec(`UPDATE snapshots SET deleted_at = now() - interval '8 days' WHERE deleted_at IS NOT NULL`)
+	e.cleanup()
+	if got := a.history(game, "completed"); len(got) != 3 || got[0] != local {
+		t.Fatalf("completed = %v", got)
+	}
+	if n := len(a.history(game, "conflicted")) + len(a.history(game, "trashed")); n != 0 {
+		t.Fatalf("listed %d times elsewhere", n)
+	}
+
+	// 衝突紀錄與上傳重試的結果不變
+	if r := b.do("GET", "/conflicts/"+id, nil).want(200); r.str("conflict.resolution") != "keep_remote" || r.str("conflict.localSnapshotId") != local {
+		t.Fatalf("%s", r.raw)
+	}
+	if r := b.do("POST", "/games/"+game+"/snapshots", in).want(200); r.str("status") != "conflicted" {
+		t.Fatalf("%s", r.raw)
+	}
+	if r := b.do("POST", "/snapshots/"+local+"/complete", nil).want(409, "snapshot_conflict"); r.str("error.conflictId") != id {
+		t.Fatalf("%s", r.raw)
+	}
+
+	// 內容可下載，也可發布
+	for _, h := range manifest(a.do("GET", "/snapshots/"+local, nil).want(200), "manifest") {
+		a.do("GET", "/blobs/"+h, nil).want(200)
+	}
+	a.do("POST", "/snapshots/"+local+"/publish", obj{"expectedLatestSnapshotId": a.base}).want(200)
+	_, got := a.latest(game)
+	wantFiles(t, got, map[string]string{"save/f": "b2"})
+
+	// 取消釘選後回到寬限期
+	if r := a.do("PUT", pin, obj{"pinned": false}).want(200); r.str("status") != "conflicted" || r.get("purgeAt") == nil {
+		t.Fatalf("%s", r.raw)
+	}
+}
+
 func (e *env) localSnapshot(conflict string) (id string) {
 	e.db.QueryRow(context.Background(), `SELECT local_snapshot_id FROM conflicts WHERE id = $1`, conflict).Scan(&id)
 	return id

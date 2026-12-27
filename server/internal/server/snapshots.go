@@ -66,9 +66,15 @@ type snapshot struct {
 	} `json:"manifest"`
 }
 
+// rescued 是衝突解決後落選、但被釘選保留的版本。對外視為一般歷史版本；
+// 資料庫仍存 conflicted，重送的 create 與 complete 才能得到原本的衝突，而不會誤以為上傳成功。
+const rescued = `(s.status = 'conflicted' AND s.pinned AND NOT EXISTS (
+	SELECT 1 FROM conflicts c WHERE c.local_snapshot_id = s.id AND c.resolved_at IS NULL))`
+
 func (s *Server) summaries(ctx context.Context, q querier, tail string, args ...any) ([]summary, error) {
 	list, err := collect[summary](ctx, q, `
-		SELECT s.id, s.game_id, s.device_id, d.name, s.base_snapshot_id, s.source_snapshot_id, s.status, s.pinned,
+		SELECT s.id, s.game_id, s.device_id, d.name, s.base_snapshot_id, s.source_snapshot_id,
+			CASE WHEN `+rescued+` THEN 'completed' ELSE s.status END, s.pinned,
 			f.n, f.bytes, f.modified, s.created_at, s.completed_at, s.deleted_at, s.target_keys
 		FROM snapshots s JOIN devices d ON d.id = s.device_id
 		CROSS JOIN LATERAL (SELECT count(*)::int n, coalesce(sum(size), 0)::bigint bytes, max(modified_at) modified
@@ -157,9 +163,9 @@ func (s *Server) listSnapshots(w http.ResponseWriter, r *request) error {
 	where := `WHERE s.game_id = $1 AND `
 	switch r.URL.Query().Get("status") {
 	case "", "completed":
-		where += `s.status = 'completed' AND s.deleted_at IS NULL`
+		where += `(s.status = 'completed' OR ` + rescued + `) AND s.deleted_at IS NULL`
 	case "conflicted":
-		where += `s.status = 'conflicted' AND s.deleted_at IS NULL`
+		where += `s.status = 'conflicted' AND NOT ` + rescued + ` AND s.deleted_at IS NULL`
 	case "trashed":
 		where += `s.deleted_at IS NOT NULL`
 	default:
@@ -620,7 +626,7 @@ func (s *Server) pinSnapshot(w http.ResponseWriter, r *request) error {
 		if _, err := lockGame(ctx, tx, r.userID, gameID); err != nil {
 			return err
 		}
-		// 釘選寬限期內的版本等於救回
+		// 釘選寬限期內的版本等於救回；落選的衝突版本見 rescued
 		tag, err := tx.Exec(ctx, `UPDATE snapshots SET pinned = $2, deleted_at = CASE WHEN $2 THEN NULL ELSE deleted_at END
 			WHERE id = $1 AND status IN ('completed', 'conflicted')`, id, *in.Pinned)
 		if err != nil {

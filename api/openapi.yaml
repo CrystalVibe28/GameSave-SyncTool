@@ -760,6 +760,8 @@ paths:
           description: |
             `trashed` 為已被保留策略淘汰或衝突落選、仍在寬限期內的版本，釘選即可救回。
             另兩者不含 trashed。
+
+            衝突落選的版本釘選救回後，與一般歷史版本一起列在 `completed`；`conflicted` 只列未解決衝突的本地版本。
         - $ref: "#/components/parameters/Page"
         - $ref: "#/components/parameters/PerPage"
       responses:
@@ -972,7 +974,11 @@ paths:
       operationId: updateSnapshotPin
       tags: [snapshots]
       summary: 釘選或取消釘選 snapshot
-      description: 釘選的 snapshot 不會被保留策略清理，也不計入 `maxSnapshots`。釘選寬限期內的版本即可救回。
+      description: |
+        釘選的 snapshot 不會被保留策略清理，也不計入 `maxSnapshots`。釘選寬限期內的版本即可救回。
+
+        衝突已解決的落選版本釘選後，`status` 回報為 `completed`，可列出、還原與發布；取消釘選則重新進入寬限期，`status` 回到 `conflicted`。
+        原本的衝突紀錄，以及重送 create 與 complete 的結果都不變。
       parameters:
         - $ref: "#/components/parameters/SnapshotId"
       requestBody:
@@ -1993,6 +1999,7 @@ components:
             - completed
             - failed
             - conflicted
+          description: 衝突已解決且被釘選保留的落選版本回報為 `completed`
         pinned:
           type: boolean
           description: 是否釘選；釘選的 snapshot 不會被自動清理
@@ -2073,7 +2080,7 @@ components:
         localSnapshotId:
           type: string
           format: uuid
-          description: 本地版本（狀態為 conflicted，內容已保存於 server）
+          description: 本地版本（內容已保存於 server；狀態為 conflicted，解決後若被釘選則為 completed）
         remoteSnapshotId:
           type: string
           format: uuid
