@@ -57,3 +57,4 @@
 - `fix/blob-reliability`：修復 blob 分段續傳卡死、上下載協定對齊、pending 續期與 GC 刪檔可靠性。
 - `t3/blob-reliability-review`：依複審修正 `fix/blob-reliability` 的短寫進度、刪檔目錄同步與未登記落盤檔案。
 - `fix/missing-blob-repair`：實作跨端最新版遺失 blob 的安全補傳、輪詢標記與手動提示。
+- `t3/android-background-sync`：Android 選用的 WorkManager 背景同步、大量傳輸的前景服務與取消，以及 app 前景的 WebSocket 重讀提示。
