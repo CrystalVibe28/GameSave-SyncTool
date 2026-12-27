@@ -2,15 +2,17 @@ package io.savehub.android
 
 import org.json.JSONObject
 import java.io.File
+import java.io.InputStream
 import java.net.URI
 import java.net.URL
+import java.util.zip.GZIPInputStream
 import javax.net.ssl.HttpsURLConnection
 
 class ApiError(val status: Int, val code: String, message: String) : Exception(message)
 
 data class Account(val server: String, val user: String, val userId: String, val deviceId: String)
 
-private data class Reply(val status: Int, val body: String, val offset: Long?) {
+private data class Reply(val status: Int, val body: String, val offset: Long?, val contentLength: Long?) {
   fun json() = if (body.isBlank()) JSONObject() else JSONObject(body)
 
   fun checked(): Reply {
@@ -85,13 +87,24 @@ class Api(private val store: SessionStore) {
 
   fun download(blob: Blob, file: File) {
     if (blob.matches(file)) return
-    request("GET", "/blobs/${blob.hash}", download = Download(blob, file)).checked()
+    if (file.exists() && file.length() >= blob.size) file.delete()
+    val first = Download(blob, file, resume = true)
+    val reply = request("GET", "/blobs/${blob.hash}", download = first)
+    if (reply.status == 416 && first.offset > 0) {
+      file.delete()
+      request("GET", "/blobs/${blob.hash}", download = Download(blob, file, resume = false)).checked()
+      return
+    }
+    reply.checked()
   }
 
-  fun offset(hash: String): Long? {
+  fun offset(hash: String, expectedSize: Long? = null): Long? {
     val response = request("HEAD", "/blobs/$hash")
     return if (response.status == 404) response.offset ?: 0L else {
       response.checked()
+      if (expectedSize != null && response.contentLength != null) {
+        check(response.contentLength == expectedSize) { "伺服器上的檔案大小與清單不符" }
+      }
       null
     }
   }
@@ -154,12 +167,31 @@ class Api(private val store: SessionStore) {
           ""
         }
         method == "HEAD" || status == 204 -> ""
-        status in 200..299 -> connection.inputStream.bufferedReader().use { it.readText() }
-        else -> connection.errorStream?.bufferedReader()?.use { it.readText() }.orEmpty()
+        status in 200..299 -> readText(connection, connection.inputStream)
+        else -> readText(connection, connection.errorStream)
       }
-      return Reply(status, text, connection.getHeaderField("Upload-Offset")?.toLongOrNull())
+      return Reply(
+        status,
+        text,
+        connection.getHeaderField("Upload-Offset")?.toLongOrNull(),
+        connection.contentLengthLong.takeIf { it >= 0 }
+      )
     } finally {
       connection.disconnect()
+    }
+  }
+
+  private fun readText(connection: HttpsURLConnection, stream: InputStream?): String {
+    if (stream == null) return ""
+    return stream.use { raw ->
+      if (connection.contentLengthLong == 0L) return ""
+      val encodings = parseContentEncodings(connection.headerFields)
+      val decoded: InputStream = when {
+        encodings.isEmpty() -> raw
+        encodings == listOf("gzip") -> GZIPInputStream(raw)
+        else -> error("伺服器回傳不支援的內容編碼（${encodings.joinToString(", ")}）")
+      }
+      decoded.bufferedReader().use { it.readText() }
     }
   }
 }

@@ -104,6 +104,7 @@ Server snapshot retention：
 - 使用者可調整。
 - 手動 pin 的 snapshot 不自動清理，也不計入版數。
 - 未解決衝突引用的 snapshot 不自動清理，也不計入版數。
+- 封存的遊戲完全不清理；解封後，寬限期內的版本重新計算寬限期。
 
 Local restore backup：
 

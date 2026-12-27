@@ -29,6 +29,8 @@ GET    /api/v1/games/{gameId}
 PUT    /api/v1/games/{gameId}
 DELETE /api/v1/games/{gameId}     軟刪除
 POST   /api/v1/games/{gameId}/restore
+POST   /api/v1/games/{gameId}/archive      唯讀且不清理，與刪除互斥
+POST   /api/v1/games/{gameId}/unarchive
 ```
 
 ## Sync Target
@@ -52,6 +54,8 @@ GET  /api/v1/snapshots/{snapshotId}
 POST /api/v1/snapshots/{snapshotId}/complete
 POST /api/v1/snapshots/{snapshotId}/fail
 PUT  /api/v1/snapshots/{snapshotId}/pin
+PUT  /api/v1/snapshots/{snapshotId}/note         空字串表示清空
+GET  /api/v1/snapshots/{snapshotId}/export       整款遊戲的 ZIP 串流
 POST /api/v1/snapshots/{snapshotId}/publish      發布為新的最新版
 ```
 
@@ -82,6 +86,8 @@ HEAD /api/v1/blobs/{hash}
 GET  /api/v1/blobs/{hash}
 PUT  /api/v1/blobs/{hash}     可帶 Content-Range 分段
 ```
+
+`GET /games/{gameId}` 的 `hasMissingBlobs` 為 true 時，持有相同內容的 client 應對已綁定、符合篩選且與最新版同 hash／大小的本機檔案按 hash 補傳 blob，不建立或 complete snapshot。`createSnapshot` 仍保留「內容相同但提交目標有缺檔」時回 201 修復版本的相容行為，供一般上傳與舊 client 使用。細節見 [同步流程](sync-flows.md) 與 `api/openapi.yaml`。
 
 ## Retention
 
