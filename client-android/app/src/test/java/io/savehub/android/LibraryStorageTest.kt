@@ -42,7 +42,7 @@ class LibraryStorageTest {
         closed = false
         return JSONObject("""{"id":"g1","name":"Fake RPG","configVersion":1,"openConflictCount":0}""")
       }
-      writes += "$path ${body?.getString("expectedLatestSnapshotId").orEmpty()}".trim()
+      writes += "$path ${body?.optString("expectedLatestSnapshotId").orEmpty()}".trim()
       if (closed) throw ApiError(409, "game_archived", "遊戲已封存")
       return result()
     }
@@ -127,6 +127,100 @@ class LibraryStorageTest {
   }
 
   @Test
+  fun legacyVersion5InvalidatesIncompleteCacheWithoutLosingUserData() {
+    val accountKey = "${account.server}\u0000${account.userId}".sha256()
+    oldDatabase(
+      5, target, binding,
+      """CREATE TABLE Game (id TEXT NOT NULL PRIMARY KEY, name TEXT NOT NULL, configVersion INTEGER NOT NULL,
+        conflicts INTEGER NOT NULL, latestId TEXT, latestDevice TEXT, latestAt TEXT, fileCount INTEGER NOT NULL,
+        hasMissingBlobs INTEGER NOT NULL DEFAULT 0, archivedAt TEXT)""",
+      """CREATE TABLE UploadState (gameId TEXT NOT NULL PRIMARY KEY, base TEXT, operation TEXT, digest TEXT,
+        linkingIds TEXT, pendingSnapshot TEXT, pendingCreateDigest TEXT, pendingPublishSource TEXT,
+        pendingPublishExpected TEXT)""",
+      """CREATE TABLE Backup (id TEXT NOT NULL PRIMARY KEY, gameId TEXT NOT NULL, created INTEGER NOT NULL,
+        files INTEGER NOT NULL, digest TEXT NOT NULL, pinned INTEGER NOT NULL DEFAULT 0)""",
+      """CREATE TABLE RestoreJob (slot INTEGER NOT NULL PRIMARY KEY, gameId TEXT NOT NULL, backupId TEXT NOT NULL,
+        root TEXT NOT NULL, digest TEXT NOT NULL, started INTEGER NOT NULL, writing INTEGER NOT NULL)""",
+      """CREATE TABLE CachedSnapshot (accountKey TEXT NOT NULL, gameId TEXT NOT NULL, filter TEXT NOT NULL,
+        snapshotId TEXT NOT NULL, deviceName TEXT NOT NULL, time TEXT NOT NULL, savedAt TEXT,
+        fileCount INTEGER NOT NULL, status TEXT NOT NULL, pinned INTEGER NOT NULL, purgeAt TEXT,
+        sortOrder INTEGER NOT NULL, PRIMARY KEY(accountKey, gameId, filter, snapshotId))""",
+      """CREATE TABLE HistoryCacheMeta (accountKey TEXT NOT NULL, gameId TEXT NOT NULL, filter TEXT NOT NULL,
+        syncedAt INTEGER NOT NULL, PRIMARY KEY(accountKey, gameId, filter))""",
+      "INSERT INTO Game VALUES ('g1', 'Fake RPG', 1, 0, 'v2', 'desktop', '2026-01-02T00:00:00Z', 1, 1, '2026-01-03T00:00:00Z')",
+      "INSERT INTO Target VALUES ('t1', 'g1', 'save', 1, '[\"**/*\"]', '[\".savehub/**\"]', 'SAF/save')",
+      "INSERT INTO Binding VALUES ('t1', 'content://root', 'save', 'doc-1', 'SAF/save')",
+      "INSERT INTO UploadState VALUES ('g1', 'v1', 'op', 'd', 't1', 'v2', 'c', 'v0', 'v1')",
+      "INSERT INTO Backup VALUES ('b1', 'g1', 10, 2, 'digest', 1)",
+      "INSERT INTO RestoreJob VALUES (1, 'g1', 'b2', 'content://root', 'digest', 1, -1)",
+      "INSERT INTO CachedSnapshot VALUES ('$accountKey', 'g1', 'completed', 'v2', 'desktop', '2026-01-02T00:00:00Z', NULL, 1, 'completed', 1, NULL, 0)",
+      "INSERT INTO HistoryCacheMeta VALUES ('$accountKey', 'g1', 'completed', 7)"
+    )
+    withLibrary {
+      assertEquals(listOf(archived.copy(hasMissingBlobs = true)), it.dao.games())
+      assertEquals(listOf(Target("t1", "g1", "save", true, "[\"**/*\"]", "[\".savehub/**\"]", "SAF/save")), it.dao.targets("g1"))
+      assertEquals(listOf(Binding("t1", "content://root", "save", "doc-1", "SAF/save")), it.dao.bindings())
+      assertEquals(pending, it.dao.upload("g1"))
+      assertEquals(listOf(Backup("b1", "g1", 10, 2, "digest", pinned = true)), it.dao.backups("g1"))
+      assertEquals(RestoreJob(1, "g1", "b2", "content://root", "digest", 1, -1), it.dao.pending())
+      // 缺少 note 與 totalBytes 的舊快取必須連同 meta 一併失效，不可誤判為確定 0 筆。
+      assertNull(it.cachedHistory("g1", HistoryFilter.COMPLETED))
+    }
+  }
+
+  @Test
+  fun completeVersion5PreservesCachedHistoryAndUserData() {
+    val accountKey = "${account.server}\u0000${account.userId}".sha256()
+    oldDatabase(
+      5, target, binding,
+      """CREATE TABLE Game (id TEXT NOT NULL PRIMARY KEY, name TEXT NOT NULL, configVersion INTEGER NOT NULL,
+        conflicts INTEGER NOT NULL, latestId TEXT, latestDevice TEXT, latestAt TEXT, fileCount INTEGER NOT NULL,
+        hasMissingBlobs INTEGER NOT NULL DEFAULT 0, archivedAt TEXT)""",
+      """CREATE TABLE UploadState (gameId TEXT NOT NULL PRIMARY KEY, base TEXT, operation TEXT, digest TEXT,
+        linkingIds TEXT, pendingSnapshot TEXT, pendingCreateDigest TEXT, pendingPublishSource TEXT,
+        pendingPublishExpected TEXT)""",
+      """CREATE TABLE Backup (id TEXT NOT NULL PRIMARY KEY, gameId TEXT NOT NULL, created INTEGER NOT NULL,
+        files INTEGER NOT NULL, digest TEXT NOT NULL, pinned INTEGER NOT NULL DEFAULT 0)""",
+      """CREATE TABLE RestoreJob (slot INTEGER NOT NULL PRIMARY KEY, gameId TEXT NOT NULL, backupId TEXT NOT NULL,
+        root TEXT NOT NULL, digest TEXT NOT NULL, started INTEGER NOT NULL, writing INTEGER NOT NULL)""",
+      """CREATE TABLE CachedSnapshot (accountKey TEXT NOT NULL, gameId TEXT NOT NULL, filter TEXT NOT NULL,
+        snapshotId TEXT NOT NULL, deviceName TEXT NOT NULL, time TEXT NOT NULL, savedAt TEXT,
+        fileCount INTEGER NOT NULL, status TEXT NOT NULL, pinned INTEGER NOT NULL, purgeAt TEXT,
+        note TEXT NOT NULL, totalBytes INTEGER NOT NULL, sortOrder INTEGER NOT NULL,
+        PRIMARY KEY(accountKey, gameId, filter, snapshotId))""",
+      """CREATE TABLE HistoryCacheMeta (accountKey TEXT NOT NULL, gameId TEXT NOT NULL, filter TEXT NOT NULL,
+        syncedAt INTEGER NOT NULL, PRIMARY KEY(accountKey, gameId, filter))""",
+      "INSERT INTO Game VALUES ('g1', 'Fake RPG', 1, 0, 'v2', 'desktop', '2026-01-02T00:00:00Z', 1, 0, NULL)",
+      "INSERT INTO Target VALUES ('t1', 'g1', 'save', 1, '[\"**/*\"]', '[\".savehub/**\"]', 'SAF/save')",
+      "INSERT INTO Binding VALUES ('t1', 'content://root', 'save', 'doc-1', 'SAF/save')",
+      "INSERT INTO UploadState VALUES ('g1', 'v1', 'op', 'd', 't1', 'v2', 'c', 'v0', 'v1')",
+      "INSERT INTO Backup VALUES ('b1', 'g1', 10, 2, 'digest', 1)",
+      "INSERT INTO RestoreJob VALUES (1, 'g1', 'b2', 'content://root', 'digest', 1, -1)",
+      "INSERT INTO CachedSnapshot VALUES ('$accountKey', 'g1', 'completed', 'v2', 'desktop', '2026-01-02T00:00:00Z', '2026-01-01T12:00:00Z', 3, 'completed', 1, NULL, '打王前', 5000000000, 0)",
+      "INSERT INTO HistoryCacheMeta VALUES ('$accountKey', 'g1', 'completed', 42)"
+    )
+    withLibrary {
+      assertEquals(listOf(game), it.dao.games())
+      assertEquals(listOf(Binding("t1", "content://root", "save", "doc-1", "SAF/save")), it.dao.bindings())
+      assertEquals(pending, it.dao.upload("g1"))
+      assertEquals(listOf(Backup("b1", "g1", 10, 2, "digest", pinned = true)), it.dao.backups("g1"))
+      assertEquals(RestoreJob(1, "g1", "b2", "content://root", "digest", 1, -1), it.dao.pending())
+      assertEquals(
+        CachedHistory(
+          listOf(
+            Version(
+              "v2", "desktop", "2026-01-02T00:00:00Z", "2026-01-01T12:00:00Z", 3, "completed",
+              pinned = true, purgeAt = null, note = "打王前", totalBytes = 5_000_000_000L
+            )
+          ),
+          42L
+        ),
+        it.cachedHistory("g1", HistoryFilter.COMPLETED)
+      )
+    }
+  }
+
+  @Test
   fun archivingDropsTheCreateRequestButKeepsUnconfirmedResults() = withLibrary {
     it.dao.saveUpload(pending)
     val request = File(it.gameDirectory("g1"), "pending-create.json")
@@ -144,6 +238,71 @@ class LibraryStorageTest {
     )
     assertEquals(expected, it.dao.upload("g1"))
     assertFalse(request.exists())
+  }
+
+  @Test
+  fun createRejectedByArchivingDropsRequestAndDoesNotResendAfterUnarchive() {
+    val server = ArchivedServer {
+      JSONObject("""{"snapshotId":"v2","status":"pending","missingBlobHashes":[],"maxUploadBytes":1048576}""")
+    }
+    withLibrary(server) {
+      it.saveGames(listOf(game))
+      val body = JSONObject("""{"operationId":"op","configVersion":1,"baseSnapshotId":"v1","targets":[]}""")
+      val digest = it.savePendingCreate("g1", body.toString())
+      val state = UploadState(
+        "g1", base = "v1", operation = "op", digest = "d", linkingIds = "t1", pendingCreateDigest = digest,
+        pendingPublishSource = "v0", pendingPublishExpected = "v1"
+      )
+      it.dao.saveUpload(state)
+      val request = File(it.gameDirectory("g1"), "pending-create.json")
+      assertTrue(request.isFile)
+
+      val error = assertThrows(ApiError::class.java) { it.create(state, body) }
+      assertEquals("game_archived", error.code)
+      assertEquals(
+        UploadState("g1", base = "v1", linkingIds = "t1", pendingPublishSource = "v0", pendingPublishExpected = "v1"),
+        it.dao.upload("g1")
+      )
+      assertFalse(request.exists())
+
+      // 解封後不再誤重送已被封存拒絕的舊建立請求。
+      it.setArchived("g1", false)
+      it.reconcilePendingUpload("g1")
+      assertEquals(listOf("/games/g1/snapshots"), server.writes)
+    }
+  }
+
+  @Test
+  fun createSoftDeleteAndUnknownOutcomeKeepPendingRequest() {
+    var status = 404
+    var code = "game_not_found"
+    val server = object : Api(SessionStore(app)) {
+      override fun json(method: String, path: String, body: JSONObject?): JSONObject =
+        throw ApiError(status, code, "error")
+    }
+    withLibrary(server) {
+      it.saveGames(listOf(game))
+      val body = JSONObject("""{"operationId":"op","configVersion":1,"baseSnapshotId":"v1","targets":[]}""")
+      val digest = it.savePendingCreate("g1", body.toString())
+      val state = UploadState(
+        "g1", base = "v1", operation = "op", digest = "d", linkingIds = "t1", pendingCreateDigest = digest
+      )
+      it.dao.saveUpload(state)
+      val request = File(it.gameDirectory("g1"), "pending-create.json")
+
+      assertEquals(404, assertThrows(ApiError::class.java) { it.create(state, body) }.status)
+      assertEquals(state, it.dao.upload("g1"))
+      assertTrue(request.isFile)
+      assertEquals(404, assertThrows(ApiError::class.java) { it.reconcilePendingUpload("g1") }.status)
+      assertEquals(state, it.dao.upload("g1"))
+      assertTrue(request.isFile)
+
+      status = 503
+      code = "server_busy"
+      assertEquals(503, assertThrows(ApiError::class.java) { it.create(state, body) }.status)
+      assertEquals(state, it.dao.upload("g1"))
+      assertTrue(request.isFile)
+    }
   }
 
   @Test
