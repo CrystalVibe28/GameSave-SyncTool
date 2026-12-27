@@ -44,5 +44,6 @@
 - `feat/server-mvp`：依審查結論修正計劃與 OpenAPI 契約，並實作完整的 Go API server。
 - `feat/windows-client`：實作 Rust 共用核心（掃描、同步、備份還原）與 Windows/Tauri GUI。
 - `feat/android-client`：實作 Android/Kotlin 客戶端，支援 Winlator / mtool 遊戲庫與手動同步。
-- `feat/storage-quota`：實作 Phase 6 使用者儲存配額（獨立 migration、去重容量與並行預留控管、本機管理命令、OpenAPI 契約、回歸測試與維運文件）。
+- `fix/server-snapshot-integrity`：修正 server 的 snapshot 連結與重送、路徑與 glob 防護、衝突版本救回，以及遺失 blob 的回報。
 - `t3/ci-platform-delivery`：補齊 Windows、Android、Go 與 Linux CLI 的 Forgejo 手動 workflow、封裝設定與發行維護文件；並依審查修正 JDK 17、Rust E2E、映像檢查、站內 artifact 與 Windows NSIS job。
+- `feat/storage-quota`：實作 Phase 6 使用者儲存配額（獨立 migration、去重容量與並行預留控管、本機管理命令、OpenAPI 契約、回歸測試與維運文件）。

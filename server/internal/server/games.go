@@ -6,6 +6,8 @@ import (
 	"log/slog"
 	"net/http"
 	"regexp"
+	"slices"
+	"strings"
 	"time"
 
 	"github.com/jackc/pgx/v5"
@@ -22,6 +24,7 @@ type game struct {
 	Name              string     `json:"name"`
 	ConfigVersion     int        `json:"configVersion"`
 	OpenConflictCount int        `json:"openConflictCount"`
+	HasMissingBlobs   bool       `json:"hasMissingBlobs"`
 	CreatedAt         time.Time  `json:"createdAt"`
 	UpdatedAt         time.Time  `json:"updatedAt"`
 	DeletedAt         *time.Time `json:"deletedAt"`
@@ -32,6 +35,8 @@ type game struct {
 
 const gameSelect = `SELECT g.id, g.name, g.config_version,
 	(SELECT count(*) FROM conflicts c WHERE c.game_id = g.id AND c.resolved_at IS NULL)::int,
+	EXISTS (SELECT 1 FROM snapshot_files f LEFT JOIN blobs b ON b.user_id = g.user_id AND b.hash = f.hash AND NOT b.missing
+		WHERE f.snapshot_id = g.latest_snapshot_id AND b.hash IS NULL),
 	g.created_at, g.updated_at, g.deleted_at, g.latest_snapshot_id FROM games g `
 
 func (s *Server) games(ctx context.Context, where string, args ...any) ([]game, error) {
@@ -263,7 +268,8 @@ const targetSelect = `SELECT t.id, t.game_id, t.key, t.kind, t.include_patterns,
 		FROM target_bindings b WHERE b.target_id = t.id), '[]'),
 	t.created_at FROM sync_targets t `
 
-func checkPatterns(field string, list []string) error {
+// checkPatterns 檢查過濾規則。stored 是目標原有的規則：舊版 server 沒有限制 glob 語法，原樣送回的既有規則仍予保留。
+func checkPatterns(field string, list, stored []string) error {
 	if len(list) > 100 {
 		return invalid("%s 最多 100 筆", field)
 	}
@@ -271,8 +277,25 @@ func checkPatterns(field string, list []string) error {
 		if err := checkText(field, p, 1, 256); err != nil {
 			return err
 		}
+		if !portableGlob(p) && !slices.Contains(stored, p) {
+			return invalid("%s 的規則 %q 無法在所有平台使用；只支援名稱、每段最多一個 *、開頭的 **/ 與結尾的 /**", field, p)
+		}
 	}
 	return nil
+}
+
+// portableGlob 回報規則是否屬於各平台解讀一致的子集，須與 Android 的 Scanner.kt 相同。
+func portableGlob(p string) bool {
+	body := strings.TrimSuffix(strings.TrimPrefix(p, "**/"), "/**")
+	if strings.ContainsAny(body, `?[]{}\`) {
+		return false
+	}
+	for _, seg := range strings.Split(body, "/") {
+		if seg == "" || strings.Count(seg, "*") > 1 {
+			return false
+		}
+	}
+	return true
 }
 
 func (s *Server) writeTarget(w http.ResponseWriter, r *request, status int, id string) error {
@@ -310,7 +333,7 @@ func (s *Server) createTarget(w http.ResponseWriter, r *request) error {
 	if in.ExcludePatterns == nil {
 		in.ExcludePatterns = []string{".savehub/**"}
 	}
-	if err := errors.Join(checkPatterns("includePatterns", in.IncludePatterns), checkPatterns("excludePatterns", in.ExcludePatterns)); err != nil {
+	if err := errors.Join(checkPatterns("includePatterns", in.IncludePatterns, nil), checkPatterns("excludePatterns", in.ExcludePatterns, nil)); err != nil {
 		return err
 	}
 	ctx := r.Context()
@@ -386,10 +409,14 @@ func (s *Server) updateTarget(w http.ResponseWriter, r *request) error {
 	if err := readJSON(w, r, maxBody, &in); err != nil {
 		return err
 	}
-	if err := errors.Join(checkPatterns("includePatterns", in.IncludePatterns), checkPatterns("excludePatterns", in.ExcludePatterns)); err != nil {
-		return err
-	}
 	id, err := s.withTarget(r, func(tx pgx.Tx, id, gameID string) error {
+		var include, exclude []string
+		if err := tx.QueryRow(r.Context(), `SELECT include_patterns, exclude_patterns FROM sync_targets WHERE id = $1`, id).Scan(&include, &exclude); err != nil {
+			return err
+		}
+		if err := errors.Join(checkPatterns("includePatterns", in.IncludePatterns, include), checkPatterns("excludePatterns", in.ExcludePatterns, exclude)); err != nil {
+			return err
+		}
 		_, err := tx.Exec(r.Context(), `UPDATE sync_targets SET include_patterns = coalesce($2, include_patterns),
 			exclude_patterns = coalesce($3, exclude_patterns) WHERE id = $1`, id, in.IncludePatterns, in.ExcludePatterns)
 		if err != nil {
@@ -430,9 +457,11 @@ func (s *Server) bindTarget(w http.ResponseWriter, r *request) error {
 	id, err := s.withTarget(r, func(tx pgx.Tx, id, _ string) error {
 		// 換了路徑就是另一份本機內容，必須重新處理遠端既有檔案
 		_, err := tx.Exec(r.Context(), `
-			INSERT INTO target_bindings VALUES ($1, $2, $3, coalesce($4, false))
+			INSERT INTO target_bindings (target_id, device_id, local_path_hint, linked) VALUES ($1, $2, $3, coalesce($4, false))
 			ON CONFLICT (target_id, device_id) DO UPDATE SET local_path_hint = excluded.local_path_hint,
-				linked = coalesce($4, target_bindings.linked AND target_bindings.local_path_hint = excluded.local_path_hint)`,
+				linked = coalesce($4, target_bindings.linked AND target_bindings.local_path_hint = excluded.local_path_hint),
+				revision = CASE WHEN target_bindings.local_path_hint = excluded.local_path_hint AND $4 IS DISTINCT FROM false
+					THEN target_bindings.revision ELSE excluded.revision END`,
 			id, r.deviceID, in.LocalPathHint, in.Linked)
 		return err
 	})

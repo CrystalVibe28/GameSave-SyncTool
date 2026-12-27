@@ -33,6 +33,7 @@ target_bindings
 - device_id
 - local_path_hint
 - linked
+- revision
 ```
 
 `key` 是跨裝置的邏輯名稱（例如 `save`、`config`），同一遊戲內唯一。manifest 以 `targetKey` + 相對路徑識別檔案，不同裝置把同一個目標綁定到各自的本地路徑。
@@ -40,6 +41,8 @@ target_bindings
 目標的任何變更都會遞增遊戲的 `config_version`。Client 建立 snapshot 時必須帶上目前的版本，過期就要先重新取得目標設定。
 
 `linked` 表示這台裝置已經處理過遠端既有內容。綁定一個遠端已有檔案的目標時，`linked` 為 false 且不能上傳，直到使用者選擇要用哪一邊；更改路徑後會重設。
+
+每個綁定有一個 `revision`，新建、換路徑或重設連結時換新。Snapshot 建立時記下當時的 `binding_revisions`，complete 只連結這些綁定，避免把上傳途中才改變的綁定誤標為已連結。
 
 `local_path_hint` 只作 client 顯示與本機映射用途，server 不使用它組 storage key。
 
