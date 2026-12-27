@@ -15,7 +15,7 @@
 服務：
 
 ```text
-caddy          Caddy HTTPS reverse proxy（image: caddy:2-alpine）
+caddy          Caddy HTTPS reverse proxy（image: caddy:2.11.9-alpine，不可低於 2.11.6-alpine）
 savehub-api    Go API（由 server/ 建置，或由 SAVEHUB_API_IMAGE 指定既有 image）
 postgres       PostgreSQL（預設 image: postgres:18-alpine）
 cloudflared    選用；profiles: [tunnel]，只在啟用 tunnel profile 時建立
@@ -138,6 +138,18 @@ docker compose -f deploy/compose.yaml logs savehub-api
 
 ## HTTPS 與 Cloudflare / Tunnel / 前置代理
 
+### Caddy 版本下限
+
+`deploy/Caddyfile` 用到的 `read_body_idle`、`write_idle` 從 Caddy **2.11.5** 開始支援；更舊的版本會因為不認得選項而拒絕載入設定，容器反覆重啟。Docker Hub 沒有 `2.11.5-alpine`，所以可用的最低官方 image 是 `caddy:2.11.6-alpine`。
+
+`compose.yaml` 因此固定 `caddy:2.11.9-alpine`，不使用 `2-alpine` 這種浮動 tag：`up -d` 不會重新拉取本機已有的 tag，舊快取會讓新的 Caddyfile 無法啟動。日後要更新 Caddy，請直接改 `compose.yaml` 的版本號並先看過該版的 release notes，再執行：
+
+```bash
+docker compose -f deploy/compose.yaml pull caddy
+docker compose -f deploy/compose.yaml up -d caddy
+docker compose -f deploy/compose.yaml exec caddy caddy version
+```
+
 ### HTTPS 直連（不經 Cloudflare）
 
 - `CADDY_SITE_ADDRESS=savehub.example.com`（填你的網域），Caddy 自動申請並續期 ACME 憑證。
@@ -200,7 +212,7 @@ Cloudflare Zero Trust 後台 Public Hostname 設定：
    - `CADDY_SITE_ADDRESS=:80`（由前置代理終止 TLS，Caddy 只收內網 HTTP；若仍要維持網域 Host 檢查也可填 `http://savehub.example.com`）。
    - `TRUSTED_PROXIES` 加上前置代理的來源 IP／網段（例如 Docker bridge 或 NAS 本機位址，依實際連入 Caddy 的來源 IP 為準）。**絕不可設成 `0.0.0.0/0` 等包含所有來源的網段**，否則任何人都能偽造轉送標頭。
    - 非 Cloudflare 前置代理若傳 `X-Forwarded-For`，設 `CLIENT_IP_HEADERS=X-Forwarded-For`（若前置是 Cloudflare 代理且保留原始 `CF-Connecting-IP` 則維持預設）。Caddy 只會在直接連入對方屬於 `TRUSTED_PROXIES` 時才讀這些標頭，之後仍以 `{client_ip}` 覆寫 `X-Real-IP` 給 API。
-   - `deploy/Caddyfile` 已加入 **`trusted_proxies_strict`**（Caddy v2.8 以上支援，`caddy:2-alpine` 符合）：依官方說明，預設對標頭 IP 串列是由左往右解析，左側最前面是 client 自帶的偽造 IP 時會先被選中；開啟 strict 後改為**由右往左**找第一個不可信 IP（從被信任代理那一側往回推），並在官方文件中明確建議搭配會 append 的代理使用。單一 IP 的 `CF-Connecting-IP` 不受左右方向影響。
+   - `deploy/Caddyfile` 已加入 **`trusted_proxies_strict`**（Caddy v2.8 以上支援）：依官方說明，預設對標頭 IP 串列是由左往右解析，左側最前面是 client 自帶的偽造 IP 時會先被選中；開啟 strict 後改為**由右往左**找第一個不可信 IP（從被信任代理那一側往回推），並在官方文件中明確建議搭配會 append 的代理使用。單一 IP 的 `CF-Connecting-IP` 不受左右方向影響。
 2. 前置代理（以 Nginx 為例）對應 location／server 設定：
    - `client_max_body_size` 必須 **>= `MAX_UPLOAD_BYTES`**（例如設 `100m` 或更大；Nginx 預設 `1m` 會直接回 413，上傳完全失敗）。
    - `proxy_request_buffering off;`：避免前置代理先把整個 chunk 寫到暫存磁碟再轉給 Caddy/API，造成慢速上行時上游長時間收不到資料、額外磁碟寫入與記憶體壓力。

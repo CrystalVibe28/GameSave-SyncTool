@@ -9,7 +9,8 @@ x-common: &common
 services:
   caddy:
     <<: *common
-    image: caddy:2-alpine
+    # Caddyfile 的 read_body_idle／write_idle 需 2.11.5 以上；固定完整版本，避免沿用本機舊的 2-alpine 快取而無法啟動
+    image: caddy:2.11.9-alpine
     environment:
       CADDY_SITE_ADDRESS: ${CADDY_SITE_ADDRESS:-http://localhost}
       TRUSTED_PROXIES: ${TRUSTED_PROXIES:-127.0.0.1/32}
