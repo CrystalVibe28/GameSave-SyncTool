@@ -20,11 +20,14 @@ import (
 )
 
 const usage = `用法：
-  savehub-api                               啟動服務
-  savehub-api user create <名稱>            建立帳號，印出隨機密碼
-  savehub-api user reset-password <名稱>    重設密碼並登出所有裝置
-  savehub-api migrate                       只套用 migration
-  savehub-api verify [--checksum]           比對資料庫與磁碟上的 blob`
+  savehub-api                                  啟動服務
+  savehub-api user create <名稱>               建立帳號，印出隨機密碼
+  savehub-api user reset-password <名稱>       重設密碼並登出所有裝置
+  savehub-api user quota <名稱>                查詢使用者儲存配額與已用量
+  savehub-api user set-quota <名稱> <大小>     設定使用者儲存配額（如 10GiB、500MB）
+  savehub-api user clear-quota <名稱>          解除使用者儲存配額（恢復無限制）
+  savehub-api migrate                          只套用 migration
+  savehub-api verify [--checksum]              比對資料庫與磁碟上的 blob`
 
 func main() {
 	slog.SetDefault(slog.New(slog.NewJSONHandler(os.Stderr, nil)))
@@ -46,6 +49,7 @@ func run(ctx context.Context, args []string) error {
 		cmd, args = args[0], args[1:]
 	}
 	isUser := cmd == "user" && len(args) == 2 && (args[0] == "create" || args[0] == "reset-password")
+	isQuota := isUserQuotaCommand(cmd, args)
 	flags := flag.NewFlagSet(cmd, flag.ContinueOnError)
 	checksum := flags.Bool("checksum", false, "重算每個檔案的 SHA-256")
 	if cmd == "verify" {
@@ -54,8 +58,13 @@ func run(ctx context.Context, args []string) error {
 		}
 		args = flags.Args()
 	}
-	if !isUser && (len(args) > 0 || (cmd != "serve" && cmd != "migrate" && cmd != "verify")) {
+	if !isUser && !isQuota && (len(args) > 0 || (cmd != "serve" && cmd != "migrate" && cmd != "verify")) {
 		return errors.New(usage)
+	}
+	if isQuota {
+		if err := validateUserQuotaCommand(args); err != nil {
+			return err
+		}
 	}
 
 	// DATABASE_URL 留空時，pgx 會讀取 PGHOST、PGPASSWORD 等標準環境變數
@@ -86,6 +95,9 @@ func run(ctx context.Context, args []string) error {
 			fmt.Printf("使用者：%s\n密碼：%s\n", args[1], password)
 		}
 		return err
+	}
+	if isQuota {
+		return runUserQuotaCommand(ctx, srv, args, os.Stdout)
 	}
 	if err := server.AttachStorage(ctx, db, blobs); err != nil {
 		return err
