@@ -240,8 +240,13 @@ class Library(context: Context, val account: Account, private val api: Api) {
   private fun isFinal(e: ApiError) = e.status == 413 ||
     (e.status in 400..499 && e.status !in setOf(401, 408, 429) && e.code.isNotEmpty())
 
+  // 封存期間伺服器一律先回 game_archived，連已有結果的請求也不例外，因此不能當成原請求未生效。
+  private fun outcomeKnown(e: ApiError) = isFinal(e) && e.code != "game_archived"
+
   // 回應遺失時，在下次比對、下載或改綁前重送同一請求以取得原結果，避免和自己的版本衝突。
+  // 封存期間不重送也不報錯，讓詳細頁、下載與還原照常；待確認的結果留到解封後。
   fun reconcilePendingUpload(gameId: String) {
+    if (dao.games().any { it.id == gameId && it.isArchived }) return
     val state = dao.upload(gameId) ?: return
     try {
       when {
@@ -255,7 +260,7 @@ class Library(context: Context, val account: Account, private val api: Api) {
         state.pendingSnapshot != null -> complete(state)
       }
     } catch (e: ApiError) {
-      // 明確拒絕時作業記錄已清除，後續依伺服器現況重新比對。
+      // 明確拒絕時作業記錄已清除，後續依伺服器現況重新比對。剛被其他裝置封存時記錄仍在，但不可擋住後續重新整理。
       if (!isFinal(e)) throw e
     }
   }
@@ -292,7 +297,7 @@ class Library(context: Context, val account: Account, private val api: Api) {
     val completed = try {
       api.json("POST", "/snapshots/$snapshot/complete")
     } catch (e: ApiError) {
-      if (isFinal(e)) {
+      if (outcomeKnown(e)) {
         if (e.status == 404) api.json("GET", "/games/${state.gameId}")
         dao.saveUpload(state.settled(linkingIds = state.linkingIds.takeIf { e.code != "snapshot_conflict" }))
       }
@@ -354,7 +359,7 @@ class Library(context: Context, val account: Account, private val api: Api) {
     val result = try {
       api.json("POST", "/snapshots/${source.id}/publish", body)
     } catch (e: ApiError) {
-      if (isFinal(e)) dao.saveUpload(settled)
+      if (outcomeKnown(e)) dao.saveUpload(settled)
       throw e
     }
     check(result.getString("status") == "completed" && result.getString("gameId") == game.id &&
@@ -390,7 +395,7 @@ class Library(context: Context, val account: Account, private val api: Api) {
     }
   }
 
-  // 每次得知遊戲已封存就清除未完成的上傳，之後不論由哪台裝置解封，都會重新掃描並使用新的 operationId。
+  // 每次得知遊戲已封存就清除未完成的建立請求，之後不論由哪台裝置解封，都會重新掃描並使用新的 operationId。
   internal fun saveGames(games: List<Game>) {
     dao.saveGames(games)
     for (game in games) if (game.isArchived) abandonUpload(game.id)
