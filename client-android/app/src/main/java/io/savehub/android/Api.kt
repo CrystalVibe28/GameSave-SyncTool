@@ -134,25 +134,29 @@ open class Api(private val store: SessionStore) {
     return response.status == 204
   }
 
+  internal fun getStream(path: String, handler: StreamHandler) {
+    request("GET", path, stream = handler).checked()
+  }
+
   private fun request(
     method: String, path: String, body: ByteArray? = null, blob: Boolean = false, range: String? = null,
-    download: Download? = null
+    download: Download? = null, stream: StreamHandler? = null
   ): Reply {
     val data = checkNotNull(session) { "請重新登入" }
     val server = data.getString("server")
     if (accessToken == null) refresh(data)
-    val reply = send(server, method, path, accessToken, body, blob, range, download)
+    val reply = send(server, method, path, accessToken, body, blob, range, download, stream)
     val code = if (reply.status == 401) {
       runCatching { reply.json().getJSONObject("error").optString("code") }.getOrNull()
     } else null
     if (reply.status != 401 || code == "invalid_credentials") return reply
     refresh(data)
-    return send(server, method, path, accessToken, body, blob, range, download)
+    return send(server, method, path, accessToken, body, blob, range, download, stream)
   }
 
   private fun send(
     server: String, method: String, path: String, token: String?, body: ByteArray?,
-    blob: Boolean = false, range: String? = null, download: Download? = null
+    blob: Boolean = false, range: String? = null, download: Download? = null, stream: StreamHandler? = null
   ): Reply {
     val connection = URL("$server/api/v1$path").openConnection() as HttpsURLConnection
     try {
@@ -162,6 +166,7 @@ open class Api(private val store: SessionStore) {
       connection.readTimeout = 60_000
       connection.requestMethod = method
       download?.configure(connection)
+      stream?.configure(connection)
       if (token != null) connection.setRequestProperty("Authorization", "Bearer $token")
       if (range != null) connection.setRequestProperty("Content-Range", range)
       if (body != null) {
@@ -172,6 +177,10 @@ open class Api(private val store: SessionStore) {
       }
       val status = connection.responseCode
       val text = when {
+        stream != null && status in 200..299 -> {
+          stream.receive(connection, status)
+          ""
+        }
         download != null && status in 200..299 -> {
           download.receive(connection, status)
           ""

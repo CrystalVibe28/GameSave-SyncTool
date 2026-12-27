@@ -58,6 +58,7 @@
 - `t3/android-save-path-guide`：在 Android 遊戲庫接上可展開的 Winlator / mtool 選路引導，並修正計劃文件中路徑教學的歸屬。
 - `fix/blob-reliability`：修復 blob 分段續傳卡死、上下載協定對齊、pending 續期與 GC 刪檔可靠性。
 - `t3/blob-reliability-review`：依複審修正 `fix/blob-reliability` 的短寫進度、刪檔目錄同步與未登記落盤檔案。
+- `t3/windows-signed-updater`：接續本機 `master` 手動交付流程，實作 Windows Tauri 選用簽章更新、單一版本對齊與發行維運文件。
 - `t3/rust-sync-restore-safety`：Rust core 的建立、完成與發布在回應遺失後沿用原請求確認結果，並新增歷史版本的單檔預覽與本機還原 API。
 - `fix/missing-blob-repair`：實作跨端最新版遺失 blob 的安全補傳、輪詢標記與手動提示。
 - `t3/android-archive-history-cache`：實作 Android Room v5 遷移、遊戲封存與解封、按帳號與遊戲隔離的離線歷史摘要快取，以及本機備份保留數設定與釘選保護。
@@ -73,3 +74,4 @@
 - `t3/android-diagnostics-export`：Android 由使用者預覽並自選位置匯出診斷檔，只含白名單內的去識別狀態與錯誤代碼。
 - `t3/nas-operator-guide`：撰寫 NAS 管理員操作指南（`docs/nas-operator-guide.md`）、補齊文件索引，並修正計劃與清單文件中已合入功能仍寫成未做的舊描述。
 - `t3/websocket-realtime-reconnect`：實作 Rust 共用核心的 WebSocket 即時通知接收、去重背壓、安全連線與重連機制，串接 Windows 自動同步，並提供 Linux daemon 可用的介面。
+- `t3/android-version-export-notes`：實作 Android 歷史版本備註編輯（`PUT /snapshots/{id}/note`）與指定版本 ZIP 串流驗證及 SAF 匯出。

@@ -28,6 +28,8 @@ data class VersionList(
   val cachedAt: Long? = null
 )
 
+data class NoteEdit(val version: Version, val draft: String = version.note)
+
 data class Screen(
   val account: Account? = null,
   val root: String? = null,
@@ -40,6 +42,8 @@ data class Screen(
   val scan: Scan? = null,
   val review: Review? = null,
   val versions: VersionList? = null,
+  val noteEdit: NoteEdit? = null,
+  val stagedExport: StagedExport? = null,
   val historyFiles: HistoryFileList? = null,
   val conflicts: List<Conflict>? = null,
   val restore: RestorePlan? = null,
@@ -59,6 +63,8 @@ class SaveHubModel(application: Application) : AndroidViewModel(application) {
   private val operations = SyncRuntime.operations
   private val api = SyncRuntime.api(application)
   private val schedule = BackgroundSync(application)
+  private val snapshotNotes = SnapshotNotes(api)
+  private val snapshotExporter = SnapshotExporter(application, api)
   private val resolver = application.contentResolver
   private var library: Library? = null
   private var lastStorage: StorageInfo? = null
@@ -77,8 +83,12 @@ class SaveHubModel(application: Application) : AndroidViewModel(application) {
   private var live: Job? = null
 
   init {
-    viewModelScope.coroutineContext.job.invokeOnCompletion { library?.close() }
+    viewModelScope.coroutineContext.job.invokeOnCompletion {
+      snapshotExporter.cleanupAll()
+      library?.close()
+    }
     action("開啟遊戲庫") {
+      snapshotExporter.cleanupAll()
       api.restore()?.let { connect(it) } ?: Screen()
     }
   }
@@ -87,7 +97,10 @@ class SaveHubModel(application: Application) : AndroidViewModel(application) {
     Screen(account = current.account, root = job.root, pending = job)
 
   // transfer 表示這項操作會收發存檔，需要進度、取消，以及大量傳輸時的前景服務。
-  private fun action(label: String, recovery: Boolean = false, transfer: Boolean = false, work: (Screen) -> Screen) {
+  private fun action(
+    label: String, recovery: Boolean = false, transfer: Boolean = false, resumable: Boolean = true,
+    work: (Screen) -> Screen
+  ) {
     if (screen.busy != null) return
     val before = screen.copy(message = null, review = null, restore = null, sessionExpired = false)
     screen = before.copy(busy = label)
@@ -98,7 +111,7 @@ class SaveHubModel(application: Application) : AndroidViewModel(application) {
             val job = library?.dao?.pending()
             val result = when {
               job != null && !recovery -> recoveryScreen(job)
-              transfer -> api.track(Transfer(label) {
+              transfer -> api.track(Transfer(label, resumable = resumable) {
                 if (it.progress.value.total > LARGE_TRANSFER) TransferWorker.start(getApplication())
               }) { work(before) }
               else -> work(before)
@@ -207,6 +220,7 @@ class SaveHubModel(application: Application) : AndroidViewModel(application) {
       "empty_target_unconfirmed" -> "為避免清空遠端目標，已停止上傳"
       "latest_changed" -> "伺服器最新版已變更，請重新比對後再選擇"
       "conflict_already_resolved", "conflict_not_found" -> "此衝突已處理或不存在，已重新讀取清單"
+      "game_archived" -> "遊戲已封存，同步已暫停。仍可瀏覽、還原或匯出版本，其他操作請先解封。"
       "snapshot_not_completed" -> "此版本尚未完成或已失效，無法執行操作"
       "snapshot_blobs_missing" -> "伺服器缺少部分存檔檔案，無法執行操作"
       "snapshot_not_found" -> "找不到指定版本，可能已被清理"
@@ -216,7 +230,6 @@ class SaveHubModel(application: Application) : AndroidViewModel(application) {
       "storage_full" -> "伺服器儲存空間不足，請先清理空間後再上傳"
       "storage_unavailable" -> "伺服器儲存區無法使用，請檢查 NAS 狀態"
       "server_busy" -> "伺服器忙碌中，請稍後重試"
-      "game_archived" -> "遊戲已封存，同步已暫停。請先解封再操作。"
       "config_outdated" -> "同步目標設定已更新，請重新掃描後再試"
       else -> e.message ?: "伺服器無法處理請求"
     }
@@ -312,8 +325,9 @@ class SaveHubModel(application: Application) : AndroidViewModel(application) {
     }
   }
 
-  // 登出後不留下離線歷史。必須在清除登入資訊前呼叫，程序若中途被終止才不會留下已登出帳號的歷史。綁定、同步基準與本機備份仍保留，同一帳號在這台裝置重新登入後可繼續使用。
+  // 登出後不留下匯出暫存與離線歷史。必須在清除登入資訊前呼叫，程序若中途被終止才不會留下已登出帳號的資料。綁定、同步基準與本機備份仍保留，同一帳號在這台裝置重新登入後可繼續使用。
   private fun leaveLibrary(): String? {
+    snapshotExporter.cleanupAll()
     val failure = runCatching { current.clearHistoryCache() }.exceptionOrNull()
     current.close()
     library = null
@@ -383,6 +397,7 @@ class SaveHubModel(application: Application) : AndroidViewModel(application) {
     if (screen.busy != null) return
     val folder = screen.folder
     when {
+      screen.stagedExport != null -> cancelExport()
       screen.restore != null -> screen = screen.copy(restore = null)
       screen.historyFiles != null -> screen = screen.copy(historyFiles = null, message = null)
       screen.conflicts != null -> screen = screen.copy(conflicts = null, message = null)
@@ -591,6 +606,85 @@ class SaveHubModel(application: Application) : AndroidViewModel(application) {
       "先前的發布已完成，但之後最新版又有更新。若仍要發布此版本，請核對目前的最新版後重新操作。"
     } else "已發布為最新版。本機存檔未變更，如需套用請選擇「下載最新版」。"
     updated.copy(message = listOfNotNull(message, updated.message).joinToString("\n"))
+  }
+
+  fun editNote(version: Version?) {
+    if (screen.busy == null) screen = screen.copy(noteEdit = version?.let { NoteEdit(it) }, message = null)
+  }
+
+  fun updateNote(version: Version, rawNote: String) {
+    if (screen.busy != null) return
+    // 先記下草稿：送出失敗時畫面沿用操作前的狀態，會帶著草稿重新開啟編輯視窗。
+    screen = screen.copy(noteEdit = NoteEdit(version, rawNote))
+    sendNote(version, rawNote)
+  }
+
+  private fun sendNote(version: Version, rawNote: String) = action("更新版本備註") { state ->
+    val game = checkNotNull(state.game)
+    val list = checkNotNull(state.versions)
+    check(list.source == Source.HISTORY) // 編輯期間清單可能已被動重讀，版本是否仍存在由伺服器判定
+    val updated = snapshotNotes.update(game.id, version.id, rawNote)
+    val success = if (updated.note.isEmpty()) "已清空版本備註。" else "已更新版本備註。"
+    try {
+      current.refreshGame(game.id)
+      val items = current.history(game.id, list.filter)
+      cached(game.id).copy(versions = list.copy(versions = items), message = success)
+    } catch (e: Exception) {
+      val fallbackItems = list.versions.map { if (it.id == updated.id) updated else it }
+      state.copy(
+        versions = list.copy(versions = fallbackItems), noteEdit = null,
+        message = "$success 但重新整理歷史清單失敗，目前顯示剛儲存的內容。\n${explain(e)}",
+        sessionExpired = isSessionExpiredError(e)
+      )
+    }
+  }
+
+  fun prepareExport(version: Version) = action("下載並驗證版本匯出檔", transfer = true, resumable = false) { state ->
+    val game = checkNotNull(state.game)
+    val list = checkNotNull(state.versions)
+    check(list.source == Source.HISTORY && version in list.versions)
+    val targets = runCatching {
+      current.refreshGame(game.id)
+      current.dao.targets(game.id)
+    }.getOrElse { state.targets }
+    val staged = snapshotExporter.downloadAndVerify(game, version, targets)
+    state.copy(targets = targets, stagedExport = staged)
+  }
+
+  fun saveExport(uri: Uri) {
+    if (screen.stagedExport != null) return writeExport(uri)
+    // 選擇位置期間程序可能被終止，私有暫存已清除；此時無法證實目的檔由匯出建立，只提示、不刪除。
+    viewModelScope.launch {
+      while (screen.busy != null) delay(500)
+      screen = screen.copy(
+        message = "選擇位置期間 app 可能被系統終止，匯出暫存檔已清除，請重新匯出。" +
+          "所選位置可能留有空檔；app 無法確認它是否由匯出建立，因此未刪除，請確認後自行處理。"
+      )
+    }
+  }
+
+  // recovery：匯出不碰遊戲存檔，背景還原中斷時仍應寫完，否則會留下空檔。
+  private fun writeExport(uri: Uri) = action(
+    "寫入並驗證匯出 ZIP", recovery = true, transfer = true, resumable = false
+  ) { state ->
+    val staged = checkNotNull(state.stagedExport) { "沒有待儲存的匯出檔，請重新匯出" }
+    try {
+      val result = snapshotExporter.writeToSaf(resolver, uri, staged, current.dao.bindings())
+      snapshotExporter.cleanup(staged)
+      state.copy(stagedExport = null, message = formatExportSuccessMessage(result))
+    } catch (e: RejectedDestinationException) {
+      state.copy(message = e.message)
+    } catch (e: Exception) {
+      snapshotExporter.cleanup(staged)
+      state.copy(stagedExport = null, message = explain(e))
+    }
+  }
+
+  fun cancelExport() {
+    if (screen.busy != null) return
+    val staged = screen.stagedExport ?: return
+    screen = screen.copy(stagedExport = null, message = null)
+    viewModelScope.launch(Dispatchers.IO) { snapshotExporter.cleanup(staged) }
   }
 
   fun restore(plan: RestorePlan) = action("驗證檔案、備份並套用版本", transfer = true) {

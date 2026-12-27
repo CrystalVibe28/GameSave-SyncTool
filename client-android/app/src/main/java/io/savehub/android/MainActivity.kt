@@ -12,6 +12,7 @@ import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
+import androidx.activity.result.contract.ActivityResultContracts.CreateDocument
 import androidx.activity.result.contract.ActivityResultContracts.OpenDocumentTree
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.isSystemInDarkTheme
@@ -96,6 +97,9 @@ private fun SaveHub(model: SaveHubModel) {
   val state = model.screen
   val picker = rememberLauncherForActivityResult(PickLibraryTree()) { uri ->
     if (uri != null) model.authorize(uri)
+  }
+  val exportSaver = rememberLauncherForActivityResult(CreateDocument("application/zip")) { uri ->
+    if (uri != null) model.saveExport(uri)
   }
   BackHandler(enabled = state.game != null || state.serverSettings != null || state.busy != null) { model.back() }
   Surface(Modifier.fillMaxSize(), color = MaterialTheme.colorScheme.background) {
@@ -189,6 +193,25 @@ private fun SaveHub(model: SaveHubModel) {
   }
   state.review?.let { ConfirmUpload(model, it) }
   state.restore?.let { ConfirmRestore(model, it) }
+  if (state.busy == null) {
+    if (state.game != null && state.noteEdit != null) {
+      EditVersionNoteDialog(
+        game = state.game,
+        edit = state.noteEdit,
+        notice = state.message,
+        onDismiss = { model.editNote(null) },
+        onSave = { model.updateNote(state.noteEdit.version, it) }
+      )
+    }
+    state.stagedExport?.let { staged ->
+      ExportReadyDialog(
+        staged = staged,
+        notice = state.message,
+        onPickDestination = { exportSaver.launch(staged.suggestedFileName) },
+        onDismiss = model::cancelExport
+      )
+    }
+  }
 }
 
 @Composable
@@ -209,7 +232,8 @@ private fun TransferProgress(transfer: Transfer, waiting: Boolean) {
   }
   LinearProgressIndicator(progress = { progress.done.toFloat() / progress.total }, modifier = Modifier.fillMaxWidth())
   Hint("${Formatter.formatFileSize(context, progress.done)} / ${Formatter.formatFileSize(context, progress.total)}")
-  Hint("取消後會保留已傳輸的部分。已開始寫入本機時會先完成，避免存檔不完整。")
+  Hint(if (transfer.resumable) "取消後會保留已傳輸的部分。已開始寫入本機時會先完成，避免存檔不完整。"
+    else "進度為估計值。取消後會清除未完成的匯出檔，不影響遊戲存檔。")
 }
 
 @Composable
@@ -323,7 +347,7 @@ private fun GameCard(game: Game, open: () -> Unit) {
 }
 
 private fun localTime(value: String) = runCatching {
-  val time = Instant.parse(value).atZone(ZoneId.systemDefault())
+  val time = instantOf(value).atZone(ZoneId.systemDefault())
   DateTimeFormatter.ofPattern("yyyy/MM/dd HH:mm:ss").format(time)
 }.getOrDefault(value)
 
@@ -687,6 +711,7 @@ private fun Versions(model: SaveHubModel, list: VersionList, game: Game) {
         version.savedAt?.let { Hint("存檔時間　${localTime(it)}") }
         Hint("${if (local) "備份" else "上傳"}時間　${localTime(version.time)}")
         version.purgeAt?.let { Hint("預計清理　${localTime(it)}") }
+        if (!local) VersionNoteBlock(version.note)
         if (online) Row(horizontalArrangement = spacing) {
           OutlinedButton(onClick = { model.preview(list.source, version.id) }) { Text("比對本機存檔") }
           if (!local) {
@@ -699,6 +724,15 @@ private fun Versions(model: SaveHubModel, list: VersionList, game: Game) {
               if (local) model.pinBackup(version, !version.pinned) else model.pin(version, !version.pinned)
             }) { Text(if (version.pinned) "取消釘選" else "釘選") }
           }
+        }
+        if (online && !local) {
+          VersionHistoryNoteAndExportActions(
+            version = version,
+            noteWritable = noteWritable(game, version),
+            exportable = exportable(version),
+            onEditNote = { model.editNote(version) },
+            onExport = { model.prepareExport(version) }
+          )
         }
         if (online && writable && !local && !trashed && game.latestId != null && version.id != game.latestId) {
           TextButton(onClick = { publishing = version }) { Text("發布為最新版") }
