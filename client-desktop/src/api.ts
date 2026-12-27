@@ -153,7 +153,8 @@ export const api = {
     invoke<Status>("choose", { gameId, keys, useRemote, snapshotId, token }),
   publish: (gameId: string, snapshotId: string, expectedLatest: string) =>
     invoke<Status>("publish", { gameId, snapshotId, expectedLatest }),
-  conflicts: (gameId: string) => invoke<Conflict[]>("conflicts", { gameId }),
+  conflicts: (gameId: string) =>
+    invoke<{ localConflictId: string | null; conflicts: Conflict[] }>("conflicts", { gameId }),
   resolve: (gameId: string, conflictId: string, keepLocal: boolean, expectedLatest: string) =>
     invoke<Status>("resolve", { gameId, conflictId, keepLocal, expectedLatest }),
 };

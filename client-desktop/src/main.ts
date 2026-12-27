@@ -1,5 +1,5 @@
 import { listen } from "@tauri-apps/api/event";
-import { api, type AppState, type Backup, type DeletedGame, type Device, type Diffs, type Game, type HistoryStatus, type Kind, type Source, type Status, type Storage, type Summary, type Target } from "./api";
+import { api, type AppState, type Backup, type Conflict, type DeletedGame, type Device, type Diffs, type Game, type HistoryStatus, type Kind, type Source, type Status, type Storage, type Summary, type Target } from "./api";
 import { ask, edit, h, size, time } from "./dom";
 
 let state: AppState;
@@ -136,7 +136,7 @@ function statusPanel(g: Game, s: Status | null): (Node | string)[] {
       return line(
         "兩台裝置都有新的存檔",
         "兩份都已保存在伺服器。選擇要繼續使用的版本之前，這款遊戲會暫停同步。",
-        button("比較並選擇", () => showConflicts(g), { class: "primary" }),
+        button("比較並選擇", () => showConflicts(g, s.conflictId), { class: "primary" }),
       );
     case "choose":
       return line(
@@ -228,6 +228,7 @@ function slot(summary: Summary, title: string, latest: boolean, ...extra: Node[]
     { class: latest ? "slot latest" : "slot" },
     h("h3", {}, title),
     latest && h("p", { class: "tag" }, "伺服器最新版"),
+    summary.status === "conflicted" && h("p", { class: "tag" }, "衝突版本（已保存在伺服器）"),
     h(
       "dl",
       {},
@@ -261,23 +262,66 @@ async function chooseSide(g: Game, keys: string[]) {
   if (answer) await api.choose(g.id, keys, answer === "remote", g.latest.id, preview.token);
 }
 
-async function showConflicts(g: Game) {
-  const [conflict] = await api.conflicts(g.id);
-  if (!conflict) {
+/** 列出未解決的衝突供使用者挑選（例如來自其他裝置的衝突）。 */
+async function pickConflict(candidates: Conflict[]): Promise<string> {
+  const rows = candidates.map((c) => {
+    const open = (event: Event) => {
+      const dialog = (event.currentTarget as HTMLElement).closest("dialog");
+      if (dialog) {
+        dialog.returnValue = c.id;
+        dialog.close();
+      }
+    };
+    return h(
+      "li",
+      { class: "slot" },
+      h("strong", {}, `${c.local.deviceName}${c.local.deviceId === state.deviceId ? "（這台電腦）" : ""}`),
+      h("span", { class: "quiet" }, `最後存檔 ${time(c.local.latestFileModifiedAt)}`),
+      h("span", { class: "quiet" }, `上傳於 ${time(c.local.completedAt ?? c.local.createdAt)}`),
+      h("span", { class: "actions" }, h("button", { type: "button", click: open }, "比較並選擇")),
+    );
+  });
+  return ask("選擇要處理的衝突", [h("p", {}, "這款遊戲有多個或來自其他裝置的未解決衝突，請選擇要比較的版本："), h("ul", { class: "slots" }, ...rows)], []);
+}
+
+async function showConflicts(g: Game, conflictId?: string) {
+  const { localConflictId, conflicts } = await api.conflicts(g.id);
+  if (!conflicts.length) {
+    // 衝突可能已在其他裝置解決；同步一次以清除本機記錄的衝突狀態
     await api.sync(g.id);
     return;
   }
+  const preferred = conflictId ?? (g.status?.state === "conflict" ? g.status.conflictId : undefined) ?? localConflictId;
+  let conflict = conflicts.find((c) => c.id === preferred);
+  if (!conflict) {
+    // 本機衝突未由 conflictId 命中時（通常為其他裝置的衝突），提供選擇清單
+    const picked = await pickConflict(conflicts);
+    if (!picked) return;
+    conflict = conflicts.find((c) => c.id === picked);
+    if (!conflict) return;
+  }
   const { local, latest } = conflict;
+  const localLabel = local.deviceId === state.deviceId ? "使用這台電腦的版本" : `使用 ${local.deviceName} 的版本`;
   const answer = await ask(
     "要繼續使用哪個版本？",
     [
-      h("div", { class: "versus" }, slot(local, local.deviceName, false), slot(latest, latest.deviceName, true)),
-      h("p", {}, `${local.deviceName} 的版本與最新版相比：`),
+      h(
+        "div",
+        { class: "versus" },
+        slot(local, local.deviceId === state.deviceId ? `${local.deviceName}（這台電腦）` : local.deviceName, false),
+        slot(latest, latest.deviceName, true),
+      ),
+      h("p", {}, `${local.deviceName} 的版本涵蓋目標「${Object.keys(conflict.targets).join("」「")}」，與目前伺服器最新版相比：`),
       diffView(conflict.targets),
-      h("p", {}, "沒選的版本會留在版本歷史，或上傳它的裝置的備份中，之後仍可還原。"),
+      h("p", {}, `選「${local.deviceName} 的版本」時，目前的伺服器最新版仍會保留在「版本歷史」中。`),
+      h(
+        "p",
+        {},
+        `未選的「${local.deviceName}」衝突版本不會留在一般版本歷史：若未釘選，會移入寬限期（預設 7 天，實際期限以「版本歷史 → 寬限期版本」的預定永久刪除時間為準），逾期將永久刪除；期限內仍可釘選救回或還原。若要確保保留，可先取消，到「衝突保留版本」頁將它釘選後再回來選擇。`,
+      ),
     ],
     [
-      { value: "local", label: `使用 ${local.deviceName} 的版本` },
+      { value: "local", label: localLabel },
       { value: "latest", label: "使用伺服器最新版" },
     ],
   );
@@ -860,8 +904,13 @@ function render() {
   const panel = statusPanel(g, g.status);
   statusBox.dataset.state = g.status?.state ?? "";
   statusBox.replaceChildren(...panel);
-  if (g.openConflictCount > 0 && g.status?.state === "synced") {
-    statusBox.append(h("p", {}, "另一台裝置有未選擇的版本。", button("比較並選擇", () => showConflicts(g))));
+  if (
+    g.openConflictCount > 0 &&
+    g.status?.state !== "conflict" &&
+    g.status?.state !== "confirmEmpty" &&
+    g.status?.state !== "syncing"
+  ) {
+    statusBox.append(h("p", {}, "有尚未選擇的版本（可能來自其他裝置）。", button("比較並選擇", () => showConflicts(g))));
   }
   const settled = g.status?.state !== "syncing";
   const detail = JSON.stringify([g.id, g.latest?.id, g.configVersion, g.status, detailRevision]);
