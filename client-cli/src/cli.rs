@@ -176,6 +176,7 @@ pub enum Command {
         recover_remote: bool,
         confirm_empty_token: Option<String>,
         interrupted: Option<InterruptedAction>,
+        start_token: Option<String>,
     },
     Upload {
         game: Option<String>,
@@ -234,6 +235,7 @@ pub enum Command {
         include_disabled: bool,
     },
     Daemon(DaemonCommand),
+    Catalog(CatalogCommand),
 }
 
 /// `savehub daemon` 子命令，同時是控制 socket 的要求格式。
@@ -243,6 +245,55 @@ pub enum DaemonCommand {
     Status,
     Sync { games: Vec<String> },
     Stop,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum CatalogCommand {
+    Status {
+        offline: bool,
+        refresh: bool,
+    },
+    Search {
+        query: String,
+        platform: Option<String>,
+        offline: bool,
+        page: u32,
+    },
+    Detect {
+        game_roots: Vec<String>,
+        library_roots: Vec<String>,
+        include_proton: bool,
+        offline: bool,
+    },
+    Suggest {
+        catalog_id: String,
+        profile: Option<String>,
+        anchor: String,
+        offline: bool,
+    },
+    Apply {
+        catalog_id: String,
+        profile: Option<String>,
+        anchor: String,
+        name: Option<String>,
+        game: Option<String>,
+        select: Vec<String>,
+        deselect: Vec<String>,
+        confirm: bool,
+        apply: bool,
+        offline: bool,
+    },
+    Submit {
+        file: String,
+        confirm: bool,
+    },
+    Submissions {
+        status: Option<String>,
+        page: u32,
+    },
+    Submission {
+        submission_id: String,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -445,6 +496,7 @@ where
         "conflict" | "conflicts" => Command::Conflict(parse_conflict(sub)?),
         "watch" => parse_watch(sub)?,
         "daemon" => Command::Daemon(parse_daemon(sub)?),
+        "catalog" => Command::Catalog(parse_catalog(sub)?),
         other => {
             return Err(CliError::usage(format!(
                 "未知的命令「{other}」。請執行 `savehub --help` 查看可用命令。"
@@ -510,7 +562,7 @@ fn help_topic_for(cmd: &str, sub: &[String]) -> String {
         "conflicts" => "conflict",
         other => other,
     };
-    if matches!(canonical, "device" | "game" | "target" | "backup" | "conflict")
+    if matches!(canonical, "device" | "game" | "target" | "backup" | "conflict" | "catalog")
         && let Some(first_sub) = sub.first()
         && !first_sub.starts_with('-')
     {
@@ -1003,6 +1055,7 @@ fn parse_sync(args: &[String]) -> Result<Command, CliError> {
     let mut recover_remote = false;
     let mut confirm_empty_token = None;
     let mut interrupted = None;
+    let mut start_token = None;
     let mut i = 0;
     while i < args.len() {
         let (flag, inline) = split_flag(&args[i]);
@@ -1031,6 +1084,13 @@ fn parse_sync(args: &[String]) -> Result<Command, CliError> {
                      或改用 `--recover-remote` 從伺服器安全取回存檔。",
                 ));
             }
+            "--start-token" => {
+                let raw = take_val(args, &mut i, "--start-token", inline)?.trim();
+                if raw.is_empty() {
+                    return Err(CliError::usage("--start-token 不可為空"));
+                }
+                start_token = Some(raw.to_string());
+            }
             "--interrupted" => {
                 let raw = take_val(args, &mut i, "--interrupted", inline)?;
                 interrupted = Some(parse_interrupted_action(raw)?);
@@ -1057,6 +1117,11 @@ fn parse_sync(args: &[String]) -> Result<Command, CliError> {
             "--confirm-empty-token 綁定單一遊戲與當時狀態，必須明確指定一款遊戲",
         ));
     }
+    if start_token.is_some() && game.is_none() {
+        return Err(CliError::usage(
+            "--start-token 綁定單一遊戲與當時預覽，必須明確指定一款遊戲",
+        ));
+    }
     if interrupted.is_some() && game.is_none() {
         return Err(CliError::usage(
             "--interrupted 處理中斷復原時，必須明確指定一款遊戲",
@@ -1069,6 +1134,7 @@ fn parse_sync(args: &[String]) -> Result<Command, CliError> {
         recover_remote,
         confirm_empty_token,
         interrupted,
+        start_token,
     })
 }
 
@@ -1590,6 +1656,289 @@ fn parse_conflict(args: &[String]) -> Result<ConflictCommand, CliError> {
     }
 }
 
+fn parse_catalog(args: &[String]) -> Result<CatalogCommand, CliError> {
+    let Some((first, rest)) = args.split_first() else {
+        return Err(CliError::usage(
+            "請指定 catalog 子命令：status、search、detect、suggest、apply、submit、submissions、submission",
+        ));
+    };
+    match first.as_str() {
+        "status" => parse_catalog_status(rest),
+        "search" => parse_catalog_search(rest),
+        "detect" => parse_catalog_detect(rest),
+        "suggest" | "preview" => parse_catalog_suggest(rest),
+        "apply" => parse_catalog_apply(rest),
+        "submit" => parse_catalog_submit(rest),
+        "submissions" | "mine" => parse_catalog_submissions(rest),
+        "submission" => parse_catalog_submission(rest),
+        other => Err(CliError::usage(format!(
+            "未知的 catalog 子命令「{other}」。可用：status、search、detect、suggest、apply、submit、submissions、submission"
+        ))),
+    }
+}
+
+fn parse_catalog_status(args: &[String]) -> Result<CatalogCommand, CliError> {
+    let mut offline = false;
+    let mut refresh = false;
+    for arg in args {
+        match arg.as_str() {
+            "--offline" => offline = true,
+            "--refresh" => refresh = true,
+            other => {
+                return Err(CliError::usage(format!(
+                    "`savehub catalog status` 不認識參數「{other}」"
+                )));
+            }
+        }
+    }
+    if offline && refresh {
+        return Err(CliError::usage("不可同時使用 --offline 與 --refresh"));
+    }
+    Ok(CatalogCommand::Status { offline, refresh })
+}
+
+fn parse_catalog_search(args: &[String]) -> Result<CatalogCommand, CliError> {
+    let mut query = String::new();
+    let mut platform = None;
+    let mut offline = false;
+    let mut page = 1u32;
+    let mut i = 0;
+    while i < args.len() {
+        let (flag, inline) = split_flag(&args[i]);
+        match flag {
+            "--platform" => {
+                let raw = take_val(args, &mut i, "--platform", inline)?;
+                platform = Some(parse_catalog_platform(raw)?);
+            }
+            "--offline" => offline = true,
+            "--page" => {
+                let raw = take_val(args, &mut i, "--page", inline)?;
+                page = parse_positive_u64(raw, "--page", 1)? as u32;
+            }
+            other if other.starts_with('-') => {
+                return Err(CliError::usage(format!(
+                    "`savehub catalog search` 不認識參數「{other}」"
+                )));
+            }
+            pos => {
+                if !query.is_empty() {
+                    query.push(' ');
+                }
+                query.push_str(pos);
+            }
+        }
+        i += 1;
+    }
+    Ok(CatalogCommand::Search {
+        query,
+        platform,
+        offline,
+        page,
+    })
+}
+
+fn parse_catalog_detect(args: &[String]) -> Result<CatalogCommand, CliError> {
+    let mut game_roots = Vec::new();
+    let mut library_roots = Vec::new();
+    let mut include_proton = true;
+    let mut offline = false;
+    let mut i = 0;
+    while i < args.len() {
+        let (flag, inline) = split_flag(&args[i]);
+        match flag {
+            "--game-root" => game_roots.push(take_val(args, &mut i, "--game-root", inline)?.to_string()),
+            "--library-root" => {
+                library_roots.push(take_val(args, &mut i, "--library-root", inline)?.to_string());
+            }
+            "--no-proton" => include_proton = false,
+            "--offline" => offline = true,
+            other => {
+                return Err(CliError::usage(format!(
+                    "`savehub catalog detect` 不認識參數「{other}」"
+                )));
+            }
+        }
+        i += 1;
+    }
+    Ok(CatalogCommand::Detect {
+        game_roots,
+        library_roots,
+        include_proton,
+        offline,
+    })
+}
+
+fn parse_catalog_suggest(args: &[String]) -> Result<CatalogCommand, CliError> {
+    let mut catalog_id = None;
+    let mut profile = None;
+    let mut anchor = None;
+    let mut offline = false;
+    let mut i = 0;
+    while i < args.len() {
+        let (flag, inline) = split_flag(&args[i]);
+        match flag {
+            "--profile" => profile = Some(take_val(args, &mut i, "--profile", inline)?.to_string()),
+            "--anchor" => anchor = Some(take_val(args, &mut i, "--anchor", inline)?.to_string()),
+            "--offline" => offline = true,
+            other if other.starts_with('-') => {
+                return Err(CliError::usage(format!(
+                    "`savehub catalog suggest` 不認識參數「{other}」"
+                )));
+            }
+            pos => {
+                if catalog_id.is_some() {
+                    return Err(CliError::usage("`savehub catalog suggest` 一次只能指定一個清單 ID"));
+                }
+                catalog_id = Some(pos.to_string());
+            }
+        }
+        i += 1;
+    }
+    let catalog_id = catalog_id.ok_or_else(|| {
+        CliError::usage("用法：savehub catalog suggest <清單 ID> --anchor <路徑> [--profile <ID>]")
+    })?;
+    let anchor = anchor.ok_or_else(|| CliError::usage("`savehub catalog suggest` 必須指定 --anchor <路徑>"))?;
+    Ok(CatalogCommand::Suggest {
+        catalog_id,
+        profile,
+        anchor,
+        offline,
+    })
+}
+
+fn parse_catalog_apply(args: &[String]) -> Result<CatalogCommand, CliError> {
+    let mut catalog_id = None;
+    let mut profile = None;
+    let mut anchor = None;
+    let mut name = None;
+    let mut game = None;
+    let mut select = Vec::new();
+    let mut deselect = Vec::new();
+    let mut confirm = false;
+    let mut apply = false;
+    let mut offline = false;
+    let mut i = 0;
+    while i < args.len() {
+        let (flag, inline) = split_flag(&args[i]);
+        match flag {
+            "--profile" => profile = Some(take_val(args, &mut i, "--profile", inline)?.to_string()),
+            "--anchor" => anchor = Some(take_val(args, &mut i, "--anchor", inline)?.to_string()),
+            "--name" => name = Some(take_val(args, &mut i, "--name", inline)?.to_string()),
+            "--game" => game = Some(take_val(args, &mut i, "--game", inline)?.to_string()),
+            "--select" => select.push(take_val(args, &mut i, "--select", inline)?.to_string()),
+            "--deselect" => deselect.push(take_val(args, &mut i, "--deselect", inline)?.to_string()),
+            "--confirm" => confirm = true,
+            "--apply" => apply = true,
+            "--offline" => offline = true,
+            other if other.starts_with('-') => {
+                return Err(CliError::usage(format!(
+                    "`savehub catalog apply` 不認識參數「{other}」"
+                )));
+            }
+            pos => {
+                if catalog_id.is_some() {
+                    return Err(CliError::usage("`savehub catalog apply` 一次只能指定一個清單 ID"));
+                }
+                catalog_id = Some(pos.to_string());
+            }
+        }
+        i += 1;
+    }
+    if apply && !confirm {
+        return Err(CliError::usage(
+            "`--apply` 必須同時加上 `--confirm`。套用只建立設定，不會開始首次同步。",
+        ));
+    }
+    let catalog_id = catalog_id.ok_or_else(|| {
+        CliError::usage(
+            "用法：savehub catalog apply <清單 ID> --anchor <路徑> [--profile <ID>] [--confirm] [--apply]",
+        )
+    })?;
+    let anchor = anchor.ok_or_else(|| CliError::usage("`savehub catalog apply` 必須指定 --anchor <路徑>"))?;
+    Ok(CatalogCommand::Apply {
+        catalog_id,
+        profile,
+        anchor,
+        name,
+        game,
+        select,
+        deselect,
+        confirm,
+        apply,
+        offline,
+    })
+}
+
+fn parse_catalog_submit(args: &[String]) -> Result<CatalogCommand, CliError> {
+    let mut file = None;
+    let mut confirm = false;
+    let mut i = 0;
+    while i < args.len() {
+        let (flag, inline) = split_flag(&args[i]);
+        match flag {
+            "--file" => file = Some(take_val(args, &mut i, "--file", inline)?.to_string()),
+            "--confirm" => confirm = true,
+            other => {
+                return Err(CliError::usage(format!(
+                    "`savehub catalog submit` 不認識參數「{other}」"
+                )));
+            }
+        }
+        i += 1;
+    }
+    let file = file.ok_or_else(|| CliError::usage("用法：savehub catalog submit --file <CatalogGame JSON> [--confirm]"))?;
+    Ok(CatalogCommand::Submit { file, confirm })
+}
+
+fn parse_catalog_submissions(args: &[String]) -> Result<CatalogCommand, CliError> {
+    let mut status = None;
+    let mut page = 1u32;
+    let mut i = 0;
+    while i < args.len() {
+        let (flag, inline) = split_flag(&args[i]);
+        match flag {
+            "--status" => {
+                let raw = take_val(args, &mut i, "--status", inline)?;
+                status = Some(parse_submission_status(raw)?);
+            }
+            "--page" => {
+                let raw = take_val(args, &mut i, "--page", inline)?;
+                page = parse_positive_u64(raw, "--page", 1)? as u32;
+            }
+            other => {
+                return Err(CliError::usage(format!(
+                    "`savehub catalog submissions` 不認識參數「{other}」"
+                )));
+            }
+        }
+        i += 1;
+    }
+    Ok(CatalogCommand::Submissions { status, page })
+}
+
+fn parse_catalog_submission(args: &[String]) -> Result<CatalogCommand, CliError> {
+    if args.len() != 1 || args[0].starts_with('-') {
+        return Err(CliError::usage("用法：savehub catalog submission <投稿 ID>"));
+    }
+    Ok(CatalogCommand::Submission {
+        submission_id: args[0].clone(),
+    })
+}
+
+fn parse_catalog_platform(raw: &str) -> Result<String, CliError> {
+    match raw.to_ascii_lowercase().as_str() {
+        "linux" | "windows" => Ok(raw.to_ascii_lowercase()),
+        _ => Err(CliError::usage("--platform 僅接受 linux 或 windows")),
+    }
+}
+
+fn parse_submission_status(raw: &str) -> Result<String, CliError> {
+    match raw.to_ascii_lowercase().as_str() {
+        "pending" | "approved" | "rejected" => Ok(raw.to_ascii_lowercase()),
+        _ => Err(CliError::usage("--status 僅接受 pending、approved 或 rejected")),
+    }
+}
+
 fn parse_watch(args: &[String]) -> Result<Command, CliError> {
     let mut games = Vec::new();
     let mut interval_secs = 5u64;
@@ -1731,6 +2080,17 @@ pub fn help_text(topic: Option<&str>) -> &'static str {
         Some("watch") => HELP_WATCH,
         Some("daemon") => HELP_DAEMON,
         Some("savehubd") => HELP_SAVEHUBD,
+        Some("catalog")
+        | Some("catalog status")
+        | Some("catalog search")
+        | Some("catalog detect")
+        | Some("catalog suggest")
+        | Some("catalog preview")
+        | Some("catalog apply")
+        | Some("catalog submit")
+        | Some("catalog submissions")
+        | Some("catalog submission")
+        | Some("catalog mine") => HELP_CATALOG,
         _ => MAIN_HELP,
     }
 }
@@ -1761,6 +2121,8 @@ SaveHub Linux CLI — 個人自架遊戲存檔同步管理工具
                         管理遊戲、本機備份與自動同步選項、伺服器保留策略
   target add|list|bind|unbind|rules|remove
                         管理遊戲的檔案與目錄同步目標、本機綁定與過濾規則
+  catalog status|search|detect|suggest|apply|submit|submissions
+                        搜尋自架遊戲清單、預覽 Linux/Proton 路徑、確認套用與投稿
 
 同步、歷史與還原：
   upload [<遊戲>]       執行三方同步上傳本機變更（--from-held 可上傳還原後的存檔）
@@ -1872,10 +2234,32 @@ const HELP_TARGET: &str = "\
   --key 僅允許小寫英文、數字、- 與 _（開頭須為小寫英文或數字），供跨裝置對應同一份存檔。
   新增 --exclude 規則只會停止同步符合的檔案，絕不刪除既有本機檔案。";
 
+const HELP_CATALOG: &str = "\
+用法：
+  savehub catalog status [--offline] [--refresh]
+  savehub catalog search [<關鍵字>] [--platform linux|windows] [--offline] [--page <頁碼>]
+  savehub catalog detect [--game-root <目錄>] [--library-root <目錄>] [--no-proton] [--offline]
+  savehub catalog suggest <清單 ID> --anchor <路徑> [--profile <ID>] [--offline]
+  savehub catalog apply <清單 ID> --anchor <路徑> [--profile <ID>] [--name <遊戲名稱>]
+                       [--game <既有遊戲>] [--select <key>] [--deselect <key>]
+                       [--confirm] [--apply] [--offline]
+  savehub catalog submit --file <CatalogGame JSON> [--confirm]
+  savehub catalog submissions [--status pending|approved|rejected] [--page <頁碼>]
+  savehub catalog submission <投稿 ID>
+
+說明：
+  搜尋、偵測與預設只讀取清單與本機路徑，不寫入設定，也不上傳或下載存檔。
+  套用必須同時提供 --confirm 與 --apply；完成後遊戲停在等待首次同步，
+  請另執行 `savehub sync <遊戲>` 檢視預覽，再以 `--start-token` 明確開始。
+  投稿前會印出即將送出的 JSON；未加 --confirm 不會送出。投稿只含規則 metadata，
+  不含本機絕對路徑、權杖或存檔。審核只由 NAS 管理員在本機執行，CLI 不提供遠端審核。
+  離線、舊版伺服器或清單驗證失敗時，沿用同帳號快取，沒有快取才用內建清單。";
+
 const HELP_SYNC: &str = "\
 用法：
   savehub sync [<遊戲> | --all] [--choose local|remote] [--recover-remote]
-               [--confirm-empty-token <TOKEN>] [--interrupted keep|restore] [--yes]
+               [--confirm-empty-token <TOKEN>] [--start-token <TOKEN>]
+               [--interrupted keep|restore] [--yes]
 
 說明：
   以共用核心執行安全三方比對同步；省略遊戲時同步所有本機已綁定的遊戲。
@@ -1884,7 +2268,10 @@ const HELP_SYNC: &str = "\
   - 本機目標為空而遠端仍有檔案：回傳綁定當時狀態的確認 token；可用 --recover-remote 安全取回，
     或明確傳入 `--confirm-empty-token <TOKEN>`（若內容或遠端已變更，token 會自動失效）。
   - 替換中斷且混入其他變更（Interrupted）：暫停同步，請檢視差異後以 `--interrupted restore`
-    改回中斷前備份／伺服器最新版，或以 `--interrupted keep` 確認沿用目前存檔繼續同步。";
+    改回中斷前備份／伺服器最新版，或以 `--interrupted keep` 確認沿用目前存檔繼續同步。
+  - 套用清單規則後遊戲停在等待首次同步：先列出 `Engine::first_sync` 預覽與 token。
+    非互動模式須另一次執行並傳入 `--start-token <TOKEN>`；預覽已改變時拒絕開始。
+    `--yes` 不會代替這次同意。";
 
 const HELP_UPLOAD: &str = "\
 用法：
@@ -2061,6 +2448,11 @@ mod tests {
             assert_eq!(err.code, exit_code::USAGE, "{case:?}");
         }
         assert!(parse(&["sync", "--all", "--confirm-empty-token", "abc"]).is_err());
+        assert!(parse(&["sync", "--all", "--start-token", "abc"]).is_err());
+        assert!(matches!(
+            parse(&["sync", "g1", "--start-token", "tok-start"]).unwrap().command,
+            Command::Sync { start_token: Some(ref t), .. } if t == "tok-start"
+        ));
         assert!(matches!(
             parse(&["sync", "g1", "--confirm-empty-token", "tok123"]).unwrap().command,
             Command::Sync { confirm_empty_token: Some(ref t), .. } if t == "tok123"

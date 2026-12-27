@@ -302,6 +302,11 @@ impl WatchEventSink for TerminalSink {
             } => match status {
                 Status::Synced => println!("[{game_name}] {}", ui::ok_badge("已同步")),
                 Status::NoTargets => println!("[{game_name}] 尚未綁定本機同步目標，略過。"),
+                Status::AwaitingStart => {
+                    println!(
+                        "[{game_name}] 已套用清單規則，等待使用者確認後才開始首次同步，略過。請執行 `savehub sync {game_id}`。"
+                    );
+                }
                 Status::Offline { pending } => {
                     if *pending {
                         println!("[{game_name}] 離線，本機有未上傳變更，稍後重試。");
@@ -523,6 +528,7 @@ fn alert_signature(status: &Status) -> Option<String> {
             Some(format!("interrupted:{}", backup_id.as_deref().unwrap_or("")))
         }
         Status::Held => Some("held".into()),
+        Status::AwaitingStart => Some("awaiting_start".into()),
         Status::MissingBlobs { message } => Some(format!("missing_blobs:{message}")),
         Status::Archived { .. } => Some(ARCHIVED.into()),
         Status::NoTargets | Status::Synced | Status::Syncing { .. } | Status::Offline { .. } | Status::Error { .. } => {
@@ -557,6 +563,9 @@ fn once_error_for_status(game_name: &str, status: &Status) -> Option<CliError> {
         ))),
         Status::Held => Some(CliError::action_required(format!(
             "遊戲「{game_name}」處於本機還原保留狀態（Held）"
+        ))),
+        Status::AwaitingStart => Some(CliError::action_required(format!(
+            "遊戲「{game_name}」等待使用者確認後才開始首次同步"
         ))),
         Status::MissingBlobs { message } => Some(CliError::action_required(format!(
             "遊戲「{game_name}」遠端缺檔待補：{message}"
@@ -1181,6 +1190,10 @@ mod tests {
             message: "missing".into(),
         })
         .is_some());
+        assert_eq!(
+            alert_signature(&Status::AwaitingStart).as_deref(),
+            Some("awaiting_start")
+        );
     }
 
     #[cfg(unix)]
@@ -1323,6 +1336,10 @@ mod tests {
             )
             .unwrap()
             .code,
+            exit_code::ACTION_REQUIRED
+        );
+        assert_eq!(
+            once_error_for_status("g", &Status::AwaitingStart).unwrap().code,
             exit_code::ACTION_REQUIRED
         );
         assert_eq!(
