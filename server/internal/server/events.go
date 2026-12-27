@@ -42,6 +42,7 @@ var resync = event{Type: "resync"}
 
 type subscriber struct {
 	userID, deviceID string
+	seq              uint64                    // 加入順序
 	kicked           chan websocket.CloseError // 容量 1
 	wake             chan struct{}             // 容量 1
 
@@ -73,6 +74,7 @@ type hub struct {
 	mu   sync.Mutex
 	open bool
 	subs map[*subscriber]bool
+	seq  uint64
 	wg   sync.WaitGroup
 }
 
@@ -82,7 +84,7 @@ func (h *hub) join(userID, deviceID string) (*subscriber, error) {
 	if !h.open {
 		return nil, fail(503, "events_unavailable", "即時通知暫時無法使用，請繼續輪詢")
 	}
-	// 被取代的連線在真正關閉前仍計入上限，反覆重連才不會累積資源
+	// 握手中與被取代但尚未關閉的連線都計入上限，反覆重連才不會累積資源
 	mine := 0
 	for sub := range h.subs {
 		if sub.userID == userID {
@@ -92,19 +94,26 @@ func (h *hub) join(userID, deviceID string) (*subscriber, error) {
 	if mine >= maxUserSubscribers || len(h.subs) >= maxSubscribers {
 		return nil, fail(429, "too_many_connections", "即時通知連線數已達上限，請繼續輪詢")
 	}
-	for sub := range h.subs {
-		if sub.deviceID == deviceID {
-			sub.kick(closeReplaced)
-		}
-	}
+	h.seq++
 	sub := &subscriber{
-		userID: userID, deviceID: deviceID,
+		userID: userID, deviceID: deviceID, seq: h.seq,
 		kicked: make(chan websocket.CloseError, 1), wake: make(chan struct{}, 1),
 		pending: map[event]bool{},
 	}
 	h.subs[sub] = true
 	h.wg.Add(1)
 	return sub, nil
+}
+
+// replace 關閉同一裝置較早加入的連線。只看較早的，同時握手的兩條連線才不會互相踢除。
+func (h *hub) replace(sub *subscriber) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	for old := range h.subs {
+		if old.deviceID == sub.deviceID && old.seq < sub.seq {
+			old.kick(closeReplaced)
+		}
+	}
 }
 
 func (h *hub) leave(sub *subscriber) {
@@ -253,6 +262,8 @@ func (s *Server) serveEvents(ctx context.Context, c *websocket.Conn, sub *subscr
 			if err := withTimeout(ctx, c.Ping); err != nil {
 				return err
 			}
+			// 確認新連線可用後才取代，失敗的握手不會影響原有連線；之後的重複呼叫無害
+			s.hub.replace(sub)
 		}
 		err := withTimeout(ctx, func(ctx context.Context) error {
 			for _, e := range batch {

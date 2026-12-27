@@ -74,13 +74,19 @@ func TestHubLimits(t *testing.T) {
 	h := newHub()
 	first := mustJoin(t, h, "alice", "d0")
 	second := mustJoin(t, h, "alice", "d0")
+	other := mustJoin(t, h, "alice", "d1")
+	if len(first.kicked) != 0 {
+		t.Fatal("kicked before the new connection was verified")
+	}
+	h.replace(second)
+	h.replace(first) // 較早加入的連線較晚通過驗證，不可反過來踢掉新連線
 	if reason := <-first.kicked; reason != closeReplaced {
 		t.Fatal(reason)
 	}
-	if len(second.kicked) != 0 {
-		t.Fatal("new connection kicked")
+	if len(second.kicked) != 0 || len(other.kicked) != 0 {
+		t.Fatal("wrong connection kicked")
 	}
-	for i := 2; i < maxUserSubscribers; i++ {
+	for i := 3; i < maxUserSubscribers; i++ {
 		mustJoin(t, h, "alice", fmt.Sprint("d", i))
 	}
 	wantJoinError(t, h, "alice", "d0", "too_many_connections") // 被取代但尚未關閉的連線也計入
@@ -223,10 +229,15 @@ func TestEventsSessionLifecycle(t *testing.T) {
 	(&client{e: e}).do("GET", "/events?access_token="+pc.token, nil).want(401, "token_invalid")
 	pc.do("GET", "/events", nil).want(503, "events_unavailable")
 	stop := e.runEvents()
+
+	// 失敗的握手不影響同一裝置原有的連線
+	old := pc.subscribe()
 	pc.do("GET", "/events", nil).want(426)
+	pc.send("GET", "/api/v1/events", nil, "Connection", "Upgrade", "Upgrade", "websocket", "Sec-WebSocket-Version", "13",
+		"Sec-WebSocket-Key", "AAAAAAAAAAAAAAAAAAAAAA==", "Origin", "https://evil.example").want(403)
+	wantEvents(t, old, pc.game("still connected"), "game.changed")
 
 	// 同一裝置的新連線取代舊連線
-	old := pc.subscribe()
 	conn := pc.subscribe()
 	wantClose(t, old, closeReplaced.Code)
 
