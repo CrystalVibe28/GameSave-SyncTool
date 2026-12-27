@@ -44,3 +44,4 @@
 - `feat/server-mvp`：依審查結論修正計劃與 OpenAPI 契約，並實作完整的 Go API server。
 - `feat/windows-client`：實作 Rust 共用核心（掃描、同步、備份還原）與 Windows/Tauri GUI。
 - `feat/android-client`：實作 Android/Kotlin 客戶端，支援 Winlator / mtool 遊戲庫與手動同步。
+- `docs/e2ee-evaluation`：Roadmap Phase 6 端對端加密（E2EE）評估文件與架構成本分析。
