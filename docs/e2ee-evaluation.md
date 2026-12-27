@@ -205,3 +205,137 @@
      - 在真正的 E2EE 架構下，**server 不應持有明文資料金鑰，因此 server 通常完全不需要呼叫解密函式庫**！這是最小化信任面（TCB）與依賴面的好處：server 只需繼續用標準庫 `crypto/sha256` 驗證密文 SHA-256 與處理不透明位元組。
      - 若未來某些管理功能（例如 server 代存 `wrapped_ark` 時需要產生 nonce 或測試 wrap 格式）需要加密原語，Go 1.27 標準庫已內建 `crypto/aes`、`crypto/cipher`（`NewGCM`）、`crypto/rand` 與 **`crypto/hkdf`**（實作 RFC 5869，無需新增第三方套件）；密碼雜湊則繼續使用專案已依賴的 `golang.org/x/crypto/argon2`（且衍生加密 KEK 的 Argon2id 必須使用獨立於登入密碼 hash 的 salt 與參數紀錄，絕不可直接拿 `users.password_hash` 或登入 hash 的輸出當加密金鑰——因為 server 持有 `password_hash`，若 KEK 可由 `password_hash` 推出，拿到 DB dump 的人就能離線解出 `wrapped_ark`）。
      - 官方文件：<https://pkg.go.dev/crypto/aes>、<https://pkg.go.dev/crypto/cipher#NewGCM>、<https://pkg.go.dev/crypto/hkdf>、<https://pkg.go.dev/golang.org/x/crypto/argon2>。
+
+## 6. 使用者金鑰保管、跨裝置還原與復原策略
+
+金鑰管理是 E2EE 在 SaveHub 最大的實作與產品成本，遠超過呼叫加密函式庫本身。以下策略皆以「不改變帳密登入、不強制導入 QR code／pairing code 登入」為前提設計（若未來要引入已登入裝置核准機制，列於 §9 待決策）。
+
+### 6.1 核心矛盾：帳密登入不等於金鑰分享
+
+現行決策是「裝置加入採帳密登入，不做 pairing code / QR code」。但帳密登入只解決「server 承認這台裝置屬於這個帳號」的授權問題；E2EE 還需要「把能解密歷史資料的秘密安全地送到這台新裝置」。這個秘密不能由 server 主動提供，否則 server 就具備解密能力，不再是 E2EE。
+
+因此無論方案 B 或 C，新裝置登入後必然面臨二選一：
+1. 使用者多提供一個與登入密碼無關的**復原秘密**（復原金鑰字串或獨立的加密 passphrase）；或
+2. 由**另一台已解鎖金鑰的在線裝置**把金鑰加密轉傳過來；或
+3. 金鑰直接由帳號密碼衍生（新裝置輸入帳密就自動還原，但對 server 的保密性大幅妥協，見 §6.3）。
+
+產品設計不能假裝「只輸入帳密」同時達到「完整 E2EE」與「免保管額外秘密」，兩者在數學與信任邊界上無法兼得（若 server 能單憑帳密把金鑰還給使用者，任何能取得帳密或控制 server 驗證流程的一方也能取得）。
+
+### 6.2 金鑰分層與各平台本機保管落點
+
+建議採三層結構：
+
+- **根金鑰 ARK（256-bit 隨機值，帳號級唯一）**：所有資料加密子金鑰的來源。明文只存在 client 記憶體與（加密後的）本機保存檔中，永不以明文上傳 server。
+- **本機 KEK（OS 原生安全儲存）**：每個已解鎖的裝置在本地產生一把隨機 KEK，用 KEK wrap ARK 後把 wrapped blob 存在本機設定或 DB，KEK 本身交給 OS 保管：
+  - **Windows（桌面 GUI 與未來 CLI）**：桌面端已有 `keyring` crate 寫入 Windows 認證管理員的機制（`client-desktop/src-tauri/src/secrets.rs`），可把本機 KEK 的 base64 字串存入同類條目（或改用 DPAPI `CryptProtectData` 綁定 Windows 使用者帳號後加密本機檔案）。需注意 `keyring` 現行存的是單一字串 entry，不同步到別台電腦（Windows 認證管理員預設不漫遊自訂密碼條目），因此不能把它當跨裝置同步管道。
+  - **Android**：沿用 `SessionStore.kt` 的 `AndroidKeyStore` 非匯出 AES-256-GCM key wrap ARK。依 Android 官方 Keystore 文件，key material 在系統行程處理、不進入 app 行程，且可選擇綁定 TEE／StrongBox 硬體。但 Keystore key 會因裝置重設、部分鎖屏安全設定變更或特定生物特徵重新註冊（若啟用 `setInvalidatedByBiometricEnrollment` 預設值）而失效或無法使用——**所以 Android Keystore 只能當本機便利副本，絕對不能當 ARK 的唯一備份**。
+  - **Linux CLI**：現行已確認決策「Linux 第一版只做 CLI」，Linux 桌面環境的 D-Bus Secret Service 在無桌面／伺服器環境未必存在或解鎖。若純以檔案（`0600`）存放 KEK，磁碟映像被複製時 KEK 與 wrapped ARK 會一起外流。較穩妥的折衷是：Linux CLI 允許以「使用者互動輸入的 passphrase／復原金鑰解鎖本機加密的 key file」或設定 OS keyring／secret service 為選配；若無 keyring 可用，明確提示本機金鑰檔案的保護邊界，不要假裝它等同硬體保護。
+- **跨裝置／災難復原層**：讓新裝置（或重灌系統後失去 OS keystore 的舊裝置）重新取得 ARK 的管道，見 §6.3。
+
+### 6.3 跨裝置分發與災難還原方案比較
+
+以下比較中，若採「把 wrapped ARK 存到 server DB」的做法，server 端只是多存一個不透明的加密封裝欄位（例如 `user_keys.wrapped_ark bytea`、`wrap_method`、KDF salt 與參數版本），DB 備份與 `backup.sh` 會自然把它一起備份，不需額外儲存機制。
+
+| 策略 | 新裝置體驗 | 對 server 的保密性 | 密碼重設相容性 | 主要風險／代價 | 評估 |
+| --- | --- | --- | --- | --- | --- |
+| **S1：獨立高熵復原金鑰**（256-bit 隨機金鑰以 Base32／Base64url 顯示成可抄寫字串，或直接作為 wrap ARK 的 KEK；wrapped 後的 ARK 存 server） | 帳密登入後，輸入（或貼上）一次復原金鑰即可解鎖並存入本機 OS keystore | **高**：server 從未接觸復原金鑰或裸 ARK；DB 裡只有密文 wrapped ARK | **完全相容** `changePassword` 與 NAS `reset-password`（金鑰與帳密無關） | 使用者若未妥善抄寫保存，且所有本機 keystore 裝置同時遺失／損毀 → **所有加密歷史永久無法解密** | **首選推薦**；最能符合「個人自架但保有真正 E2EE 邊界」的需求，也保留 NAS 本機重設密碼的救援能力 |
+| **S2：獨立高熵復原 passphrase 衍生 KEK wrap ARK**（用 Argon2id + 隨機 salt 從 passphrase 導出 KEK） | 輸入自訂的長 passphrase | 中高（取決於 passphrase 強度；server／DB 持有 wrapped ARK 後，弱 passphrase 有離線被猜測的風險） | 完全相容 | 人類自選密碼強度難以保證；KDF 參數要記錄版本以便日後調高 | 可作為 S1 的替代包裝方式，但應提供強度門檻並與 S1 並存為「顯示一次的高熵隨機金鑰」最單純 |
+| **S3：在線已授權裝置端對端轉傳 ARK**（新裝置登入後產生一次性加密金鑰對並上傳公鑰；舊裝置上由使用者確認「核准新裝置取得金鑰」後，用新裝置公鑰加密 ARK 上傳，新裝置拉取） | 不需手抄長字串，但**需要另一台舊裝置開機在線並操作確認** | 高（若轉傳信封正確設計並與使用者裝置 ID／一次性請求綁定，server 僅中繼密文） | 完全相容 | 所有舊裝置同時故障時仍需 S1／S2 的離線復原管道作後援；「按核准新裝置」的流程與現行決策「不做 pairing code / QR code」的界線需由使用者確認（它不是用來登入的配對碼，而是登入後的金鑰核准，但仍應先問過使用者） | 可作為 S1 的**附加便利選項**，不宜取代離線復原金鑰 |
+| **S4：以帳號密碼在 client 端衍生 KEK wrap ARK 存 server**（新裝置只需帳密即可自動還原） | **最好**：完全無感，與現行帳密登入一模一樣 | **低～中**：TLS 終結在 server／Caddy 這側，server 在每次登入時本來就會收到明文密碼以驗 Argon2id；惡意或被入侵的 server 只需在登入時順手用該密碼解 `wrapped_ark` 即可拿到 ARK。因此它主要只防「純粹的離線 DB／磁碟／備份外洩」，不防運行中的 server 被入侵 | 改密碼時 client 需用新密碼重新 wrap ARK 並上傳更新；但 NAS `reset-password` 是在無舊密碼下重設密碼，重設後新密碼**解不開**舊的 `wrapped_ark`，所有裝置都會被迫重新登入且無人持有新 KEK，仍需額外復原管道！ | 使用者以為有完整 E2EE，實際對 server 不具零知識保護；且與 `reset-password` 流程嚴重衝突 | **不建議作為 E2EE 主方案**。若目標只是「防靜態備份外流」，直接用 NAS 靜態加密更簡單，不必承擔 S4 的假安全與重設密碼死結 |
+
+**結論**：若未來要實作真正的 E2EE，金鑰保管應以 **S1（高熵隨機復原金鑰）為必要基礎**，並把 `wrapped_ark`（由 S1 的復原金鑰 wrap）存放在 server DB 供隨時拉取；使用者輸入復原金鑰後在本地 unwrap 出 ARK。S3 可作為日後經使用者同意後的便利性增強，但 S1 仍是所有裝置遺失時的最後保障。UI 必須在啟用加密時要求使用者明確確認「已保存復原金鑰」，並持續在設定頁提供「再次顯示／匯出復原金鑰（需本機驗證）」與「重設加密金鑰（放棄舊資料解密能力）」的明示選項。
+
+### 6.4 密碼重設、Session 撤銷與金鑰輪換的邊界
+
+- **改密碼與 `reset-password`**：在 S1 架構下，帳號密碼只用於登入 session 與 `users.password_hash`，與 ARK 完全解耦。因此：
+  - `changePassword` 登出其他裝置 session 後，那些裝置只是需要重新登入拿 token，本機 OS keystore 內的 ARK 副本仍在（重新登入同一帳號即可繼續使用）。
+  - NAS 本機 `savehub-api user reset-password` 重設密碼並登出所有 session 後，使用者用新密碼登入任一仍保有本機 ARK 的裝置，或在新裝置登入後輸入復原金鑰，即可無縫恢復同步與解密。**這避免了 S4 在 `reset-password` 後連本機既有裝置都失去金鑰解鎖依據（若 KEK 還記憶體在）或新裝置無法解 `wrapped_ark` 的問題。**
+  - 若選擇「已登入裝置的本機金鑰是否跟著 session 一起失效」則是另一個產品選擇：為安全起見，本機保存的 wrapped ARK 不必隨 access token 過期而刪除，否則每次 refresh token rotation 異常（ADR-011 指出 refresh 回應遺失就需重新登入）都會要求使用者重輸復原金鑰，體驗過於脆弱。只要 server 拒絕其 API 存取，該裝置就拿不到新的遠端密文。
+- **裝置撤銷（`revokeDevice`）的限制與金鑰輪換**：
+  - 現行撤銷只撤 session。撤銷後的裝置仍保有：(1) 本機已下載的明文存檔與本地備份；(2) 若曾解鎖過，其本機 OS keystore 裡的 ARK 副本。如果該裝置的儲存隨後被第三方取得，且該第三方手上另有先前抓下來的遠端密文備份，仍可能解開那些舊密文。
+  - 要阻斷「被撤銷裝置未來再解密新上傳內容」，必須**輪換 ARK**：產生新 ARK（`key_version + 1`），以新金鑰加密後續新上傳的 blob／manifest，並將以新 KEK／新復原金鑰包裝的新 `wrapped_ark` 分發給剩餘授權裝置。舊版本資料由於標記了 `key_id`／`key_version`，擁有舊 ARK 的已授權裝置仍能讀取舊歷史，新撤銷裝置則拿不到新 ARK 而無法讀取新上傳資料（前提是新 `wrapped_ark` 不以舊 ARK 加密後留在 server 上讓舊裝置可讀！必須為每台剩餘裝置分別封裝，或提供新復原金鑰給使用者）。
+  - 若擔心的是「舊資料本身已因金鑰外洩而不安全」，僅輪換新上傳的 key 不夠，必須由持有新舊金鑰的 client 把舊 snapshot 解密後以新 key 重新加密上傳（server 無法代勞）。這對 20+7 版歷史、10 GiB 上限大檔與多裝置同時離線的情境成本極高，還會與 `baseSnapshotId` 衝突偵測、retention 與 pinned 版本保留互相影響。
+  - **建議**：預設撤銷維持現行「只撤 session」，但在文件與 UI 明示其邊界；「金鑰輪換」作為未來選配功能，並提供「僅未來版本用新 key（不重加密舊歷史）」與「完整歷史重加密（昂貴，需 client 在線執行）」兩種明確模式供未來決策。依 OWASP 金鑰輪換指引，若保留舊 key 解密舊資料，舊 key 就不能立即銷毀，需妥善封存並標示狀態。
+
+### 6.5 金鑰與備份分離、Restore Drill 改變
+
+- **禁止把解鎖金鑰放進 server 環境或 `.env`**：OWASP 強調金鑰應與加密資料分開儲存。目前 `deploy/backup.sh` 會把 `pg_dump`、`blobs/` 與 `.env` 收進同一個目的地目錄。若為了方便 server 自動掛載而把 ARK／主金鑰寫進 `.env` 或環境變數，會產生兩個後果：
+  1. server 本身持有金鑰 → 本質退化成 server-side 加密（類似磁碟加密的應用層版本），防不了已登入的 server／API 被未授權存取。
+  2. `backup.sh` 備份目的地同時擁有「所有密文」與「解密密鑰」→ 一旦備份外接硬碟或備份上傳目錄外流，E2EE 形同虛設。
+- **E2EE 下的正確備份姿勢**：
+  - NAS `backup.sh` 繼續只備份 DB（含 `wrapped_ark` 密文欄位）與加密後的 blob 目錄，不需也**不應**包含裸 ARK 或本機 KEK。這是 E2EE 對 NAS 備份管理的一大優點：備份檔本身即使放到外部雲端或外接硬碟也不洩漏內容與（在方案 C 下的）檔名。
+  - **使用者的復原金鑰（S1）必須離線、異地保存**（例如紙本、密碼管理器獨立條目或離線硬體媒介），且**絕對不要放進 NAS 上的同一個資料夾或 `backup.sh` 目的地**。
+  - 若採 NAS／檔案系統層加密而非 E2EE，LUKS 金鑰檔／復原金鑰同樣要與 `backup.sh` 備份分開保存，且要考慮 NAS 重開機時誰負責輸入 passphrase 解鎖（若自動解鎖金鑰放在 boot volume 且備份不含 boot volume，災難復原步驟也要重寫）。
+- **Restore Drill 必須調整**：
+  - 現行 Drill 第 3 步 `savehub-api verify --checksum` 在 E2EE 下仍然有用，但語意降為「確認 NAS 上的**密文 blob** 與 DB 記錄的密文 hash／大小一致」。
+  - `verify --checksum` **無法證明使用者手邊還有正確的金鑰**。因此 Drill 必須新增第 6 步：在一台乾淨的 client 環境登入帳號 → 輸入離線保存的復原金鑰（S1）解鎖 ARK → 實際下載並解密至少一個重要遊戲的最新與歷史 snapshot，確認 AEAD 驗證通過、還原後檔案可正常開啟，才算災難復原演練成功。若這一步沒做，NAS 管理員可能在金鑰早已遺失的情況下，看著 `verify` 全綠卻永遠救不回存檔。
+
+## 7. 歷史遷移與新舊格式共存策略
+
+若未來使用者決定在既有部署上啟用方案 B 或 C，不應嘗試原地修改既有歷史資料，建議採以下低風險路徑（僅策略評估，不實作）：
+
+1. **以格式標記讓新舊 snapshot 共存，不強制遷移舊資料**
+   - DB 與 manifest 增加明確格式／加密版本標記（例如 `encryption_mode: 'none' | 'blob' | 'manifest'` 與 `key_id`），舊版既有 snapshot 保持 `'none'`。Server 讀取時依標記決定回傳明文 manifest 或加密 manifest 欄位。
+   - Client 內部統一把任何 snapshot 解析為明文的 `Vec<FileEntry>`／`Files` 資料結構再進行 diff 與比對，讓「舊版是明文 snapshot、新版是加密 snapshot」的跨版本 base 比對、下載還原與衝突顯示正常運作。
+   - 方案 B 因 `path` 與 `target_key` 本來就明文，跨格式歷史相容性最好；方案 C 的 client 則必須確保舊明文 `snapshot_files` 查詢與新加密 manifest 下載走同一套轉換介面。
+2. **新啟用加密只影響之後的新版本，不做 server 端批次轉檔**
+   - Server 沒有金鑰、也沒有本機原始檔，不可能在 server 端自行把舊明文 blob 轉成加密 blob。若採 client 端遷移，正確做法是讓 client 將本機（或已下載驗證過）的內容走**標準新建 snapshot 流程**產生一個新的加密版本，舊的明文版本則繼續依現行 retention（20 版 + 每日一版 + 7 天寬限期）自然淘汰。
+   - 切記：在舊明文 snapshot 與其引用的明文 blob 完全淘汰並超過寬限期刪除之前，NAS 上仍然留有明文資料；而且**過去已執行過的 NAS 備份（`backup.sh` 產出的歷史目錄，因 `rsync` 不用 `--delete` 還會特別保留舊 blob）仍然包含完整明文**。因此對外溝通不能宣稱「開啟加密後 NAS 上就不再有任何明文」，必須另外處理舊備份與寬限期資料的清理或加密（此屬操作程序與使用者確認範圍）。
+3. **Blob 引用計數與清理安全性不可妥協**
+   - 現行 `blobReferenced` SQL 以 `snapshot_files.hash = blobs.hash` 判斷引用，且無引用 blob 有 `unreferenced_since` 兩階段寬限期保護。加密遷移期間，無論新 manifest 欄位放在哪裡，都必須確保「加密 blob 的引用關聯」與現有清理鎖定機制（先寫引用再鎖 blob、清理時重新確認引用）完全一致，避免新版剛上傳的加密 blob 被當成無引用垃圾提前清掉。
+   - 同一個明文檔在明文歷史與加密歷史中會佔用兩份儲存（一份明文 SHA-256 blob、一份密文 blob）直到舊版本淘汰；容量規劃（`MIN_FREE_BYTES` 與 NAS 剩餘空間監控）需把這段過渡期重複占用算進去。
+4. **混合版本 client 的向下相容與阻擋**
+   - 加密啟用後，未支援加密格式的舊版 client（例如還沒升級的 Android 手機或 Linux CLI）不能繼續上傳明文 snapshot 覆蓋加密遊戲，也不能把加密 manifest 當空清單或亂碼處理。Server 應在 create／complete／target binding 時依遊戲或帳號的加密設定檢查 client 宣告的版本能力，不符就明確回 `409` 或版本不相容錯誤碼要求升級，而不是沿用現行的解析錯誤。
+   - 這會影響 `config_version`（`sync_targets` 變更才遞增）與 client version 協商機制：加密模式屬於帳號／遊戲的儲存格式狀態，建議獨立於 `config_version` 欄位表達，避免混淆目標設定變更與加密設定變更。
+
+## 8. 整體建議
+
+1. **維持已確認決策不變**：MVP 與近期 Phase 0–5 不導入 E2EE，繼續要求 Production 使用 HTTPS，並維持帳密登入、NAS 直接儲存 blob、server 端原子 `publish`／衝突解決與 `verify --checksum` 等既有架構。本文件不修改 `plan/` 或 `api/` 任何契約。
+2. **先確認真正的威脅模型再選加密層級**：
+   - 若主要擔憂是「NAS 硬碟外流、備份硬碟遺失、離線備份被翻閱」→ 優先選 **NAS／檔案系統層靜態加密**（方案 A 的強化版），而非 E2EE。這樣幾乎零協議成本、不損失去重／續傳／自動補傳，也沒有跨裝置金鑰分發與遺失即全毀的問題；只要落實「NAS 掛載金鑰與 `backup.sh` 輸出分開保管」。
+   - 若未來確實需要「連 server 與 DB 管理端都不能看內容」→ 才進入 E2EE 設計。
+3. **若做 E2EE，優先順序建議為「方案 B（僅加密 blob）」先於「方案 C（含 manifest 加密）」**：
+   - 理由：方案 B 能保住絕大多數 server 端核心能力（`target_key`／`path` 明文使 `makeLatest` 分區補齊、`publish` 原子複製、衝突列表資訊與路徑檢查都不用重寫），加密邊界清楚（只加密 blob 位元組流）。
+   - 選方案 B 時必須在正式設計階段先解決三件事（本文件僅指出方向，不定案）：
+     - (a) 密文定址、大小欄位（`b.size <> f.size`）與 missing 補傳在重加密下的可重現／對應機制；
+     - (b) 分塊 AEAD 信封格式與本機「明文 hash → 密文 blob ID」對照快取，以兼顧跨版本去重與非單一巨塊 GCM；
+     - (c) 採 S1 獨立高熵復原金鑰的 ARK 信封金鑰架構，並將 wrapped ARK 與本機 OS keystore 落實分離。
+   - 只有在使用者明確認定「存檔相對路徑與檔名本身就需要對 server 隱藏」時，才值得升級到方案 C；升級前須先接受 `checkTargets`／清空保護／分區合併／摘要統計改由 client 參與而導致的 server 保護力下降與三端改寫成本，並一併決定 `local_path_hint`、`games.name`、`include_patterns` 等 metadata 要如何最小化，否則會花大成本加密檔名卻在別欄位留下路徑線索。
+
+## 9. 待決策事項（供未來使用者確認，本文件不做決定）
+
+1. **是否需要在 Roadmap Phase 6 實際啟動 E2EE？** 還是以 NAS／檔案系統層加密加上現行 HTTPS 就已足夠？
+2. **威脅模型與機密範圍**：要防的是離線磁碟／備份外流，還是包含已登入 server／DB 被入侵？若選 E2EE，是否接受檔名路徑、檔案大小、修改時間、`games.name` 與 `local_path_hint` 仍為 server 可見的明文？
+3. **是否願意接受「金鑰遺失即資料永久無法解密」？** 是否接受在 UI 強制引導保存高熵復原金鑰，並提供「放棄舊資料解密的金鑰重設」逃生門？Server 與開發團隊都不提供後門復原。
+4. **金鑰復原方式選擇**：是否採 S1 獨立高熵隨機復原金鑰（搭配 DB 存 wrapped ARK）？是否允許 S3「由另一台在線已授權裝置核准轉傳金鑰」作為額外選項（是否與「不做 pairing code / QR code」決策衝突需使用者裁定）？還是接受 S4 帳密衍生 KEK 換取無感登入、但放棄對即時 server 的金鑰保密？
+5. **裝置撤銷後的金鑰政策**：撤銷裝置維持只撤 session（不輪換 ARK），還是要求撤銷時自動／手動輪換 ARK？輪換時是否需要重加密歷史版本（含 pinned 與衝突中版本）？舊金鑰保留多久？
+6. **Blob 定址與補傳語意（若選方案 B）**：是否願意放寬「URL `{hash}` 必須等於上傳位元組 SHA-256」與 `snapshot_files.size` 等於檔案大小的現行約定？或者接受 client 本機保存密文／封裝參數以確保重現相同密文 hash？`snapshot_files.hash` 是否允許改為存放非「明文 SHA-256」的識別值？
+7. **本機 metadata 與本地備份加密範圍**：啟用 E2EE 後，本機 SQLite／Room 對照表與本地備份（預設保留 5 份明文存檔與明文 `manifest.json`）是否也要加密？還是界定「本機已還原與備份資料由 OS 帳號與磁碟加密保護」即可？
+8. **Linux CLI 金鑰解鎖方式**：在無桌面環境的 Linux CLI 上，使用者能接受每次解鎖輸入 passphrase／復原金鑰，還是需要常駐的 OS keyring／明文權限檔案（`0600`）來維持背景／非互動同步體驗？（與未來 Linux 自動同步決策相關）
+9. **Android Keystore 是否綁定使用者驗證**：本機 KEK 是否需要使用者解鎖裝置／生物辨識後才能使用？若啟用，手動同步體驗與 Keystore 金鑰失效時的回退流程為何？
+10. **NAS 自動掛載與備份金鑰位置（若走 NAS 靜態加密）**：NAS 重開機是否要求人工輸入加密 passphrase？`deploy/backup.sh` 的目標媒體與金鑰分離流程由誰執行與稽核？
+
+## 參考官方公開文件
+
+- 本專案文件與程式碼：
+  - `plan/README.md`、`plan/07-decisions/confirmed-decisions.md`、`plan/07-decisions/adr-index.md`（ADR-008 至 ADR-017）
+  - `plan/01-architecture/data-and-storage.md`、`plan/02-communication/sync-flows.md`、`plan/04-domain/conflict-recovery.md`、`plan/05-production/security.md`、`plan/05-production/deployment.md`、`plan/05-production/observability-operations.md`、`plan/06-delivery/roadmap.md`
+  - `server/internal/server/snapshots.go`、`blobs.go`、`maintenance.go`、`auth.go`、`migrations/0001_init.sql`、`server/cmd/savehub-api/main.go`、`deploy/backup.sh`
+  - `crates/savehub-core/src/manifest.rs`、`backup_restore.rs`、`client-desktop/src-tauri/src/secrets.rs`、`client-android/app/src/main/java/io/savehub/android/SessionStore.kt`、`Backups.kt`
+- NIST SP 800-38D — Recommendation for Block Cipher Modes of Operation: Galois/Counter Mode (GCM) and GMAC：<https://csrc.nist.gov/pubs/sp/800/38/d/final>（PDF：<https://nvlpubs.nist.gov/nistpubs/Legacy/SP/nistspecialpublication800-38d.pdf>）
+- RFC 5869 — HMAC-based Extract-and-Expand Key Derivation Function (HKDF)：<https://www.rfc-editor.org/rfc/rfc5869>
+- RFC 8785 — JSON Canonicalization Scheme (JCS)：<https://www.rfc-editor.org/rfc/rfc8785>
+- OWASP Cheat Sheet Series — Cryptographic Storage Cheat Sheet（加密層級、AEAD 模式選擇、CSPRNG、金鑰輪換、KEK／DEK 分離與金鑰儲存原則）：<https://cheatsheetseries.owasp.org/cheatsheets/Cryptographic_Storage_Cheat_Sheet.html>
+- OWASP Cheat Sheet Series — Key Management Cheat Sheet：<https://cheatsheetseries.owasp.org/cheatsheets/Key_Management_Cheat_Sheet.html>
+- Go 標準庫與官方套件文件：
+  - `crypto/aes`：<https://pkg.go.dev/crypto/aes>
+  - `crypto/cipher`（`NewGCM`）：<https://pkg.go.dev/crypto/cipher#NewGCM>
+  - `crypto/hkdf`（Go 標準庫實作 RFC 5869）：<https://pkg.go.dev/crypto/hkdf>
+  - `golang.org/x/crypto/argon2`：<https://pkg.go.dev/golang.org/x/crypto/argon2>
+- Rust 函式庫官方文件（docs.rs）：
+  - RustCrypto `aes-gcm`：<https://docs.rs/aes-gcm/latest/aes_gcm/>
+  - RustCrypto `hkdf`：<https://docs.rs/hkdf/latest/hkdf/>
+  - RustCrypto `argon2`：<https://docs.rs/argon2/latest/argon2/>
+- Android 官方開發者文件：
+  - Android Keystore 系統（金鑰不可匯出、TEE／StrongBox、key invalidation 與使用者驗證授權）：<https://developer.android.com/privacy-and-security/keystore>
+  - Cryptography 總覽：<https://developer.android.com/privacy-and-security/cryptography>
