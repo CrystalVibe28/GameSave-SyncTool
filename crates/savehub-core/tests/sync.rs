@@ -12,7 +12,7 @@ use jiff::Timestamp;
 use savehub_core::Error;
 use savehub_core::api::{Api, TokenStore};
 use savehub_core::backup_restore::{self as restore, Change};
-use savehub_core::engine::{Engine, Source, Status};
+use savehub_core::engine::{Engine, FileSource, Source, Status};
 use savehub_core::hashing::hash_bytes;
 use savehub_core::manifest::{FileEntry, Files};
 use savehub_core::scanner::{Cached, HashCache, Kind, Rules, Target, scan};
@@ -512,6 +512,171 @@ fn history_restore_stays_local_until_changed() {
     assert_eq!(one.engine.publish(&one.game, &first, &latest).unwrap(), Status::Synced);
     two.sync();
     assert_eq!((one.read("a").as_str(), two.read("a").as_str()), ("1", "1"));
+}
+
+fn pick(snapshot: &str, key: &str, path: &str) -> FileSource {
+    FileSource {
+        snapshot_id: snapshot.into(),
+        target_key: key.into(),
+        path: path.into(),
+    }
+}
+
+#[test]
+fn one_file_is_restored_without_touching_or_publishing_others() {
+    let Some((one, two)) = pair() else { return };
+    let cfg = one.dir.path().join("a.cfg");
+    fs::write(&cfg, "1").unwrap();
+    one.write("sub/b", "1");
+    one.engine
+        .add_target(&one.game, "config", Kind::File, cfg.to_str().unwrap())
+        .unwrap();
+    assert_eq!((one.sync(), two.sync()), (Status::Synced, Status::Synced));
+    let old = one.latest();
+    for path in ["a", "sub/b"] {
+        one.write(path, "2");
+    }
+    fs::write(&cfg, "2").unwrap();
+    assert_eq!((one.sync(), two.sync()), (Status::Synced, Status::Synced));
+    let versions = one.versions();
+    let base = || {
+        let rows = one.engine.store.paths(&one.game).unwrap();
+        let bases: Vec<_> = rows.into_iter().map(|r| r.base).collect();
+        (one.engine.store.game(&one.game).unwrap().base_id, bases)
+    };
+    let before = base();
+    one.write("c", "not uploaded");
+
+    let source = pick(&old, "save", "sub/b");
+    let preview = one.engine.preview_file(&one.game, &source).unwrap();
+    assert_eq!(preview.targets.len(), 1);
+    let diff = &preview.targets["save"];
+    assert_eq!((diff.added.len(), diff.changed.len(), diff.removed.len()), (0, 1, 0));
+    assert_eq!(diff.changed[0].path, "sub/b");
+
+    // token 只適用於預覽過的檔案與當時的本機內容
+    let restore = |source: &FileSource, token: &str| one.engine.restore_file(&one.game, source, token);
+    let other = pick(&old, "save", "a");
+    assert!(matches!(restore(&other, &preview.token), Err(Error::LocalChanged)));
+    let whole = one.engine.preview(&one.game, &Source::Snapshot { id: old.clone() }).unwrap();
+    assert!(matches!(restore(&source, &whole.token), Err(Error::LocalChanged)));
+    one.write("c", "changed again");
+    assert!(matches!(restore(&source, &preview.token), Err(Error::LocalChanged)));
+    assert_eq!(one.read("sub/b"), "2");
+
+    let token = one.engine.preview_file(&one.game, &source).unwrap().token;
+    assert_eq!(restore(&source, &token).unwrap(), Status::Held);
+    let contents = || [one.read("a"), one.read("sub/b"), one.read("c"), fs::read_to_string(&cfg).unwrap()];
+    assert_eq!(contents(), ["2", "1", "changed again", "2"]);
+    let backup = one.engine.store.backups(&one.game).unwrap().remove(0);
+    assert_eq!((backup.reason.as_str(), backup.targets.len()), ("restore", 1));
+    assert_eq!(fs::read_to_string(backup.targets[0].dir.join("sub/b")).unwrap(), "2");
+    assert_eq!(fs::read_to_string(backup.targets[0].dir.join("c")).unwrap(), "changed again");
+
+    // 檔案目標
+    let source = pick(&old, "config", ".");
+    let token = one.engine.preview_file(&one.game, &source).unwrap().token;
+    assert_eq!(restore(&source, &token).unwrap(), Status::Held);
+    assert_eq!(contents(), ["2", "1", "changed again", "1"]);
+
+    // 不自動上傳、不推進 base，也不被遠端新版覆蓋；使用者確認後才以原本的 base 上傳
+    two.write("a", "3");
+    assert_eq!((two.sync(), one.sync()), (Status::Synced, Status::Held));
+    assert_eq!((one.versions(), base()), (versions + 1, before));
+    assert_eq!(contents(), ["2", "1", "changed again", "1"]);
+    let status = one.engine.upload_held(&one.game).unwrap();
+    assert!(matches!(status, Status::Conflict { .. }));
+    assert_eq!((two.sync(), two.read("a").as_str()), (Status::Synced, "3"));
+}
+
+#[test]
+fn one_file_restore_refuses_unsafe_choices_and_ignores_unchanged_files() {
+    let Some((one, _two)) = pair() else { return };
+    for path in ["log.txt", "dir", "deep/x"] {
+        one.write(path, "1");
+    }
+    assert_eq!(one.sync(), Status::Synced);
+    let old = one.latest();
+    fs::remove_file(one.path("dir")).unwrap();
+    one.write("dir/a", "kept");
+    assert_eq!(one.sync(), Status::Synced);
+    one.exclude(&["*.txt"]);
+    one.write("log.txt", "2");
+    for (key, path) in [
+        ("save", "log.txt"),
+        ("save", "dir"),
+        ("save", "A"),
+        ("save", "../a"),
+        ("save", "."),
+        ("none", "a"),
+    ] {
+        assert!(one.engine.preview_file(&one.game, &pick(&old, key, path)).is_err(), "{path}");
+        assert!(one.engine.restore_file(&one.game, &pick(&old, key, path), "").is_err(), "{path}");
+    }
+    // 另一款遊戲的版本，即使 targetKey 與檔名都相同
+    let elsewhere = one.dir.path().join("elsewhere");
+    fs::create_dir(&elsewhere).unwrap();
+    fs::write(elsewhere.join("a"), "other").unwrap();
+    let other = one.engine.api.create_game("other").unwrap().id;
+    one.engine
+        .add_target(&other, "save", Kind::Directory, elsewhere.to_str().unwrap())
+        .unwrap();
+    assert_eq!(one.engine.sync(&other).unwrap(), Status::Synced);
+    let foreign = one.engine.api.game(&other).unwrap().latest.unwrap().id;
+    assert!(one.engine.preview_file(&one.game, &pick(&foreign, "save", "a")).is_err());
+    assert_eq!((one.read("log.txt").as_str(), one.read("dir/a").as_str()), ("2", "kept"));
+
+    // 沒有變動時不會讓其他變更停下來等待確認
+    let (source, versions) = (pick(&old, "save", "deep/x"), one.versions());
+    one.write("new", "1");
+    let preview = one.engine.preview_file(&one.game, &source).unwrap();
+    assert!(preview.targets["save"].changed.is_empty() && preview.targets["save"].added.is_empty());
+    let status = one.engine.restore_file(&one.game, &source, &preview.token).unwrap();
+    assert_eq!((status, one.versions()), (Status::Synced, versions + 1));
+
+    // 已刪除的檔案可以單獨救回
+    fs::remove_dir_all(one.path("deep")).unwrap();
+    assert_eq!(one.sync(), Status::Synced);
+    let token = one.engine.preview_file(&one.game, &source).unwrap().token;
+    let status = one.engine.restore_file(&one.game, &source, &token).unwrap();
+    assert_eq!((status, one.read("deep/x").as_str()), (Status::Held, "1"));
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn one_file_restore_keeps_local_letter_case() {
+    let Some((one, _two)) = pair() else { return };
+    one.write("Save/x", "1");
+    one.write("Save/y", "1");
+    assert_eq!(one.sync(), Status::Synced);
+    let old = one.latest();
+    fs::rename(one.path("Save"), one.path("save")).unwrap();
+    fs::remove_file(one.path("save/x")).unwrap();
+    fs::remove_file(one.path("a")).unwrap();
+    one.write("A", "2");
+    assert_eq!(one.sync(), Status::Synced);
+    for path in ["Save/x", "a"] {
+        let source = pick(&old, "save", path);
+        let token = one.engine.preview_file(&one.game, &source).unwrap().token;
+        assert_eq!(one.engine.restore_file(&one.game, &source, &token).unwrap(), Status::Held);
+    }
+    assert!(!one.path("Save").exists() && !one.path("a").exists());
+    assert_eq!((one.read("save/x").as_str(), one.read("A").as_str()), ("1", "1"));
+}
+
+#[test]
+fn one_file_restore_does_not_resume_interrupted_sync() {
+    let Some((one, two)) = pair() else { return };
+    crash_after_swap(&two.engine.store, &two.game, &two.path(""), &[("a", "2")]);
+    two.write("a", "played");
+    let paused = Status::Interrupted {
+        backup_id: Some("crash".into()),
+    };
+    assert_eq!(two.sync(), paused);
+    let source = pick(&one.latest(), "save", "a");
+    assert!(two.engine.preview_file(&two.game, &source).is_err());
+    assert!(two.engine.restore_file(&two.game, &source, "").is_err());
+    assert_eq!((two.sync(), two.read("a").as_str()), (paused, "played"));
 }
 
 #[test]

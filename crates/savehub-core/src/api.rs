@@ -58,6 +58,7 @@ pub struct Summary {
 pub struct Snapshot {
     #[serde(flatten)]
     pub summary: Summary,
+    pub game_id: String,
     target_keys: Vec<String>,
     manifest: Manifest,
 }

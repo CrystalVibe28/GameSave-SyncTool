@@ -67,6 +67,15 @@ pub enum Source {
     Backup { id: String },
 }
 
+/// 歷史版本中的一個檔案；`path` 是該版本清單中的路徑，檔案目標固定為 `.`。
+#[derive(Clone, Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FileSource {
+    pub snapshot_id: String,
+    pub target_key: String,
+    pub path: String,
+}
+
 #[derive(Debug, Serialize)]
 pub struct Preview {
     /// 使用者看到的本機內容；執行時不同就拒絕。
@@ -952,13 +961,97 @@ impl Engine {
                 }
             })?;
             local.extend(after);
-            let at_base = bound.iter().all(|b| {
-                b.base
-                    .as_deref()
-                    .is_some_and(|base| same(&b.target.covered(base), &local[&b.target.key]))
-            });
-            self.store.finish(game_id, &[], None, (!at_base).then_some(&local))?;
-            self.prune(game_id)
+            self.hold(game_id, &bound, &local)
+        })
+    }
+
+    /// 記錄只還原到本機之後的內容，不改動 base。內容與 base 相同時不需要等待使用者上傳。
+    fn hold(&self, game_id: &str, bound: &[Bound], local: &Files) -> Result<()> {
+        let at_base = bound.iter().all(|b| {
+            b.base
+                .as_deref()
+                .is_some_and(|base| same(&b.target.covered(base), &local[&b.target.key]))
+        });
+        self.store.finish(game_id, &[], None, (!at_base).then_some(local))?;
+        self.prune(game_id)
+    }
+
+    /// 只換掉 `source` 這個檔案的變動。連同目前的綁定、本機內容，以及代表這次選擇與本機內容的 token 一起回傳。
+    fn pick(&self, game_id: &str, source: &FileSource) -> Result<(Vec<Bound>, Files, Change, String)> {
+        let refuse = |why: &str| Error::Invalid(format!("無法還原「{}」：{why}", source.path));
+        // 只換一個檔案解決不了新舊混合的內容，也不可藉此恢復同步
+        if self.interrupted(game_id)?.is_some() {
+            return Err(refuse("請先選擇中斷後要使用的存檔"));
+        }
+        let bound = self.bound(game_id)?;
+        let local = self.scan_all(&bound)?;
+        let target = bound.iter().map(|b| &b.target).find(|t| t.key == source.target_key);
+        let target = target.ok_or_else(|| refuse("這台裝置沒有設定它的位置"))?.clone();
+        let snapshot = self.api.snapshot(&source.snapshot_id)?;
+        if snapshot.game_id != game_id {
+            return Err(refuse("這個版本不屬於這款遊戲"));
+        }
+        let files = snapshot.files().remove(&target.key).unwrap_or_default();
+        let entry = files.into_iter().find(|e| e.path == source.path);
+        let entry = entry.ok_or_else(|| refuse("這個版本沒有這個檔案"))?;
+        if !target.covers(&entry) {
+            return Err(refuse("它已被過濾規則排除"));
+        }
+        let seen = json!([source.snapshot_id, target.key, target.path, entry, token(&local)]).to_string();
+        let mine = local[&target.key].clone();
+        let mut after = mine.clone();
+        // 採用本機的大小寫，才不會改名或多出只差大小寫的目錄
+        match after.iter().position(|e| fold(&e.path) == fold(&entry.path)) {
+            Some(i) => {
+                after[i] = FileEntry {
+                    path: mine[i].path.clone(),
+                    ..entry
+                }
+            }
+            None => after.push(entry),
+        }
+        align_dirs(&mut after);
+        // 需要移除其他檔案才放得下時（檔案與目錄同名）在此拒絕
+        target.check(&after)?;
+        let change = Change {
+            target,
+            local: mine,
+            remote: after,
+        };
+        Ok((bound, local, change, hash_bytes(seen.as_bytes())))
+    }
+
+    /// 預覽只還原一個檔案的變動；已與本機相同時沒有任何變動。
+    pub fn preview_file(&self, game_id: &str, source: &FileSource) -> Result<Preview> {
+        let game_lock = self.game_lock(game_id);
+        let _guard = lock(&game_lock);
+        let (_, _, change, token) = self.pick(game_id, source)?;
+        let diff = diff(&change.local, &change.remote);
+        Ok(Preview {
+            token,
+            targets: [(change.target.key, diff)].into(),
+        })
+    }
+
+    /// 只把一個檔案還原到本機，不改動 base 與其他檔案。`seen` 是同一個 `source` 的 `preview_file` token。
+    ///
+    /// 之後與還原整個版本相同：所有目前的內容（包含其他尚未上傳的變更）等到檔案再次改變，
+    /// 或使用者以 `upload_held` 確認後才上傳，也不會被遠端新版覆蓋。
+    pub fn restore_file(&self, game_id: &str, source: &FileSource, seen: &str) -> Result<Status> {
+        self.run(game_id, None, || {
+            let (bound, mut local, change, token) = self.pick(game_id, source)?;
+            if token != seen {
+                return Err(Error::LocalChanged);
+            }
+            // 沒有還原任何內容，不可讓其他尚未上傳的變更停下來等待
+            if same(&change.local, &change.remote) {
+                return Ok(());
+            }
+            local.insert(change.target.key.clone(), change.remote.clone());
+            self.apply(game_id, vec![change], "restore", &mut |_, entry, to| {
+                self.api.download(entry, to)
+            })?;
+            self.hold(game_id, &bound, &local)
         })
     }
 
