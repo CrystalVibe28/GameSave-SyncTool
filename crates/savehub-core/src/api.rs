@@ -36,6 +36,9 @@ pub struct Game {
     #[serde(default)]
     pub has_missing_blobs: bool,
     pub deleted_at: Option<Timestamp>,
+    /// 封存時間；舊版 server 未提供時視為未封存。
+    #[serde(default)]
+    pub archived_at: Option<Timestamp>,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -54,13 +57,20 @@ pub struct Summary {
     pub created_at: Timestamp,
     pub completed_at: Option<Timestamp>,
     pub purge_at: Option<Timestamp>,
+    /// 使用者備註；舊版 server 未提供時為空字串。
+    #[serde(default)]
+    pub note: String,
 }
+
+/// OpenAPI `SnapshotSummary` 的既有核心型別別名。
+pub type SnapshotSummary = Summary;
 
 #[derive(Clone, Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Snapshot {
     #[serde(flatten)]
     pub summary: Summary,
+    pub game_id: String,
     target_keys: Vec<String>,
     manifest: Manifest,
 }
@@ -341,7 +351,7 @@ impl Api {
         .map_err(network)
     }
 
-    fn request(&self, method: Method, path: &str, body: Option<&Value>) -> Result<Response<Body>> {
+    pub(crate) fn request(&self, method: Method, path: &str, body: Option<&Value>) -> Result<Response<Body>> {
         let (server, token) = self.access(None)?;
         let response = self.send(&server, method.clone(), path, Some(&token), body)?;
         if response.status() != 401 {
@@ -351,7 +361,7 @@ impl Api {
         self.send(&server, method, path, Some(&token), body)
     }
 
-    fn call<T: DeserializeOwned>(&self, method: Method, path: &str, body: Option<Value>) -> Result<T> {
+    pub(crate) fn call<T: DeserializeOwned>(&self, method: Method, path: &str, body: Option<Value>) -> Result<T> {
         read(self.request(method, path, body.as_ref())?)
     }
 
@@ -911,7 +921,7 @@ fn validate_content_length(response: &Response<Body>, expected: u64) -> Result<(
     Ok(())
 }
 
-fn check(mut response: Response<Body>) -> Result<Response<Body>> {
+pub(crate) fn check(mut response: Response<Body>) -> Result<Response<Body>> {
     #[derive(Deserialize)]
     struct Envelope {
         error: Detail,
