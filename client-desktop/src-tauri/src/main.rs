@@ -417,12 +417,15 @@ async fn choose(
 #[tauri::command]
 async fn publish(app: State<'_, App>, game_id: String, snapshot_id: String, expected_latest: String) -> Reply<Status> {
     blocking(&app, move |e| {
-        e.publish(&game_id, &snapshot_id, &expected_latest).map_err(|e| match e {
-            // 沒收到回應時可能已經發布，不可讓使用者以為確定失敗
-            Error::Network(why) => Error::Invalid(format!(
-                "發布結果尚未確認，不會自動重試。請等連線恢復並確認版本歷史，再決定是否重新發布（{why}）"
-            )),
-            e => e,
+        e.publish(&game_id, &snapshot_id, &expected_latest).map_err(|why| {
+            // 斷線、伺服器錯誤或封存中重試時可能已經發布，不可讓使用者以為確定失敗
+            if e.publish_unsettled(&game_id, &snapshot_id) {
+                Error::Invalid(format!(
+                    "發布結果尚未確認，不會自動重試。請等連線恢復並確認版本歷史，再決定是否重新發布（{why}）"
+                ))
+            } else {
+                why
+            }
         })
     })
     .await

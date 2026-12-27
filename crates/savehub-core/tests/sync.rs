@@ -1308,9 +1308,11 @@ fn unanswered_operations_survive_restart() {
     // 還沒確認版本屬於這款遊戲，沒有送出發布，不留下記錄
     assert!(matches!(publish("latest"), Err(Error::Network(_))));
     assert_eq!(engine.store.game("game").unwrap().publishing, None);
+    assert!(!engine.publish_unsettled("game", "old"));
     // 已送出而結果不明的發布，保留第一次的最新版
     engine.store.set_publishing("game", Some(("old", "latest"))).unwrap();
     assert!(matches!(publish("newer"), Err(Error::Network(_))));
+    assert!(engine.publish_unsettled("game", "old") && !engine.publish_unsettled("game", "other"));
     drop(engine);
     let store = offline(dir.path()).store;
     let publishing = store.game("game").unwrap().publishing;
@@ -1330,6 +1332,11 @@ fn unanswered_operations_survive_restart() {
     // 還連不上時繼續保留
     let engine = offline(dir.path());
     assert!(matches!(engine.sync("game").unwrap(), Status::Offline { .. }));
+    // 沒有執行的操作必須回報失敗，不可看起來像已封存或已選擇上傳
+    for skipped in [engine.set_archived("game", true), engine.upload_held("game")] {
+        assert!(matches!(skipped, Err(Error::Network(_))));
+    }
+    assert!(matches!(engine.status("game"), Some(Status::Offline { .. })));
     // 封存期間還原到本機完成時也一樣
     let held = Files::new();
     store.finish_restore("game", Some(&held)).unwrap();

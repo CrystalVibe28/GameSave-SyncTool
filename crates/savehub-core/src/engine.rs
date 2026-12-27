@@ -232,6 +232,22 @@ impl Engine {
         Ok(status)
     }
 
+    /// 執行使用者指定的操作後接著同步。上次的結果無法先確認時不會執行，必須回傳錯誤，否則呼叫端會以為已完成。
+    fn act(&self, game_id: &str, action: impl FnOnce() -> Result<()>) -> Result<Status> {
+        let mut ran = false;
+        let status = self.run(game_id, None, || {
+            ran = true;
+            action()
+        })?;
+        match status {
+            Status::Offline { .. } if !ran => {
+                Err(Error::Network("上次上傳的結果還沒確認，這項操作沒有執行".into()))
+            }
+            Status::Error { message } if !ran => Err(Error::Invalid(message)),
+            status => Ok(status),
+        }
+    }
+
     pub fn sync(&self, game_id: &str) -> Result<Status> {
         self.run(game_id, None, || Ok(()))
     }
@@ -243,7 +259,7 @@ impl Engine {
 
     /// 把只還原到本機的內容當成新變更上傳。
     pub fn upload_held(&self, game_id: &str) -> Result<Status> {
-        self.run(game_id, None, || {
+        self.act(game_id, || {
             // 離線時仍記住這個選擇
             if self.api.game(game_id).is_ok_and(|g| g.is_archived()) {
                 return Err(archived_error());
@@ -254,7 +270,7 @@ impl Engine {
 
     /// 封存或解除封存。等進行中的同步結束才送出，封存前也先確認上次結果不明的上傳；解封後接著重新掃描同步。
     pub fn set_archived(&self, game_id: &str, archived: bool) -> Result<Status> {
-        self.run(game_id, None, || {
+        self.act(game_id, || {
             let game = if archived {
                 self.api.archive_game(game_id)
             } else {
@@ -309,7 +325,7 @@ impl Engine {
 
     /// 使用者確認以中斷後的目前內容繼續同步。要改用其他內容時使用 `restore`。
     pub fn keep_interrupted(&self, game_id: &str, seen: &str) -> Result<Status> {
-        self.run(game_id, None, || {
+        self.act(game_id, || {
             self.confirmed(game_id, seen)?;
             self.store.set_journal(game_id, None)
         })
@@ -1058,7 +1074,7 @@ impl Engine {
         snapshot_id: &str,
         seen: &str,
     ) -> Result<Status> {
-        self.run(game_id, None, || {
+        self.act(game_id, || {
             if self.interrupted(game_id)?.is_some() {
                 return Err(Error::Invalid("請先選擇中斷後要使用的存檔".into()));
             }
@@ -1074,7 +1090,7 @@ impl Engine {
 
     /// 只還原到本機，不改動 base。封存的遊戲也可以還原，解封後仍等待使用者決定是否上傳。
     pub fn restore(&self, game_id: &str, source: &Source, seen: &str) -> Result<Status> {
-        self.run(game_id, None, || {
+        self.act(game_id, || {
             let (files, backup) = self.source_files(game_id, source)?;
             let (bound, mut local) = self.confirmed(game_id, seen)?;
             let changes: Vec<_> = bound
@@ -1199,7 +1215,7 @@ impl Engine {
     /// 之後與還原整個版本相同：所有目前的內容（包含其他尚未上傳的變更）等到檔案再次改變，
     /// 或使用者以 `upload_held` 確認後才上傳，也不會被遠端新版覆蓋。
     pub fn restore_file(&self, game_id: &str, source: &FileSource, seen: &str) -> Result<Status> {
-        self.run(game_id, None, || {
+        self.act(game_id, || {
             let (bound, mut local, change, token) = self.pick(game_id, source)?;
             if token != seen {
                 return Err(Error::LocalChanged);
@@ -1219,7 +1235,7 @@ impl Engine {
     /// 結果不明時記住第一次的 `expected_latest`，使用者再次發布同一版本時沿用：那次已成功就得到原結果，
     /// 沒成功而最新版已改變就被拒絕，不會蓋掉之後的新進度。使用者看到的是失敗，因此不自行重送。
     pub fn publish(&self, game_id: &str, snapshot_id: &str, expected_latest: &str) -> Result<Status> {
-        self.run(game_id, None, || {
+        self.act(game_id, || {
             let (expected, retried) = match self.store.game(game_id)?.publishing {
                 Some((id, expected)) if id == snapshot_id => (expected, true),
                 _ => (expected_latest.into(), false),
@@ -1245,6 +1261,13 @@ impl Engine {
         })
     }
 
+    /// `publish` 失敗後，這個版本是否仍可能已經發布（這次或先前送出而結果不明）。介面不可把它顯示成確定失敗。
+    pub fn publish_unsettled(&self, game_id: &str, snapshot_id: &str) -> bool {
+        self.store
+            .game(game_id)
+            .map_or(true, |g| g.publishing.is_some_and(|(id, _)| id == snapshot_id))
+    }
+
     pub fn conflict(&self, id: &str) -> Result<ConflictView> {
         let detail = self.api.conflict(id)?;
         let latest = detail.latest_snapshot.files();
@@ -1267,7 +1290,7 @@ impl Engine {
 
     pub fn resolve(&self, game_id: &str, conflict_id: &str, keep_local: bool, expected_latest: &str) -> Result<Status> {
         let resolution = if keep_local { "keep_local" } else { "keep_remote" };
-        self.run(game_id, None, || {
+        self.act(game_id, || {
             owned(game_id, self.api.conflict(conflict_id)?.local_snapshot)?;
             self.api.resolve(conflict_id, resolution, expected_latest)
         })
