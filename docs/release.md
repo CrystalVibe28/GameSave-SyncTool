@@ -18,6 +18,7 @@
 | 共用核心 | `crates/savehub-core/Cargo.toml` 的 `[package].version` |
 | Linux CLI | `client-cli/Cargo.toml` 的 `[package].version` |
 | Windows 桌面端 | `client-desktop/package.json`、`client-desktop/package-lock.json`（頂層與 `packages[""]`）、`client-desktop/src-tauri/Cargo.toml`、`client-desktop/src-tauri/tauri.conf.json` |
+| 鎖檔 | `Cargo.lock` 的 `savehub-core`、`savehub-cli`，以及 `client-desktop/src-tauri/Cargo.lock` 的 `savehub-desktop`、`savehub-core` |
 | Android | `client-android/app/build.gradle.kts` 的 `versionName`（`versionCode` 須為正整數，每次對外封裝遞增） |
 
 協議穩定前不拆 server / client 各自版本。變更版本前可用下列指令靜態核對所有檔案是否對齊（此處未在無建置環境執行）：
@@ -28,7 +29,18 @@ node .forgejo/scripts/check-version.mjs
 EXPECTED_VERSION=0.1.0 node .forgejo/scripts/check-version.mjs
 ```
 
-`ci.yml` 的 `version` job 與 `package.yml` 的 `version-check` / `windows-nsis` job 都會執行同一份核對腳本。
+除了只跑測試的 `e2e.yml`，所有 workflow 都會執行同一份核對腳本，見 [CI 維護](ci.md)。
+
+### 鎖檔更新
+
+變更版本或 Rust 相依後，以下列指令只更新本倉庫套件與新增的相依，不升級其他套件，也不編譯：
+
+```bash
+cargo update --workspace
+cargo update --workspace --manifest-path client-desktop/src-tauri/Cargo.toml
+```
+
+兩份 `Cargo.lock` 都要提交。桌面端另有鎖檔，且相依 `savehub-core`，因此改動 `crates/savehub-core/Cargo.toml` 時也要更新。
 
 ## Go server
 
@@ -67,10 +79,15 @@ Refresh token 使用 Windows 認證管理員；這與安裝檔或更新器簽章
 
 SaveHub Windows 桌面端整合官方 Tauri v2 updater（`tauri-plugin-updater`），但採**預設停用、建置期顯式啟用**設計：
 
-- 未在建置期提供受信任 `https://` 端點與 minisign 公鑰時，執行期不註冊 updater plugin，設定頁會顯示停用狀態，不允許任何 `http://`、`dangerousInsecureTransportProtocol`、本機位址、範例網域或佔位公鑰。
-- 啟用後，檢查更新須由使用者在「SaveHub 設定」主動點擊；安裝前一定跳出確認對話框；若有任何遊戲正在同步，下載前與安裝前都會阻擋，不在背景或同步期間自動安裝或重啟。
-- 依官方 Tauri v2 行為，Windows NSIS 執行 `install` 時會由安裝程式自動關閉 SaveHub 以覆寫執行檔。
-- **依賴鎖檔注意**：新增 `tauri-plugin-updater` 至 `client-desktop/src-tauri/Cargo.toml` 後，因本階段不執行建置工具、亦不捏造鎖檔雜湊，整合或首次建置前須先在可連 crates.io 的環境以 Cargo 更新 `client-desktop/src-tauri/Cargo.lock`（例如 `cargo check --manifest-path client-desktop/src-tauri/Cargo.toml`），`desktop.yml` 的 `--locked` 檢查與 Windows 封裝才能通過。
+- 未在建置期提供有效的 `https://` 端點與 minisign 公鑰時，執行期不註冊 updater plugin，設定頁會顯示停用狀態與原因。下列設定一律視為無效而停用：
+  - `http://`、本機位址、範例網域或含帳號密碼的端點。
+  - 無法解碼成 minisign 公鑰的 `pubkey`。
+  - 任何未設為 `false` 的 `dangerous*` 選項（`dangerousInsecureTransportProtocol`、`dangerousAcceptInvalidCerts`、`dangerousAcceptInvalidHostnames` 及其 kebab-case 寫法）與 `allowDowngrades`。
+  - 未設 `requireSignedVersion: true`。`latest.json` 本身沒有簽章，這個選項要求安裝檔簽章內的版本與公告版本相同，舊安裝檔才無法冒充新版。
+- 啟用後，檢查更新須由使用者在「SaveHub 設定」主動點擊；安裝前一定跳出確認對話框，不在背景自動安裝或重啟。
+- 正在同步、還原或變更同步設定時不能開始更新。下載完成後會先暫停同步引擎，暫停後不會有新的操作開始，直到安裝程式啟動、SaveHub 結束；下載期間若已開始同步，就取消這次安裝。因此更新不會中斷存檔寫入。
+- 安裝程式啟動失敗時會恢復同步，但通知區圖示可能已經消失，需要重新啟動 SaveHub。
+- 依官方 Tauri v2 行為，Windows 安裝程式啟動後 SaveHub 會立即結束以便覆寫執行檔，安裝完成後自動重新啟動。
 
 #### 1. 金鑰產生與保存（由維護者離線或於受控主機執行）
 
@@ -83,7 +100,7 @@ npx tauri signer generate -w <私鑰儲存路徑>
 - 私鑰內容與（可選）私鑰密碼只存放在維護者受控機器環境變數或 Forgejo runner secrets：
   - `TAURI_SIGNING_PRIVATE_KEY`
   - `TAURI_SIGNING_PRIVATE_KEY_PASSWORD`（私鑰有設密碼時）
-- 對應的標準 Base64 公鑰字串存放於 Forgejo secret `SAVEHUB_UPDATER_PUBKEY`（或本機建置期暫存覆寫檔），不進 git。
+- 對應的公鑰（`.pub` 檔內容，本身已是 Base64，原樣使用）存放於 Forgejo secret `SAVEHUB_UPDATER_PUBKEY`（或本機建置期暫存覆寫檔），不進 git。
 
 #### 2. 透過手動 workflow 產出簽章更新產物
 
@@ -103,7 +120,7 @@ workflow 會以 `.forgejo/scripts/windows-updater.mjs` 在 runner 暫存目錄�
 
 #### 3. 本機 Windows 手動建置簽章更新
 
-若在維護者 Windows 主機手動建置，先在工作目錄外準備暫存 JSON 覆寫檔（包含 `bundle.createUpdaterArtifacts: true` 與 `plugins.updater` 的 `pubkey`、`endpoints`、`windows.installMode: "passive"`），設定該終端機工作階段的 `TAURI_SIGNING_PRIVATE_KEY`（不可用 `.env`），再執行：
+若在維護者 Windows 主機手動建置，先在工作目錄外準備暫存 JSON 覆寫檔（包含 `bundle.createUpdaterArtifacts: true` 與 `plugins.updater` 的 `pubkey`、`endpoints`、`requireSignedVersion: true`、`windows.installMode: "passive"`），設定該終端機工作階段的 `TAURI_SIGNING_PRIVATE_KEY`（不可用 `.env`），再執行：
 
 ```bash
 node .forgejo/scripts/check-version.mjs
@@ -165,10 +182,10 @@ Linux 第一版不做 daemon、systemd service 或自動更新。
 在對外提供任何檔案之前，至少確認：
 
 1. 已執行 `node .forgejo/scripts/check-version.mjs`，確認 `VERSION` 與所有元件版本號對齊，且與預計 git tag 一致。
-2. 對應平台已在合適環境實際建置成功（若更動 `client-desktop/src-tauri/Cargo.toml`，須先以 Cargo 更新並提交 `client-desktop/src-tauri/Cargo.lock`）。
+2. 對應平台已在合適環境實際建置成功（若更動 Rust 相依，須先更新並提交兩份 `Cargo.lock`）。
 3. 沒有把 `.env`、私鑰、keystore、token 或真實存檔打進倉庫或產物。
 4. Server 仍以 Compose 部署，並已準備備份。
-5. 若啟用 Windows 簽章更新，已核對 `*-setup.exe`、`*-setup.exe.sig` 與 `latest.json` 的版本號、`https://` 下載連結與簽章內容，並確認未啟用任何不安全 HTTP fallback。
+5. 若啟用 Windows 簽章更新，已核對 `*-setup.exe`、`*-setup.exe.sig` 與 `latest.json` 的版本號、`https://` 下載連結與簽章內容，並確認未啟用任何 `dangerous*` 選項或 `allowDowngrades`。
 6. Android 若改為 release 簽章，簽章材料未進入倉庫。
 7. Linux CLI 產物檔名已由整合員確認。
 8. 發行說明只描述實際產出並核對過的檔案。
