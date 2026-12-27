@@ -830,7 +830,7 @@ function openApplyDialog(
                 { class: "quiet" },
                 failure.uncertain
                   ? "沒有收到伺服器建立此目標的確認。重試時若提示已有同名 key，代表它其實已建立，請到該遊戲的「存檔位置」設定。"
-                  : "伺服器拒絕建立此目標。",
+                  : "此目標沒有建立，原因見上方訊息。",
               ),
         ),
       failure.pending.length > 0 &&
