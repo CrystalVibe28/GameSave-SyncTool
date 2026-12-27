@@ -70,14 +70,19 @@ GET /api/v1/health/ready
 
 `Game.hasMissingBlobs` 代表目前最新版引用了遺失的 blob（尚無最新版時為 false）。舊版 server 未提供此欄位時，client 以 `false` 處理，原本的上傳、下載與還原照常可用，但不會由這個旗標觸發缺檔修復。
 
-### 可補傳的前提
+### 可補傳的前提與限制（身份、範圍、同內容）
 
-blob 以 SHA-256 hash 去重共用。client 重新上傳缺少的 hash 後，所有引用同一 hash 的 snapshot 立即可讀；**只有 client 真正持有相同 hash 內容的檔案時才能補傳**。所有補傳來源都限制在：
+blob 以 SHA-256 hash 去重共用。client 重新上傳缺少的 hash 後，**所有引用同一 hash 的既有 snapshot（含目前最新版）立即恢復可讀，不需要發布新版本或呼叫 complete**。這消除了「內容相同的修復版本」在多台裝置同時補傳時，後 complete 者因 base 不等於新 latest 而被 server 誤判為衝突的問題，也不占用 snapshot 保留版數或動到本機 pending／base。
 
-- 這台裝置已綁定的同步目標（不以 server 的 `localPathHint` 推定或開啟未綁定路徑）。
-- 目前 include / exclude 規則涵蓋、且重新掃描與 hash 驗證通過的本機檔案；被排除的路徑既不讀來上傳，也不因修復從遠端清單被刪除。
+所有補傳來源都受到三層限制：
 
-若本機找不到相同內容、缺檔位於未綁定或已移除的目標，或本機仍有未同步的新進度／未解決衝突，client 無法保證修復；此時**明確提示使用者**，由持有完整檔案且已綁定路徑的其他裝置同步補傳，或由管理者從備份還原 blob，不可靜默重試或反覆建立版本。
+- **身份**：使用已登入使用者的 token（server 以 `user_id` 隔離 blob），以及這台裝置自己的綁定。Rust 的 `bound()` 只接受 server 上綁定於本 `device_id` 且路徑與本機記錄一致的目標；Android `Scanner` 核對 SAF binding 的 root、hint、文件 id 與目標類型。絕不用 server 的 `localPathHint` 或遠端 manifest 路徑去開啟本機其他檔案；實際讀取路徑一律來自本機掃描項目。切換帳號或登入狀態時清除記憶體中的補傳嘗試快取，不跨身份沿用。
+- **觸及範圍**：只處理這台裝置已綁定的同步目標，且只挑目前 include / exclude 規則允許的路徑。未綁定目標、被排除路徑、`.savehub` 等完全不讀來補傳；也不建立或 complete snapshot，因此被篩選排除的遠端項目永遠留在原 manifest 中，不會被誤刪或覆寫。
+- **同內容**：只對「在最新版 manifest 中出現的路徑」上傳「本機該路徑檔案 hash 與 size 都相同」的內容。本機已有新進度（hash 不同）、同名不同檔或找不到的檔案一律不上傳。上傳過程中 server 仍會驗證整檔 SHA-256，本機檔案若在上傳期間改變（`LocalChanged` 或 `blob_hash_mismatch`）就中止該 blob 補傳，不會把不同內容寫進遺失的 hash 下。
+
+若本機找不到足夠的相同內容、缺檔位於未綁定／已排除／已移除的目標，或存在未解決衝突（自動補傳只在 `UpToDate` 觸發），client 無法保證補齊；此時**明確提示使用者**，由持有完整檔案且已綁定路徑的其他裝置同步補傳，或由管理者從備份還原 blob，不可靜默重試或建立版本。
+
+server 仍保留 `createSnapshot` 對「相同內容但提交目標有缺檔」回 201 修復版本、`complete` 以原 latest 為 base 的相容能力（供一般上傳與舊 client 使用），並在 `complete` 時照常檢查 `missingBlobHashes`。本系統 client 的**正常使用者上傳**維持 `create → 上傳 missingBlobHashes → complete` 不變，純缺檔補傳則統一走下面的按 hash 流程。
 
 ### Rust 核心與 Windows（自動同步）
 
@@ -85,21 +90,21 @@ Windows 每 60 秒輪詢的 marker 除了 `latest.id`、`configVersion`、`openC
 
 當三方比對為 `UpToDate`（本機無新進度、非衝突或只還原狀態）且 `hasMissingBlobs` 為 true 時：
 
-1. 重新向 server 取得最新版 manifest，檢查本機掃描清單是否在所有已綁定目標上與**遠端完整清單**完全相同（路徑與 hash 逐一相同）：
-   - **完全相同**：用既有 `POST /games/{id}/snapshots` 建立修復版本。新 server 對「內容相同但所提交目標有缺檔」回 201 與 `missingBlobHashes`，client 上傳這些缺少的 blob 後呼叫 `complete`；server 以原最新版作為該版本的 `baseSnapshotId`，內容相同而補齊 blob。若建立期間或補傳後發現本機無法提供清單中的全部缺檔，client 呼叫 `/fail` 放棄這個未完成 snapshot，**絕不 complete 也不寫入本機 pending**，直接回報缺檔狀態。
-   - **回 200 `completed` 但旗標仍為 true**：表示遺失 blob 只在這台裝置未提交的目標。server 不建立新版本，client 也不呼叫 complete 或重試，直接顯示 `missingBlobs` 提示。
-2. **清單不完全相同**（常見情況：遠端有本機目前篩選規則排除的檔案，若提交本機清單並 complete 會把那些遠端檔案從最新版移除）：不建立或完成任何 snapshot，改為對遠端完整清單中「已綁定、符合篩選、本機有相同 hash 與大小」的檔案逐一按 hash 檢查並補傳 blob（分段上限用 server 下限 1 MiB，既有 blob 由 HEAD 直接略過），完成後重新讀取 `GET /games/{id}` 旗標確認結果。
-3. 一般 `Upload` / `Conflict` 路徑若仍缺少本機沒有的 `missingBlobHashes`，也會先 fail 該次 pending snapshot 並回報錯誤，不再以 complete 反覆失敗。
+1. 重新向 server 取得該 `latest.id` 的 manifest，挑出符合上述身份、範圍與同內容條件的候選本機檔案（依 hash 去重）。
+2. 逐一呼叫既有 `Api::upload` 按 hash 補傳：它先 `HEAD /blobs/{hash}`，已存在（200）直接略過，缺檔（404）才分段 `PUT`（單段固定 1 MiB，不超過 server `maxUploadBytes` 下限）。**全程不呼叫 createSnapshot、complete 或 fail，也不寫入本機 pending／base。**
+3. 完成後重新讀取 `GET /games/{id}`：若 `hasMissingBlobs` 已變 false，清除該遊戲的補傳嘗試記錄並回 `Synced`；若仍為 true：
+   - 遇到過 409 `upload_in_progress` 表示其他裝置正在傳同一 blob，回 `MissingBlobs`（不計入同步失敗退避，也不記入略過快取，方便稍後手動再查），不當作錯誤或衝突。
+   - 其餘無法補齊情況回 `MissingBlobs`，並在記憶體記下 `(latest.id, local token, configVersion)`；同一版本、設定與本機內容尚未變化且旗標仍為 true 時，下次 `step` 直接回提示而**不再重發整批 HEAD**，避免每 10 分鐘完整掃描都對數萬檔案發 HEAD。一旦旗標變 false（其他裝置補齊），下一次 60 秒輪詢即因 marker 改變而同步並回到 `Synced`。
 
-`missingBlobs` 狀態在 Windows 顯示明確原因與「重新檢查並補傳」手動按鈕，不算傳輸失敗退避。因為無法修復時不推進 `latest`、不建立新版本，且輪詢 marker 未再改變，自動同步不會陷入補傳迴圈；只有旗標或版本再次變化、本機檔案變動或定期完整掃描時才重新檢查。
+`missingBlobs` 狀態在 Windows 顯示明確原因與「重新檢查並補傳」手動按鈕。按鈕會重新讀取遊戲旗標；旗標已清除則回到已同步。若版本、設定與本機內容都未變，且先前已確認這台裝置無法補齊，則不再重發整批 HEAD。補傳本身永不推進 `latest`、不改 base，也不產生衝突。
 
 ### Android（維持手動同步）
 
 Android 不做背景或自動補傳，也不因旗標自動重試：
 
 - `Game` 快取 `hasMissingBlobs`（Room 3 → 4 migration 預設 `0`，解析時舊 server 缺欄位回 `false`）。遊戲詳細頁在旗標為 true 時顯示說明與手動「補傳遺失的存檔」按鈕。
-- 使用者按下後走與上述相同的兩條路徑（完整清單一致才允許 201 → 上傳 `missingBlobHashes` → complete；有篩選排除的遠端項目時改走按 hash 直接補傳，不建立版本）。上傳中本機內容改變或仍有本機提供不了的缺檔時，以 `/fail` 放棄修復 snapshot 並保留原同步基準；只有成功 complete 且沒有其他未完成上傳操作時才更新本機基準。
-- 完成後重新讀取遊戲狀態並把結果顯示在訊息區：已補齊則提示恢復完整；仍未補齊則明確指出可能位於未綁定、已排除路徑或本機內容不同，提示由其他裝置或備份處理，畫面不會自動連續重送。
+- 使用者按下後只做上述按 hash 補傳（先確認最新版 id 未變、`manifestFor` 驗證 `gameId` 與 completed 狀態），**完全不呼叫 create / complete / fail，也不改 `UploadState`（base、operation、digest 全保留）**。
+- `upload_in_progress` 記為其他裝置進行中，`blob_hash_mismatch` 停止本次並提示存檔已變更；完成後重新讀取遊戲狀態並把結果顯示在訊息區：已補齊則提示恢復完整；仍未補齊則明確指出可能位於未綁定、已排除路徑、本機內容不同或其他裝置上傳中，畫面不會自動連續重送。
 
 ## Audit Log
 
