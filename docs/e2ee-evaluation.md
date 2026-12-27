@@ -249,7 +249,7 @@
 
 - **改密碼與 `reset-password`**：在 S1 架構下，帳號密碼只用於登入 session 與 `users.password_hash`，與 ARK 完全解耦。因此：
   - `changePassword` 登出其他裝置 session 後，那些裝置只是需要重新登入拿 token，本機 OS keystore 內的 ARK 副本仍在（重新登入同一帳號即可繼續使用）。
-  - NAS 本機 `savehub-api user reset-password` 重設密碼並登出所有 session 後，使用者用新密碼登入任一仍保有本機 ARK 的裝置，或在新裝置登入後輸入復原金鑰，即可無縫恢復同步與解密。**這避免了 S4 在 `reset-password` 後連本機既有裝置都失去金鑰解鎖依據（若 KEK 還記憶體在）或新裝置無法解 `wrapped_ark` 的問題。**
+  - NAS 本機 `savehub-api user reset-password` 重設密碼並登出所有 session 後，使用者用新密碼登入任一仍保有本機 ARK 的裝置，或在新裝置登入後輸入復原金鑰，即可無縫恢復同步與解密。**這避免了 S4 在 `reset-password` 後新密碼解不開 DB 內 `wrapped_ark`、導致新裝置與重登入後需要重新封裝金鑰的問題（在 S1 下舊有裝置解鎖後本機已保存的 ARK 副本也完全不受帳密變更影響）。**
   - 若選擇「已登入裝置的本機金鑰是否跟著 session 一起失效」則是另一個產品選擇：為安全起見，本機保存的 wrapped ARK 不必隨 access token 過期而刪除，否則每次 refresh token rotation 異常（ADR-011 指出 refresh 回應遺失就需重新登入）都會要求使用者重輸復原金鑰，體驗過於脆弱。只要 server 拒絕其 API 存取，該裝置就拿不到新的遠端密文。
 - **裝置撤銷（`revokeDevice`）的限制與金鑰輪換**：
   - 現行撤銷只撤 session。撤銷後的裝置仍保有：(1) 本機已下載的明文存檔與本地備份；(2) 若曾解鎖過，其本機 OS keystore 裡的 ARK 副本。如果該裝置的儲存隨後被第三方取得，且該第三方手上另有先前抓下來的遠端密文備份，仍可能解開那些舊密文。
