@@ -269,15 +269,18 @@ sudo deploy/backup.sh "/volume1/savehub-backups/$(date +%Y%m%d-%H%M%S)"
 
 ### 安全與一致性行為（新版腳本保證的範圍）
 
+置換、回滾與落盤順序的回歸測試在 `deploy/backup_test.sh`（以替身取代 docker 與 `sync`，只動暫存目錄；需 root 與 `rsync`）：`sudo deploy/backup_test.sh`。
+
 - **前置檢查與需求**：腳本一開始就檢查 root、`rsync`、`sync`、`stat`（後兩者為 GNU coreutils）、`deploy/.env` 存在，以及 `savehub-api` 只有一個運行中容器，不符合就立刻結束，不會動到任何既有備份。
 - **先完整暫存、驗標記、`sync -f` 落盤，最後才置換**：
   - 所有新檔案先寫入 `<目的地>/.staging.<隨機>`（與目的地同一檔案系統，所以之後是原子 `rename`）。暫存目錄本身為 `700`，過程採 `umask 077`，`savehub.dump` 與 `env` 在置換前就設好 `chmod 600`（擁有者為 root）。
   - `pg_dump` 先寫 `savehub.dump.tmp` 再改名；`blobs/` 是每次從零複製的全新暫存目錄。`pg_dump` 或 `rsync` 任何非零回傳碼都會立即中止。
   - **rsync 後的來源空窗檢查**：確認 `$src` 所在檔案系統裝置 ID（`stat -c %d`）與複製前相同（沒有被卸載／換掛）、來源 `.savehub-storage` 仍存在，且暫存區 `$stage/blobs/.savehub-storage` 也存在並與複製前記錄的 `storage_id`（以及查到的 DB `storage_id`）相符，才繼續。若 NAS 在 `pg_dump` 期間卸載導致 rsync 複製到空目錄，這關就會擋下並保留舊備份。
-  - **置換前 `sync -f "$stage"`**：先把新檔的資料與中繼資料同步到持久儲存；失敗即中止，不開始換檔。
-  - 置換全程使用 `mv -T`（明確視目的地為單一目標，絕不把來源目錄塞成 `blobs/blobs` 巢狀結構）：先把舊項目移到 `stage/old/`，再把新項目移入目的地；之後再執行 `sync -f "$dest"`，確認新檔與 rename 結果落盤後，才刪除 `stage/old/` 裡的舊項目。
-  - 置換前或置換中的任何失敗（含置換後 `sync -f` 失敗）會觸發 EXIT trap 回滾：對已移入目的地的新項目，先用 `mv -T` 移回暫存區空位騰出 `$dest` 位置，再把 `old/` 的舊項目 `mv -T` 移回目的地；最後落盤並清掉暫存區。因此**不會出現新舊混雜的最終備份**，也不會用半套新檔覆蓋舊檔。
-  - **回滾優先保護舊備份**：回滾期間會忽略後續 `INT`/`TERM`/`HUP` 訊號（防止重複按 Ctrl-C 打斷回滾；正常執行階段本身有攔截 `HUP`/`INT`/`TERM` 轉為優雅中止）。若回滾中任何 `mv -T` 失敗（例如 NAS I/O 錯誤），腳本**絕不執行 `rm -rf` 暫存區或移除鎖**，而是原樣保留 `.staging.*`（含剩餘 `old/` 舊項目）、鎖目錄與回傳非零狀態，並在 stderr 印出所有確切路徑供人工救援。置換完成前新舊備份會短暫共存，目的地磁碟須有「上一份備份大小 + 新備份大小」的可用空間。
+  - **置換前落盤**：先 `sync -f` 新檔，再建立 `.swapping` 標記並再次 `sync -f`；任一步失敗即中止，不開始換檔。標記存在代表「置換未定案，`old/` 仍完整」。
+  - 置換全程使用 `mv -T`（明確視目的地為單一目標，絕不把來源目錄塞成 `blobs/blobs` 巢狀結構）：先把舊項目移到 `stage/old/`，再把新項目移入目的地；之後執行 `sync -f "$dest"` 確認 rename 結果落盤。
+  - **先結束置換狀態，再刪舊備份**：移除 `.swapping` 並再次 `sync -f`，成功後才刪除 `stage/old/`。所以磁碟上只要出現刪到一半的 `old/`，標記一定已經不在。這一步落盤失敗時，新備份已在目的地，腳本保留暫存區、`old/` 與鎖並回傳非零，不刪任何東西。
+  - 置換前或置換中的任何失敗（含置換後 `sync -f` 失敗）會觸發 EXIT trap 回滾：對已移入目的地的新項目，先用 `mv -T` 移回暫存區空位騰出 `$dest` 位置，再把 `old/` 的舊項目 `mv -T` 移回目的地。接著以 `rmdir` 確認 `old/` 已空，並讓回滾結果與標記移除依序落盤，才清掉暫存區。因此**不會出現新舊混雜的最終備份**，也不會用半套新檔覆蓋舊檔。
+  - **回滾優先保護舊備份**：回滾期間會忽略後續 `INT`/`TERM`/`HUP` 訊號（防止重複按 Ctrl-C 打斷回滾；正常執行階段本身有攔截 `HUP`/`INT`/`TERM` 轉為優雅中止）。若回滾中任何 `mv -T` 失敗（例如 NAS I/O 錯誤）、`old/` 未清空，或回滾結果無法落盤，腳本**絕不執行 `rm -rf` 暫存區或移除鎖**，而是原樣保留 `.staging.*`（含剩餘 `old/` 舊項目）、鎖目錄與回傳非零狀態，並在 stderr 印出所有確切路徑供人工救援。置換完成前新舊備份會短暫共存，目的地磁碟須有「上一份備份大小 + 新備份大小」的可用空間。
 - **並行鎖**：在 `<目的地>/.backup.lock` 以 `mkdir` 原子建立鎖目錄。正常結束或一般錯誤會自動移除；若遇斷電、`SIGKILL` 或回滾失敗留下鎖目錄，腳本會拒絕執行並警告**不要直接刪除 `.staging.*`**，必須先依下方救援流程處理。
 - **來源目錄與掛載檢查**（防止把系統根目錄 `/` 或錯誤磁碟備份回去）：
   - 從實際運行中 `savehub-api` 容器的 `Mounts` 取得 `/data/blobs` 來源。解析時利用命令替換去除結尾換行的特性，並拒絕空字串或內部多於一行（`docker inspect -f` 每個物件後固定補換行，模板本身不再輸出換行，不會產生多餘空白元素）。若容器數量不是 1、沒有該掛載、來源為空、`/` 或目錄不存在，直接中止（**空來源絕不會被當成 `/` 去 rsync**）。
@@ -288,57 +291,64 @@ sudo deploy/backup.sh "/volume1/savehub-backups/$(date +%Y%m%d-%H%M%S)"
 
 ### 斷電／強制終止後的救援步驟（看到 `.backup.lock` 或 `.staging.*` 時）
 
-斷電或 `kill -9` 無法執行 shell trap。若斷電發生在置換的兩輪 `mv` 之間，`<目的地>` 可能暫時缺某些項目或新舊混雜，而**上一代完整舊備份還在 `<目的地>/.staging.*/old/` 裡**。請依照下列順序救援，**絕不要一開始就 `rm -rf` 刪掉 `.staging.*` 或 `old/`**：
+斷電或 `kill -9` 無法執行 shell trap，會留下鎖與暫存區。**能不能把 `old/` 搬回去，只看該暫存區有沒有 `.swapping` 標記**，不要用 `old/` 是否有檔案來判斷：
 
-1. 確認目前系統上沒有任何備份腳本正在執行：
+| `.staging.*/.swapping` | 意義 | 該用哪一份 |
+| --- | --- | --- |
+| 存在 | 置換或回滾未定案；`old/` 尚未開始刪除，內容完整 | 依步驟 2 退回上一代 |
+| 不存在 | 還沒開始置換，或置換／回滾已經落盤定案；`old/` 可能**已刪到一半** | 直接用 `$D` 目前的三項目，**絕不可搬回 `old/`** |
+
+備份目錄是 `0700 root:root`，一般使用者的 shell 無法展開裡面的 `*`，所以下面用 `sudo find` 列出，不要寫成 `sudo ls "$D"/.staging.*`。
+
+1. 確認沒有備份腳本正在執行，再列出殘留的暫存區與標記：
 
    ```bash
    ps aux | grep '[b]ackup.sh'
-   ```
-
-   若有正在執行的正常備份，請讓它跑完或優雅終止後等它自行回滾清理，不要動手刪目錄。若無，先查看目的地內容與殘留暫存區：
-
-   ```bash
    D=/volume1/savehub-backups/你的備份目錄   # 換成實際絕對路徑
    sudo ls -la "$D"
-   sudo ls -lad "$D"/.staging.* "$D"/.staging.*/old 2>/dev/null
+   sudo find "$D" -maxdepth 1 -name '.staging.*' -print
    ```
 
-2. **若存在 `old/` 且裡面還有檔案**：先將這個 `old/` 目錄完整複製一份到目的地旁邊的救援目錄（多留一份保險）：
+   若有正在執行的備份，等它結束或自行回滾，不要動手。否則對列出的**每一個**暫存區分別查看內容，記下有沒有 `.swapping`：
 
    ```bash
-   S="$D/.staging.實際隨機碼"     # 若有超過一個 .staging.*，請一次只針對一個（依修改時間最新且含 old/ 項目的優先）單獨處理
-   sudo cp -a "$S/old" "$D.rescued-old"
+   S="$D/.staging.實際隨機碼"
+   sudo ls -la "$S"
+   sudo ls -la "$S/old"
    ```
 
-   接著把上一代的項目移回 `$D`。對 `savehub.dump`、`blobs`、`env` 三項分別檢查：只要 `"$S/old/<名稱>"` 存在，就先把目的地目前的同名項（可能是新一代或殘留項）移開到另一個暫存救援位置（例如 `$D.rescued-new/<名稱>`），再把舊項目用 `mv -T` 移回原位（不要巢狀覆蓋）：
+2. **只有 `.swapping` 存在時**才退回上一代。以下全部是同一檔案系統內的改名，不會刪除任何資料，中斷後可以從頭重跑：
 
    ```bash
-   sudo mkdir -p "$D.rescued-new"
    for name in savehub.dump blobs env; do
+     # 暫存區缺少的項目，就是已經換到 $D 的新檔；先移回暫存區騰出位置
+     if sudo test ! -e "$S/$name" && sudo test -e "$D/$name"; then
+       sudo mv -T -- "$D/$name" "$S/$name" || break
+     fi
      if sudo test -e "$S/old/$name"; then
-       if sudo test -e "$D/$name"; then
-         sudo mv -T -- "$D/$name" "$D.rescued-new/$name"
-       fi
-       sudo mv -T -- "$S/old/$name" "$D/$name"
+       sudo mv -T -- "$S/old/$name" "$D/$name" || break
      fi
    done
-   sudo ls -la "$D"
+   sudo ls -la "$D" "$S"
    ```
 
-   - 上面每一段 `if` 移動後若失敗，先停下來看錯誤訊息，不要繼續往下硬搬；原始資料都還在 `$S/old` 或 `$D.rescued-new` 中。
-   - 若有多個 `.staging.*`，只處理其中一個世代的 `old/`，**不要**把不同 `.staging.*` 裡的 dump 和 blobs 拼湊在一起；其餘 `.staging.*` 先原樣留著（或先 `cp -a` 封存到旁邊），等確認選定的備份完整可用後再清理。
-   - 還原後 `$D` 應具備彼此同一代的 `savehub.dump`、`blobs/`（含 `.savehub-storage`）與 `env`；不確定是否同代時，請以 `$D.rescued-old` 的整批三項目為準（它是原始 `old/` 的完整複本），可整批還原回 `$D` 後再驗證。
+   - 任何 `mv` 失敗就停下來看錯誤訊息，保留現場，不要繼續後面的步驟。
+   - 全部成功後，依序確認 `old/` 已空、結果落盤，再移除標記。`rmdir` 失敗代表還有舊項目沒移回，同樣要停下來；`old/` 若已不存在（中斷點在回滾尾聲）則略過 `rmdir`：
 
-3. **確認救援完成後才移除鎖**：
+     ```bash
+     sudo rmdir -- "$S/old" && sudo sync -f "$D" && sudo rm -- "$S/.swapping" && sudo sync -f "$D"
+     ```
+
+   - 若這個目的地原本沒有舊備份，做完後 `$D` 會是空的，`$S` 裡是完整但未定案的新備份；直接重跑一次備份即可。
+
+3. **確認 `$D` 可用**：應有同一代的 `savehub.dump`、`blobs/`（含 `.savehub-storage`）與 `env`，並依下方 Restore Drill 在隔離環境確認 `pg_restore` 與 `verify --checksum` 通過。若標記不存在但 `$D` 缺項，代表中斷點不是腳本預期的狀態（例如檔案系統異常），請保留現場並改用其他代的備份。
+
+4. 確認可用之後，才逐一刪除已處理過、**沒有 `.swapping`** 的暫存區，最後移除鎖：
 
    ```bash
+   sudo rm -rf -- "$S"
    sudo rmdir -- "$D/.backup.lock"
    ```
-
-   然後對救援後的 `$D` 依下方 Restore Drill 的驗證精神（或先複製到隔離環境還原）確認 `pg_restore` 與 `verify` 可通過；確認可用之前，請保留 `$D.rescued-old` 與 `$D.rescued-new`，不要急著刪除。
-
-4. **若完全沒有 `.staging.*`，或所有 `old/` 都已空**：代表中斷發生在置換開始前（舊備份根本還沒被搬動），或新備份已置換完成但舊檔已清。直接檢查 `$D` 三項目是否齊全，確認無誤後 `sudo rmdir -- "$D/.backup.lock"` 即可；若 `$D` 有缺項又沒有 `old/` 可還原，代表中斷點非腳本預期（例如檔案系統本身異常），請保留現場並改用其他備份代或原始 NAS 資料評估復原。
 
 ### 線上 dump 與清理競爭（不要宣稱無條件原子一致）
 

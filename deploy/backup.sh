@@ -6,6 +6,8 @@
 # 一致性說明：pg_dump 本身是單一交易快照，blob 在之後才複製，並非同一瞬間的原子快照。
 # dump 引用的 blob 只有被取消引用且超過 PURGE_GRACE_DAYS 後才會被清理；複製須遠快於這段寬限期。
 # 任何置換前失敗都不會改動目的地既有備份；置換中失敗會嘗試回滾，回滾若失敗則保留暫存區（含舊項目）與鎖，絕不刪除最後一份舊備份。
+# 暫存區的 .swapping 標記：存在＝置換未定案，old/ 仍完整；不存在＝目的地的內容才是好的，old/ 可能已刪到一半，不可搬回。
+# 因此標記的移除必須先落盤，才可刪除暫存區。
 set -euo pipefail
 umask 077
 
@@ -41,7 +43,7 @@ fi
 lock_dir="$dest/.backup.lock"
 if ! mkdir "$lock_dir" 2>/dev/null; then
   echo "已有備份正在寫入 $dest（或留有鎖目錄）。" >&2
-  echo "若為斷電／強制終止後的殘留，請先檢查 $dest/.staging.* 下的 old/ 子目錄是否留有上一代備份；先救援還原舊項目，確認後才可移除鎖並重跑，切勿直接刪除整個 .staging.*！" >&2
+  echo "若為斷電／強制終止後的殘留，請先檢查 $dest/.staging.*/.swapping 標記：標記存在才可把 old/ 的上一代備份搬回；標記不存在時 old/ 可能已不完整，不可搬回。步驟見 plan/05-production/deployment.md 的「斷電／強制終止後的救援步驟」，完成前切勿刪除 .staging.* 或鎖！" >&2
   exit 1
 fi
 
@@ -75,6 +77,16 @@ cleanup() {
       done
     fi
 
+    # rmdir 只會移除空目錄：old/ 還有東西就代表有舊項目沒移回，不可清理
+    if [[ "$rollback_incomplete" -eq 0 && -d "$stage/old" ]] && ! rmdir -- "$stage/old"; then
+      rollback_incomplete=1
+    fi
+    # 回滾結果落盤後才撤標記，撤標記也落盤後才刪暫存區；否則斷電後會把已還原的舊備份誤判成新檔
+    if [[ "$rollback_incomplete" -eq 0 && -f "$stage/.swapping" ]] \
+      && ! { sync -f "$dest" && rm -f -- "$stage/.swapping" && sync -f "$dest"; }; then
+      rollback_incomplete=1
+    fi
+
     if [[ "$rollback_incomplete" -ne 0 ]]; then
       if [[ "$rc" -eq 0 ]]; then
         rc=1
@@ -86,13 +98,11 @@ cleanup() {
       echo "  暫存區路徑：$stage" >&2
       echo "  備份目的地：$dest" >&2
       echo "  鎖目錄路徑：$lock_dir" >&2
-      echo "請檢查 $stage/old/ 中剩餘的 savehub.dump、blobs、env，用 sudo mv -T 逐一移回 $dest/ 對應名稱（覆蓋新舊混雜項目前請先確認），確認三項目齊全後再移除鎖目錄。" >&2
+      echo "請依 plan/05-production/deployment.md 的「斷電／強制終止後的救援步驟」，先看 $stage/.swapping 是否存在再決定能否搬回 old/。" >&2
       echo "======================================================================" >&2
       exit "$rc"
     fi
 
-    # 此時所有舊項目已移回 $dest（或原本就不在目的地），stage/old 已空；落盤後才清掉暫存區
-    sync -f "$dest" || true
     rm -rf -- "$stage"
   fi
   rmdir -- "$lock_dir" 2>/dev/null || true
@@ -188,8 +198,7 @@ cp -- .env "$stage/env"
 chmod 600 "$stage/env"
 
 # 置換前先把暫存新檔的資料與中繼資料落盤，避免斷電時目錄已換、新檔內容未寫入
-touch "$stage/.swapping"
-if ! sync -f "$stage"; then
+if ! { sync -f "$stage" && touch "$stage/.swapping" && sync -f "$stage"; }; then
   echo "置換前 sync 落盤失敗，中止置換以保留舊備份。" >&2
   exit 1
 fi
@@ -204,13 +213,20 @@ for name in savehub.dump blobs env; do
   mv -T -- "$stage/$name" "$dest/$name"
 done
 
-# 確認目錄重新命名的結果也已落盤，才允許刪除舊備份（若失敗會觸發 cleanup 回滾）
+# 確認目錄重新命名的結果也已落盤（若失敗會觸發 cleanup 回滾）
 if ! sync -f "$dest"; then
   echo "置換後 sync 落盤失敗，嘗試回滾至舊備份。" >&2
   exit 1
 fi
 
-trap - EXIT INT TERM HUP
-rm -rf -- "$stage" || echo "警告：舊項目已換下，但暫存目錄清理未完全成功，可稍後確認無備份執行後移除：$stage" >&2
+# 新備份已落盤，從這裡起不再回滾；標記的移除落盤後才刪舊備份，斷電時才不會把刪到一半的 old/ 當成好副本
+trap '' INT TERM HUP
+trap - EXIT
+if ! { rm -f -- "$stage/.swapping" && sync -f "$dest"; }; then
+  echo "新備份已在 $dest，但無法確認置換狀態已落盤；保留暫存區與鎖，不刪除舊備份：$stage" >&2
+  echo "請依 plan/05-production/deployment.md 的「斷電／強制終止後的救援步驟」處理。" >&2
+  exit 1
+fi
+rm -rf -- "$stage" || echo "警告：備份已完成，但暫存目錄清理未完全成功；其中的 old/ 已不完整，不可搬回，確認無備份執行後可移除：$stage" >&2
 rmdir -- "$lock_dir" 2>/dev/null || true
 echo "備份完成：$dest"
