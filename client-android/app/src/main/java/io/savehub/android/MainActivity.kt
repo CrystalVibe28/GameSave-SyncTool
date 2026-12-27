@@ -198,6 +198,7 @@ private fun Games(model: SaveHubModel, state: Screen, pickRoot: () -> Unit) {
         Hint(state.root?.let { DocumentsContract.getTreeDocumentId(Uri.parse(it)) }
           ?: "建議選擇內部儲存空間的 Games 資料夾。下載和還原需要寫入權限。")
         OutlinedButton(onClick = pickRoot) { Text(if (state.root == null) "選擇資料夾" else "重新授權或更換") }
+        SavePathGuide()
       }
     }
     item {

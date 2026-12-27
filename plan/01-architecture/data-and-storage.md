@@ -58,6 +58,7 @@ target_bindings
 snapshots
 snapshot_files
 blobs
+blob_deletions   磁碟上可能有檔案、但 blobs 沒有對應列的待回收項目
 conflicts
 instance         blob 儲存區 ID
 ```
@@ -80,8 +81,10 @@ $BLOB_DIR/<user_id>/ab/abcdef...
 ## Blob 清理
 
 1. 沒有任何 snapshot 引用的 blob 先標記時間，不立即刪除。
-2. 超過寬限期後鎖定該列，重新確認仍無引用，才刪除資料列與檔案。
-3. 建立 snapshot 時先寫入引用，再鎖定並檢查 blob 是否存在。因此清理要嘛看到引用而放棄，要嘛先完成而讓 client 重新上傳。
+2. 超過寬限期後鎖定該列，重新確認仍無引用，才刪除資料列，再刪除檔案。
+3. 刪除資料列與寫入 `blob_deletions` 在同一個 transaction；檔案刪除並 fsync 上層目錄後才移除該記錄，失敗則下次清理重試。
+4. 上傳在落盤前先寫入 `blob_deletions`，登記 `blobs` 時一併移除；落盤後、登記前中斷的檔案由下次清理回收。只要 `blobs` 有對應列就不刪檔。
+5. 建立 snapshot 時先寫入引用，再鎖定並檢查 blob 是否存在。因此清理要嘛看到引用而放棄，要嘛先完成而讓 client 重新上傳。
 
 pending、未解決衝突、已淘汰但仍在寬限期內的 snapshot 都算引用。
 
