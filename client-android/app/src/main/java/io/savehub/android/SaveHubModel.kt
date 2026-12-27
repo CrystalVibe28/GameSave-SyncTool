@@ -26,6 +26,8 @@ data class VersionList(
   val filter: HistoryFilter = HistoryFilter.COMPLETED
 )
 
+data class NoteEdit(val version: Version, val draft: String = version.note)
+
 data class Screen(
   val account: Account? = null,
   val root: String? = null,
@@ -38,6 +40,8 @@ data class Screen(
   val scan: Scan? = null,
   val review: Review? = null,
   val versions: VersionList? = null,
+  val noteEdit: NoteEdit? = null,
+  val stagedExport: StagedExport? = null,
   val historyFiles: HistoryFileList? = null,
   val conflicts: List<Conflict>? = null,
   val restore: RestorePlan? = null,
@@ -56,6 +60,8 @@ class SaveHubModel(application: Application) : AndroidViewModel(application) {
   private val operations = SyncRuntime.operations
   private val api = SyncRuntime.api(application)
   private val schedule = BackgroundSync(application)
+  private val snapshotNotes = SnapshotNotes(api)
+  private val snapshotExporter = SnapshotExporter(application, api)
   private val resolver = application.contentResolver
   private var library: Library? = null
   private var lastStorage: StorageInfo? = null
@@ -74,8 +80,12 @@ class SaveHubModel(application: Application) : AndroidViewModel(application) {
   private var live: Job? = null
 
   init {
-    viewModelScope.coroutineContext.job.invokeOnCompletion { library?.close() }
+    viewModelScope.coroutineContext.job.invokeOnCompletion {
+      snapshotExporter.cleanupAll()
+      library?.close()
+    }
     action("開啟遊戲庫") {
+      snapshotExporter.cleanupAll()
       api.restore()?.let { connect(it) } ?: Screen()
     }
   }
@@ -84,7 +94,10 @@ class SaveHubModel(application: Application) : AndroidViewModel(application) {
     Screen(account = current.account, root = job.root, pending = job)
 
   // transfer 表示這項操作會收發存檔，需要進度、取消，以及大量傳輸時的前景服務。
-  private fun action(label: String, recovery: Boolean = false, transfer: Boolean = false, work: (Screen) -> Screen) {
+  private fun action(
+    label: String, recovery: Boolean = false, transfer: Boolean = false, resumable: Boolean = true,
+    work: (Screen) -> Screen
+  ) {
     if (screen.busy != null) return
     val before = screen.copy(message = null, review = null, restore = null, sessionExpired = false)
     screen = before.copy(busy = label)
@@ -95,7 +108,7 @@ class SaveHubModel(application: Application) : AndroidViewModel(application) {
             val job = library?.dao?.pending()
             val result = when {
               job != null && !recovery -> recoveryScreen(job)
-              transfer -> api.track(Transfer(label) {
+              transfer -> api.track(Transfer(label, resumable = resumable) {
                 if (it.progress.value.total > LARGE_TRANSFER) TransferWorker.start(getApplication())
               }) { work(before) }
               else -> work(before)
@@ -201,6 +214,7 @@ class SaveHubModel(application: Application) : AndroidViewModel(application) {
       "empty_target_unconfirmed" -> "為避免清空遠端目標，已停止上傳"
       "latest_changed" -> "伺服器最新版已變更，請重新比對後再選擇"
       "conflict_already_resolved", "conflict_not_found" -> "此衝突已處理或不存在，已重新讀取清單"
+      "game_archived" -> "這款遊戲目前已封存，僅可瀏覽、還原或匯出"
       "snapshot_not_completed" -> "此版本尚未完成或已失效，無法執行操作"
       "snapshot_blobs_missing" -> "伺服器缺少部分存檔檔案，無法執行操作"
       "snapshot_not_found" -> "找不到指定版本，可能已被清理"
@@ -299,6 +313,7 @@ class SaveHubModel(application: Application) : AndroidViewModel(application) {
     schedule.disable()
     action("登出中") {
       val failure = runCatching { api.logout() }.exceptionOrNull()
+      snapshotExporter.cleanupAll()
       current.close()
       library = null
       Screen(message = if (failure != null) "已離開帳號，無法確認伺服器登出狀態" else null)
@@ -368,6 +383,7 @@ class SaveHubModel(application: Application) : AndroidViewModel(application) {
     if (screen.busy != null) return
     val folder = screen.folder
     when {
+      screen.stagedExport != null -> cancelExport()
       screen.restore != null -> screen = screen.copy(restore = null)
       screen.historyFiles != null -> screen = screen.copy(historyFiles = null, message = null)
       screen.conflicts != null -> screen = screen.copy(conflicts = null, message = null)
@@ -544,6 +560,86 @@ class SaveHubModel(application: Application) : AndroidViewModel(application) {
     updated.copy(message = listOfNotNull(message, updated.message).joinToString("\n"))
   }
 
+  fun editNote(version: Version?) {
+    if (screen.busy == null) screen = screen.copy(noteEdit = version?.let { NoteEdit(it) }, message = null)
+  }
+
+  fun updateNote(version: Version, rawNote: String) {
+    if (screen.busy != null) return
+    // 先記下草稿：送出失敗時畫面沿用操作前的狀態，會帶著草稿重新開啟編輯視窗。
+    screen = screen.copy(noteEdit = NoteEdit(version, rawNote))
+    sendNote(version, rawNote)
+  }
+
+  private fun sendNote(version: Version, rawNote: String) = action("更新版本備註") { state ->
+    val game = checkNotNull(state.game)
+    val list = checkNotNull(state.versions)
+    check(list.source == Source.HISTORY) // 編輯期間清單可能已被動重讀，版本是否仍存在由伺服器判定
+    val updated = snapshotNotes.update(game.id, version.id, rawNote)
+    val success = if (updated.note.isEmpty()) "已清空版本備註。" else "已更新版本備註。"
+    try {
+      current.refreshGame(game.id)
+      val items = current.history(game.id, list.filter)
+      cached(game.id).copy(versions = list.copy(versions = items), message = success)
+    } catch (e: Exception) {
+      val fallbackItems = list.versions.map { if (it.id == updated.id) updated else it }
+      state.copy(
+        versions = list.copy(versions = fallbackItems), noteEdit = null,
+        message = "$success 但重新整理歷史清單失敗，目前顯示剛儲存的內容。\n${explain(e)}",
+        sessionExpired = isSessionExpiredError(e)
+      )
+    }
+  }
+
+  fun prepareExport(version: Version) = action("下載並驗證版本匯出檔", transfer = true, resumable = false) { state ->
+    val game = checkNotNull(state.game)
+    val list = checkNotNull(state.versions)
+    check(list.source == Source.HISTORY && version in list.versions)
+    val targets = runCatching {
+      current.refreshGame(game.id)
+      current.dao.targets(game.id)
+    }.getOrElse { state.targets }
+    val staged = snapshotExporter.downloadAndVerify(game, version, targets)
+    state.copy(targets = targets, stagedExport = staged)
+  }
+
+  fun saveExport(uri: Uri) {
+    if (screen.stagedExport != null) return writeExport(uri)
+    // 選擇位置期間程序可能被終止，私有暫存已清除，只剩檔案供應者剛建立的空檔。
+    viewModelScope.launch {
+      val deleted = withContext(Dispatchers.IO) { snapshotExporter.deleteLeftover(resolver, uri) }
+      while (screen.busy != null) delay(500)
+      screen = screen.copy(
+        message = "選擇位置期間 app 可能被系統終止，匯出暫存檔已清除，請重新匯出。" +
+          if (deleted) "" else "所選位置若留有剛建立的空檔，請確認後手動刪除。"
+      )
+    }
+  }
+
+  // recovery：匯出不碰遊戲存檔，背景還原中斷時仍應寫完，否則會留下空檔。
+  private fun writeExport(uri: Uri) = action(
+    "寫入並驗證匯出 ZIP", recovery = true, transfer = true, resumable = false
+  ) { state ->
+    val staged = checkNotNull(state.stagedExport) { "沒有待儲存的匯出檔，請重新匯出" }
+    try {
+      val result = snapshotExporter.writeToSaf(resolver, uri, staged, current.dao.bindings())
+      snapshotExporter.cleanup(staged)
+      state.copy(stagedExport = null, message = formatExportSuccessMessage(result))
+    } catch (e: RejectedDestinationException) {
+      state.copy(message = e.message)
+    } catch (e: Exception) {
+      snapshotExporter.cleanup(staged)
+      state.copy(stagedExport = null, message = explain(e))
+    }
+  }
+
+  fun cancelExport() {
+    if (screen.busy != null) return
+    val staged = screen.stagedExport ?: return
+    screen = screen.copy(stagedExport = null, message = null)
+    viewModelScope.launch(Dispatchers.IO) { snapshotExporter.cleanup(staged) }
+  }
+
   fun restore(plan: RestorePlan) = action("驗證檔案、備份並套用版本", transfer = true) {
     val result = Restore(current, api, documents()).apply(plan)
     cached(plan.scan.game.id).copy(message = result)
@@ -630,6 +726,7 @@ class SaveHubModel(application: Application) : AndroidViewModel(application) {
     if (device.isCurrent) {
       schedule.disable()
       runCatching { api.logout() }
+      snapshotExporter.cleanupAll()
       current.close()
       library = null
       lastStorage = null

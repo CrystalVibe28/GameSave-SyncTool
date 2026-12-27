@@ -3,6 +3,7 @@
 mod auto_sync;
 mod diagnostics;
 mod secrets;
+mod updater;
 
 use std::error::Error as StdError;
 use std::path::PathBuf;
@@ -497,6 +498,7 @@ fn setup(app: &mut tauri::App) -> Result<(), Box<dyn StdError>> {
         remote: remote.clone(),
         wake: wake.clone(),
     });
+    updater::init(app);
     let handle = app.handle().clone();
     app.notification().on_action(move |_| show(&handle))?;
     let handle = app.handle().clone();
@@ -599,7 +601,10 @@ fn main() {
             choose,
             publish,
             conflicts,
-            resolve
+            resolve,
+            updater::updater_status,
+            updater::updater_check,
+            updater::updater_install
         ])
         .run(tauri::generate_context!())
         .expect("無法啟動 SaveHub");
