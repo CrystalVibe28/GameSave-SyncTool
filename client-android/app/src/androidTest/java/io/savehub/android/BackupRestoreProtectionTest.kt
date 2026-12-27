@@ -77,6 +77,8 @@ class BackupRestoreProtectionTest {
     stage(backups, "new")
     backups.apply(plan, latest = null) { }
     val backup = library.dao.backups(game.id).single()
+    // 真實套用中斷時 journal 仍在，Backup 列尚未寫入。
+    library.dao.forgetBackup(backup.id)
     library.dao.begin(
       RestoreJob(gameId = game.id, backupId = backup.id, root = treeUri.toString(), digest = backup.digest, started = 1, writing = 1)
     )
@@ -100,6 +102,8 @@ class BackupRestoreProtectionTest {
     stage(backups, "new")
     backups.apply(plan, latest = null) { }
     val backup = library.dao.backups(game.id).single()
+    // keepUnknown 復原結束時會再寫入同一 Backup.id，須先回到套用中斷、尚未入庫的狀態。
+    library.dao.forgetBackup(backup.id)
     library.dao.begin(
       RestoreJob(gameId = game.id, backupId = backup.id, root = treeUri.toString(), digest = backup.digest, started = 1, writing = 0)
     )
