@@ -182,6 +182,7 @@ class Upload(private val library: Library, private val api: Api, private val doc
     }
     val limit = created.getLong("maxUploadBytes").coerceAtMost(2L * 1024 * 1024)
     check(limit > 0)
+    api.transfer.value?.begin(missing.sumOf { it.size })
     for (entry in missing) transfer(entry, limit)
     check(scan(game).targets == current.targets) { "上傳期間存檔已變更，請重新掃描" }
     // 送出 complete 前先保存 snapshotId，回應遺失時才能確認結果。
