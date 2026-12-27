@@ -40,10 +40,21 @@ import java.time.ZoneId
 import java.time.format.DateTimeFormatter
 
 class MainActivity : ComponentActivity() {
+  private val model by lazy { ViewModelProvider(this)[SaveHubModel::class.java] }
+
+  override fun onStart() {
+    super.onStart()
+    model.onForeground(true)
+  }
+
+  override fun onStop() {
+    model.onForeground(false)
+    super.onStop()
+  }
+
   override fun onCreate(savedInstanceState: Bundle?) {
     super.onCreate(savedInstanceState)
     enableEdgeToEdge()
-    val model = ViewModelProvider(this)[SaveHubModel::class.java]
     setContent {
       val colors = if (isSystemInDarkTheme()) darkColorScheme(
         primary = Color(0xFF8FB0FF), onPrimary = Color(0xFF101A30),
@@ -162,13 +173,16 @@ private fun SaveHub(model: SaveHubModel) {
       }
     }
   }
-  state.busy?.let {
+  state.busy?.let { label ->
+    val transfer by model.transfer.collectAsState()
     AlertDialog(
-      onDismissRequest = {}, confirmButton = {},
+      onDismissRequest = {},
+      confirmButton = { transfer?.let { TextButton(onClick = it::cancel) { Text("取消傳輸") } } },
       text = {
         Column(verticalArrangement = Arrangement.spacedBy(16.dp)) {
-          Text(it)
-          LinearProgressIndicator(Modifier.fillMaxWidth())
+          Text(label)
+          transfer?.let { TransferProgress(it, waiting = it.label != label) }
+            ?: LinearProgressIndicator(Modifier.fillMaxWidth())
         }
       }
     )
@@ -182,6 +196,20 @@ private fun Panel(content: @Composable ColumnScope.() -> Unit) {
   Surface(Modifier.fillMaxWidth(), shape = MaterialTheme.shapes.large) {
     Column(Modifier.padding(18.dp), verticalArrangement = Arrangement.spacedBy(10.dp), content = content)
   }
+}
+
+@Composable
+private fun TransferProgress(transfer: Transfer, waiting: Boolean) {
+  val progress by transfer.progress.collectAsState()
+  val context = LocalContext.current
+  if (waiting) Hint("正在等待「${transfer.label}」完成。")
+  if (progress.total == 0L) {
+    LinearProgressIndicator(Modifier.fillMaxWidth())
+    return
+  }
+  LinearProgressIndicator(progress = { progress.done.toFloat() / progress.total }, modifier = Modifier.fillMaxWidth())
+  Hint("${Formatter.formatFileSize(context, progress.done)} / ${Formatter.formatFileSize(context, progress.total)}")
+  Hint("取消後會保留已傳輸的部分。已開始寫入本機時會先完成，避免存檔不完整。")
 }
 
 @Composable
@@ -257,6 +285,7 @@ private fun Games(model: SaveHubModel, state: Screen, pickRoot: () -> Unit) {
         SavePathGuide()
       }
     }
+    item { Panel { BackgroundSyncSettings(model.background, model::setBackground) } }
     item {
       Row(verticalAlignment = Alignment.CenterVertically) {
         Heading("我的遊戲 · ${state.games.size}")

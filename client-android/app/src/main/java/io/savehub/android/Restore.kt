@@ -99,7 +99,8 @@ class Restore(private val library: Library, private val api: Api, private val do
     if (plan.changes.isNotEmpty()) documents.verifyWrite()
   }
 
-  fun apply(plan: RestorePlan): String {
+  // guard 在下載與備份之後、第一次寫入本機之前執行，供背景同步確認仍可繼續。
+  fun apply(plan: RestorePlan, guard: () -> Unit = {}): String {
     val gameId = plan.scan.game.id
     val backups = Backups(library, documents, gameId)
     val needed = plan.changes.mapNotNull { it.new }.toSet()
@@ -107,16 +108,21 @@ class Restore(private val library: Library, private val api: Api, private val do
     val backup = if (plan.source == Source.BACKUP) {
       checkNotNull(dao.backups(gameId).find { it.id == plan.version.id }) { "找不到本機備份" }
     } else null
+    if (backup == null) api.transfer.value?.begin(needed.sumOf { it.size })
     for (blob in needed) {
       if (backup != null) backups.stageBackup(backup, blob)
       else api.download(blob, File(backups.stage, blob.hash))
     }
     val latest = plan.version.id.takeIf { plan.advanceBase }
     try {
-      backups.apply(plan, latest) { verify(plan) }
+      backups.apply(plan, latest) {
+        verify(plan)
+        guard()
+        api.transfer.value?.check()
+      }
     } catch (e: Exception) {
       val root = plan.filePick != null && plan.changes.any { it.location.path == "." }
-      if (root) {
+      if (root && e !is TransferCancelled) {
         val kept = if (dao.pending() == null) "已保留原檔。" else "套用中斷，請先復原。"
         throw IllegalStateException(
           "無法寫入單檔目標「${plan.filePick!!.targetKey}」，$kept${e.message ?: "請檢查寫入權限或改用內部儲存空間。"}",
