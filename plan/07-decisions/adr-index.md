@@ -110,7 +110,7 @@
 
 ## ADR-018：遊戲清單採自架伺服器內建清單、匯入更新與 NAS 管理員審核
 
-決策：Phase 5 遊戲規則清單內建於 NAS 的 Go API server 與 PostgreSQL（migration `0012_game_catalog.sql`），不另建公有多租戶服務，也不由 server 對外連線抓取清單。資料格式與 Rust `savehub-core` 的 `Catalog` / `CatalogGame` 對齊；NAS 管理者以本機指令 `savehub-api catalog` 審核、駁回、匯入更新與匯出已核准清單（匯入與匯出格式即 Rust `Catalog` JSON）。投稿一律預設 `pending`，只有本機管理指令能改變審核狀態。
+決策：Phase 5 遊戲規則清單內建於 NAS 的 Go API server 與 PostgreSQL（migration `0012_game_catalog.sql`），不另建公有多租戶服務，也不由 server 對外連線抓取清單。資料格式與 Rust `savehub-core` 的 `Catalog` / `CatalogGame` 對齊；NAS 管理者以本機指令 `savehub-api catalog` 審核、駁回、匯入更新與匯出已核准清單（匯入與匯出格式即 Rust `Catalog` JSON）。投稿一律預設 `pending`，只有本機管理指令能改變審核狀態。能在 NAS 執行指令的人即為管理員，不新增 `is_admin` 欄位。匯入由管理員執行，執行即代表已審核；核准投稿若會覆寫內容不同的既有規則，須另加 `--on-conflict update`。初始清單隨 server 內建，升級時只補入缺少的規則，不覆寫已核准內容。
 
 理由：自架 NAS 必須在離線環境可用，不引入外連依賴或公有多租戶營運成本；審核入口留在 NAS 本機可避免外網 HTTPS 暴露審核端點，並確保未審投稿不會進入一般搜尋。
 

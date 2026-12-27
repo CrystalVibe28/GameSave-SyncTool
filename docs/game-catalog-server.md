@@ -16,11 +16,7 @@
 
 ## 2. 與 Rust 遊戲清單格式的對齊
 
-本分支開發過程中，透過 `git show` 讀取本地 `t3/game-catalog-detection` 分支的提交（**未合併其分支、未修改其工作區**）：
-
-- `23106e2` `feat(core): 新增版本化公共遊戲清單與載入驗證`（`crates/savehub-core/src/catalog.rs`、`data/game-catalog.json`）
-- `653d7a8` `feat(core): 實作平台存檔偵測與規則建議`（`detection.rs`）
-- `0dcb191` `feat(core): 實作建議確認與同步目標套用介面`（`confirmation.rs`，讀取時分支 HEAD 為 `0dcb191061f3b25ff84a11388d585745d0442b8c`）
+對齊基準是 `t3/game-catalog-detection` 的 `565b1591eb44486ff31ed722f4fe1f5ec31df8c6`（`crates/savehub-core/src/catalog.rs` 與 `data/game-catalog.json`）。本分支只以 `git show` 讀取，沒有合入該分支。
 
 後端資料結構與該分支 `catalog.rs` 的 serde 結構**逐欄位對齊**（camelCase、`deny_unknown_fields` 對應 Go `DisallowUnknownFields`、OpenAPI `additionalProperties: false`）：
 
@@ -38,13 +34,11 @@
 Server 驗證以 Rust `Catalog.validate()` / `validate_game` / `validate_profile` / `validate_patterns` 為基準，並額外加上安全限制。因此**所有通過 server 驗證並匯出的規則，必定通過 Rust `Catalog::from_json_str` 驗證**。額外限制如下：
 
 1. **平台值**：`profiles[].platforms` 與查詢參數 `platform` 只接受 `windows`、`linux`。
-   - 原因：Rust `catalog.rs` 的 `Platform` enum 在 `0dcb191` 只有 `Windows`、`Linux`。若 server 接受 `android` 並匯出，Rust `Catalog::from_json_str` 會因未知 variant 而解析失敗。
-   - Android（Winlator / mtool 本地遊戲庫）若要套用清單，需待後續 Rust `Platform` 擴充或整合階段定義對應關係（見第 9 節）。
-2. **Glob 取交集**：pattern 同時須符合 Rust `validate_patterns`（相對路徑、無空片段或 `..`、非 `./` 開頭、非絕對路徑、`includePatterns` 非空）與跨平台 `portableGlob` 子集（對齊 `b24a8fe` / `dbf9a8f`：每段最多一個 `*`、開頭 `**/`、結尾 `/**`，不含 `?` `[]` `{}` `\`，不分大小寫）。
-   - 這保證規則之後轉成伺服器 `sync_targets` 時，不論 `fix/server-snapshot-integrity` 是否已合入，`POST /sync-targets` 與 `PUT /sync-targets/{id}` 都不會因 glob 格式回 400。
-   - Rust 內建 `game-catalog.json` 中使用的所有 pattern（`*.rpgsave`、`*.rmmzsave`、`Save*.rvdata2`、`*.zip`、`*.sav`、`*.plr` 等）都已在此交集內。
-3. **路徑額外拒絕**：除 Rust `validate_rel_path` 規則（空字串 `""` 代表基底本身、拒絕 `.`/`..`、開頭結尾 `/`、反斜線、控制字元、`< > : " | ? *`、任何片段大小寫為 `.savehub`、全長 1024 bytes、單片段 255 bytes）外，額外拒絕開頭 `~` 與 `$`、`%`（防止家目錄或環境變數路徑），且 `kind=file` 的 `relativePath` 不可是腳本或可執行檔副檔名（`.exe` `.bat` `.cmd` `.ps1` `.sh` `.bash` `.msi` `.dll` `.com` `.scr`）。
-4. **文字欄位安全**：`name`、`aliases`、`engine`、`sources[].title`、`profiles[].note` 拒絕控制字元、反斜線、開頭 `/` 或 `~`、磁碟機前綴（如 `C:`）、反引號 `` ` `` 或 `$(` 指令替換語法，以及疑似憑證標記（`-----BEGIN `、`password=`、`token=`、`api_key=`、`authorization:` 等，不分大小寫）。
+   - 原因：Rust `catalog.rs` 的 `Platform` enum 只有 `Windows`、`Linux`。若 server 接受 `android` 並匯出，Rust `Catalog::from_json_str` 會因未知 variant 而解析失敗。
+   - Android（Winlator / mtool 本地遊戲庫）若要套用清單，需待後續 Rust `Platform` 擴充或整合階段定義對應關係（見第 7 節）。
+2. **Glob**：與 Rust `validate_patterns` 相同，並直接呼叫同步目標使用的 `portableGlob`，因此規則轉成同步目標時不會被拒絕。
+3. **路徑額外拒絕**：除 Rust `validate_rel_path` 規則（空字串 `""` 代表基底本身、拒絕 `.`/`..`、開頭結尾 `/`、反斜線、控制字元、`< > : " | ? *`、任何片段大小寫為 `.savehub`、片段以空白或 `.` 結尾、全長 1024 bytes、單片段 255 bytes）外，額外拒絕開頭 `~` 與 `$`、`%`（防止家目錄或環境變數路徑），且 `kind=file` 的 `relativePath` 不可是腳本或可執行檔副檔名（`.exe` `.bat` `.cmd` `.ps1` `.sh` `.bash` `.msi` `.dll` `.com` `.scr`）。
+4. **文字欄位安全**：`name`、`aliases`、`engine`、`sources[].title`、`profiles[].note` 拒絕控制字元、反斜線、開頭 `/` 或 `~`、磁碟機路徑（如 `C:/`）、反引號 `` ` `` 或 `$(` 指令替換語法，以及疑似憑證標記（`-----BEGIN `、`password=`、`token=`、`api_key=`、`authorization:` 等，不分大小寫）。
 
 ### 大小與數量上限總表
 
@@ -75,19 +69,23 @@ Server 驗證以 Rust `Catalog.validate()` / `validate_game` / `validate_profile
 
 ## 3. 資料表與 migration
 
-Migration 檔案：`server/internal/server/migrations/0012_game_catalog.sql`（`Migrate` 透過 `//go:embed migrations/*.sql` 自動收錄，無須修改 `maintenance.go`）。
+Migration 檔案：`server/internal/server/migrations/0012_game_catalog.sql`（`Migrate` 透過 `//go:embed migrations/*.sql` 自動收錄）。
 
-- `game_catalog_state`：單列資料表（`only_row`），保存全域已核准清單 `revision`（初始 1，內容有實際新增/更新時 +1）。
+- `game_catalog_state`：單列資料表（`only_row`）。`revision` 是已核准清單的版本，內容有實際新增或更新時 +1；`seed_revision` 是已補入的內建種子版本。
 - `game_catalog_entries`：已核准規則（一般搜尋唯一查詢來源）。
   - `id uuid`（server 內部 UUID）、`slug`（`CatalogGame.id`，UNIQUE）、`name`、`aliases`（`text[]`）、`data`（完整 `CatalogGame` JSONB）、`version`（同 slug 內容實際改變才 +1）、`created_at`、`updated_at`。
 - `game_catalog_submissions`：投稿（與已核准表完全隔離）。
   - `id uuid`、`user_id`（`ON DELETE CASCADE`）、`slug`、`status`（`pending` / `approved` / `rejected`，預設 `pending`）、`data`（`CatalogGame` JSONB）、`review_note`、`catalog_entry_id`（核准後連結到 `game_catalog_entries`，可為 NULL）、`created_at`、`reviewed_at`。
   - `CHECK` 約束保證 `pending` 時 `reviewed_at IS NULL`，其餘狀態 `reviewed_at IS NOT NULL`。
+  - 部分唯一索引保證同一使用者對同一 slug 最多一筆 `pending` 投稿，同時送出兩筆時也成立。
 
-### 與其他分支 migration 的交界（整合時注意）
+### 內建種子
 
-- 本 migration 依任務指定編號為 `0012_game_catalog.sql`。`Migrate` 依檔名排序執行，並檢查 `schema_migrations` 內是否存在本次 binary 未收錄的 migration 名稱（存在則回報「資料庫由較新的版本建立，不支援降版」）。
-- 若合入含有 `0002`–`0011` migration 的其他分支，**最終合入 `master` 的 `migrations/` 目錄必須完整包含所有先前已套用過的 migration 檔案**，不可只留 `0001` 與 `0012` 就對已套用其他 migration 的資料庫啟動舊 binary。
+Server 內嵌 `server/internal/server/seed/game-catalog.json`（目前 7 筆），`Migrate` 套用 migration 後補入，因此全新安裝不需任何操作就能搜尋。
+
+- 同一個種子 `revision` 只處理一次；升級後種子 `revision` 變大時才會再補一次。
+- 只新增缺少的規則，**不覆寫**清單中已有的同 slug 規則。升級後若要採用新版種子對既有規則的修正，由管理員以 `catalog import` 匯入該檔案。
+- 補入失敗只記錄 `game catalog seed failed`，不會讓服務無法啟動，下次啟動時重試。
 
 ## 4. HTTP API（OpenAPI）
 
@@ -96,6 +94,7 @@ Migration 檔案：`server/internal/server/migrations/0012_game_catalog.sql`（`
 | 方法與路徑 | 說明 | 主要錯誤碼 |
 | --- | --- | --- |
 | `GET /api/v1/game-catalog/entries` | 查詢**已核准**規則；查詢參數 `q`（名稱、slug、引擎或別名子字串，不分大小寫）、`platform`（`windows` 或 `linux`）、`page`、`perPage` | 400 `validation_error`、401 |
+| `GET /api/v1/game-catalog/bundle` | 下載完整的已核准清單，body 就是 Rust `Catalog` JSON，與 `catalog export` 相同 | 401 |
 | `GET /api/v1/game-catalog/entries/{entryId}` | 依 server 規則 UUID 取得單筆已核准規則 | 401、404 `game_catalog_entry_not_found` |
 | `POST /api/v1/game-catalog/submissions` | 投稿一筆 `CatalogGame`；**強制建立為 `pending`** | 400 `validation_error`、401、409 `game_catalog_duplicate_submission`（同使用者同 slug 已有 pending 投稿）、429 `rate_limited` |
 | `GET /api/v1/game-catalog/submissions` | 列出**本人**投稿；查詢參數 `status`（選填 `pending`/`approved`/`rejected`）、`page`、`perPage`；新到舊排序 | 400、401 |
@@ -104,7 +103,7 @@ Migration 檔案：`server/internal/server/migrations/0012_game_catalog.sql`（`
 ### 安全與隱私保證
 
 - 投稿 body 直接 decode 進 `catalogGame`（不是外層包 `status` 的 DTO）並開啟 `DisallowUnknownFields()`，因此即使投稿者塞入 `"status": "approved"` 或 `"script": "..."` 也只會得到 400 `validation_error`，**永不可能由 client 指定審核狀態**。
-- `game_catalog_submissions` 與 `game_catalog_entries` 是兩張表；只有本機管理指令 `approve` 與 `import` 會寫入 `game_catalog_entries`。
+- `game_catalog_submissions` 與 `game_catalog_entries` 是兩張表；只有內建種子與本機管理指令 `approve`、`import` 會寫入 `game_catalog_entries`。
 - 查詢與投稿回應不暴露他人身分（`GameCatalogSubmission` 不含 `userId`）。
 
 ### 回應範例
@@ -170,7 +169,7 @@ Migration 檔案：`server/internal/server/migrations/0012_game_catalog.sql`（`
 ```text
 savehub-api catalog list [--status pending|approved|rejected|all] [--limit N]
 savehub-api catalog show <submissionId>
-savehub-api catalog approve <submissionId> [--note <文字>]
+savehub-api catalog approve <submissionId> [--note <文字>] [--on-conflict error|update]
 savehub-api catalog reject <submissionId> --reason <文字>
 savehub-api catalog import [--on-conflict update|skip|error] <Catalog JSON 路徑或 ->
 savehub-api catalog export [Catalog JSON 路徑或 -]
@@ -178,10 +177,8 @@ savehub-api catalog export [Catalog JSON 路徑或 -]
 
 - 旗標可放在位置參數前或後（自訂解析器，支援 `--flag value` 與 `--flag=value`）。
 - `list` 預設列出 `pending` 投稿（`--limit` 預設 50、範圍 1–200），以 TSV 印出 `ID / STATUS / SLUG / NAME / USER / CREATED_AT`。
-- `show` 以美化 JSON 印出投稿內容、`username`，並附 `existingEntryVersion`：
-  - `null` 表示此 slug 尚未在已核准清單中（核准後為新增）；
-  - 數字表示已存在同 slug 已核准規則（目前版本），核准將會覆寫其內容並使版本 +1。管理者應先 `show` 檢視再決定核准或駁回。
-- `approve`：只在 `pending` 狀態可執行（transaction 內 `FOR UPDATE` 鎖定）。核准後將規則 upsert 至已核准表（此時視為同樣更新已核准內容），投稿狀態改 `approved`、記錄 `catalog_entry_id` 與 `reviewed_at`。非 `pending` 投稿重複核准或駁回會回錯。
+- `show` 印出投稿內容、`username` 與 `existingEntry`。`existingEntry` 是清單中同 slug 的現有規則，`null` 表示核准後為新增；不是 `null` 時請先比較兩者。
+- `approve`：只能核准 `pending` 投稿。清單已有同 slug 且**內容不同**的規則時預設拒絕，投稿維持 `pending`；確認要覆寫才加 `--on-conflict update`，該規則 `version` +1。
 - `reject`：必須提供非空白 `--reason`（1–500 字），投稿者可在 `GET /game-catalog/submissions` 的 `reviewNote` 看到原因。
 
 ### Docker Compose 操作範例
@@ -268,61 +265,57 @@ docker compose -f deploy/compose.yaml exec -T savehub-api savehub-api catalog ex
 
 | `--on-conflict` | 不同內容衝突時行為 | 適用情境 |
 | --- | --- | --- |
-| `update`（預設） | 以匯入內容覆寫既有已核准內容，`version` + 1，結果記為 `updated` | 例行匯入更新清單版本 |
+| `update`（預設） | 以匯入內容覆寫既有已核准內容，`version` + 1，結果記為 `updated`，並印出被覆寫的 slug | 例行匯入更新清單版本 |
 | `skip` | 保留本 NAS 既有已核准內容不變，結果記為 `skipped` | 只想補充新遊戲、不覆蓋本機已調整規則 |
 | `error` | 立即回傳錯誤並讓**整個 transaction 回滾**（含本次已處理的其他筆也不會寫入） | 希望嚴格檢查本地自訂規則與外部更新是否衝突 |
 
 - **全域 `revision` 遞增**：一次 `import` 或 `approve` 只要有任何一筆 `inserted` 或 `updated`（`inserted + updated > 0`），`game_catalog_state.revision` 就 +1（每次操作最多 +1，不是每筆 +1）；若全部為 `unchanged` / `skipped` 則不變。
 - **匯入檔中的 `revision`**：只驗證 `>= 1` 格式，不直接採用為伺服器 revision（避免外部檔案把本機 revision 倒轉）；匯出時輸出的是本 NAS 目前的 `revision`。
-- **原子性與檔案安全**：匯入在單一 DB transaction 中執行（任何寫入失敗整批回滾）。匯出以單一唯讀 transaction 讀取 `revision` 與所有規則，按 `slug` 排序後輸出（不含任何本機 DB UUID 或投稿者身分），寫入指定檔案時先寫同目錄暫存檔（權限 `0600`）再原子 rename，避免留下半個檔案。匯出時若已核准清單為 0 筆會回錯（因 Rust `Catalog` 要求至少 1 筆 `games`）。
+- **大小保護**：核准或匯入後，整份清單若會超過 10,000 筆或 4 MiB 就整批回滾，否則所有 Rust client 都會拒絕載入。
+- **原子性與檔案安全**：匯入在單一 transaction 中執行，任何失敗都整批回滾。匯出的 `revision` 與規則由同一個 SQL 讀出，不含 DB UUID 或投稿者身分；寫入檔案時先寫暫存檔（權限 `0600`）再改名，避免留下半個檔案。
 
 ## 7. 各端整合指南
 
 ### Rust 客戶端（Windows GUI / Linux CLI，`savehub-core`）
 
-`GET /game-catalog/entries` 回傳的每個 `entry.game` 就是一個完整的 `CatalogGame` JSON。要把多筆結果餵給現成的 `Detector`（其建構子會呼叫 `catalog.validate()`），只需組成 `Catalog` JSON：
+`GET /api/v1/game-catalog/bundle` 的 body 就是 `Catalog` JSON，沒有外層：
 
 ```rust
-use serde_json::json;
-use savehub_core::catalog::Catalog;
-use savehub_core::detection::Detector;
-
-// 建議以 perPage=100 逐頁拉取，並確認每一頁回傳的 revision 相同（若中途 revision 變了，重拉一次即可）：
-let entries_json = json!({
-    "schemaVersion": 1,
-    "revision": page_revision, // GET /entries 回應頂層的 revision
-    "games": collected_entries.iter().map(|e| e["game"].clone()).collect::<Vec<_>>(),
-})
-.to_string();
-
-// 這一步同時完成完整驗證與載入；之後可將此 JSON 存到本機 cache 供離線使用
-let catalog = Catalog::from_json_str(&entries_json)?;
+let text = /* GET /api/v1/game-catalog/bundle 的 body */;
+let catalog = Catalog::from_json_str(&text)?;   // 驗證通過後才把 text 寫入本機快取
 let detector = Detector::new(&catalog)?;
 ```
 
-- **查詢後使用**：`Catalog::search(query)` 本身就能依名稱、別名、`id`、引擎搜尋；離線時直接對快取的 `Catalog` 呼叫 `search` 或 `Detector::detect` 即可，不需聯網。
-- **套用規則**：沿用 `t3/game-catalog-detection` 的 `Detector` → `ConfirmationDraft` → `confirm` → `apply` 流程（使用者明確確認後才建立遊戲/同步目標並以 `linked=false` 綁定，不會自動同步）。因為 server 已用 portable glob 子集驗證過 `includePatterns`/`excludePatterns`，`confirmation.rs` 呼叫 server `update_target` 時不會觸發 portable glob 400。
-- **`sources` URL**：只供 UI 顯示「來源參考」連結，由使用者點擊才開啟瀏覽器；server 與 client core 都不應自動抓取這些 URL 的內容當成規則或腳本。
+- **離線與失敗**：拉取或驗證失敗時沿用最後一份通過驗證的快取，沒有快取則用 `Catalog::builtin()`。清單問題不可擋住手動同步。
+- **判斷更新**：以 `GET /game-catalog/entries?perPage=1` 的 `revision` 與快取比較，**不同就整份取代**，不要用「較大才取代」。快取須以 server 位址區分。原因：
+  - server 的 `revision` 是該台 NAS 自己的計數（全新安裝補入種子後為 2），與 Rust 內建清單的 `revision` 是兩套編號，不可互相比較；
+  - NAS 從備份還原後，`revision` 可能變小。
+- **搜尋**：離線用 `Catalog::search`；線上可用 `GET /game-catalog/entries?q=`。兩者比對的欄位相同（名稱、別名、`id`、引擎），但排序不同：Rust 依相符程度，server 依名稱。
+- **套用規則**：沿用 `Detector` → `ConfirmationDraft` → `confirm` → `apply`，由使用者確認後才建立並綁定。清單的 glob 與同步目標用同一個 `portableGlob` 檢查，`update_target` 不會因格式被拒。
+- **投稿**：把一筆 `CatalogGame` 直接 POST 到 `/game-catalog/submissions`，不要加外層。
+- **`sources` URL**：只供使用者點擊，server 與 client 都不可自動抓取。
 
-### OpenAPI 契約對應
+### 與 `docs/game-catalog.md` 第 7 節建議的差異
 
-- `api/openapi.yaml` 新增 tag `game-catalog`、4 個路徑（共 5 個 method-path 端點）與 schema：`CatalogSlug`、`CatalogGlobPattern`、`CatalogSourceKind`、`CatalogSourceReference`、`CatalogTarget`、`CatalogProfile`、`CatalogGame`、`CatalogBundle`、`GameCatalogEntry`、`GameCatalogEntryListResponse`、`GameCatalogSubmissionStatus`、`GameCatalogSubmission`、`GameCatalogSubmissionListResponse`。
-- 所有 `Catalog*` 物件都設了 `additionalProperties: false`，與 server 的 `DisallowUnknownFields()` 一致；產生 OpenAPI client 時可對應到含 `deny_unknown_fields` 的模型。
-- `ErrorCode` enum 新增：`game_catalog_entry_not_found`、`game_catalog_submission_not_found`、`game_catalog_duplicate_submission`。
-- 既有 `TestRoutesMatchOpenAPI` 會比對 `routes()` 與 YAML 路徑，兩者已同步新增相同 5 條 method-path。
+`t3/game-catalog-detection`（`565b159`）的文件第 7 節是實作前的建議。實際的管理方式以 NAS 本機指令為準，差異如下；串接時請依本文件：
 
-## 8. 程式交界與未竟整合事項
+| 第 7 節建議 | 實際實作 | 原因 |
+| --- | --- | --- |
+| `users.is_admin` 與 `/api/v1/admin/catalog/*` | 沒有管理員欄位，也沒有任何管理端點；能在 NAS 上執行 `savehub-api` 的人就是管理員 | 與 ADR-017 建立帳號的方式一致，審核入口不暴露到外網 |
+| 匯入檔先存成 `pending_review`，再另外批准 | 匯入由管理員在本機執行，執行即代表已審核並立即生效；執行前請先檢查檔案，或先用 `--on-conflict error` 確認不會覆寫 | 匯入者與審核者是同一人，不需要兩段式流程 |
+| 整份清單版本表 `game_catalog_versions` | 逐筆保存 `game_catalog_entries`，另有逐筆投稿的 `game_catalog_submissions` | 需要一般使用者逐筆投稿與審核 |
+| `GET /api/v1/catalog` | `GET /api/v1/game-catalog/bundle`，body 同樣是未包裝的 `Catalog` | 與其他清單端點放在同一個路徑下 |
+| `ETag` / `304` | 未實作，改以 `revision` 判斷 | 原本就列為選用 |
 
-### 對既有檔案的最小修改
+### Android
 
-- `server/internal/server/server.go`：`routes()` 只在回傳 slice 尾端接上 `s.catalogRoutes()...`（2 行 diff）。新增路由全部定義於新檔 `catalog.go`。
-- `server/cmd/savehub-api/main.go`：新增 `catalog` 子指令白名單與分派到 `srv.RunCatalogAdmin(ctx, args, os.Stdin, os.Stdout)`，並在 `usage` 字串加一行說明（約 10 行 diff）。所有 CLI 邏輯都在新檔 `catalog_admin.go`。
-- `server/internal/server/migrations/0012_game_catalog.sql`：獨立 migration；`0001_init.sql` 與 `maintenance.go` 未更動。
-- `server/internal/server/games.go` 與 `paths.go`：**未更動**（重用同 package 既有的 `targetKeyRE` 與 `checkPath` 概念，其中 catalog 相對路徑改用與 Rust 完全對齊的 `checkCatalogRelPath`；`catalogPortableGlob` 採獨立函式名，避免與 `b24a8fe` 的 `portableGlob` 在合併時重複定義）。
+`platforms` 只有 `windows` 與 `linux`，查詢 `platform=android` 會回 400。Winlator / mtool 若要使用清單，可在 Kotlin 解析同一份 JSON，只取 `base=game_root` 的 profile（例如 RPG Maker），並限於 SAF 已授權的目錄；其他 `base` 沒有對應的 Android 位置。要新增平台值必須先改 Rust `Platform`，否則所有既有 Rust client 會拒絕整份清單。
 
-### 未竟整合事項（後續另派整合或驗證）
+## 8. 整合注意事項
 
-1. **Rust / 其他客戶端 API 呼叫層**：本任務只實作後端、migration、OpenAPI 與文件；`crates/savehub-core/src/api.rs` 的 HTTP client method（如 `catalog_entries` / `submit_catalog`）與 GUI / CLI UI 接入尚未實作（屬於 `t3/game-catalog-detection` 或後續 client 整合工作）。Rust 端的 `catalog.rs` 目前也還沒有「從 server 拉取並合併本機快取」的專用函式，客戶端可依第 7 節片段先組出 `Catalog` JSON 再交給 `Catalog::from_json_str`。
-2. **Android / 平台列舉**：Rust `catalog::Platform` 目前只有 `windows`、`linux`，本後端為保持匯入/匯出 100% 相容而同步限制為這兩種平台值；Android 若要正式支援清單搜尋與規則套用，需先由核心整合決定 `Platform`（及 Android `LocationBase` / SAF 基底）的擴充方式。
-3. **本分支後的本地 `master` 變動與 migration 順序**：開發開始時已合併本地 `master`（當時 `f111607`，Already up to date）；開發期間本地 `master` 已被其他工作推進，且其他分支有 `0002`–`0011` 等 migration 與 `portableGlob`。合回 `master` 前需由整合者確認所有 migration 檔案齊全（見第 3 節），並以 `git merge --no-ff` 合併。
-4. **尚未執行任何編譯或測試**：依任務硬性限制（禁止編譯、建置、測試、lint、執行程式與驗證器），本次只做了靜態審查並撰寫測試原始碼（`server/internal/server/catalog_test.go`，含不需 DB 的純單元測試與使用 `TEST_DATABASE_URL` 的整合測試）。後續整合時需由有執行權限的環境跑 `go test ./...`（含 `TEST_DATABASE_URL`）與 OpenAPI 驗證器檢查 YAML。
+1. **種子有兩份**：`server/internal/server/seed/game-catalog.json` 必須與 `crates/savehub-core/data/game-catalog.json` 逐位元組相同（Go 無法嵌入 module 外的檔案）。`TestCatalogSeedMatchesRust` 會比對兩者；本分支還沒有 Rust 那份，因此目前會略過該比對，合入 `t3/game-catalog-detection` 後自動生效。更新種子時兩份一起改，並遞增檔內 `revision`，否則既有安裝不會補入新規則。
+2. **與 `t3/game-catalog-detection` 合併**：`AGENTS.md`、`docs/README.md`、`plan/04-domain/game-detection-rules.md`、`plan/07-decisions/confirmed-decisions.md` 兩邊都有修改，會有文字衝突。決策內容以 ADR-018 與本文件為準（匯入即審核、沒有 HTTP 管理端點）。
+3. **migration 編號**：`Migrate` 依檔名套用尚未執行的檔案，因此 `0004`–`0011` 的分支比本分支晚合入也能正常套用。已套用 `0012` 的資料庫不可再用不含它的舊版程式啟動。曾以本分支較早的 commit 建立的測試資料庫需重建，因為 `0012` 在合入前仍有修改。
+4. **Client 尚未串接**：Rust `api.rs`、Windows、CLI 與 Android 都還沒有呼叫這些端點。
+5. **尚未執行任何驗證**：依任務限制，本分支沒有編譯、執行測試或跑 OpenAPI 驗證器。合回 `master` 前需執行 `go vet ./...` 與 `go test ./...`（須設定 `TEST_DATABASE_URL`）。
+6. **沒有刪除指令**：已核准的規則可用匯入覆寫，但無法移除。

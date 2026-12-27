@@ -1485,12 +1485,10 @@ paths:
       tags: [game-catalog]
       summary: 搜尋已核准的遊戲規則（依名稱、別名、平台）
       description: |
-        查詢本 NAS 已核准（由 NAS 管理者以本機指令審核通過或本機匯入）的遊戲規則。
+        查詢本 NAS 已核准的遊戲規則：隨 server 內建，或由 NAS 管理者以本機指令審核通過或匯入。
         投稿一律預設 `pending`，未經管理員審核通過的內容絕不會出現在此端點。
 
-        本模組內建於自架伺服器，完全不外連公有服務，離線 NAS 可直接查詢。Client 也可快取回應中的 `revision` 與所有
-        `entries[].game`，在本機組成 `{ "schemaVersion": 1, "revision": <revision>, "games": [...] }` 後交給
-        Rust `Catalog::from_json_str` 驗證並載入 `Detector`，達成完全離線偵測。
+        完全由本機資料庫回應，不外連。需要離線快取或交給 Rust `Detector` 時，請改用 `GET /api/v1/game-catalog/bundle` 取得整份清單。
 
         規則只作提示，client 套用前必須由使用者明確確認；審核、拒絕、匯入與匯出只開放 NAS 本機指令 `savehub-api catalog`，不提供 HTTP 審核端點。
       parameters:
