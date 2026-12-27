@@ -44,6 +44,11 @@
 - `feat/server-mvp`：依審查結論修正計劃與 OpenAPI 契約，並實作完整的 Go API server。
 - `feat/windows-client`：實作 Rust 共用核心（掃描、同步、備份還原）與 Windows/Tauri GUI。
 - `feat/android-client`：實作 Android/Kotlin 客戶端，支援 Winlator / mtool 遊戲庫與手動同步。
+- `fix/core-save-safety`：修正 Rust core 的清空確認、中斷復原、hash 快取與放寬篩選造成的存檔資料風險。
+- `docs/e2ee-evaluation`：Roadmap Phase 6 端對端加密（E2EE）評估文件與架構成本分析。
 - `fix/server-snapshot-integrity`：修正 server 的 snapshot 連結與重送、路徑與 glob 防護、衝突版本救回，以及遺失 blob 的回報。
 - `t3/ci-platform-delivery`：補齊 Windows、Android、Go 與 Linux CLI 的 Forgejo 手動 workflow、封裝設定與發行維護文件；並依審查修正 JDK 17、Rust E2E、映像檢查、站內 artifact 與 Windows NSIS job。
+- `t3/android-save-path-guide`：在 Android 遊戲庫接上可展開的 Winlator / mtool 選路引導，並修正計劃文件中路徑教學的歸屬。
+- `fix/blob-reliability`：修復 blob 分段續傳卡死、上下載協定對齊、pending 續期與 GC 刪檔可靠性。
+- `t3/blob-reliability-review`：依複審修正 `fix/blob-reliability` 的短寫進度、刪檔目錄同步與未登記落盤檔案。
 - `feat/storage-quota`：實作 Phase 6 使用者儲存配額（獨立 migration、去重容量與並行預留控管、本機管理命令、OpenAPI 契約、回歸測試與維運文件）。

@@ -242,8 +242,9 @@ func (s *Server) reserveBlobQuota(ctx context.Context, k blobstore.Key, total in
 	return res, nil
 }
 
-// commitBlobWithQuota 在同一把 per-user 配額鎖與 users FOR UPDATE 交易內複驗配額、
-// 寫入 blobs 並釋放進行中預留，消除重複扣算與並發超額視窗。
+// commitBlobWithQuota 在同一把 per-user 配額鎖與 users FOR NO KEY UPDATE 交易內複驗配額、
+// 原子登記 blobs（重設 missing 與 unreferenced_since）、清除 blob_deletions，並釋放進行中預留，
+// 消除重複扣算與並發超額視窗。
 func (s *Server) commitBlobWithQuota(ctx context.Context, k blobstore.Key, total int64, res *quotaReservation) error {
 	u := s.quota.user(k.User)
 	u.mu.Lock()
@@ -251,7 +252,7 @@ func (s *Server) commitBlobWithQuota(ctx context.Context, k blobstore.Key, total
 
 	err := s.tx(ctx, func(tx pgx.Tx) error {
 		var quotaBytes *int64
-		if err := tx.QueryRow(ctx, `SELECT quota_bytes FROM users WHERE id = $1 FOR UPDATE`, k.User).Scan(&quotaBytes); err != nil {
+		if err := tx.QueryRow(ctx, `SELECT quota_bytes FROM users WHERE id = $1 FOR NO KEY UPDATE`, k.User).Scan(&quotaBytes); err != nil {
 			return err
 		}
 		var usedBytes int64
@@ -271,8 +272,14 @@ func (s *Server) commitBlobWithQuota(ctx context.Context, k blobstore.Key, total
 		if exceedsQuota(quotaBytes, usedBytes, 0, delta) {
 			return errQuotaExceeded
 		}
-		_, err := tx.Exec(ctx, `INSERT INTO blobs (user_id, hash, size) VALUES ($1, $2, $3)
-			ON CONFLICT (user_id, hash) DO UPDATE SET size = excluded.size, missing = false`, k.User, k.Hash, total)
+		if _, err := tx.Exec(ctx, `INSERT INTO blobs (user_id, hash, size, missing, unreferenced_since)
+			VALUES ($1, $2, $3, false, NULL)
+			ON CONFLICT (user_id, hash) DO UPDATE
+				SET size = excluded.size, missing = false, unreferenced_since = NULL`, k.User, k.Hash, total); err != nil {
+			return err
+		}
+		// 清除上傳前記下的（或先前 GC 殘留的）待刪記錄，避免新檔案被回收
+		_, err := tx.Exec(ctx, `DELETE FROM blob_deletions WHERE user_id = $1 AND hash = $2`, k.User, k.Hash)
 		return err
 	})
 	res.releaseLocked()

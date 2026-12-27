@@ -1,15 +1,19 @@
 //! 對真正的 server 執行同步流程。需設定 `SAVEHUB_TEST_URL`，且 server 開放註冊；見 README。
 
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Mutex;
+use std::time::{Duration, SystemTime};
 
+use jiff::Timestamp;
 use savehub_core::Error;
 use savehub_core::api::{Api, TokenStore};
 use savehub_core::backup_restore::{self as restore, Change};
 use savehub_core::engine::{Engine, Source, Status};
-use savehub_core::scanner::{HashCache, Kind, Rules, Target, scan};
-use savehub_core::store::{Pending, Store};
+use savehub_core::hashing::hash_bytes;
+use savehub_core::manifest::FileEntry;
+use savehub_core::scanner::{Cached, HashCache, Kind, Rules, Target, scan};
+use savehub_core::store::{Backup, BackupTarget, Pending, Store};
 use serde_json::json;
 use uuid::Uuid;
 
@@ -83,6 +87,14 @@ impl Device {
         self.engine.sync(&self.game).unwrap()
     }
 
+    /// 同步後應詢問是否清空 `keys`，回傳確認用的 token。
+    fn confirm_empty(&self, keys: &[&str]) -> String {
+        match self.sync() {
+            Status::ConfirmEmpty { keys: asked, token } if asked == keys => token,
+            other => panic!("應要求確認清空，卻是 {other:?}"),
+        }
+    }
+
     fn latest(&self) -> String {
         self.engine.api.game(&self.game).unwrap().latest.unwrap().id
     }
@@ -92,12 +104,78 @@ impl Device {
         self.engine.bind(&self.game, &target, &self.save_dir()).unwrap();
     }
 
+    fn exclude(&self, patterns: &[&str]) {
+        let target = self.engine.api.targets(&self.game).unwrap().remove(0);
+        let patterns: Vec<_> = patterns.iter().map(|p| p.to_string()).collect();
+        self.engine
+            .update_target(&self.game, &target.id, &["**/*".into()], &patterns)
+            .unwrap();
+    }
+
+    /// 最新版的完整清單，包含被排除的檔案。
+    fn remote_paths(&self) -> Vec<String> {
+        let files = self.engine.api.snapshot(&self.latest()).unwrap().files();
+        let mut paths: Vec<_> = files["save"].iter().map(|e| e.path.clone()).collect();
+        paths.sort();
+        paths
+    }
+
     fn versions(&self) -> usize {
         self.engine.api.snapshots(&self.game, 1).unwrap()["snapshots"]
             .as_array()
             .unwrap()
             .len()
     }
+}
+
+/// 使用 `dir` 內的本機資料，但連不到 server。
+fn offline(dir: &Path) -> Engine {
+    let store = Store::open(&dir.join("client.db")).unwrap();
+    let tokens = Memory(Mutex::new(Some("x".into())));
+    let api = Api::new("http://127.0.0.1:9".into(), Box::new(tokens));
+    Engine::new(store, api, Box::new(|| {}))
+}
+
+/// 模擬把 `save` 換成 `new` 之後、記錄完成之前當機。替換前的備份 ID 為 crash。
+fn crash_after_swap(store: &Store, game: &str, save: &Path, new: &[(&str, &str)]) {
+    let target = Target {
+        id: String::new(),
+        key: "save".into(),
+        kind: Kind::Directory,
+        path: save.into(),
+        rules: Rules::new(&[], &[]).unwrap(),
+    };
+    let local = scan(&target, &mut HashCache::new()).unwrap();
+    let remote = new.iter().map(|(path, text)| FileEntry {
+        path: path.to_string(),
+        hash: hash_bytes(text.as_bytes()),
+        size: text.len() as u64,
+        modified_at: Timestamp::now(),
+    });
+    let remote = remote.collect();
+    let backup = Backup {
+        id: "crash".into(),
+        created_at: Timestamp::now(),
+        reason: "download".into(),
+        pinned: false,
+        targets: vec![BackupTarget {
+            key: "save".into(),
+            kind: Kind::Directory,
+            dir: restore::backup_dir(&target, "crash"),
+            entries: local.clone(),
+        }],
+    };
+    let change = [Change { target, local, remote }];
+    let staged = restore::stage(&change, &mut |_, entry, to| {
+        let (_, text) = new.iter().find(|(path, _)| *path == entry.path).unwrap();
+        fs::write(to, text).map_err(|e| Error::Invalid(e.to_string()))
+    })
+    .unwrap();
+    restore::backup(&change, "crash").unwrap();
+    store
+        .begin_apply(game, Some(&backup), &restore::journal(&staged, "crash"))
+        .unwrap();
+    restore::swap(&staged).unwrap();
 }
 
 /// 兩台已同步的裝置，檔案 `a` 的內容為 1。
@@ -313,16 +391,75 @@ fn emptying_needs_confirmation_and_missing_folder_is_an_error() {
     fs::rename(one.path(""), one.dir.path().join("moved")).unwrap();
     assert!(matches!(one.sync(), Status::Error { .. }));
     fs::create_dir(one.path("")).unwrap();
-    assert_eq!(
-        one.sync(),
-        Status::ConfirmEmpty {
-            keys: vec!["save".into()]
-        }
-    );
+    let token = one.confirm_empty(&["save"]);
     assert_eq!((two.sync(), two.read("a").as_str()), (Status::Synced, "1"));
-    assert_eq!(one.engine.sync_confirm_empty(&one.game).unwrap(), Status::Synced);
+    assert_eq!(one.engine.sync_confirm_empty(&one.game, &token).unwrap(), Status::Synced);
     two.sync();
     assert!(!two.path("a").exists());
+}
+
+#[test]
+fn empty_confirmation_does_not_cover_later_changes() {
+    let Some((one, two)) = pair() else { return };
+    let file = |d: &Device| d.dir.path().join("a.cfg");
+    fs::write(file(&one), "cfg").unwrap();
+    one.engine
+        .add_target(&one.game, "config", Kind::File, file(&one).to_str().unwrap())
+        .unwrap();
+    assert_eq!(one.sync(), Status::Synced);
+    fs::remove_file(one.path("a")).unwrap();
+    let seen = one.confirm_empty(&["save"]);
+    let confirm = |token: &str| one.engine.sync_confirm_empty(&one.game, token).unwrap();
+    let versions = one.versions();
+
+    // 確認視窗開著時，另一個目標也變空
+    fs::remove_file(file(&one)).unwrap();
+    assert!(matches!(confirm(&seen), Status::ConfirmEmpty { keys, .. } if keys == ["config", "save"]));
+    let seen = one.confirm_empty(&["config", "save"]);
+    // 遠端版本改變
+    two.write("b", "new");
+    assert_eq!(two.sync(), Status::Synced);
+    assert!(matches!(confirm(&seen), Status::ConfirmEmpty { .. }));
+    assert_eq!(one.versions(), versions + 1, "過期的確認不可清空任何目標");
+    assert_eq!(two.read("a"), "1");
+
+    // 重新確認後，遠端的新進度仍不可被覆蓋
+    let seen = one.confirm_empty(&["config", "save"]);
+    assert!(matches!(confirm(&seen), Status::Conflict { .. }));
+    assert_eq!((two.sync(), two.read("b").as_str()), (Status::Synced, "new"));
+}
+
+#[test]
+fn local_change_conflicts_with_files_added_to_an_empty_target() {
+    let Some((one, two)) = pair() else { return };
+    for d in [&one, &two] {
+        fs::create_dir(d.dir.path().join("extra")).unwrap();
+    }
+    let extra = |d: &Device| d.dir.path().join("extra").to_str().unwrap().to_string();
+    one.engine
+        .add_target(&one.game, "extra", Kind::Directory, &extra(&one))
+        .unwrap();
+    one.write("a", "2");
+    assert_eq!(one.sync(), Status::Synced);
+    let targets = two.engine.api.targets(&two.game).unwrap();
+    let target = targets.iter().find(|t| t.key == "extra").unwrap();
+    two.engine.bind(&two.game, target, &extra(&two)).unwrap();
+    assert_eq!(two.sync(), Status::Synced);
+    two.write("a", "3");
+    assert_eq!((two.sync(), one.sync()), (Status::Synced, Status::Synced));
+
+    // 兩邊的 extra 都已同步為空。one 新增檔案，two 改了另一個目標
+    fs::write(one.dir.path().join("extra/new"), "remote").unwrap();
+    assert_eq!(one.sync(), Status::Synced);
+    two.write("a", "4");
+    let Status::Conflict { conflict_id } = two.sync() else {
+        panic!("應為衝突")
+    };
+    let latest = two.latest();
+    let status = two.engine.resolve(&two.game, &conflict_id, false, &latest).unwrap();
+    assert_eq!(status, Status::Synced);
+    assert_eq!(two.read("a"), "3");
+    assert_eq!(fs::read_to_string(two.dir.path().join("extra/new")).unwrap(), "remote");
 }
 
 #[test]
@@ -347,6 +484,198 @@ fn new_exclude_rule_never_deletes_files() {
         ),
         ("2", "two", "one")
     );
+    assert_eq!(two.remote_paths(), ["a", "log.txt"], "遠端被排除的檔案也要保留");
+}
+
+#[test]
+fn rebinding_keeps_remote_files_that_are_all_excluded() {
+    for local_first in [true, false] {
+        let Some((one, two)) = pair() else { return };
+        one.write("log.txt", "one");
+        assert_eq!((one.sync(), two.sync()), (Status::Synced, Status::Synced));
+        one.exclude(&["*.txt"]);
+        fs::remove_file(one.path("a")).unwrap();
+        let token = one.confirm_empty(&["save"]);
+        assert_eq!(one.engine.sync_confirm_empty(&one.game, &token).unwrap(), Status::Synced);
+        assert_eq!(one.remote_paths(), ["log.txt"]);
+
+        let moved = two.dir.path().join("moved");
+        fs::create_dir(&moved).unwrap();
+        if local_first {
+            fs::write(moved.join("b"), "two").unwrap();
+        }
+        let target = two.engine.api.targets(&two.game).unwrap().remove(0);
+        two.engine
+            .bind(&two.game, &target, moved.to_str().unwrap())
+            .unwrap();
+        if local_first {
+            // 兩邊都有檔案，不可自行連結
+            let (keys, versions) = (vec!["save".to_string()], two.versions());
+            assert_eq!(two.sync(), Status::Choose { keys: keys.clone() });
+            assert_eq!(two.versions(), versions);
+            let latest = two.latest();
+            let source = Source::Snapshot { id: latest.clone() };
+            let token = two.engine.preview(&two.game, &source).unwrap().token;
+            let status = two.engine.choose(&two.game, &keys, false, &latest, &token).unwrap();
+            assert_eq!(status, Status::Synced);
+        } else {
+            assert_eq!(two.sync(), Status::Synced);
+            fs::write(moved.join("b"), "two").unwrap();
+            assert_eq!(two.sync(), Status::Synced);
+        }
+        assert_eq!(two.remote_paths(), ["b", "log.txt"]);
+        // 之後的一般上傳與放寬規則也不會移除它
+        fs::write(moved.join("b"), "more").unwrap();
+        assert_eq!(two.sync(), Status::Synced);
+        assert_eq!(two.remote_paths(), ["b", "log.txt"]);
+        assert_eq!(one.sync(), Status::Synced);
+        two.exclude(&[]);
+        assert_eq!((two.sync(), one.sync()), (Status::Synced, Status::Synced));
+        assert_eq!(fs::read_to_string(moved.join("log.txt")).unwrap(), "one");
+        assert_eq!((one.read("log.txt").as_str(), one.read("b").as_str()), ("one", "more"));
+    }
+}
+
+#[test]
+fn excluded_files_in_a_conflict_are_not_taken_as_local_deletions() {
+    let Some((one, two)) = pair() else { return };
+    one.write("log.txt", "one");
+    assert_eq!((one.sync(), two.sync()), (Status::Synced, Status::Synced));
+    one.exclude(&["*.txt"]);
+    assert_eq!((one.sync(), two.sync()), (Status::Synced, Status::Synced));
+    fs::remove_file(two.path("log.txt")).unwrap();
+    one.write("a", "2");
+    assert_eq!(one.sync(), Status::Synced);
+    two.write("a", "3");
+    let Status::Conflict { conflict_id } = two.sync() else {
+        panic!("應為衝突")
+    };
+    one.exclude(&[]);
+    let latest = two.latest();
+    let status = two.engine.resolve(&two.game, &conflict_id, true, &latest).unwrap();
+    assert_eq!(status, Status::Synced);
+    assert_eq!((two.read("a").as_str(), two.read("log.txt").as_str()), ("3", "one"));
+    assert_eq!(two.remote_paths(), ["a", "log.txt"]);
+}
+
+#[test]
+fn file_skipped_by_an_old_rule_is_downloaded_not_deleted() {
+    let Some(user) = user() else { return };
+    let mut one = Device::new(&user, "one");
+    one.game = one.engine.api.create_game("game").unwrap().id;
+    one.write("a", "1");
+    one.write("log.txt", "one");
+    one.engine
+        .add_target(&one.game, "save", Kind::Directory, &one.save_dir())
+        .unwrap();
+    assert_eq!(one.sync(), Status::Synced);
+    one.exclude(&["*.txt"]);
+    let mut two = Device::new(&user, "two");
+    two.game = one.game.clone();
+    two.bind();
+    assert_eq!(two.sync(), Status::Synced);
+    assert!(!two.path("log.txt").exists());
+    one.exclude(&[]);
+    assert_eq!((two.sync(), one.sync()), (Status::Synced, Status::Synced));
+    assert_eq!((one.read("log.txt").as_str(), two.read("log.txt").as_str()), ("one", "one"));
+}
+
+#[test]
+fn file_dropped_while_excluded_is_not_deleted_without_asking() {
+    let Some((one, two)) = pair() else { return };
+    one.write("log.txt", "one");
+    assert_eq!((one.sync(), two.sync()), (Status::Synced, Status::Synced));
+    // two 離線期間：不保留被排除檔案的 client 上傳了不含 log.txt 的版本，再放寬
+    one.exclude(&["*.txt"]);
+    one.write("a", "2");
+    let target = Target {
+        id: String::new(),
+        key: "save".into(),
+        kind: Kind::Directory,
+        path: one.path(""),
+        rules: Rules::new(&[], &["*.txt".into()]).unwrap(),
+    };
+    let entries = scan(&target, &mut HashCache::new()).unwrap();
+    let game = one.engine.api.game(&one.game).unwrap();
+    let body = json!({
+        "operationId": Uuid::new_v4().to_string(), "baseSnapshotId": game.latest.unwrap().id,
+        "configVersion": game.config_version, "targets": [{ "key": "save", "entries": entries }],
+    });
+    let created = one.engine.api.create_snapshot(&one.game, body).unwrap();
+    one.engine
+        .api
+        .upload(&entries[0].hash, &one.path("a"), 1, created.max_upload_bytes)
+        .unwrap();
+    one.engine.api.complete(&created.snapshot_id).unwrap();
+    assert_eq!(one.sync(), Status::Synced);
+    one.exclude(&[]);
+    let keys = vec!["save".to_string()];
+    assert_eq!(two.sync(), Status::Choose { keys: keys.clone() });
+    assert_eq!((two.read("a").as_str(), two.read("log.txt").as_str()), ("1", "one"));
+    let latest = two.latest();
+    let source = Source::Snapshot { id: latest.clone() };
+    let preview = two.engine.preview(&two.game, &source).unwrap();
+    assert_eq!(preview.targets["save"].removed[0].path, "log.txt");
+    let status = two
+        .engine
+        .choose(&two.game, &keys, true, &latest, &preview.token)
+        .unwrap();
+    assert_eq!(status, Status::Synced);
+    assert!(!two.path("log.txt").exists());
+
+    // one 的檔案還在，重新納入同步；之後沒有設定變更，刪除照常同步
+    assert_eq!((one.sync(), two.sync()), (Status::Synced, Status::Synced));
+    assert_eq!(two.read("log.txt"), "one");
+    fs::remove_file(one.path("log.txt")).unwrap();
+    assert_eq!((one.sync(), two.sync()), (Status::Synced, Status::Synced));
+    assert!(!two.path("log.txt").exists());
+}
+
+#[test]
+fn restoring_after_a_rule_is_relaxed_needs_a_new_preview() {
+    let Some((one, _two)) = pair() else { return };
+    let source = Source::Snapshot { id: one.latest() };
+    one.exclude(&["*.txt"]);
+    one.write("log.txt", "one");
+    one.write("a", "2");
+    assert_eq!(one.sync(), Status::Synced);
+    let newest = Source::Snapshot { id: one.latest() };
+    let token = one.engine.preview(&one.game, &source).unwrap().token;
+    assert_eq!(one.engine.restore(&one.game, &source, &token).unwrap(), Status::Held);
+    let token = one.engine.preview(&one.game, &newest).unwrap().token;
+
+    // 放寬規則不是新進度，還原的舊版本不可因此自動上傳
+    one.exclude(&[]);
+    assert_eq!((one.sync(), one.versions()), (Status::Held, 2));
+    assert!(matches!(
+        one.engine.restore(&one.game, &newest, &token),
+        Err(Error::LocalChanged)
+    ));
+    assert_eq!(one.read("log.txt"), "one");
+    let preview = one.engine.preview(&one.game, &newest).unwrap();
+    assert_eq!(preview.targets["save"].removed[0].path, "log.txt");
+    assert_eq!(
+        one.engine.restore(&one.game, &newest, &preview.token).unwrap(),
+        Status::Synced
+    );
+    assert!(!one.path("log.txt").exists());
+    let backup = one.engine.store.backups(&one.game).unwrap().remove(0);
+    assert_eq!(fs::read_to_string(backup.targets[0].dir.join("log.txt")).unwrap(), "one");
+}
+
+#[test]
+fn old_database_gains_the_config_version_column() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("client.db");
+    drop(Store::open(&path).unwrap());
+    rusqlite::Connection::open(&path)
+        .unwrap()
+        .execute_batch("INSERT INTO games (id) VALUES ('g'); ALTER TABLE games DROP COLUMN config_version")
+        .unwrap();
+    let store = Store::open(&path).unwrap();
+    assert_eq!(store.game("g").unwrap().config_version, None);
+    store.set_config_version("g", 2).unwrap();
+    assert_eq!(store.game("g").unwrap().config_version, Some(2));
 }
 
 #[test]
@@ -450,6 +779,156 @@ fn crash_during_swap_is_rolled_back_before_sync() {
 }
 
 #[test]
+fn changes_during_an_interrupted_swap_pause_sync() {
+    for changed in [None, Some("a"), Some("same"), Some("created")] {
+        let dir = tempfile::tempdir().unwrap();
+        let save = dir.path().join("save");
+        fs::create_dir(&save).unwrap();
+        for file in ["a", "b", "same"] {
+            fs::write(save.join(file), file).unwrap();
+        }
+        let engine = offline(dir.path());
+        let target = json!({
+            "id": "target", "key": "save", "kind": "directory", "includePatterns": [], "excludePatterns": [],
+        });
+        engine
+            .store
+            .set_path("game", "target", save.to_str().unwrap(), &target.to_string())
+            .unwrap();
+        crash_after_swap(&engine.store, "game", &save, &[("a", "new"), ("c", "new"), ("same", "same")]);
+        let Some(changed) = changed else {
+            assert!(matches!(engine.sync("game").unwrap(), Status::Offline { .. }));
+            assert_eq!(fs::read_to_string(save.join("a")).unwrap(), "a");
+            assert!(save.join("b").exists() && !save.join("c").exists());
+            continue;
+        };
+        fs::write(save.join(changed), "played").unwrap();
+        let paused = Status::Interrupted {
+            backup_id: Some("crash".into()),
+        };
+        assert_eq!(engine.sync("game").unwrap(), paused, "{changed}");
+        assert_eq!(fs::read_to_string(save.join(changed)).unwrap(), "played");
+        // 重新啟動、檔案再變動都不會解除，也不再更動檔案
+        fs::remove_file(save.join("b")).unwrap();
+        fs::write(save.join("a"), "played on").unwrap();
+        assert_eq!(offline(dir.path()).sync("game").unwrap(), paused, "{changed}");
+        assert!(!save.join("b").exists());
+    }
+}
+
+#[test]
+fn interrupted_content_is_uploaded_only_after_the_user_decides() {
+    for keep in [true, false] {
+        let Some((one, two)) = pair() else { return };
+        one.write("a", "2");
+        one.write("b", "2");
+        assert_eq!(one.sync(), Status::Synced);
+        crash_after_swap(&two.engine.store, &two.game, &two.path(""), &[("a", "2"), ("b", "2")]);
+        two.write("a", "played");
+        let paused = Status::Interrupted {
+            backup_id: Some("crash".into()),
+        };
+        assert_eq!((two.sync(), one.versions()), (paused.clone(), 2));
+        let source = Source::Backup { id: "crash".into() };
+        let token = two.engine.preview(&two.game, &source).unwrap().token;
+        let latest = two.latest();
+        assert!(
+            two.engine
+                .choose(&two.game, &["save".into()], false, &latest, &token)
+                .is_err()
+        );
+        if keep {
+            two.write("a", "played on");
+            assert!(matches!(
+                two.engine.keep_interrupted(&two.game, &token),
+                Err(Error::LocalChanged)
+            ));
+            assert_eq!(two.sync(), paused);
+            let token = two.engine.preview(&two.game, &source).unwrap().token;
+            let status = two.engine.keep_interrupted(&two.game, &token).unwrap();
+            assert!(matches!(status, Status::Conflict { .. }));
+            assert_eq!(two.read("a"), "played on");
+        } else {
+            // 改回中斷前的內容等於 base，接著就能正常下載
+            assert_eq!(two.engine.restore(&two.game, &source, &token).unwrap(), Status::Synced);
+            assert_eq!((two.read("a").as_str(), two.read("b").as_str()), ("2", "2"));
+            assert_eq!(one.versions(), 2);
+        }
+    }
+}
+
+#[test]
+fn old_journal_without_any_other_version_can_be_resolved() {
+    let Some(user) = user() else { return };
+    let mut one = Device::new(&user, "one");
+    one.game = one.engine.api.create_game("game").unwrap().id;
+    one.write("a", "1");
+    one.engine
+        .add_target(&one.game, "save", Kind::Directory, &one.save_dir())
+        .unwrap();
+    let store = &one.engine.store;
+    crash_after_swap(store, &one.game, &one.path(""), &[("a", "2")]);
+    // 舊版 journal 沒有替換前的清單與備份 ID，無法確認內容是否混合
+    let mut old = serde_json::to_value(store.game(&one.game).unwrap().journal).unwrap();
+    old.as_object_mut().unwrap().remove("backup_id");
+    old["targets"][0].as_object_mut().unwrap().remove("before");
+    let old = serde_json::from_value(old).unwrap();
+    store.set_journal(&one.game, Some(&old)).unwrap();
+    assert_eq!(one.sync(), Status::Interrupted { backup_id: None });
+    assert!(one.engine.api.game(&one.game).unwrap().latest.is_none());
+    let preview = one.engine.preview_current(&one.game).unwrap();
+    assert_eq!(preview.targets["save"].added[0].path, "a");
+    let status = one.engine.keep_interrupted(&one.game, &preview.token).unwrap();
+    assert_eq!((status, one.versions()), (Status::Synced, 1));
+    assert_eq!(one.read("a"), "1");
+}
+
+#[test]
+fn replacing_and_recovering_forget_cached_hashes() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::open(&dir.path().join("client.db")).unwrap();
+    let path = dir.path().to_str().unwrap();
+    store.set_path("game", "mine", path, "{}").unwrap();
+    store.set_path("other", "theirs", path, "{}").unwrap();
+    let cached = Cached {
+        size: 1,
+        modified_ns: 1,
+        hash: "old".into(),
+    };
+    let cache: HashCache = [("a".to_string(), cached)].into();
+    store.set_cache("theirs", &cache).unwrap();
+    store.set_cache("mine", &cache).unwrap();
+    store.begin_apply("game", None, &restore::journal(&[], "id")).unwrap();
+    assert!(store.cache("mine").unwrap().is_empty());
+    store.set_cache("mine", &cache).unwrap();
+    store.set_journal("game", None).unwrap();
+    assert!(store.cache("mine").unwrap().is_empty());
+    assert_eq!(store.cache("theirs").unwrap(), cache);
+}
+
+#[test]
+fn download_with_same_size_and_time_is_not_rolled_back() {
+    let Some((one, two)) = pair() else { return };
+    let time = SystemTime::now() - Duration::from_secs(1000);
+    let write = |text: &str| {
+        one.write("a", text);
+        let file = fs::File::options().write(true).open(one.path("a")).unwrap();
+        file.set_modified(time).unwrap();
+        let target = one.engine.api.targets(&one.game).unwrap().remove(0);
+        one.engine.store.set_cache(&target.id, &HashCache::new()).unwrap();
+        assert_eq!(one.sync(), Status::Synced);
+    };
+    write("2");
+    // 第二次同步確保內容 2 已進入快取
+    assert_eq!((two.sync(), two.sync()), (Status::Synced, Status::Synced));
+    write("3");
+    let versions = one.versions();
+    assert_eq!((two.sync(), two.sync(), one.sync()), (Status::Synced, Status::Synced, Status::Synced));
+    assert_eq!((one.read("a").as_str(), two.read("a").as_str()), ("3", "3"));
+    assert_eq!(one.versions(), versions);
+}
+
+#[test]
 fn offline_changes_wait_and_backups_are_pruned() {
     let Some((one, two)) = pair() else { return };
     two.engine.store.set_options(&two.game, true, 2).unwrap();
@@ -462,14 +941,7 @@ fn offline_changes_wait_and_backups_are_pruned() {
     assert_eq!(backups.len(), 2);
     assert_eq!(fs::read_dir(two.path(".savehub/backups")).unwrap().count(), 2);
 
-    // 同一份本機資料，換成連不到的 server
-    let store = Store::open(&two.dir.path().join("client.db")).unwrap();
-    let tokens = Memory(Mutex::new(Some("x".into())));
-    let offline = Engine::new(
-        store,
-        Api::new("http://127.0.0.1:9".into(), Box::new(tokens)),
-        Box::new(|| {}),
-    );
+    let offline = offline(two.dir.path());
     assert_eq!(offline.sync(&two.game).unwrap(), Status::Offline { pending: false });
     two.write("a", "offline");
     assert_eq!(offline.sync(&two.game).unwrap(), Status::Offline { pending: true });
