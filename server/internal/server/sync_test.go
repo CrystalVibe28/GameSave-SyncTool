@@ -216,6 +216,53 @@ func TestCompleteLinksOnlySubmittedBindings(t *testing.T) {
 	}
 }
 
+func TestMissingBlobsAreReportedAndRepaired(t *testing.T) {
+	e := newEnv(t)
+	a, b, game, _ := pair(e)
+	flag := func(id string) bool {
+		t.Helper()
+		return a.do("GET", "/games/"+id, nil).want(200).get("hasMissingBlobs").(bool)
+	}
+	a.sync(game, map[string]files{"save": {"f": "v2"}}).want(200)
+	if flag(game) || flag(a.game("empty")) {
+		t.Fatal("reported missing blobs too early")
+	}
+	// b 的內容已是 v2，但 base 停在舊版；修復不可因此變成衝突
+	saves := map[string]files{"save": {"f": "v2"}}
+	url := "/games/" + game + "/snapshots"
+	for _, damage := range []string{`UPDATE blobs SET missing = true WHERE hash = $1`, `DELETE FROM blobs WHERE hash = $1`} {
+		before, _ := a.latest(game)
+		e.exec(damage, sum("v2"))
+		if !flag(game) {
+			t.Fatalf("not reported after %q", damage)
+		}
+		r := b.do("POST", url, b.snapshotBody(game, saves)).want(201)
+		if n := len(r.get("missingBlobHashes").([]any)); n != 1 {
+			t.Fatalf("%d missing", n)
+		}
+		b.uploadMissing(r, saves)
+		if flag(game) {
+			t.Fatal("still reported after upload")
+		}
+		if r = b.do("POST", "/snapshots/"+r.str("snapshotId")+"/complete", nil).want(200); r.str("baseSnapshotId") != before {
+			t.Fatalf("%s", r.raw)
+		}
+	}
+
+	// b 沒有綁定的目標由其他裝置修復；b 不應為此反覆建立版本
+	config := a.target(game, "config", "file")
+	a.bind(config)
+	a.base, _ = a.latest(game)
+	a.sync(game, map[string]files{"save": {"f": "v2"}, "config": {".": "cfg"}}).want(200)
+	e.exec(`UPDATE blobs SET missing = true WHERE hash = $1`, sum("cfg"))
+	if r := b.do("POST", url, b.snapshotBody(game, saves)).want(200); r.str("snapshotId") != a.base || !flag(game) {
+		t.Fatalf("%s", r.raw)
+	}
+	if n := e.count(`SELECT count(*) FROM conflicts`); n != 0 {
+		t.Fatalf("%d conflicts", n)
+	}
+}
+
 func TestConcurrentCompleteHasOneWinner(t *testing.T) {
 	e := newEnv(t)
 	a, b, game, _ := pair(e)

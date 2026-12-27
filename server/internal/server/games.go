@@ -24,6 +24,7 @@ type game struct {
 	Name              string     `json:"name"`
 	ConfigVersion     int        `json:"configVersion"`
 	OpenConflictCount int        `json:"openConflictCount"`
+	HasMissingBlobs   bool       `json:"hasMissingBlobs"`
 	CreatedAt         time.Time  `json:"createdAt"`
 	UpdatedAt         time.Time  `json:"updatedAt"`
 	DeletedAt         *time.Time `json:"deletedAt"`
@@ -34,6 +35,8 @@ type game struct {
 
 const gameSelect = `SELECT g.id, g.name, g.config_version,
 	(SELECT count(*) FROM conflicts c WHERE c.game_id = g.id AND c.resolved_at IS NULL)::int,
+	EXISTS (SELECT 1 FROM snapshot_files f LEFT JOIN blobs b ON b.user_id = g.user_id AND b.hash = f.hash AND NOT b.missing
+		WHERE f.snapshot_id = g.latest_snapshot_id AND b.hash IS NULL),
 	g.created_at, g.updated_at, g.deleted_at, g.latest_snapshot_id FROM games g `
 
 func (s *Server) games(ctx context.Context, where string, args ...any) ([]game, error) {

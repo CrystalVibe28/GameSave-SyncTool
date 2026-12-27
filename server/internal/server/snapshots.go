@@ -312,17 +312,21 @@ func (s *Server) createSnapshot(w http.ResponseWriter, r *request) error {
 		if err := checkBase(ctx, tx, r.userID, gameID, base); err != nil {
 			return err
 		}
-		unchanged, err := checkTargets(ctx, tx, gameID, r.deviceID, g.latest, in.Targets)
+		same, missing, err := checkTargets(ctx, tx, gameID, r.deviceID, g.latest, in.Targets)
 		if err != nil {
 			return err
 		}
-		if unchanged {
+		if same && !missing {
 			out.SnapshotID, out.Status = *g.latest, "completed"
 			if _, err := tx.Exec(ctx, `INSERT INTO unchanged_operations (device_id, operation_id, game_id, request_hash, snapshot_id)
 				VALUES ($1, $2, $3, $4, $5)`, r.deviceID, in.OperationID, gameID, digest[:], *g.latest); err != nil {
 				return err
 			}
 			return linkBindings(ctx, tx, gameID, r.deviceID)
+		}
+		if same {
+			// 只為補傳遺失的 blob：裝置內容就是最新版，舊 base 不該讓修復變成衝突
+			base = g.latest
 		}
 
 		if _, err := tx.Exec(ctx, `UPDATE snapshots SET status = 'failed' WHERE game_id = $1 AND device_id = $2 AND status = 'pending'`, gameID, r.deviceID); err != nil {
@@ -405,8 +409,8 @@ func checkBase(ctx context.Context, tx pgx.Tx, userID, gameID string, base *stri
 	return nil
 }
 
-// checkTargets 驗證提交的目標，並回報內容是否與最新版相同。
-func checkTargets(ctx context.Context, tx pgx.Tx, gameID, deviceID string, latest *string, targets []snapshotTarget) (unchanged bool, err error) {
+// checkTargets 驗證提交的目標，並回報內容是否與最新版相同，以及這些目標在最新版中是否有遺失的 blob。
+func checkTargets(ctx context.Context, tx pgx.Tx, gameID, deviceID string, latest *string, targets []snapshotTarget) (same, missing bool, err error) {
 	type bound struct {
 		Key, Kind string
 		Linked    bool
@@ -414,13 +418,13 @@ func checkTargets(ctx context.Context, tx pgx.Tx, gameID, deviceID string, lates
 	list, err := collect[bound](ctx, tx, `SELECT t.key, t.kind, b.linked FROM sync_targets t
 		JOIN target_bindings b ON b.target_id = t.id AND b.device_id = $2 WHERE t.game_id = $1 ORDER BY t.key COLLATE "C"`, gameID, deviceID)
 	if err != nil {
-		return false, err
+		return false, false, err
 	}
 	if len(list) == 0 {
-		return false, invalid("此裝置尚未綁定任何同步目標")
+		return false, false, invalid("此裝置尚未綁定任何同步目標")
 	}
 	if !slices.EqualFunc(list, targets, func(b bound, t snapshotTarget) bool { return b.Key == t.Key }) {
-		return false, invalid("targets 必須剛好是此裝置所有已綁定的目標")
+		return false, false, invalid("targets 必須剛好是此裝置所有已綁定的目標")
 	}
 
 	type remoteFile struct {
@@ -433,40 +437,41 @@ func checkTargets(ctx context.Context, tx pgx.Tx, gameID, deviceID string, lates
 		LEFT JOIN blobs b ON b.user_id = s.user_id AND b.hash = f.hash AND NOT b.missing
 		WHERE f.snapshot_id = $1`, latest)
 	if err != nil {
-		return false, err
+		return false, false, err
 	}
 	remote := map[string]map[string]string{}
-	missing := map[string]bool{}
+	lost := map[string]bool{}
 	for _, f := range files {
 		if remote[f.Key] == nil {
 			remote[f.Key] = map[string]string{}
 		}
 		remote[f.Key][f.Path] = f.Hash
-		missing[f.Key] = missing[f.Key] || f.Missing
+		lost[f.Key] = lost[f.Key] || f.Missing
 	}
 
-	unchanged = latest != nil
+	same = latest != nil
 	for i, t := range targets {
 		if err := checkEntries(list[i].Kind, t.Entries); err != nil {
-			return false, err
+			return false, false, err
 		}
 		theirs := remote[t.Key]
-		same := len(theirs) == len(t.Entries)
+		equal := len(theirs) == len(t.Entries)
 		for _, e := range t.Entries {
-			same = same && theirs[e.Path] == e.Hash
+			equal = equal && theirs[e.Path] == e.Hash
 		}
-		if !same && len(theirs) > 0 {
+		if !equal && len(theirs) > 0 {
 			if !list[i].Linked {
-				return false, fail(409, "target_link_required", "目標 %s 在遠端已有不同內容，請先選擇要保留哪一邊", t.Key)
+				return false, false, fail(409, "target_link_required", "目標 %s 在遠端已有不同內容，請先選擇要保留哪一邊", t.Key)
 			}
 			if len(t.Entries) == 0 && !t.ConfirmEmpty {
-				return false, fail(409, "empty_target_unconfirmed", "目標 %s 將被清空，請確認後再送出", t.Key)
+				return false, false, fail(409, "empty_target_unconfirmed", "目標 %s 將被清空，請確認後再送出", t.Key)
 			}
 		}
-		// 遠端有遺失的 blob 時仍建立新版本，讓 client 補傳
-		unchanged = unchanged && same && !missing[t.Key]
+		same = same && equal
+		// 只看提交的目標；其他目標的檔案這台裝置無法補傳
+		missing = missing || lost[t.Key]
 	}
-	return unchanged, nil
+	return same, missing, nil
 }
 
 // linkBindings 在裝置目前所有綁定的內容都等於最新版時，標記它們已連結。

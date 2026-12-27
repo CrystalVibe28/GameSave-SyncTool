@@ -794,12 +794,19 @@ paths:
         未綁定的目標由 server 在 complete 時從最新版補齊。
 
         - 內容與最新版相同：回 200，`status` 為 completed，`snapshotId` 為最新版，不建立新版本。
+          例外是最新版在所提交的目標中有遺失的 blob，見下方「修復遺失的 blob」。
         - 有變更：回 201，client 上傳 `missingBlobHashes` 後呼叫 complete。
 
         **重試**：相同 `operationId` 與相同內容會回傳原本的 snapshot 與目前仍缺少的 blob；內容不同則回 409。
         「內容與最新版相同」的結果也會記住：即使最新版之後又推進，重送仍回當時的 `snapshotId`，client 應以它作為 base。
         因此 client 必須在送出前保存 `operationId`，未收到回應時原樣重送，不可換新 ID。
         同一裝置在同一遊戲建立新的 snapshot 時，先前未完成的會標記為 failed。
+
+        **修復遺失的 blob**：內容與最新版相同，但所提交的目標在最新版中有遺失的 blob 時，仍回 201 建立修復版本，
+        `missingBlobHashes` 為需要補傳的 blob；補傳後照常呼叫 complete，它會成為內容相同的新最新版。
+        此時 server 以目前最新版取代送來的 `baseSnapshotId`，避免 base 較舊的裝置因修復而衝突；
+        補傳期間若其他裝置推進了最新版，complete 仍會判定衝突。
+        遺失的 blob 只在未提交的目標中時，視同內容相同，回 200。
 
         **衝突偵測**：此步驟不判斷衝突，一律在 complete 時判斷，因此衝突的本地版本也會完整保存在 server。
       parameters:
@@ -1754,6 +1761,7 @@ components:
         - configVersion
         - latest
         - openConflictCount
+        - hasMissingBlobs
         - createdAt
         - updatedAt
         - deletedAt
@@ -1779,6 +1787,14 @@ components:
           type: integer
           minimum: 0
           description: 未解決衝突數
+        hasMissingBlobs:
+          type: boolean
+          description: |
+            最新版是否引用了 server 上已遺失或沒有紀錄的 blob；尚無版本時為 false。
+
+            為 true 時，持有相同內容的 client 應重新掃描並呼叫 createSnapshot 補傳（見該端點的「修復遺失的 blob」），
+            即使本機與最新版相同。所有 blob 補齊後立即變為 false。
+            遺失的檔案也可能屬於此裝置未綁定或已從遊戲移除的目標，此時這台裝置無法修復，不可因此反覆重試。
         createdAt:
           type: string
           format: date-time
@@ -1985,7 +2001,7 @@ components:
             - string
             - "null"
           format: uuid
-          description: 建立時所依據的版本；可能已被清除
+          description: 建立時所依據的版本；可能已被清除。修復版本為建立當時的最新版
         sourceSnapshotId:
           type:
             - string
