@@ -406,14 +406,14 @@ sudo deploy/backup.sh "/volume1/savehub-backups/$(date +%Y%m%d-%H%M%S)"
 - **不會**把 service 的 8080 發布到主機埠（不會和運行中的 API 搶埠），`--rm` 讓容器結束後自動刪除。
 - 可明確鎖定 `SAVEHUB_API_IMAGE` 版本，避免在線上容器裡手敲錯版本；也不會長駐一個額外的 HTTP server。
 
-指令（postgres 需已啟動；未啟動時 `run` 也會自動啟動它）：
+指令（postgres 需已啟動；未啟動時 `run` 也會自動啟動它）。image 只設 `CMD`、沒有 `ENTRYPOINT`，`run` 後面的內容會整段取代它，所以執行檔名稱 `savehub-api` 要再寫一次（前一個是 compose 服務名稱）：
 
 ```bash
 # 只套用 migration（會先 migrate 的就是這個指令本身）
-docker compose -f deploy/compose.yaml run --rm savehub-api migrate
+docker compose -f deploy/compose.yaml run --rm savehub-api savehub-api migrate
 
 # 完整 SHA-256 驗證（會先跑 Migrate，再檢查 blob 並更新 DB 的 missing 標記）
-docker compose -f deploy/compose.yaml run --rm savehub-api verify --checksum
+docker compose -f deploy/compose.yaml run --rm savehub-api savehub-api verify --checksum
 ```
 
 **重要原則**：
@@ -600,8 +600,8 @@ PG 大版本（例如 18 → 19）**不能用改 `POSTGRES_IMAGE` tag 後直接�
 7. 用**準備運行的 API 版本**（`SAVEHUB_API_IMAGE`）透過一次性容器套用 migration 並驗證：
 
    ```bash
-   docker compose -f deploy/compose.yaml run --rm savehub-api migrate
-   docker compose -f deploy/compose.yaml run --rm savehub-api verify --checksum
+   docker compose -f deploy/compose.yaml run --rm savehub-api savehub-api migrate
+   docker compose -f deploy/compose.yaml run --rm savehub-api savehub-api verify --checksum
    ```
 
    `verify` 本身也會先跑 `Migrate`（前一條 `migrate` 已確保 schema 就緒且成功，這裡的 `Migrate` 是 no-op），接著比對 DB 與原 `/data/blobs` 裡的檔案與 SHA-256。確認輸出為 `0 個有問題` 且 exit code 為 0。
@@ -730,10 +730,10 @@ BK=/volume1/savehub-backups/20261227-030015
 
    ```bash
    # 1) 明確先跑 migration，確保 schema 對這個版本就緒（若與備份版本相同，不會產生新變更）
-   docker compose -f deploy/compose.yaml run --rm savehub-api migrate
+   docker compose -f deploy/compose.yaml run --rm savehub-api savehub-api migrate
 
    # 2) 完整 checksum 驗證（會先執行一次 no-op Migrate 與 AttachStorage，再逐檔比對並更新 missing 旗標）
-   docker compose -f deploy/compose.yaml run --rm savehub-api verify --checksum
+   docker compose -f deploy/compose.yaml run --rm savehub-api savehub-api verify --checksum
    ```
 
    判讀結果：
