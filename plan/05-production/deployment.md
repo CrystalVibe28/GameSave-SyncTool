@@ -190,7 +190,7 @@ Cloudflare Zero Trust 後台 Public Hostname 設定：
 - Public hostname：你的對外網域（例如 `savehub.example.com`）。
 - Service type：`HTTP`；URL：**`http://caddy:80`**。
 - **不要**把 Tunnel 直接指向 `http://savehub-api:8080`：繞過 Caddy 後不會有覆寫 `X-Real-IP` 與 `trusted_proxies` 保護，client 可偽造 `X-Real-IP` 繞過登入次數限制。指向 `http://caddy:80` 時，cloudflared 位於 Docker 內部網路（屬於 `private_ranges`），Caddy 會採信 Cloudflare 送來的 `CF-Connecting-IP` 並覆寫 `X-Real-IP` 給 API。
-- Tunnel 只需 NAS 對外建立連線（outbound），**不要在路由器對外開放／轉發 NAS 的 80 或 443**；若原本直連有做 port forwarding，切到 Tunnel 後應關掉外部轉發規則。NAS 上 Caddy 的 `ports` 也可設成只綁本機（如 `HTTP_PORT=127.0.0.1:8080`、`HTTPS_PORT=127.0.0.1:8443`）或依需求保留內網存取，Tunnel 走的是 Docker 內部網路 `caddy:80`，不依賴主機發布埠。
+- Tunnel 只需 NAS 對外建立連線（outbound），**不要在路由器對外開放／轉發 NAS 的 80 或 443**；若原本直連有做 port forwarding，切到 Tunnel 後應關掉外部轉發規則。`TRUSTED_PROXIES=private_ranges` 會信任所有私有網段，**必須同時把 Caddy 的 `ports` 改成只綁本機**（`HTTP_PORT=127.0.0.1:8080`、`HTTPS_PORT=127.0.0.1:8443`），否則內網裝置可以直連 Caddy 並用偽造的 `CF-Connecting-IP` 繞過登入次數限制。Tunnel 走的是 Docker 內部網路 `caddy:80`，不依賴主機發布埠；內網裝置也請走對外網域。
 - `cloudflared` 以 `--no-autoupdate run` 執行，更新 image 由管理者在 NAS 上 `docker compose ... pull cloudflared` 後重新 `up -d` 控制。
 
 ### 代理與寫入／讀取逾時（HTTPS 直連、Cloudflare、上層反向代理）
@@ -213,8 +213,9 @@ Cloudflare Zero Trust 後台 Public Hostname 設定：
 
 1. Caddy 端：
    - `CADDY_SITE_ADDRESS=:80`（由前置代理終止 TLS，Caddy 只收內網 HTTP；若仍要維持網域 Host 檢查也可填 `http://savehub.example.com`）。
-   - `TRUSTED_PROXIES` 加上前置代理的來源 IP／網段（例如 Docker bridge 或 NAS 本機位址，依實際連入 Caddy 的來源 IP 為準）。**絕不可設成 `0.0.0.0/0` 等包含所有來源的網段**，否則任何人都能偽造轉送標頭。
-   - 非 Cloudflare 前置代理若傳 `X-Forwarded-For`，設 `CLIENT_IP_HEADERS=X-Forwarded-For`（若前置是 Cloudflare 代理且保留原始 `CF-Connecting-IP` 則維持預設）。Caddy 只會在直接連入對方屬於 `TRUSTED_PROXIES` 時才讀這些標頭，之後仍以 `{client_ip}` 覆寫 `X-Real-IP` 給 API。
+   - `TRUSTED_PROXIES` **只填緊鄰 Caddy 的前置代理 IP**（例如 `172.18.0.5/32`，依實際連入 Caddy 的來源 IP 為準），取代原值。**絕不可設成 `0.0.0.0/0` 或整個內網網段**，否則其他主機也能偽造轉送標頭。
+   - 前置代理跑在 NAS 主機上時，Caddy 看到的來源通常是 Docker bridge 的 gateway。經主機發布埠連入的其他來源也可能被轉成同一個 gateway IP，所以必須同時設 `HTTP_PORT=127.0.0.1:8080`，只讓本機的前置代理連得到 Caddy。前置代理在另一台主機時，用防火牆限制只有它能連到 `HTTP_PORT`。
+   - 設 `CLIENT_IP_HEADERS=X-Forwarded-For`，由前置代理覆寫這個標頭。**不要沿用預設的 `CF-Connecting-IP`**：Nginx 等代理預設會原樣轉送 client 自帶的這個標頭，Caddy 又信任該代理，client 就能任意指定自己的 IP。Caddy 只會在直接連入對方屬於 `TRUSTED_PROXIES` 時才讀這些標頭，之後仍以 `{client_ip}` 覆寫 `X-Real-IP` 給 API。
    - `deploy/Caddyfile` 已加入 **`trusted_proxies_strict`**（Caddy v2.8 以上支援）：依官方說明，預設對標頭 IP 串列是由左往右解析，左側最前面是 client 自帶的偽造 IP 時會先被選中；開啟 strict 後改為**由右往左**找第一個不可信 IP（從被信任代理那一側往回推），並在官方文件中明確建議搭配會 append 的代理使用。單一 IP 的 `CF-Connecting-IP` 不受左右方向影響。
 2. 前置代理（以 Nginx 為例）對應 location／server 設定：
    - `client_max_body_size` 必須 **>= `MAX_UPLOAD_BYTES`**（例如設 `100m` 或更大；Nginx 預設 `1m` 會直接回 413，上傳完全失敗）。
@@ -226,8 +227,18 @@ Cloudflare Zero Trust 後台 Public Hostname 設定：
      proxy_set_header Host $host;
      proxy_set_header X-Forwarded-For $remote_addr;
      ```
-     請用 **`$remote_addr`**（與 Nginx 直接建立 TCP 連線的客戶端 IP）而不是 `$proxy_add_x_forwarded_for`：`$proxy_add_x_forwarded_for` 會把 client 原本送來的 `X-Forwarded-For` 保留在左側再追加，若不當搭配代理設定容易讓偽造值混入；`$remote_addr` 完全覆寫掉 client 自帶的標頭，單層前置代理下最明確，再加上 Caddy 的 `trusted_proxies_strict` 雙重防護。若 Nginx 本身位於另一層**可信**代理之後（多層可信鏈），才考慮 `$proxy_add_x_forwarded_for` 搭配 strict 模式，並確認 `TRUSTED_PROXIES` 精確涵蓋所有可信代理網段且右側順序正確；**不要**因為開了 strict 就在 `CLIENT_IP_HEADERS` 同時列多個標頭（Caddy 官方定義 `client_ip_headers` 是「取第一個非空標頭的值」，多標頭不是合併鏈）。
-3. Cloudflare 代理 → NAS 前置代理 → Caddy → API 的多層鏈路：每一層都只能把「緊鄰自己的上一層代理 IP」放進 `TRUSTED_PROXIES`，並確保 `CF-Connecting-IP` 在鏈路中被正確傳遞（前置代理不要清掉或覆寫錯誤 `CF-Connecting-IP`，並維持 `CLIENT_IP_HEADERS=CF-Connecting-IP`；不要改用 `X-Forwarded-For` 取代 `CF-Connecting-IP`，除非確認 Nginx 也傳遞正確值）。
+     請用 **`$remote_addr`**（與 Nginx 直接建立 TCP 連線的客戶端 IP）而不是 `$proxy_add_x_forwarded_for`：`$proxy_add_x_forwarded_for` 會把 client 原本送來的 `X-Forwarded-For` 保留在左側再追加，若不當搭配代理設定容易讓偽造值混入；`$remote_addr` 完全覆寫掉 client 自帶的標頭，單層前置代理下最明確，再加上 Caddy 的 `trusted_proxies_strict` 雙重防護。若 Nginx 前面還有 Cloudflare 等代理，仍然用 `$remote_addr`，但要先依下方第 3 點還原真實 IP。**不要**因為開了 strict 就在 `CLIENT_IP_HEADERS` 同時列多個標頭（Caddy 官方定義 `client_ip_headers` 是「取第一個非空標頭的值」，多標頭不是合併鏈）。
+3. Cloudflare 代理 → NAS 前置代理 → Caddy → API 的多層鏈路：**每一層只信任緊鄰自己的上一層**，由前置代理驗證 Cloudflare，Caddy 只信任前置代理：
+   - 前置代理（Nginx）只採信來自 Cloudflare 官方網段的 `CF-Connecting-IP`，還原後的 `$remote_addr` 才寫進 `X-Forwarded-For`：
+     ```nginx
+     # 逐條列出 https://www.cloudflare.com/ips/ 的全部 IPv4／IPv6 網段；以下只是其中一條
+     set_real_ip_from 173.245.48.0/20;
+     real_ip_header CF-Connecting-IP;
+     proxy_set_header X-Forwarded-For $remote_addr;
+     ```
+     來源不在 `set_real_ip_from` 內時，Nginx 會忽略 `CF-Connecting-IP`，`$remote_addr` 維持實際連線 IP，所以繞過 Cloudflare 直連也無法偽造。
+   - Caddy 維持第 1 點的設定（`TRUSTED_PROXIES` 只有前置代理、`CLIENT_IP_HEADERS=X-Forwarded-For`），**不要**把 Cloudflare 網段加進 `TRUSTED_PROXIES`。
+   - 前置代理不支援限制可信來源時（部分 NAS 內建反向代理），先用防火牆限制它的 80／443 只接受 Cloudflare 網段，**確認擋住其他來源後**才可改用 `CLIENT_IP_HEADERS=CF-Connecting-IP`；或改用 Cloudflare Tunnel 直接連到 Caddy。
 
 ## Backup（線上備份）
 

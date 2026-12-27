@@ -19,7 +19,7 @@
 		transport http {
 			dial_timeout 10s
 			# 刻意不設 read_timeout／write_timeout：上傳期間這兩個期限不會隨進度重設，會切斷超過期限但仍在傳輸的 PUT
-			# 從請求完整送出後才開始計時，不影響慢速上傳
+			# response_header_timeout 從請求完整送出後才開始計時，不影響慢速上傳
 			response_header_timeout 120s
 			# 短於上游 server.go 的 2 分鐘 IdleTimeout，避免重用到正要關閉的連線
 			keepalive 90s
