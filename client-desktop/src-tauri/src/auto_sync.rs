@@ -904,6 +904,7 @@ mod tests {
             next_retry: base + Duration::from_secs(600),
         };
         let clean = Last {
+            marker: (None, 0, 0, false, false),
             failures: 0,
             ..failed
         };
@@ -1000,5 +1001,265 @@ mod tests {
             next_retry: now,
         };
         assert!(!due_game(None, Some(&last), true, &current, now));
+    }
+
+    #[test]
+    fn quota_exceeded_is_classified_as_quota_paused_without_failure_backoff() {
+        let from_status = classify(&Ok(Status::Error {
+            message: "已超過使用者儲存配額（quota_exceeded）".into(),
+        }));
+        assert!(!from_status.failed && !from_status.writing && from_status.quota_paused);
+
+        let from_api_err = classify(&Err(Error::Api {
+            status: 403,
+            code: "quota_exceeded".into(),
+            message: "已超過使用者儲存配額".into(),
+            conflict_id: None,
+        }));
+        assert!(!from_api_err.failed && !from_api_err.writing && from_api_err.quota_paused);
+
+        let from_wrapped = classify(&Err(Error::Invalid("上傳失敗：quota_exceeded".into())));
+        assert!(!from_wrapped.failed && !from_wrapped.writing && from_wrapped.quota_paused);
+
+        let regular_err = classify(&Ok(Status::Error {
+            message: "伺服器暫時無法回應".into(),
+        }));
+        assert!(regular_err.failed && !regular_err.writing && !regular_err.quota_paused);
+
+        let writing = classify(&Ok(Status::Error {
+            message: "檔案持續變動，稍後會再試".into(),
+        }));
+        assert!(writing.failed && writing.writing && !writing.quota_paused);
+
+        let offline = classify(&Ok(Status::Offline { pending: true }));
+        assert!(offline.failed && !offline.writing && !offline.quota_paused);
+
+        let archived = classify(&Ok(Status::Archived { pending: true }));
+        assert!(!archived.failed && !archived.writing && !archived.quota_paused);
+    }
+
+    #[test]
+    fn quota_paused_skips_periodic_full_scan_and_reevaluates_on_substantive_changes() {
+        let base = Instant::now();
+        let current: Marker = (Some("snap-1".into()), 1, 0, false, false);
+        let quota = classify(&Ok(Status::Error {
+            message: "已超過使用者儲存配額（quota_exceeded）".into(),
+        }));
+        let mut last = HashMap::new();
+        let mut dirty = HashMap::new();
+        record_outcome(&mut last, &mut dirty, "g1", current.clone(), &quota, base);
+
+        let entry = last.get("g1").unwrap();
+        assert_eq!(entry.failures, 0);
+        assert!(!entry.writing);
+        assert!(entry.quota_paused);
+        assert!(dirty.is_empty());
+
+        // 超過一般退避與定期完整掃描時間仍不可自動重試
+        assert!(!due_game(None, Some(entry), true, &current, base + Duration::from_secs(30)));
+        assert!(!due_game(None, Some(entry), true, &current, base + FULL_SCAN + Duration::from_secs(1)));
+        assert!(!due_game(None, Some(entry), true, &current, base + Duration::from_secs(7200)));
+
+        // 本機存檔有實質變更：靜止未滿 debounce 仍等待，滿 debounce 後重新評估
+        let local_edit = Dirty { first: base, last: base };
+        assert!(!due_game(
+            Some(&local_edit),
+            Some(entry),
+            true,
+            &current,
+            base + Duration::from_secs(5),
+        ));
+        assert!(due_game(
+            Some(&local_edit),
+            Some(entry),
+            true,
+            &current,
+            base + DEBOUNCE,
+        ));
+
+        // 遠端標記有實質變更（版本、設定、衝突、缺檔、封存）：離線等待，線上立即重新評估
+        let remote_changes: [Marker; 5] = [
+            (Some("snap-2".into()), 1, 0, false, false),
+            (Some("snap-1".into()), 2, 0, false, false),
+            (Some("snap-1".into()), 1, 1, false, false),
+            (Some("snap-1".into()), 1, 0, true, false),
+            (Some("snap-1".into()), 1, 0, false, true),
+        ];
+        for changed in remote_changes {
+            assert!(!due_game(None, Some(entry), false, &changed, base + Duration::from_secs(1)));
+            assert!(due_game(None, Some(entry), true, &changed, base + Duration::from_secs(1)));
+        }
+    }
+
+    #[test]
+    fn reconnect_rebuild_and_unrelated_hints_keep_quota_pause() {
+        use savehub_core::events::ChangeEvent;
+        let base = Instant::now();
+        let current: Marker = (None, 1, 0, false, false);
+        let mk = |failures, writing, quota_paused| Last {
+            marker: current.clone(),
+            at: base,
+            failures,
+            writing,
+            quota_paused,
+            next_retry: base + Duration::from_secs(600),
+        };
+        let mut last = HashMap::from([
+            ("failed".to_string(), mk(3, false, false)),
+            ("writing".to_string(), mk(0, true, false)),
+            ("clean".to_string(), mk(0, false, false)),
+            ("quota".to_string(), mk(0, false, true)),
+        ]);
+
+        // 重連只清一般失敗與寫入中重試，不可清掉配額暫停
+        clear_backoff_on_reconnect(false, true, &mut last);
+        assert!(!last.contains_key("failed"));
+        assert!(!last.contains_key("writing"));
+        assert!(last.contains_key("clean"));
+        assert!(last.get("quota").is_some_and(|l| l.quota_paused));
+
+        // watcher 重建只清一般乾淨基準，保留失敗退避與配額暫停
+        last.insert("failed".to_string(), mk(2, false, false));
+        clear_clean_after_rebuild(&mut last);
+        assert!(!last.contains_key("clean"));
+        assert!(last.contains_key("failed"));
+        assert!(last.get("quota").is_some_and(|l| l.quota_paused));
+
+        // 收到 resync、其他遊戲或同遊戲但標記未變的即時通知時，僅刷新畫面且不重試配額暫停
+        let mut remote = Remote {
+            games: vec![game("quota", false, false), game("other", false, false)],
+            ..Remote::default()
+        };
+        let mut hints = ReloadPlan::default();
+        hints.push(ChangeEvent::Resync, 8);
+        hints.push(ChangeEvent::GameChanged { game_id: "other".into() }, 8);
+        hints.push(ChangeEvent::SnapshotChanged { game_id: "quota".into() }, 8);
+        note_hints(&mut remote, &hints);
+        assert_eq!(remote.revisions.get("quota"), Some(&1));
+        assert!(!due_game(
+            None,
+            last.get("quota"),
+            true,
+            &marker(&remote.games[0]),
+            base + FULL_SCAN + Duration::from_secs(60),
+        ));
+    }
+
+    #[test]
+    fn manual_sync_updates_quota_pause_and_preserves_newer_local_changes() {
+        let base = Instant::now();
+        let m1: Marker = (Some("snap-1".into()), 1, 0, false, false);
+        let m2: Marker = (Some("snap-2".into()), 1, 0, false, false);
+        let m1_archived: Marker = (Some("snap-1".into()), 1, 0, false, true);
+        let quota = classify(&Ok(Status::Error {
+            message: "已超過使用者儲存配額（quota_exceeded）".into(),
+        }));
+        let synced = classify(&Ok(Status::Synced));
+
+        let mut last = HashMap::new();
+        let mut dirty = HashMap::from([
+            ("g1".to_string(), Dirty { first: base, last: base }),
+            (
+                "g2".to_string(),
+                Dirty {
+                    first: base,
+                    last: base + Duration::from_secs(5),
+                },
+            ),
+        ]);
+        let prev = HashMap::from([
+            ("g1".to_string(), m1.clone()),
+            ("g2".to_string(), m1.clone()),
+            ("unarch".to_string(), m1_archived),
+            ("race".to_string(), m1.clone()),
+        ]);
+        let post = HashMap::from([
+            ("g1".to_string(), m1.clone()),
+            ("g2".to_string(), m1.clone()),
+            ("unarch".to_string(), m1.clone()),
+            ("race".to_string(), m2.clone()),
+        ]);
+
+        let started = base + Duration::from_secs(2);
+        let finished = base + Duration::from_secs(3);
+        apply_manual_syncs(
+            vec![
+                ManualSync {
+                    game_id: "g1".into(),
+                    started_at: started,
+                    outcome: quota,
+                    unarchived: false,
+                },
+                ManualSync {
+                    game_id: "g2".into(),
+                    started_at: started,
+                    outcome: quota,
+                    unarchived: false,
+                },
+                ManualSync {
+                    game_id: "unarch".into(),
+                    started_at: started,
+                    outcome: quota,
+                    unarchived: true,
+                },
+                ManualSync {
+                    game_id: "race".into(),
+                    started_at: started,
+                    outcome: quota,
+                    unarchived: false,
+                },
+            ],
+            &prev,
+            &post,
+            &mut last,
+            &mut dirty,
+            finished,
+        );
+
+        // 手動同步前就存在的變更已被本次手動同步檢查，清掉 dirty 且維持配額暫停不重試
+        assert!(!dirty.contains_key("g1"));
+        assert!(!due_game(dirty.get("g1"), last.get("g1"), true, &m1, finished + FULL_SCAN));
+
+        // 手動同步開始後的新本機變更必須保留，待 debounce 後重新評估
+        assert!(dirty.contains_key("g2"));
+        assert!(due_game(
+            dirty.get("g2"),
+            last.get("g2"),
+            true,
+            &m1,
+            base + Duration::from_secs(5) + DEBOUNCE,
+        ));
+
+        // 手動解除封存後立刻遇到配額超額：封存旗標對齊後不會立刻重試第二次
+        assert!(!due_game(None, last.get("unarch"), true, &m1, finished + FULL_SCAN));
+        // 若同時有其他裝置上傳新版，仍會依遠端標記變化重新評估
+        assert!(due_game(None, last.get("unarch"), true, &m2, finished + Duration::from_secs(1)));
+
+        // 手動同步期間若其他裝置更新了遠端版本，保留舊標記讓排程重評
+        assert!(due_game(None, last.get("race"), true, &m2, finished + Duration::from_secs(1)));
+
+        // 手動重試成功後（即使遠端標記沒變），清除配額暫停
+        apply_manual_syncs(
+            vec![ManualSync {
+                game_id: "g1".into(),
+                started_at: finished + Duration::from_secs(10),
+                outcome: synced,
+                unarchived: false,
+            }],
+            &post,
+            &post,
+            &mut last,
+            &mut dirty,
+            finished + Duration::from_secs(11),
+        );
+        assert!(last.get("g1").is_some_and(|l| !l.quota_paused && l.failures == 0));
+    }
+
+    #[test]
+    fn options_change_only_enqueues_due_when_reenabling_auto_sync() {
+        assert!(should_enqueue_due_on_options_change(false, true));
+        assert!(!should_enqueue_due_on_options_change(true, true));
+        assert!(!should_enqueue_due_on_options_change(true, false));
+        assert!(!should_enqueue_due_on_options_change(false, false));
     }
 }
