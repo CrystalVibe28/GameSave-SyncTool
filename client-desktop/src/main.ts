@@ -375,7 +375,7 @@ async function showConflicts(g: Game, conflictId?: string) {
       h(
         "p",
         {},
-        `未選的「${local.deviceName}」衝突版本不會留在一般版本歷史：若未釘選，會移入寬限期（預設 7 天，實際期限以「版本歷史 → 寬限期版本」的預定永久刪除時間為準），逾期將永久刪除；期限內仍可釘選救回或還原。若要確保保留，可先取消，到「衝突保留版本」頁將它釘選後再回來選擇。`,
+        `未選的「${local.deviceName}」衝突版本不會留在一般版本歷史：若未釘選，會移入寬限期（預設 7 天，實際期限以「版本歷史 → 寬限期版本」的預定永久刪除時間為準），逾期將永久刪除；期限內仍可釘選救回或還原。若要確保保留，可先取消，到「衝突版本」頁將它釘選後再回來選擇（解決後也會以 completed 留在版本歷史）。`,
       ),
     ],
     [
@@ -497,14 +497,14 @@ let historyView: { gameId: string | null; filter: HistoryStatus; pages: number }
 
 const historyLabels: Record<HistoryStatus, string> = {
   completed: "版本歷史",
-  conflicted: "衝突保留版本",
+  conflicted: "衝突版本",
   trashed: "寬限期版本",
 };
 
 const historyDescriptions: Record<HistoryStatus, string> = {
-  completed: "保留中的正式版本，由新到舊。調低保留版數時，超出部分會立即移入「寬限期版本」。",
-  conflicted: "狀態為 conflicted 且尚未移入寬限期的版本（例如未解決衝突的版本或已釘選的衝突版本）。衝突解決後，未選且未釘選的版本會進入寬限期。",
-  trashed: "已被保留策略淘汰或衝突落選、仍在寬限期內的版本。到期前按「釘選救回」即可恢復保留，不會被永久刪除。",
+  completed: "保留中的正式版本（completed），由新到舊。釘選救回的版本也會列在這裡；調低保留版數時，超出部分會立即移入「寬限期版本」。",
+  conflicted: "尚未解決衝突的本地版本（狀態 conflicted），未解決前不會被自動清理。若已釘選，衝突解決後會以 completed 留在「版本歷史」；未釘選且未選中的版本則移入寬限期。",
+  trashed: "已被保留策略淘汰或衝突落選、仍在寬限期內的版本。到期前按「釘選救回」即可恢復為 completed 並回到「版本歷史」，不會被永久刪除。",
 };
 
 async function renderHistory(g: Game) {
@@ -527,8 +527,10 @@ async function renderHistory(g: Game) {
       note.textContent = s.pinned
         ? "已取消釘選。"
         : trashed
-          ? "已釘選救回，此版本不會再被自動刪除。正式版本會回到「版本歷史」，衝突版本可在「衝突保留版本」檢視。"
-          : "已釘選，此版本不會被自動清理。";
+          ? "已釘選救回，此版本已恢復為 completed，可在「版本歷史」檢視與還原。"
+          : s.status === "conflicted"
+            ? "已釘選；衝突解決後即使未選中，也會以 completed 保留在「版本歷史」，不會進入寬限期。"
+            : "已釘選，此版本不會被自動清理。";
       await reload();
     });
     return h(
@@ -579,7 +581,7 @@ async function renderHistory(g: Game) {
       historyView.filter === "trashed"
         ? "沒有寬限期內的版本。"
         : historyView.filter === "conflicted"
-          ? "沒有保留中的衝突版本。"
+          ? "沒有尚未解決的衝突版本。"
           : "第一次同步後，每個版本都會列在這裡。";
     content.replaceChildren(
       snapshots.length
