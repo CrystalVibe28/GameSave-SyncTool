@@ -111,7 +111,7 @@ private fun SaveHub(model: SaveHubModel) {
         } else if (state.conflicts != null) {
           TextButton(onClick = model::conflicts) { Text("重新整理") }
         } else if (state.versions != null) {
-          TextButton(onClick = { model.versions(state.versions.source) }) { Text("重新整理") }
+          TextButton(onClick = { model.versions(state.versions.source, state.versions.filter) }) { Text("重新整理") }
         } else if (state.account != null && state.pending == null) {
           TextButton(onClick = model::refresh) { Text("重新整理") }
           if (state.game == null) TextButton(onClick = model::logout) { Text("登出") }
@@ -485,23 +485,72 @@ private fun ConfirmUpload(model: SaveHubModel, review: Review) {
 @Composable
 private fun Versions(model: SaveHubModel, list: VersionList, game: Game) {
   val local = list.source == Source.BACKUP
+  val trashed = !local && list.filter == HistoryFilter.TRASHED
   var publishing by remember(list, game.latestId) { mutableStateOf<Version?>(null) }
   LazyColumn(contentPadding = insets, verticalArrangement = spacing) {
     item {
-      Heading(if (local) "本機備份" else "歷史版本")
-      Hint(if (local) "保留最近 5 份還原前的備份，可離線使用。" else "選擇版本以比對差異。從這裡還原只會影響本機。")
+      Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+        Heading(if (local) "本機備份" else "歷史版本")
+        if (!local) {
+          Row(horizontalArrangement = spacing) {
+            for (tab in HistoryFilter.entries) {
+              FilterChip(
+                selected = list.filter == tab,
+                onClick = { if (list.filter != tab) model.versions(Source.HISTORY, tab) },
+                label = { Text(tab.label) }
+              )
+            }
+          }
+        }
+        val subtitle = when {
+          local -> "保留最近 5 份還原前的備份，可離線使用。"
+          list.filter == HistoryFilter.COMPLETED -> "選擇版本以比對差異。從這裡還原只會影響本機；釘選的版本不會被自動清理。"
+          list.filter == HistoryFilter.CONFLICTED ->
+            "列出未清理的衝突版本（含從待清理釘選救回的副本）。衝突版本狀態仍為 conflicted，僅含當時提交的目標，可還原本機或發布為最新版。"
+          else -> "寬限期內的淘汰或衝突落選版本，釘選即可救回。衝突版本救回後會顯示於「衝突保留」分頁。"
+        }
+        Hint(subtitle)
+      }
     }
-    if (list.versions.isEmpty()) item { Panel { Hint(if (local) "尚無本機備份" else "尚無歷史版本") } }
+    if (list.versions.isEmpty()) {
+      val empty = when {
+        local -> "尚無本機備份"
+        list.filter == HistoryFilter.COMPLETED -> "尚無歷史版本"
+        list.filter == HistoryFilter.CONFLICTED -> "尚無保留中的衝突版本"
+        else -> "目前沒有待清理的版本"
+      }
+      item { Panel { Hint(empty) } }
+    }
     items(list.versions, key = { it.id }) { version ->
       Panel {
         if (!local && version.id == game.latestId) {
           Text("伺服器最新版", color = MaterialTheme.colorScheme.primary, fontWeight = FontWeight.Bold)
         }
+        if (!local && version.status == "conflicted") {
+          Text(
+            if (trashed) "衝突落選版本 · 寬限期內" else "衝突版本 · 僅含當時提交的目標",
+            color = MaterialTheme.colorScheme.error,
+            fontWeight = FontWeight.Medium
+          )
+        }
+        if (!local && version.pinned) {
+          Text("已釘選（不自動清理）", color = MaterialTheme.colorScheme.primary)
+        }
         Heading("${version.device} · ${version.count} 個檔案")
         version.savedAt?.let { Hint("存檔時間　${localTime(it)}") }
         Hint("${if (local) "備份" else "上傳"}時間　${localTime(version.time)}")
-        OutlinedButton(onClick = { model.preview(list.source, version.id) }) { Text("比對本機存檔") }
-        if (!local && game.latestId != null && version.id != game.latestId) {
+        version.purgeAt?.let { Hint("預計清理　${localTime(it)}") }
+        Row(horizontalArrangement = spacing) {
+          OutlinedButton(onClick = { model.preview(list.source, version.id) }) { Text("比對本機存檔") }
+          if (trashed) {
+            Button(onClick = { model.pin(version, true) }) { Text("釘選救回") }
+          } else if (!local) {
+            TextButton(onClick = { model.pin(version, !version.pinned) }) {
+              Text(if (version.pinned) "取消釘選" else "釘選")
+            }
+          }
+        }
+        if (!local && !trashed && game.latestId != null && version.id != game.latestId) {
           TextButton(onClick = { publishing = version }) { Text("發布為最新版") }
         }
       }
@@ -518,6 +567,9 @@ private fun Versions(model: SaveHubModel, list: VersionList, game: Game) {
           Heading("將發布的版本 · ${version.device}")
           version.savedAt?.let { Hint("存檔時間　${localTime(it)}") }
           Hint("上傳時間　${localTime(version.time)} · ${version.count} 個檔案")
+          if (version.status == "conflicted") {
+            Text("此為衝突版本，僅會覆寫當時提交的目標，其餘目標沿用目前最新版。")
+          }
           Text("其他裝置下次同步時會看到這個版本。本機存檔不會被修改。")
         }
       },
@@ -548,6 +600,9 @@ private fun ConfirmRestore(model: SaveHubModel, plan: RestorePlan) {
         Text("${plan.version.device} · ${localTime(plan.version.time)}")
         plan.version.savedAt?.let { Hint("存檔時間　${localTime(it)}") }
         Hint("套用目標　${plan.selected.joinToString("、") { it.target.key }}")
+        if (plan.source == Source.HISTORY && plan.version.status == "conflicted") {
+          Hint("此為衝突版本，僅會套用當時提交且本機已綁定的目標。")
+        }
         if (!latest) Hint("遠端與同步基準都會維持原狀。")
         if (latest && !plan.advanceBase) Hint("還有其他目標尚未同步，套用後請再比對一次。")
         if (changes.isEmpty()) {

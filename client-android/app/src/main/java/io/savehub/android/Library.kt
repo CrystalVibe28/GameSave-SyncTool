@@ -191,6 +191,12 @@ private fun parseGame(data: JSONObject): Game {
   )
 }
 
+enum class HistoryFilter(val wire: String, val label: String) {
+  COMPLETED("completed", "已完成"),
+  CONFLICTED("conflicted", "衝突保留"),
+  TRASHED("trashed", "待清理")
+}
+
 data class SyncConfig(val game: Game, val unlinked: Set<String>)
 
 class Library(context: Context, val account: Account, private val api: Api) {
@@ -272,15 +278,23 @@ class Library(context: Context, val account: Account, private val api: Api) {
     }
   }
 
-  fun history(gameId: String): List<Version> {
+  fun history(gameId: String, filter: HistoryFilter = HistoryFilter.COMPLETED): List<Version> {
     val versions = mutableListOf<Version>()
     var page = 1
     do {
-      val data = api.json("GET", "/games/$gameId/snapshots?page=$page&perPage=100")
+      val data = api.json("GET", "/games/$gameId/snapshots?status=${filter.wire}&page=$page&perPage=100")
       versions += data.getJSONArray("snapshots").objects().map(::versionOf)
       page++
     } while (page <= data.getJSONObject("meta").getInt("totalPages"))
     return versions.distinctBy { it.id }
+  }
+
+  fun pin(snapshotId: String, pinned: Boolean): Version {
+    val result = api.json("PUT", "/snapshots/$snapshotId/pin", JSONObject().put("pinned", pinned))
+    check(result.getString("id") == snapshotId && result.getBoolean("pinned") == pinned) {
+      "無法確認釘選狀態，請重新整理"
+    }
+    return versionOf(result)
   }
 
   fun publish(game: Game, source: Version) {

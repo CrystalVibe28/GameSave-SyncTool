@@ -17,7 +17,11 @@ import kotlinx.coroutines.withContext
 import java.io.IOException
 import java.time.Instant
 
-data class VersionList(val source: Source, val versions: List<Version>)
+data class VersionList(
+  val source: Source,
+  val versions: List<Version>,
+  val filter: HistoryFilter = HistoryFilter.COMPLETED
+)
 
 data class Screen(
   val account: Account? = null,
@@ -92,6 +96,9 @@ class SaveHubModel(application: Application) : AndroidViewModel(application) {
       "empty_target_unconfirmed" -> "為避免清空遠端目標，已停止上傳"
       "latest_changed" -> "伺服器最新版已變更，請重新比對後再選擇"
       "conflict_already_resolved", "conflict_not_found" -> "此衝突已處理或不存在，已重新讀取清單"
+      "snapshot_not_completed" -> "此版本尚未完成或已失效，無法執行操作"
+      "snapshot_blobs_missing" -> "伺服器缺少部分存檔檔案，無法執行操作"
+      "snapshot_not_found" -> "找不到指定版本，可能已被清理"
       else -> e.message ?: "伺服器無法處理請求"
     }
     is SecurityException -> "無法存取遊戲庫，請重新授權原本的資料夾"
@@ -292,7 +299,7 @@ class SaveHubModel(application: Application) : AndroidViewModel(application) {
     }
   }
 
-  fun versions(source: Source) = action("讀取版本清單") {
+  fun versions(source: Source, filter: HistoryFilter = HistoryFilter.COMPLETED) = action("讀取版本清單") {
     val id = checkNotNull(it.game).id
     val items = when (source) {
       Source.BACKUP -> current.dao.backups(id).map { backup ->
@@ -300,11 +307,36 @@ class SaveHubModel(application: Application) : AndroidViewModel(application) {
       }
       Source.HISTORY -> {
         current.refreshGame(id)
-        current.history(id)
+        current.history(id, filter)
       }
       Source.LATEST -> error("請直接選擇下載最新版")
     }
-    cached(id).copy(versions = VersionList(source, items))
+    val activeFilter = if (source == Source.HISTORY) filter else HistoryFilter.COMPLETED
+    cached(id).copy(versions = VersionList(source, items, activeFilter))
+  }
+
+  fun pin(version: Version, pinned: Boolean) = action(if (pinned) "釘選版本" else "取消釘選") { state ->
+    val game = checkNotNull(state.game)
+    val list = checkNotNull(state.versions)
+    check(list.source == Source.HISTORY && version in list.versions)
+    val rescued = pinned && list.filter == HistoryFilter.TRASHED
+    val updated = current.pin(version.id, pinned)
+    val nextFilter = when {
+      rescued && updated.status == "conflicted" -> HistoryFilter.CONFLICTED
+      rescued -> HistoryFilter.COMPLETED
+      else -> list.filter
+    }
+    current.refreshGame(game.id)
+    val items = current.history(game.id, nextFilter)
+    val note = when {
+      rescued && updated.status == "conflicted" ->
+        "已釘選救回。此為衝突版本（狀態仍為 conflicted），已移至「衝突保留」分頁，可比對還原本機或發布為最新版。"
+      rescued -> "已釘選救回，已移至「已完成」分頁。"
+      pinned -> "已釘選，此版本不會被自動清理。"
+      updated.purgeAt != null -> "已取消釘選，此版本已移入「待清理」寬限期。"
+      else -> "已取消釘選。"
+    }
+    cached(game.id).copy(versions = VersionList(Source.HISTORY, items, nextFilter), message = note)
   }
 
   fun preview(source: Source, id: String? = null) = action("掃描並比對本機存檔") {
