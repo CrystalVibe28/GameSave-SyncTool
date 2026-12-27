@@ -22,6 +22,7 @@ data class VersionList(val source: Source, val versions: List<Version>)
 data class Screen(
   val account: Account? = null,
   val root: String? = null,
+  val rootAccess: RootAccess = RootAccess.NONE,
   val games: List<Game> = emptyList(),
   val game: Game? = null,
   val targets: List<Target> = emptyList(),
@@ -75,7 +76,8 @@ class SaveHubModel(application: Application) : AndroidViewModel(application) {
             throw cancelled
           } catch (e: Exception) {
             val job = runCatching { library?.dao?.pending() }.getOrNull()
-            val fallback = job?.let(::recoveryScreen) ?: before.copy(scan = null)
+            val fallback = job?.let(::recoveryScreen)
+              ?: before.copy(scan = null, rootAccess = rootAccess(library?.root))
             fallback.copy(message = explain(e))
           }
         }
@@ -93,16 +95,23 @@ class SaveHubModel(application: Application) : AndroidViewModel(application) {
       else -> e.message ?: "伺服器無法處理請求"
     }
     is SecurityException -> "無法存取遊戲庫，請重新授權原本的資料夾"
+    is UnsupportedOperationException -> "檔案供應者不支援這項操作，請改用內部儲存空間的資料夾"
     is IOException -> "讀寫失敗，請檢查網路和存檔位置後重試"
     is IllegalArgumentException, is IllegalStateException -> e.message ?: "操作失敗"
     else -> "無法完成操作，請重新登入或稍後重試"
+  }
+
+  private fun rootAccess(root: String?): RootAccess {
+    if (root == null) return RootAccess.NONE
+    return runCatching { Documents(resolver, Uri.parse(root)).accessState() }.getOrDefault(RootAccess.REVOKED)
   }
 
   private fun cached(id: String? = null): Screen {
     val games = current.dao.games()
     val selected = games.find { it.id == id }
     return Screen(
-      account = current.account, root = current.root, games = games, game = selected,
+      account = current.account, root = current.root, rootAccess = rootAccess(current.root),
+      games = games, game = selected,
       targets = selected?.let { current.dao.targets(it.id) }.orEmpty(),
       bindings = current.dao.bindings()
     )
@@ -155,13 +164,27 @@ class SaveHubModel(application: Application) : AndroidViewModel(application) {
     return Documents(resolver, Uri.parse(uri))
   }
 
-  fun authorize(uri: Uri) = action("保存遊戲庫權限", recovery = true) {
+  fun authorize(uri: Uri) = action("保存遊戲庫權限", recovery = true) { state ->
     val pending = current.dao.pending()
     check(pending == null || uri.toString() == pending.root) { "請選擇中斷操作所使用的原遊戲庫" }
-    Documents(resolver, uri).authorize()
+    val previous = current.root
+    val writable = Documents(resolver, uri).authorize(requireWrite = pending != null)
     current.setRoot(uri.toString())
-    if (pending != null) recoveryScreen(pending).copy(message = "已重新授權，請繼續復原")
-    else cached().copy(message = "已保存遊戲庫。更換根目錄後，請重新指定各遊戲的存檔位置。")
+    val changed = previous != null && previous != uri.toString()
+    if (changed) releaseTreePermission(resolver, Uri.parse(previous))
+    if (pending != null) {
+      recoveryScreen(pending).copy(message = "已重新授權原遊戲庫，請繼續復原")
+    } else {
+      val note = when {
+        changed && writable -> "已更換遊戲庫。請重新指定各遊戲的存檔位置。"
+        changed -> "已更換遊戲庫，但僅取得讀取權限（下載或還原前請重新授權寫入）。請重新指定各遊戲的存檔位置。"
+        previous != null && writable -> "已重新授權遊戲庫。"
+        previous != null -> "已重新授權遊戲庫，但僅取得讀取權限；下載或還原需要寫入權限。"
+        writable -> "已保存遊戲庫。"
+        else -> "已保存遊戲庫，但僅取得讀取權限；下載或還原需要寫入權限。"
+      }
+      cached(if (changed) null else state.game?.id).copy(message = note)
+    }
   }
 
   fun browse(target: Target, path: String = "") = action("讀取資料夾") {

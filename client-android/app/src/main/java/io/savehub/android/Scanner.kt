@@ -79,6 +79,7 @@ class Scanner(private val documents: Documents) {
       pending.add(root to if (root.directory) "" else ".")
       while (pending.isNotEmpty()) {
         val (node, path) = pending.removeLast()
+        check(!node.virtual) { "不支援虛擬檔案「${node.name}」，請移出同步目錄或加入排除規則" }
         check(seen.add(node.id) && !node.partial) { "「${node.name}」重複出現或尚未完整下載" }
         if (!node.directory) {
           require(++count <= 20_000) { "一次上傳最多 20,000 個檔案" }

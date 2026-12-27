@@ -1,5 +1,7 @@
 package io.savehub.android
 
+import android.content.Context
+import android.content.Intent
 import android.os.Build
 import android.os.Bundle
 import android.provider.DocumentsContract
@@ -56,10 +58,32 @@ class MainActivity : ComponentActivity() {
   }
 }
 
+private class PickLibraryTree : OpenDocumentTree() {
+  override fun createIntent(context: Context, input: Uri?): Intent {
+    val initial = input?.let {
+      runCatching {
+        if (DocumentsContract.isTreeUri(it)) {
+          DocumentsContract.buildDocumentUriUsingTree(it, DocumentsContract.getTreeDocumentId(it))
+        } else it
+      }.getOrDefault(it)
+    }
+    return super.createIntent(context, initial).addFlags(
+      Intent.FLAG_GRANT_READ_URI_PERMISSION or
+        Intent.FLAG_GRANT_WRITE_URI_PERMISSION or
+        Intent.FLAG_GRANT_PERSISTABLE_URI_PERMISSION or
+        Intent.FLAG_GRANT_PREFIX_URI_PERMISSION
+    )
+  }
+}
+
+private fun treeDisplay(uri: String) = runCatching {
+  DocumentsContract.getTreeDocumentId(Uri.parse(uri))
+}.getOrDefault(uri)
+
 @Composable
 private fun SaveHub(model: SaveHubModel) {
   val state = model.screen
-  val picker = rememberLauncherForActivityResult(OpenDocumentTree()) { uri ->
+  val picker = rememberLauncherForActivityResult(PickLibraryTree()) { uri ->
     if (uri != null) model.authorize(uri)
   }
   BackHandler(enabled = state.game != null || state.busy != null) { model.back() }
@@ -109,7 +133,9 @@ private fun SaveHub(model: SaveHubModel) {
           state.game == null -> Games(model, state) {
             picker.launch(state.root?.let { Uri.parse(it) })
           }
-          else -> GameDetail(model, state, state.game)
+          else -> GameDetail(model, state, state.game) {
+            picker.launch(state.root?.let { Uri.parse(it) })
+          }
         }
       }
     }
@@ -195,8 +221,13 @@ private fun Games(model: SaveHubModel, state: Screen, pickRoot: () -> Unit) {
         Hint(account.server)
         HorizontalDivider()
         Heading("本機遊戲庫")
-        Hint(state.root?.let { DocumentsContract.getTreeDocumentId(Uri.parse(it)) }
+        Hint(state.root?.let(::treeDisplay)
           ?: "建議選擇內部儲存空間的 Games 資料夾。下載和還原需要寫入權限。")
+        if (state.rootAccess == RootAccess.REVOKED) {
+          Text("遊戲庫權限已失效，請重新授權原本的資料夾或更換目錄。", color = MaterialTheme.colorScheme.error)
+        } else if (state.rootAccess == RootAccess.READ_ONLY) {
+          Text("目前僅有讀取權限，下載或還原前請重新授權並允許寫入。", color = MaterialTheme.colorScheme.error)
+        }
         OutlinedButton(onClick = pickRoot) { Text(if (state.root == null) "選擇資料夾" else "重新授權或更換") }
       }
     }
@@ -265,7 +296,7 @@ private fun AddDialog(game: Game?, dismiss: () -> Unit, submit: (String, Boolean
 }
 
 @Composable
-private fun GameDetail(model: SaveHubModel, state: Screen, game: Game) {
+private fun GameDetail(model: SaveHubModel, state: Screen, game: Game, pickRoot: () -> Unit) {
   var adding by rememberSaveable(game.id) { mutableStateOf(false) }
   var unbind by remember { mutableStateOf<Target?>(null) }
   LazyColumn(contentPadding = insets, verticalArrangement = spacing) {
@@ -277,6 +308,14 @@ private fun GameDetail(model: SaveHubModel, state: Screen, game: Game) {
           Button(onClick = model::conflicts, modifier = Modifier.fillMaxWidth()) { Text("處理同步衝突") }
         }
         if (state.root == null) Hint("請先返回遊戲清單選擇本機遊戲庫。")
+        if (state.rootAccess == RootAccess.REVOKED || state.rootAccess == RootAccess.READ_ONLY) {
+          Text(
+            if (state.rootAccess == RootAccess.REVOKED) "遊戲庫權限已失效，請重新授權原本的資料夾。"
+            else "遊戲庫目前僅有讀取權限，下載或還原前請重新授權並允許寫入。",
+            color = MaterialTheme.colorScheme.error
+          )
+          OutlinedButton(onClick = pickRoot) { Text("重新授權遊戲庫") }
+        }
         if (state.targets.none { it.hint != null }) Hint("新增或選擇目標，再指定存檔位置。")
         state.scan?.let { scan ->
           HorizontalDivider()
@@ -558,7 +597,7 @@ private fun Recovery(model: SaveHubModel, job: RestoreJob, authorize: () -> Unit
       Heading("上次還原中斷")
       Text("同步已暫停。請先關閉遊戲，再復原上次操作前的存檔。")
       Hint("無法辨識的變更會保留在原處。復原後仍可從本機備份取回原始存檔。")
-      Hint("原遊戲庫　${DocumentsContract.getTreeDocumentId(Uri.parse(job.root))}")
+      Hint("原遊戲庫　${treeDisplay(job.root)}")
       Row(verticalAlignment = Alignment.CenterVertically) {
         Checkbox(checked = confirmed, onCheckedChange = { confirmed = it })
         Text("已關閉遊戲，同意回復已寫入和未寫完的存檔")
