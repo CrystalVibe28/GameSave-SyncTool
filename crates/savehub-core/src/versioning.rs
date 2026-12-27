@@ -276,7 +276,7 @@ fn verify_zip(
         if file.is_dir() || file.is_symlink() || file.encrypted() || !supported_compression(file.compression()) {
             return Err(Error::Invalid(format!("ZIP 項目「{name}」的類型或壓縮方式不安全")));
         }
-        if file.enclosed_name().is_none_or(|p| p != PathBuf::from(&name)) {
+        if file.enclosed_name().is_none_or(|p| p.as_path() != Path::new(&name)) {
             return Err(Error::Invalid(format!("ZIP 項目「{name}」不是安全的相對路徑")));
         }
         if file.size() != entry.file.size {
@@ -331,7 +331,7 @@ fn read_export_manifest<R: Read + Seek>(
     let name = file.name().map_err(|e| zip_err("名稱", e))?.into_owned();
     if file.name_raw() != MANIFEST_NAME.as_bytes()
         || name != MANIFEST_NAME
-        || file.enclosed_name().is_none_or(|p| p != Path::new(MANIFEST_NAME))
+        || file.enclosed_name().is_none_or(|p| p.as_path() != Path::new(MANIFEST_NAME))
     {
         return Err(Error::Invalid("ZIP 第一個項目必須是 manifest.json".into()));
     }
