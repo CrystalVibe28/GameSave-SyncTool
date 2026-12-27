@@ -201,3 +201,33 @@ func TestRecheckBlobTrustsCurrentFile(t *testing.T) {
 		t.Fatalf("repaired blob: %v, missing = %d", err, missing())
 	}
 }
+
+// 版本在讀取清單後被清除時，仍要依已載入的清單發現遺失的 blob。
+func TestExportPreflightUsesLoadedFiles(t *testing.T) {
+	e := newEnv(t)
+	a, _, game, _ := pair(e)
+	v1 := a.base.(string)
+	a.sync(game, map[string]files{"save": {"f": "v2"}}).want(200)
+	snap, err := e.loadSnapshot(context.Background(), v1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	list, err := exportFiles(snap.Manifest.Entries)
+	if err != nil {
+		t.Fatal(err)
+	}
+	uid := e.userID("alice")
+	e.exec(`DELETE FROM snapshots WHERE id = $1`, v1)
+	if err := e.checkExportBlobs(context.Background(), uid, list); err != nil {
+		t.Fatal(err)
+	}
+	// 只有資料庫知道的損壞：磁碟上大小仍相符
+	e.exec(`UPDATE blobs SET missing = true WHERE hash = $1`, sum("v1"))
+	if err := e.checkExportBlobs(context.Background(), uid, list); !errors.Is(err, errBlobsMissing) {
+		t.Fatalf("missing blob not detected: %v", err)
+	}
+	if err := e.checkExportBlobs(context.Background(), uid, nil); err != nil {
+		t.Fatalf("empty snapshot: %v", err)
+	}
+	a.do("GET", "/snapshots/"+v1+"/export", nil).want(404, "snapshot_not_found")
+}

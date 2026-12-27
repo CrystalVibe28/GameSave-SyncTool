@@ -12,6 +12,8 @@ import (
 	"net/http"
 	"time"
 
+	"github.com/jackc/pgx/v5"
+
 	"savehub/server/internal/blobstore"
 )
 
@@ -81,7 +83,11 @@ func (s *Server) exportSnapshot(w http.ResponseWriter, r *request) error {
 	}
 	m := exportManifest{FormatVersion: 1, ExportedAt: time.Now().UTC(), Snapshot: snap.summary, TargetKeys: snap.TargetKeys}
 	m.Game.ID = gameID
-	if err := s.db.QueryRow(ctx, `SELECT name FROM games WHERE id = $1`, gameID).Scan(&m.Game.Name); err != nil {
+	err = s.db.QueryRow(ctx, `SELECT name FROM games WHERE id = $1 AND deleted_at IS NULL`, gameID).Scan(&m.Game.Name)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return errSnapshotNotFound
+	}
+	if err != nil {
 		return err
 	}
 	if m.Files, err = exportFiles(snap.Manifest.Entries); err != nil {
@@ -89,12 +95,10 @@ func (s *Server) exportSnapshot(w http.ResponseWriter, r *request) error {
 	}
 
 	// 開始傳送後就無法再回報錯誤，因此先找出能預知的問題
-	if missing, err := missingBlobs(ctx, s.db, r.userID, id); err != nil {
-		return err
-	} else if len(missing) > 0 {
-		return errBlobsMissing
-	}
 	if err := s.checkStorage(); err != nil {
+		return err
+	}
+	if err := s.checkExportBlobs(ctx, r.userID, m.Files); err != nil {
 		return err
 	}
 	// 讀取期限若在匯出途中到期，net/http 會中斷連線
@@ -116,6 +120,24 @@ func (s *Server) exportSnapshot(w http.ResponseWriter, r *request) error {
 		panic(http.ErrAbortHandler)
 	}
 	slog.Info("audit", "event", "snapshot_exported", "user_id", r.userID, "device_id", r.deviceID, "game_id", gameID, "snapshot_id", id)
+	return nil
+}
+
+// checkExportBlobs 確認所有檔案都有紀錄且未標記遺失。以已載入的清單比對，不重讀 snapshot_files：版本可能已在途中被清除。
+func (s *Server) checkExportBlobs(ctx context.Context, userID string, files []exportFile) error {
+	hashes := make([]string, 0, len(files))
+	for _, f := range files {
+		hashes = append(hashes, f.Hash)
+	}
+	var missing bool
+	err := s.db.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM unnest($2::text[]) h WHERE NOT EXISTS (
+		SELECT 1 FROM blobs b WHERE b.user_id = $1 AND b.hash = h AND NOT b.missing))`, userID, hashes).Scan(&missing)
+	if err != nil {
+		return err
+	}
+	if missing {
+		return errBlobsMissing
+	}
 	return nil
 }
 
