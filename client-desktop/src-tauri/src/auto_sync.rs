@@ -50,8 +50,9 @@ pub struct Remote {
     pub watcher_error: Option<String>,
 }
 
-/// 缺檔旗標也放進標記：最新版 id 不變但開始或停止缺檔時都要重新觸發檢查。
-type Marker = (Option<String>, i64, i64, bool);
+/// 缺檔與封存也放進標記：最新版 id 不變，但開始或停止缺檔、封存或解封時都要重新觸發檢查。
+/// 封存的遊戲仍會呼叫 `sync`，由 core 停在封存狀態，不會傳輸任何檔案。
+type Marker = (Option<String>, i64, i64, bool, bool);
 
 struct Dirty {
     first: Instant,
@@ -85,6 +86,7 @@ fn marker(game: &Game) -> Marker {
         game.config_version,
         game.open_conflict_count,
         game.has_missing_blobs,
+        game.is_archived(),
     )
 }
 
@@ -572,7 +574,7 @@ mod tests {
     #[test]
     fn offline_failure_backoff_does_not_block_due_after_clearing() {
         let base = Instant::now();
-        let current: Marker = (Some("snap".to_string()), 1, 0, false);
+        let current: Marker = (Some("snap".to_string()), 1, 0, false, false);
         let l = Last {
             marker: current.clone(),
             at: base,
@@ -656,7 +658,7 @@ mod tests {
 
         let base = Instant::now();
         let failed = Last {
-            marker: (None, 0, 0, false),
+            marker: (None, 0, 0, false, false),
             at: base,
             failures: 3,
             writing: false,
@@ -674,14 +676,14 @@ mod tests {
             None,
             last.get("failed"),
             true,
-            &(None, 0, 0, false),
+            &(None, 0, 0, false, false),
             base + Duration::from_secs(60)
         ));
     }
 
     #[test]
-    fn missing_blob_flag_change_updates_marker() {
-        let game = |missing: bool| Game {
+    fn missing_blob_or_archive_change_updates_marker() {
+        let game = |missing: bool, archived: bool| Game {
             id: "g1".into(),
             name: "game".into(),
             config_version: 1,
@@ -689,9 +691,16 @@ mod tests {
             open_conflict_count: 0,
             has_missing_blobs: missing,
             deleted_at: None,
-            archived_at: None,
+            archived_at: archived.then(|| "2026-12-27T00:00:00Z".parse().unwrap()),
         };
-        assert_ne!(marker(&game(false)), marker(&game(true)));
-        assert_eq!(marker(&game(true)), marker(&game(true)));
+        assert_ne!(marker(&game(false, false)), marker(&game(true, false)));
+        assert_ne!(marker(&game(false, false)), marker(&game(false, true)));
+        assert_eq!(marker(&game(true, true)), marker(&game(true, true)));
+    }
+
+    #[test]
+    fn archived_status_is_not_a_failure_to_retry() {
+        let outcome = classify(&Ok(Status::Archived { pending: true }));
+        assert!(!outcome.failed && !outcome.writing);
     }
 }
