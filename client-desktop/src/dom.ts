@@ -32,7 +32,7 @@ export function replaceKeepingFocus(root: HTMLElement, ...children: Child[]) {
   if (caret && caret[0] !== null && isText(next)) next.setSelectionRange(caret[0], caret[1]);
 }
 
-const dateFormat = newIntl.DateTimeFormat("zh-TW", { dateStyle: "medium", timeStyle: "short" });
+const dateFormat = new Intl.DateTimeFormat("zh-TW", { dateStyle: "medium", timeStyle: "short" });
 
 export function time(value: string | null): string {
   return value ? dateFormat.format(new Date(value)) : "無";
