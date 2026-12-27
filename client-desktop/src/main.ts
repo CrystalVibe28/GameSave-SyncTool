@@ -1,11 +1,14 @@
 import { listen } from "@tauri-apps/api/event";
 import { api, type AppState, type Backup, type DeletedGame, type Device, type Diffs, type Game, type Kind, type Source, type Status, type Storage, type Summary, type Target } from "./api";
 import { ask, edit, h, size, time } from "./dom";
+import { createCatalogController } from "./catalog";
 
 let state: AppState;
 let selected: string | null = null;
 /** 顯示 SaveHub 設定而不是遊戲。 */
 let settings = false;
+/** 顯示遊戲規則清單（搜尋、自動偵測、套用與投稿）。 */
+let catalogOpen = false;
 /** 避免內容沒變時重建畫面而失去焦點。 */
 let shown = "";
 let detailShown = "";
@@ -22,6 +25,17 @@ const deletedBox = h("section");
 const appBox = h("section");
 const alertBox = h("p", { role: "alert", class: "error" });
 const main = h("main");
+const catalogView = createCatalogController({
+  getGames: () => state.games,
+  refreshApp: () => refresh(),
+  openGame: (gameId) => {
+    selected = gameId;
+    settings = false;
+    catalogOpen = false;
+    shown = "";
+    void refresh();
+  },
+});
 
 const game = () => state.games.find((g) => g.id === selected);
 
@@ -673,6 +687,7 @@ function renderSidebar() {
       const created = await api.createGame(String(data.get("name")).trim());
       selected = created.id;
       settings = false;
+      catalogOpen = false;
       await refresh();
     });
   sidebar.replaceChildren(
@@ -687,11 +702,13 @@ function renderSidebar() {
             "button",
             {
               type: "button",
-              "aria-current": !settings && g.id === selected && "true",
+              "aria-current": !settings && !catalogOpen && g.id === selected && "true",
               "data-state": g.status?.state,
               click: () => {
                 selected = g.id;
                 settings = false;
+                catalogOpen = false;
+                shown = "";
                 render();
               },
             },
@@ -702,6 +719,20 @@ function renderSidebar() {
       ),
     ),
     button("新增遊戲", newGame),
+    h(
+      "button",
+      {
+        type: "button",
+        "aria-current": catalogOpen && "true",
+        click: () => {
+          catalogOpen = true;
+          settings = false;
+          shown = "";
+          render();
+        },
+      },
+      "遊戲規則清單",
+    ),
     h(
       "footer",
       {},
@@ -714,6 +745,8 @@ function renderSidebar() {
           "aria-current": settings && "true",
           click: () => {
             settings = true;
+            catalogOpen = false;
+            shown = "";
             render();
           },
         },
@@ -721,7 +754,10 @@ function renderSidebar() {
       ),
       button("登出", async () => {
         const answer = await ask("登出這台裝置？", [h("p", {}, "存檔會留在這台電腦，但不再同步，直到重新登入。")], [{ value: "yes", label: "登出", primary: true }]);
-        if (answer) await api.logout();
+        if (answer) {
+          catalogView.reset();
+          await api.logout();
+        }
       }),
     ),
   );
@@ -756,6 +792,8 @@ function render() {
   shown = view;
   if (!state.loggedIn) {
     settings = false;
+    catalogOpen = false;
+    catalogView.reset();
     if (before?.loggedIn !== false) document.body.replaceChildren(loginView());
     return;
   }
@@ -772,6 +810,11 @@ function render() {
       main.replaceChildren(h("h1", {}, "SaveHub 設定"), alertBox, ...boxes);
       void renderSettings();
     }
+    return;
+  }
+  if (catalogOpen) {
+    detailShown = "";
+    catalogView.mount(main);
     return;
   }
   const g = game();
