@@ -1,6 +1,7 @@
 //! SaveHub Linux CLI 命令執行與與 `savehub-core` 整合層。
 
 use std::collections::{BTreeMap, HashSet};
+use std::sync::Arc;
 use std::path::{Path, PathBuf};
 
 use savehub_core::Error as CoreError;
@@ -27,7 +28,7 @@ use crate::ui;
 pub struct AppContext {
     pub paths: DataPaths,
     _lock: InstanceLock,
-    pub engine: Engine,
+    pub engine: Arc<Engine>,
     pub token_backend: TokenBackend,
     pub global: GlobalOptions,
 }
@@ -49,7 +50,7 @@ impl AppContext {
 
         let server = store.setting("server")?.unwrap_or_default();
         let api = Api::new(server, Box::new(token_store));
-        let engine = Engine::new(store, api, Box::new(|| {}));
+        let engine = Arc::new(Engine::new(store, api, Box::new(|| {})));
         Ok(Self {
             paths,
             _lock: lock,

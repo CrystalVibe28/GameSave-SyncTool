@@ -89,13 +89,16 @@ pub fn run(global: GlobalOptions, mut config: WatchConfig) -> Result<(), CliErro
     let watch_dir = |dir: &Path| inotify.as_ref().is_some_and(|i| i.watch(dir));
 
     let mut sink = TerminalSink { json: ctx.global.json };
-    watch::run_with_sink(
+    let realtime = watch::start_realtime(ctx.engine.clone(), control.clone(), config.once);
+    let result = watch::run_with_sink(
         &ctx,
         config,
         &mut sink,
         &control,
         inotify.is_some().then_some(&watch_dir as watch::WatchDir),
-    )?;
+    );
+    watch::stop_realtime(realtime);
+    result?;
     Ok(())
 }
 

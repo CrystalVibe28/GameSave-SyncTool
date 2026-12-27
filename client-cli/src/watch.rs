@@ -12,11 +12,15 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
-use std::sync::{Condvar, Mutex, MutexGuard};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard};
+use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant, SystemTime};
 
 use savehub_core::api::Game;
-use savehub_core::engine::Status;
+use savehub_core::engine::{Engine, Status};
+use savehub_core::events::{
+    ConnectionState, DEFAULT_CONNECTED_POLL_INTERVAL, EventConfig, EventNotice, EventSubscriber,
+};
 use savehub_core::manifest::fold;
 use savehub_core::scanner::Kind;
 use savehub_core::{APP_DIR, Error as CoreError};
@@ -82,6 +86,8 @@ struct ControlState {
     requests: Requests,
     online: bool,
     realtime: bool,
+    ws_state: Option<ConnectionState>,
+    interval_changed: bool,
 }
 
 /// 監看迴圈在下一輪要處理的外部要求。
@@ -119,6 +125,25 @@ impl WatchControl {
     /// 遠端資料可能已改變：立即重讀遊戲清單。WebSocket 的 `EventNotice::Reload` 應接到這裡。
     pub fn request_poll(&self) {
         self.wake(|s| s.requests.poll = true);
+    }
+
+    /// 即時通知連線狀態改變：只調整輪詢間隔，不直接同步。
+    pub fn set_ws_state(&self, state: ConnectionState) {
+        self.wake(|s| {
+            s.ws_state = Some(state);
+            s.interval_changed = true;
+        });
+    }
+
+    fn ws_state(&self) -> Option<ConnectionState> {
+        self.state().ws_state.clone()
+    }
+
+    fn take_interval_changed(&self) -> bool {
+        let mut state = self.state();
+        let changed = state.interval_changed;
+        state.interval_changed = false;
+        changed
     }
 
     /// 使用者明確要求同步。空清單代表全部開啟自動同步的遊戲；指定的遊戲不受 `auto_sync` 限制。
@@ -539,15 +564,60 @@ fn record_once_err(slot: &mut Option<CliError>, candidate: CliError) {
 pub fn run(ctx: &AppContext, config: WatchConfig) -> Result<(), CliError> {
     signals::install();
     let mut sink = TerminalSink { json: ctx.global.json };
+    let control = Arc::new(WatchControl::default());
+    let realtime = start_realtime(ctx.engine.clone(), control.clone(), config.once);
     let result = ctx
         .require_logged_in()
-        .and_then(|()| run_with_sink(ctx, config, &mut sink, &WatchControl::default(), None));
+        .and_then(|()| run_with_sink(ctx, config, &mut sink, &control, None));
+    stop_realtime(realtime);
     sink.emit(&finished_event(&result, signals::requested()));
     match result {
         Ok(_) => Ok(()),
         // 錯誤已包含在 Finished 事件，不可再輸出第二份 JSON
         Err(err) if ctx.global.json => Err(err.with_json_emitted()),
         Err(err) => Err(err),
+    }
+}
+
+/// `--once` 不建立即時通知連線。失敗時改以輪詢繼續。
+pub(crate) fn start_realtime(
+    engine: Arc<Engine>,
+    control: Arc<WatchControl>,
+    once: bool,
+) -> Option<(EventSubscriber, JoinHandle<()>)> {
+    if once {
+        return None;
+    }
+    let (subscriber, receiver) = EventSubscriber::start_for_engine(engine, EventConfig::default()).ok()?;
+    let handle = thread::spawn(move || {
+        while !control.stopping() {
+            match receiver.recv_timeout(Duration::from_millis(200)) {
+                Ok(EventNotice::Reload(_)) => control.request_poll(),
+                Ok(EventNotice::StateChanged(state)) => control.set_ws_state(state),
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
+            }
+        }
+    });
+    Some((subscriber, handle))
+}
+
+pub(crate) fn stop_realtime(realtime: Option<(EventSubscriber, JoinHandle<()>)>) {
+    if let Some((subscriber, handle)) = realtime {
+        subscriber.shutdown();
+        let _ = handle.join();
+    }
+}
+
+/// 只有上次輪詢成功且即時通知已連線時，才放寬輪詢間隔。
+pub(crate) fn effective_poll_interval(
+    normal: Duration,
+    online: bool,
+    state: Option<&ConnectionState>,
+) -> Duration {
+    match state {
+        Some(state) if online => state.recommended_poll_interval(normal, DEFAULT_CONNECTED_POLL_INTERVAL),
+        _ => normal,
     }
 }
 
@@ -614,10 +684,13 @@ pub(crate) fn run_with_sink(
         if requests.poll {
             next_poll = Instant::now();
         }
+        let poll = effective_poll_interval(config.poll, online, control.ws_state().as_ref());
+        if control.take_interval_changed() {
+            next_poll = next_poll.min(Instant::now() + poll);
+        }
 
         // 1. 定期輪詢伺服器遊戲清單與版本標記
         if Instant::now() >= next_poll {
-            next_poll = Instant::now() + config.poll;
             let was_online = online;
             match ctx.engine.api.games() {
                 Ok(remote_games) => {
@@ -653,6 +726,8 @@ pub(crate) fn run_with_sink(
                     }
                 }
             }
+            next_poll = Instant::now()
+                + effective_poll_interval(config.poll, online, control.ws_state().as_ref());
         }
 
         // 2. 掃描本機已綁定目標的中繼資料指紋
@@ -1247,5 +1322,39 @@ mod tests {
         assert!(may_sync_game(&open, true, false), "未封存的具名同步可略過 auto_sync");
         assert!(may_sync_game(&open, false, true));
         assert!(!may_sync_game(&open, false, false));
+    }
+
+    #[test]
+    fn relaxed_poll_requires_online_and_connected_websocket() {
+        let normal = Duration::from_secs(60);
+        assert_eq!(
+            effective_poll_interval(normal, true, Some(&ConnectionState::Connected)),
+            DEFAULT_CONNECTED_POLL_INTERVAL
+        );
+        assert_eq!(
+            effective_poll_interval(normal, false, Some(&ConnectionState::Connected)),
+            normal,
+            "上次輪詢失敗時不可放寬"
+        );
+        assert_eq!(
+            effective_poll_interval(normal, true, Some(&ConnectionState::Connecting)),
+            normal
+        );
+        assert_eq!(effective_poll_interval(normal, true, None), normal);
+    }
+
+    #[test]
+    fn once_watch_does_not_start_realtime() {
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = AppContext::open(
+            crate::cli::GlobalOptions {
+                data_dir: Some(dir.path().join("data")),
+                ..Default::default()
+            },
+            Some(crate::credentials::TokenBackend::File),
+        )
+        .unwrap();
+        let control = Arc::new(WatchControl::default());
+        assert!(start_realtime(ctx.engine.clone(), control, true).is_none());
     }
 }
