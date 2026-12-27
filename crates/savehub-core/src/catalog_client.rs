@@ -57,7 +57,13 @@ const EMBEDDED_UNIX_PATHS: &[&str] = &[
     "/var/",
     "/etc/",
     "/opt/",
+    "/media/",
+    "/volumes/",
+    "/sdcard/",
+    "/storage/emulated/",
 ];
+
+const ENV_REFERENCES: &[&str] = &["$home", "$user", "$env:", "${"];
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -708,9 +714,10 @@ pub fn prepare_catalog_submission(game: &CatalogGame) -> Result<SubmissionPrevie
         max_bytes: MAX_SUBMISSION_BYTES,
         privacy_checks: vec![
             "僅包含規則 metadata，未讀取也不包含任何遊戲存檔檔案內容".into(),
-            "已檢查所有路徑與文字欄位，不含本機絕對路徑、磁碟機代號、使用者家目錄或環境變數".into(),
-            "已檢查不含可執行檔／腳本路徑、指令替換語法或疑似密碼／Token 字樣".into(),
-            "所有 include / exclude 規則皆符合跨平台 glob 子集與 .savehub 隔離限制".into(),
+            "未發現常見格式的本機絕對路徑、磁碟機代號、家目錄或環境變數".into(),
+            "未發現可執行檔／腳本存檔目標、指令替換語法或常見的密碼／Token 字樣".into(),
+            "所有 include / exclude 規則皆符合跨平台 glob 子集".into(),
+            "無法自動辨識：相對路徑、檔名規則、說明文字與來源網址中的個人名稱或帳號，送出前請逐項看過下方 JSON".into(),
         ],
     })
 }
@@ -725,6 +732,14 @@ fn check_safe_metadata_text(field: &str, value: &str) -> Result<()> {
             "{field} 疑似包含本機絕對路徑，請移除個人路徑後再投稿"
         )));
     }
+    if value.contains("~/")
+        || contains_percent_variable(value)
+        || ENV_REFERENCES.iter().any(|reference| lower.contains(reference))
+    {
+        return Err(Error::Invalid(format!(
+            "{field} 不可包含家目錄（~/）或環境變數，請改用文字說明"
+        )));
+    }
     if value.contains('`') || value.contains("$(") {
         return Err(Error::Invalid(format!("{field} 不可包含指令替換語法")));
     }
@@ -737,6 +752,19 @@ fn check_no_secret(field: &str, value: &str) -> Result<()> {
         return Err(Error::Invalid(format!("{field} 疑似包含憑證或密鑰內容，請先移除")));
     }
     Ok(())
+}
+
+/// 找出 `%APPDATA%` 這類成對的變數；「完成度 100%」之類的百分比不算。
+fn contains_percent_variable(value: &str) -> bool {
+    let parts: Vec<&str> = value.split('%').collect();
+    // 頭尾兩段各只有一側有 %，不可能是變數名稱
+    parts.len() > 2
+        && parts[1..parts.len() - 1].iter().any(|name| {
+            name.starts_with(|c: char| c.is_ascii_alphabetic())
+                && name
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '(' | ')'))
+        })
 }
 
 /// 磁碟機代號前面不會是英數字，`https://` 的 `s:/` 不算。
@@ -1212,10 +1240,28 @@ mod tests {
             assert!(prepare_catalog_submission(&leaky_glob).is_err(), "{pattern}");
         }
 
-        // 說明中的一般網址不是磁碟機路徑
-        let mut link_note = base.clone();
-        link_note.profiles[0].note = Some("見 https://example.com/guide".into());
-        assert!(prepare_catalog_submission(&link_note).is_ok());
+        // 說明文字裡的家目錄、環境變數與外接磁碟路徑
+        for note in [
+            "存檔在 ~/saves 內",
+            "位於 %APPDATA%/Game",
+            "位於 $HOME/x",
+            "位於 $env:APPDATA/Game",
+            "備份在 /media/alice/disk",
+        ] {
+            let mut leaky = base.clone();
+            leaky.profiles[0].note = Some(note.into());
+            assert!(prepare_catalog_submission(&leaky).is_err(), "{note}");
+        }
+
+        // 一般網址、百分比與金額不可誤擋
+        for note in ["見 https://example.com/guide", "完成度 100% 與 50% 都會存檔", "售價 $20"] {
+            let mut fine = base.clone();
+            fine.profiles[0].note = Some(note.into());
+            assert!(prepare_catalog_submission(&fine).is_ok(), "{note}");
+        }
+
+        // 無法自動辨識的部分必須明說，不可宣稱已完全排除個資
+        assert!(preview.privacy_checks.iter().any(|check| check.contains("無法自動辨識")));
 
         // 憑證字樣
         let mut secret = base.clone();

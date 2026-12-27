@@ -2021,7 +2021,7 @@ export function createCatalogController(hooks: CatalogControllerHooks): CatalogC
           h(
             "p",
             {},
-            "投稿只送出純文字規則 metadata，不會讀取或上傳任何遊戲存檔。送出前必須先通過本機預覽與隱私檢查：系統會拒絕本機絕對路徑（例如 C:\\Users\\...、/home/...）、環境變數、可執行檔與疑似憑證字樣。",
+            "投稿只送出純文字規則 metadata，不會讀取或上傳任何遊戲存檔。送出前會在本機拒絕常見格式的絕對路徑（例如 C:\\Users\\...、/home/...）、環境變數、可執行檔與疑似憑證字樣，但無法辨識相對路徑、說明或網址中的個人名稱，請自行看過預覽再送出。",
           ),
           h(
             "p",
