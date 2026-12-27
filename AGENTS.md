@@ -53,3 +53,4 @@
 - `t3/android-save-path-guide`：在 Android 遊戲庫接上可展開的 Winlator / mtool 選路引導，並修正計劃文件中路徑教學的歸屬。
 - `fix/blob-reliability`：修復 blob 分段續傳卡死、上下載協定對齊、pending 續期與 GC 刪檔可靠性。
 - `t3/blob-reliability-review`：依複審修正 `fix/blob-reliability` 的短寫進度、刪檔目錄同步與未登記落盤檔案。
+- `t3/rust-catalog-windows-ui`：實作 Rust 共用核心自架遊戲清單 API、分伺服器與帳號快取、投稿驗證，以及 Windows Tauri 搜尋、偵測預覽、確認套用與投稿介面。
