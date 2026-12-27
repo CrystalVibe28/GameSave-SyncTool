@@ -1335,6 +1335,19 @@ fn by_hash_sources<'a>(
     out
 }
 
+/// 手動補傳的 force 只在呼叫端已持有該遊戲鎖之後套用。
+fn apply_repair_force(cache: &mut HashMap<String, (String, String, i64)>, game_id: &str, force: bool) {
+    if force {
+        cache.remove(game_id);
+    }
+}
+
+/// 背景同步在同一版本、設定與本機內容已確認無法補齊時略過整批 HEAD。
+/// 使用者明確要求重新檢查時必須重試。
+fn skip_cached_repair(cached: Option<&(String, String, i64)>, attempt: &(String, String, i64), force: bool) -> bool {
+    !force && cached.is_some_and(|prev| prev == attempt)
+}
+
 fn missing_message(in_progress: bool) -> String {
     if in_progress {
         "其他裝置正在補傳部分缺少的檔案，目前伺服器仍顯示缺檔。本次未建立任何版本；旗標清除後輪詢會自動回到已同步，也可稍後手動重新檢查。".into()
@@ -1449,25 +1462,4 @@ mod tests {
         cache.insert("g".into(), attempt.clone());
         assert!(!skip_cached_repair(cache.get("g"), &attempt, true));
     }
-}
-
-/// 手動補傳的 force 只在呼叫端已持有該遊戲鎖之後套用。
-fn apply_repair_force(
-    cache: &mut HashMap<String, (String, String, i64)>,
-    game_id: &str,
-    force: bool,
-) {
-    if force {
-        cache.remove(game_id);
-    }
-}
-
-/// 背景同步在同一版本、設定與本機內容已確認無法補齊時略過整批 HEAD。
-/// 使用者明確要求重新檢查時必須重試。
-fn skip_cached_repair(
-    cached: Option<&(String, String, i64)>,
-    attempt: &(String, String, i64),
-    force: bool,
-) -> bool {
-    !force && cached.is_some_and(|prev| prev == attempt)
 }
