@@ -221,16 +221,13 @@ impl WatchEventSink for TerminalSink {
 pub type TargetFingerprint = BTreeMap<String, (u64, Option<SystemTime>)>;
 pub type GameFingerprint = BTreeMap<PathBuf, Option<TargetFingerprint>>;
 
-/// 計算單一同步目標的中繼資料指紋；忽略 `.savehub` 與符號連結。
-/// 發生 I/O 錯誤時回傳 `None`，避免將暫時未掛載的磁碟誤判為空目錄。
+/// 計算單一同步目標的中繼資料指紋：目標根路徑本身比照核心 `scanner` 跟隨符號連結，
+/// 目標目錄內部則忽略 `.savehub` 與子符號連結。發生 I/O 錯誤時回傳 `None`，避免誤判未掛載磁碟為空。
 pub fn fingerprint_target(path: &Path, kind: Kind) -> Option<TargetFingerprint> {
     let mut out = BTreeMap::new();
     match kind {
-        Kind::File => match fs::symlink_metadata(path) {
+        Kind::File => match fs::metadata(path) {
             Ok(meta) => {
-                if meta.file_type().is_symlink() {
-                    return Some(out);
-                }
                 if !meta.is_file() {
                     return None;
                 }
@@ -248,8 +245,8 @@ pub fn fingerprint_target(path: &Path, kind: Kind) -> Option<TargetFingerprint> 
             Err(_) => None,
         },
         Kind::Directory => {
-            let meta = fs::symlink_metadata(path).ok()?;
-            if meta.file_type().is_symlink() || !meta.is_dir() {
+            let meta = fs::metadata(path).ok()?;
+            if !meta.is_dir() {
                 return None;
             }
             walk_fingerprint(path, "", &mut out).ok()?;
@@ -311,6 +308,13 @@ fn remote_marker(game: &Game) -> RemoteMarker {
     )
 }
 
+/// 由離線恢復連線時清除失敗退避，讓先前進入長時間退避的遊戲立即重試。
+fn reset_backoff_on_reconnect(was_online: bool, online: bool, last: &mut HashMap<String, LastSync>) {
+    if !was_online && online {
+        last.retain(|_, l| l.failures == 0);
+    }
+}
+
 /// 依重試次數回傳退避時間（與桌面端一致：30s -> 2m -> 10m -> 1h）。
 pub fn retry_delay(failures: usize) -> Duration {
     let idx = failures.saturating_sub(1).min(RETRY_BACKOFF.len() - 1);
@@ -369,6 +373,7 @@ fn run_with_sink(ctx: &AppContext, config: WatchConfig, sink: &mut dyn WatchEven
         // 1. 定期輪詢伺服器遊戲清單與版本標記
         if Instant::now() >= next_poll {
             next_poll = Instant::now() + config.poll;
+            let was_online = online;
             match ctx.engine.api.games() {
                 Ok(remote_games) => {
                     if let Ok(text) = serde_json::to_string(&remote_games) {
@@ -376,6 +381,7 @@ fn run_with_sink(ctx: &AppContext, config: WatchConfig, sink: &mut dyn WatchEven
                     }
                     games = select_watched_games(&remote_games, &config.game_filters)?;
                     online = true;
+                    reset_backoff_on_reconnect(was_online, online, &mut last);
                     poll_error_shown = false;
                 }
                 Err(CoreError::LoggedOut) => {
@@ -451,13 +457,18 @@ fn run_with_sink(ctx: &AppContext, config: WatchConfig, sink: &mut dyn WatchEven
                 continue;
             }
 
-            // 同步前先清除 dirty，確保同步期間的新存檔會於下一輪再次觸發
+            // 同步前先清除 dirty 並保留基準指紋；同步期間若本機檔案再有變動，立即重新標記 dirty
             dirty.remove(&game.id);
+            let before_sync = fingerprints.get(&game.id).cloned();
             match ctx.engine.sync(&game.id) {
                 Ok(status) => {
-                    // 重新抓取指紋，避免自己剛下載寫入的檔案又被誤判為本機變動
                     if let Some(targets) = paths_by_game.get(&game.id) {
-                        fingerprints.insert(game.id.clone(), fingerprint_game(targets));
+                        let after_sync = fingerprint_game(targets);
+                        let changed_during_sync = before_sync.as_ref().is_some_and(|prev| *prev != after_sync);
+                        fingerprints.insert(game.id.clone(), after_sync);
+                        if changed_during_sync {
+                            dirty.insert(game.id.clone(), Instant::now());
+                        }
                     }
 
                     let failed = matches!(status, Status::Error { .. } | Status::Offline { .. });
@@ -682,6 +693,62 @@ mod tests {
             message: "missing".into(),
         })
         .is_some());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn fingerprint_follows_symlinked_root_but_skips_nested_symlinks() {
+        let dir = tempfile::tempdir().unwrap();
+        let real_dir = dir.path().join("real-save");
+        let outside = dir.path().join("outside");
+        fs::create_dir_all(&real_dir).unwrap();
+        fs::create_dir_all(&outside).unwrap();
+        fs::write(real_dir.join("slot.sav"), "v1").unwrap();
+        fs::write(outside.join("secret.sav"), "x").unwrap();
+        std::os::unix::fs::symlink(&outside, real_dir.join("nested-link")).unwrap();
+
+        let root_link = dir.path().join("save-link");
+        std::os::unix::fs::symlink(&real_dir, &root_link).unwrap();
+
+        let fp1 = fingerprint_target(&root_link, Kind::Directory).unwrap();
+        assert!(fp1.contains_key("slot.sav"));
+        assert!(!fp1.keys().any(|k| k.starts_with("nested-link")));
+
+        fs::write(real_dir.join("slot.sav"), "v2-changed").unwrap();
+        let fp2 = fingerprint_target(&root_link, Kind::Directory).unwrap();
+        assert_ne!(fp1, fp2);
+
+        let file_link = dir.path().join("cfg-link");
+        std::os::unix::fs::symlink(real_dir.join("slot.sav"), &file_link).unwrap();
+        let ffp1 = fingerprint_target(&file_link, Kind::File).unwrap();
+        assert!(ffp1.contains_key("."));
+        fs::write(real_dir.join("slot.sav"), "v3-longer-file").unwrap();
+        let ffp2 = fingerprint_target(&file_link, Kind::File).unwrap();
+        assert_ne!(ffp1, ffp2);
+    }
+
+    #[test]
+    fn reconnect_clears_failure_backoff_only() {
+        let mut last = HashMap::new();
+        last.insert(
+            "failed".into(),
+            LastSync {
+                marker: (None, 1, 0, false),
+                at: Instant::now(),
+                failures: 4,
+            },
+        );
+        last.insert(
+            "ok".into(),
+            LastSync {
+                marker: (None, 1, 0, false),
+                at: Instant::now(),
+                failures: 0,
+            },
+        );
+        reset_backoff_on_reconnect(false, true, &mut last);
+        assert!(!last.contains_key("failed"));
+        assert!(last.contains_key("ok"));
     }
 
     #[test]
