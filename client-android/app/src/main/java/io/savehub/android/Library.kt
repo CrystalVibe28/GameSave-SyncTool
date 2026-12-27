@@ -1,6 +1,7 @@
 package io.savehub.android
 
 import android.content.Context
+import androidx.room.ColumnInfo
 import androidx.room.Dao
 import androidx.room.Database
 import androidx.room.Entity
@@ -26,7 +27,9 @@ data class Game(
   val latestId: String?,
   val latestDevice: String?,
   val latestAt: String?,
-  val fileCount: Int
+  val fileCount: Int,
+  // 舊版伺服器未回傳此欄位時維持 false，不影響原本手動同步。
+  @ColumnInfo(defaultValue = "0") val hasMissingBlobs: Boolean = false
 )
 
 @Entity
@@ -161,9 +164,15 @@ private val linkMigration = object : Migration(2, 3) {
   }
 }
 
+private val missingFlagMigration = object : Migration(3, 4) {
+  override fun migrate(db: SupportSQLiteDatabase) {
+    db.execSQL("ALTER TABLE Game ADD COLUMN hasMissingBlobs INTEGER NOT NULL DEFAULT 0")
+  }
+}
+
 @Database(
   entities = [Game::class, Target::class, Binding::class, UploadState::class, Backup::class, RestoreJob::class],
-  version = 3, exportSchema = false
+  version = 4, exportSchema = false
 )
 abstract class LibraryDatabase : RoomDatabase() {
   abstract fun dao(): LibraryDao
@@ -180,7 +189,7 @@ private fun parseGame(data: JSONObject): Game {
   return Game(
     data.getString("id"), data.getString("name"), data.getInt("configVersion"), data.getInt("openConflictCount"),
     latest?.getString("id"), latest?.getString("deviceName"), latest?.getString("completedAt"),
-    latest?.getInt("fileCount") ?: 0
+    latest?.getInt("fileCount") ?: 0, data.optBoolean("hasMissingBlobs", false)
   )
 }
 
@@ -189,7 +198,7 @@ data class SyncConfig(val game: Game, val unlinked: Set<String>)
 class Library(context: Context, val account: Account, private val api: Api) {
   private val scope = "${account.server}/${account.userId}/${account.deviceId}".sha256()
   private val db = Room.databaseBuilder(context, LibraryDatabase::class.java, "library-$scope.db")
-    .addMigrations(restoreMigration, linkMigration).build()
+    .addMigrations(restoreMigration, linkMigration, missingFlagMigration).build()
   private val storage = File(context.noBackupFilesDir, scope)
   private val settings = context.getSharedPreferences("library-$scope", Context.MODE_PRIVATE)
   val dao = db.dao()

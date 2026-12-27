@@ -220,6 +220,18 @@ class SaveHubModel(application: Application) : AndroidViewModel(application) {
     updated.copy(message = updated.message ?: "已同步至伺服器")
   }
 
+  fun repairMissing() = action("檢查並補傳遺失存檔") { state ->
+    val game = checkNotNull(state.game)
+    val message = try {
+      MissingRepair(current, api, documents()).repair(game)
+    } catch (e: ApiError) {
+      if (e.code != "snapshot_conflict" && e.code != "conflict_open") throw e
+      return@action conflictList(game.id, e.message)
+    }
+    val updated = reload(game.id)
+    updated.copy(message = listOfNotNull(message, updated.message).joinToString("\n"))
+  }
+
   fun chooseRemote(review: Review) = action("比對選定目標的遠端版本") {
     val game = review.scan.game
     val plan = Restore(current, api, documents()).preview(game, Source.LATEST, review = review)
