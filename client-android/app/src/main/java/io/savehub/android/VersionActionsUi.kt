@@ -26,6 +26,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.window.DialogProperties
 import java.time.ZoneId
 import java.time.format.DateTimeFormatter
 
@@ -54,38 +55,66 @@ fun VersionNoteBlock(note: String) {
   }
 }
 
+private fun stored(version: Version) = version.status == "completed" || version.status == "conflicted"
+
+// 備註會寫入伺服器，匯出只讀取，因此條件分開：遊戲唯讀時只應停用備註。
+fun noteWritable(version: Version) = stored(version)
+fun exportable(version: Version) = stored(version)
+
 @Composable
 fun VersionHistoryNoteAndExportActions(
   version: Version,
+  noteWritable: Boolean,
+  exportable: Boolean,
   onEditNote: () -> Unit,
   onExport: () -> Unit
 ) {
   Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-    OutlinedButton(onClick = onExport) { Text("匯出 ZIP") }
-    TextButton(onClick = onEditNote) {
+    OutlinedButton(onClick = onExport, enabled = exportable) { Text("匯出 ZIP") }
+    TextButton(onClick = onEditNote, enabled = noteWritable) {
       Text(if (version.note.isEmpty()) "新增備註" else "編輯備註")
     }
   }
 }
 
 @Composable
+private fun DialogNotice(text: String) {
+  Surface(
+    modifier = Modifier.fillMaxWidth(),
+    shape = MaterialTheme.shapes.medium,
+    color = MaterialTheme.colorScheme.errorContainer
+  ) {
+    Text(
+      text,
+      modifier = Modifier.padding(12.dp),
+      style = MaterialTheme.typography.bodySmall,
+      color = MaterialTheme.colorScheme.onErrorContainer
+    )
+  }
+}
+
+@Composable
 fun EditVersionNoteDialog(
   game: Game,
-  version: Version,
+  edit: NoteEdit,
+  notice: String?,
   onDismiss: () -> Unit,
   onSave: (String) -> Unit
 ) {
-  var draft by remember(version.id, version.note) { mutableStateOf(version.note) }
+  val version = edit.version
+  var draft by remember(edit) { mutableStateOf(edit.draft) }
   val validationError = validateNoteInput(draft)
   val count = noteCodePointCount(draft)
   AlertDialog(
     onDismissRequest = onDismiss,
+    properties = DialogProperties(dismissOnClickOutside = false),
     title = { Text("編輯版本備註") },
     text = {
       Column(
         Modifier.verticalScroll(rememberScrollState()),
         verticalArrangement = Arrangement.spacedBy(10.dp)
       ) {
+        if (!notice.isNullOrBlank()) DialogNotice(notice)
         Text(game.name, style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.Bold)
         Text(
           "${version.device} · ${formatVersionTimestamp(version.time)} · ${version.count} 個檔案",
@@ -142,26 +171,15 @@ fun ExportReadyDialog(
   else staged.scope.coveredTargetKeys.joinToString("、")
   AlertDialog(
     onDismissRequest = onDismiss,
+    // 關閉會清掉已下載的內容，不可因誤觸外部而觸發。
+    properties = DialogProperties(dismissOnClickOutside = false),
     title = { Text("已驗證匯出 ZIP") },
     text = {
       Column(
         Modifier.verticalScroll(rememberScrollState()),
         verticalArrangement = Arrangement.spacedBy(10.dp)
       ) {
-        if (!notice.isNullOrBlank()) {
-          Surface(
-            modifier = Modifier.fillMaxWidth(),
-            shape = MaterialTheme.shapes.medium,
-            color = MaterialTheme.colorScheme.errorContainer
-          ) {
-            Text(
-              notice,
-              modifier = Modifier.padding(12.dp),
-              style = MaterialTheme.typography.bodySmall,
-              color = MaterialTheme.colorScheme.onErrorContainer
-            )
-          }
-        }
+        if (!notice.isNullOrBlank()) DialogNotice(notice)
         Text(
           staged.manifest.gameName,
           style = MaterialTheme.typography.titleSmall,
@@ -192,18 +210,7 @@ fun ExportReadyDialog(
         }
         val warning = staged.scope.partialWarning
         if (warning != null) {
-          Surface(
-            modifier = Modifier.fillMaxWidth(),
-            shape = MaterialTheme.shapes.medium,
-            color = MaterialTheme.colorScheme.errorContainer
-          ) {
-            Text(
-              warning,
-              modifier = Modifier.padding(12.dp),
-              style = MaterialTheme.typography.bodySmall,
-              color = MaterialTheme.colorScheme.onErrorContainer
-            )
-          }
+          DialogNotice(warning)
         } else {
           Text(
             "提醒：匯出範圍一律以 manifest.json 內的 targetKeys 與 files 為準（救回的衝突版本即使顯示已完成，也可能只含部分目標）。",

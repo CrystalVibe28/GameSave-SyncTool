@@ -194,6 +194,15 @@ private fun SaveHub(model: SaveHubModel) {
   state.review?.let { ConfirmUpload(model, it) }
   state.restore?.let { ConfirmRestore(model, it) }
   if (state.busy == null) {
+    if (state.game != null && state.noteEdit != null) {
+      EditVersionNoteDialog(
+        game = state.game,
+        edit = state.noteEdit,
+        notice = state.message,
+        onDismiss = { model.editNote(null) },
+        onSave = { model.updateNote(state.noteEdit.version, it) }
+      )
+    }
     state.stagedExport?.let { staged ->
       ExportReadyDialog(
         staged = staged,
@@ -605,8 +614,6 @@ private fun Versions(model: SaveHubModel, list: VersionList, game: Game) {
   val local = list.source == Source.BACKUP
   val trashed = !local && list.filter == HistoryFilter.TRASHED
   var publishing by remember(list, game.latestId) { mutableStateOf<Version?>(null) }
-  // 不以 list 為 key，否則被動重讀會關掉編輯視窗並丟失輸入中的備註。
-  var editingNote by remember { mutableStateOf<Version?>(null) }
   LazyColumn(contentPadding = insets, verticalArrangement = spacing) {
     item {
       Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -677,7 +684,9 @@ private fun Versions(model: SaveHubModel, list: VersionList, game: Game) {
         if (!local) {
           VersionHistoryNoteAndExportActions(
             version = version,
-            onEditNote = { editingNote = version },
+            noteWritable = noteWritable(version),
+            exportable = exportable(version),
+            onEditNote = { model.editNote(version) },
             onExport = { model.prepareExport(version) }
           )
         }
@@ -706,17 +715,6 @@ private fun Versions(model: SaveHubModel, list: VersionList, game: Game) {
         Button(onClick = { publishing = null; model.publish(version) }) { Text("確認發布") }
       },
       dismissButton = { TextButton(onClick = { publishing = null }) { Text("取消") } }
-    )
-  }
-  editingNote?.let { version ->
-    EditVersionNoteDialog(
-      game = game,
-      version = version,
-      onDismiss = { editingNote = null },
-      onSave = { note ->
-        editingNote = null
-        model.updateNote(version, note)
-      }
     )
   }
 }

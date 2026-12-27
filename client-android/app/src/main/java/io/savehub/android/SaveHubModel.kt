@@ -25,6 +25,8 @@ data class VersionList(
   val filter: HistoryFilter = HistoryFilter.COMPLETED
 )
 
+data class NoteEdit(val version: Version, val draft: String = version.note)
+
 data class Screen(
   val account: Account? = null,
   val root: String? = null,
@@ -37,6 +39,7 @@ data class Screen(
   val scan: Scan? = null,
   val review: Review? = null,
   val versions: VersionList? = null,
+  val noteEdit: NoteEdit? = null,
   val stagedExport: StagedExport? = null,
   val historyFiles: HistoryFileList? = null,
   val conflicts: List<Conflict>? = null,
@@ -546,7 +549,18 @@ class SaveHubModel(application: Application) : AndroidViewModel(application) {
     updated.copy(message = listOfNotNull(message, updated.message).joinToString("\n"))
   }
 
-  fun updateNote(version: Version, rawNote: String) = action("更新版本備註") { state ->
+  fun editNote(version: Version?) {
+    if (screen.busy == null) screen = screen.copy(noteEdit = version?.let { NoteEdit(it) }, message = null)
+  }
+
+  fun updateNote(version: Version, rawNote: String) {
+    if (screen.busy != null) return
+    // 先記下草稿：送出失敗時畫面沿用操作前的狀態，會帶著草稿重新開啟編輯視窗。
+    screen = screen.copy(noteEdit = NoteEdit(version, rawNote))
+    sendNote(version, rawNote)
+  }
+
+  private fun sendNote(version: Version, rawNote: String) = action("更新版本備註") { state ->
     val game = checkNotNull(state.game)
     val list = checkNotNull(state.versions)
     check(list.source == Source.HISTORY) // 編輯期間清單可能已被動重讀，版本是否仍存在由伺服器判定
@@ -559,7 +573,7 @@ class SaveHubModel(application: Application) : AndroidViewModel(application) {
     } catch (e: Exception) {
       val fallbackItems = list.versions.map { if (it.id == updated.id) updated else it }
       state.copy(
-        versions = list.copy(versions = fallbackItems),
+        versions = list.copy(versions = fallbackItems), noteEdit = null,
         message = "$success 但重新整理歷史清單失敗，目前顯示剛儲存的內容。\n${explain(e)}",
         sessionExpired = isSessionExpiredError(e)
       )
