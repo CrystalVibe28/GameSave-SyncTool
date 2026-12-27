@@ -20,6 +20,27 @@ private fun parseChange(item: JSONObject): Change {
   return Change(location, item.blob("old"), item.blob("new"), null)
 }
 
+// 復原階段（writing 為負值）可能尚未截斷前次中斷的新檔，或已寫入部分舊檔，兩者前綴皆須辨識；
+// 若檔案遭外部修改或非預期刪除，則不得自動覆蓋。
+internal fun canRecoverChange(
+  actual: Blob?,
+  old: Blob?,
+  new: Blob?,
+  writing: Int,
+  slot: Int,
+  matchesNewPrefix: () -> Boolean,
+  matchesOldPrefix: () -> Boolean
+): Boolean {
+  if (actual == old) return false
+  if (actual == new) return true
+  if (actual == null) return false
+  return when (writing) {
+    slot -> matchesNewPrefix()
+    -slot -> matchesOldPrefix() || matchesNewPrefix()
+    else -> false
+  }
+}
+
 class Backups(private val library: Library, private val documents: Documents, private val gameId: String) {
   private val dao = library.dao
   private val gameDir = library.gameDirectory(gameId)
@@ -169,13 +190,16 @@ class Backups(private val library: Library, private val documents: Documents, pr
       val current = documents.locate(change.location)
       val actual = documents.content(current)
       if (actual != change.old) {
-        val interrupted = when {
-          actual == null -> false
-          job.writing == index + 1 -> partial(actual, change.new, stage)
-          job.writing == -(index + 1) -> partial(actual, change.old, dir)
-          else -> false
-        }
-        if (actual == change.new || actual == null || interrupted) {
+        val recoverable = canRecoverChange(
+          actual = actual,
+          old = change.old,
+          new = change.new,
+          writing = job.writing,
+          slot = index + 1,
+          matchesNewPrefix = { actual != null && partial(actual, change.new, stage) },
+          matchesOldPrefix = { actual != null && partial(actual, change.old, dir) }
+        )
+        if (recoverable) {
           check(dao.progress(job.backupId, index + 1, -(index + 1)) == 1)
           documents.replace(change.location, current, change.old, dir)
         } else if (keepUnknown) {
