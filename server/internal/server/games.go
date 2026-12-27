@@ -21,20 +21,20 @@ var (
 type game struct {
 	ID                string     `json:"id"`
 	Name              string     `json:"name"`
+	ArchivedAt        *time.Time `json:"archivedAt"`
 	ConfigVersion     int        `json:"configVersion"`
 	OpenConflictCount int        `json:"openConflictCount"`
 	CreatedAt         time.Time  `json:"createdAt"`
 	UpdatedAt         time.Time  `json:"updatedAt"`
 	DeletedAt         *time.Time `json:"deletedAt"`
-	ArchivedAt        *time.Time `json:"archivedAt"`
 	LatestID          *string    `json:"-"`
 
 	Latest *summary `json:"latest" db:"-"`
 }
 
-const gameSelect = `SELECT g.id, g.name, g.config_version,
+const gameSelect = `SELECT g.id, g.name, g.archived_at, g.config_version,
 	(SELECT count(*) FROM conflicts c WHERE c.game_id = g.id AND c.resolved_at IS NULL)::int,
-	g.created_at, g.updated_at, g.deleted_at, g.archived_at, g.latest_snapshot_id FROM games g `
+	g.created_at, g.updated_at, g.deleted_at, g.latest_snapshot_id FROM games g `
 
 func (s *Server) games(ctx context.Context, where string, args ...any) ([]game, error) {
 	list, err := collect[game](ctx, s.db, gameSelect+where, args...)
