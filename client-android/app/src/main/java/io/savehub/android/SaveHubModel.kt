@@ -176,7 +176,10 @@ class SaveHubModel(application: Application) : AndroidViewModel(application) {
     if (library.dao.games().none { it.id == id }) return cached().copy(message = "這款遊戲已從伺服器移除", storage = before.storage)
     library.refreshGame(id)
     val fresh = cached(id)
+    // 封存或解封後，先前的掃描與比對一律作廢，必須重新掃描。
+    val same = before.game?.isArchived == fresh.game?.isArchived
     return before.copy(
+      scan = before.scan.takeIf { same }, review = before.review.takeIf { same },
       games = fresh.games, game = fresh.game, targets = fresh.targets, bindings = fresh.bindings,
       versions = before.versions?.let {
         if (it.source == Source.HISTORY) it.copy(versions = library.history(id, it.filter), cachedAt = null) else it
@@ -209,6 +212,7 @@ class SaveHubModel(application: Application) : AndroidViewModel(application) {
       "storage_full" -> "伺服器儲存空間不足，請先清理空間後再上傳"
       "storage_unavailable" -> "伺服器儲存區無法使用，請檢查 NAS 狀態"
       "server_busy" -> "伺服器忙碌中，請稍後重試"
+      "game_archived" -> "遊戲已封存，同步已暫停。請先解封再操作。"
       "config_outdated" -> "同步目標設定已更新，請重新掃描後再試"
       else -> e.message ?: "伺服器無法處理請求"
     }
@@ -430,6 +434,15 @@ class SaveHubModel(application: Application) : AndroidViewModel(application) {
     val game = review.scan.game
     val plan = Restore(current, api, documents()).preview(game, Source.LATEST, review = review)
     cached(game.id).copy(restore = plan)
+  }
+
+  fun setArchived(archived: Boolean) = action(if (archived) "封存遊戲" else "解封遊戲") { state ->
+    val id = current.setArchived(checkNotNull(state.game).id, archived).id
+    cached(id).copy(message = if (archived) {
+      "已封存。所有裝置都會停止同步，伺服器也不再清理歷史版本。本機存檔未變更。"
+    } else {
+      "已解封。請重新掃描存檔並比對進度後再上傳。"
+    })
   }
 
   private fun conflictList(gameId: String, message: String? = null): Screen {

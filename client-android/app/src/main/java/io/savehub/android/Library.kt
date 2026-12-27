@@ -385,9 +385,41 @@ class Library(context: Context, val account: Account, private val api: Api) {
     } while (page <= data.getJSONObject("meta").getInt("totalPages"))
     db.runInTransaction {
       dao.clearGames()
-      dao.saveGames(games)
+      saveGames(games)
       historyCache.prune()
     }
+  }
+
+  // 每次得知遊戲已封存就清除未完成的上傳，之後不論由哪台裝置解封，都會重新掃描並使用新的 operationId。
+  internal fun saveGames(games: List<Game>) {
+    dao.saveGames(games)
+    for (game in games) if (game.isArchived) abandonUpload(game.id)
+  }
+
+  private fun abandonUpload(gameId: String) {
+    val state = dao.upload(gameId) ?: return
+    val next = state.abandoned()
+    if (next == state) return
+    dao.saveUpload(next)
+    pendingCreateFile(gameId).delete()
+  }
+
+  fun setArchived(gameId: String, archived: Boolean): Game {
+    // 先取得待確認上傳的結果，才不會把已完成的版本當成未送出。
+    if (archived) reconcilePendingUpload(gameId)
+    val game = try {
+      parseGame(api.json("POST", "/games/$gameId/${if (archived) "archive" else "unarchive"}"))
+    } catch (e: ApiError) {
+      // 遊戲不存在會回報 game_not_found，一般的 not_found 代表舊版伺服器沒有這個端點。
+      if (e.code == "not_found") error("伺服器版本尚未支援遊戲封存，請先更新伺服器")
+      throw e
+    }
+    check(game.id == gameId && game.isArchived == archived) { "無法確認封存狀態，請重新整理" }
+    db.runInTransaction {
+      saveGames(listOf(game))
+      abandonUpload(gameId)
+    }
+    return game
   }
 
   fun createGame(name: String): Game {
@@ -422,7 +454,7 @@ class Library(context: Context, val account: Account, private val api: Api) {
       removed.forEach { dao.unbind(it) }
       dao.clearTargets(id)
       dao.saveTargets(targets)
-      dao.saveGames(listOf(game))
+      saveGames(listOf(game))
     }
     return SyncConfig(game, unlinked)
   }

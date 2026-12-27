@@ -41,6 +41,7 @@ class Upload(private val library: Library, private val api: Api, private val doc
 
   private fun verify(scan: Scan): SyncConfig {
     val config = library.refreshConfig(scan.game.id)
+    config.game.requireActive()
     val bound = dao.targets(scan.game.id).filter { it.hint != null }
     check(config.game.configVersion == scan.game.configVersion && bound == scan.targets.map { it.target }) {
       "同步目標已變更，請重新掃描"

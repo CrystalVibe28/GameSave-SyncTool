@@ -265,6 +265,7 @@ private fun Games(model: SaveHubModel, state: Screen, pickRoot: () -> Unit) {
   val account = checkNotNull(state.account)
   var adding by rememberSaveable { mutableStateOf(false) }
   var catalogOpen by rememberSaveable { mutableStateOf(false) }
+  val (archived, active) = state.games.partition { it.isArchived }
   LazyColumn(contentPadding = insets, verticalArrangement = spacing) {
     item {
       Panel {
@@ -288,7 +289,7 @@ private fun Games(model: SaveHubModel, state: Screen, pickRoot: () -> Unit) {
     item { Panel { BackgroundSyncSettings(model.background, model::setBackground) } }
     item {
       Row(verticalAlignment = Alignment.CenterVertically) {
-        Heading("我的遊戲 · ${state.games.size}")
+        Heading("我的遊戲 · ${active.size}")
         Spacer(Modifier.weight(1f))
         TextButton(onClick = { catalogOpen = true }) { Text("遊戲清單") }
         Spacer(Modifier.width(4.dp))
@@ -296,14 +297,9 @@ private fun Games(model: SaveHubModel, state: Screen, pickRoot: () -> Unit) {
       }
     }
     if (state.games.isEmpty()) item { Hint("尚無遊戲。新增遊戲後，指定要同步的存檔位置。") }
-    items(state.games, key = { it.id }) { game ->
-      Surface(onClick = { model.select(game) }, shape = MaterialTheme.shapes.large) {
-        Column(Modifier.fillMaxWidth().padding(18.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-          Heading(game.name)
-          Latest(game)
-        }
-      }
-    }
+    items(active, key = { it.id }) { GameCard(it) { model.select(it) } }
+    if (archived.isNotEmpty()) item { Heading("已封存 · ${archived.size}") }
+    items(archived, key = { it.id }) { GameCard(it) { model.select(it) } }
   }
   if (adding) AddDialog(null, { adding = false }) { name, _ ->
     adding = false
@@ -311,6 +307,16 @@ private fun Games(model: SaveHubModel, state: Screen, pickRoot: () -> Unit) {
   }
   if (catalogOpen) {
     GameCatalogScreen(model, state) { catalogOpen = false }
+  }
+}
+
+@Composable
+private fun GameCard(game: Game, open: () -> Unit) {
+  Surface(onClick = open, shape = MaterialTheme.shapes.large) {
+    Column(Modifier.fillMaxWidth().padding(18.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+      Heading(game.name)
+      Latest(game)
+    }
   }
 }
 
@@ -360,19 +366,29 @@ private fun GameDetail(model: SaveHubModel, state: Screen, game: Game, pickRoot:
   var adding by rememberSaveable(game.id) { mutableStateOf(false) }
   var unbind by remember { mutableStateOf<Target?>(null) }
   var editingTarget by remember { mutableStateOf<Target?>(null) }
+  var archiving by remember(game.id) { mutableStateOf(false) }
+  // 封存期間只停用會改動伺服器的操作。下載、還原與指定位置照常。
+  val writable = !game.isArchived
   LazyColumn(contentPadding = insets, verticalArrangement = spacing) {
     item {
       Panel {
         Heading("手動同步")
         Latest(game)
+        game.archivedAt?.let {
+          Text("已封存 · ${localTime(it)}", color = MaterialTheme.colorScheme.primary, fontWeight = FontWeight.Bold)
+          Hint("所有裝置都已停止同步，伺服器不會清理歷史版本。仍可手動下載、還原到本機或查看歷史版本。")
+          Button(onClick = { model.setArchived(false) }, modifier = Modifier.fillMaxWidth()) { Text("解封遊戲") }
+        }
         if (game.conflicts > 0) {
-          Button(onClick = model::conflicts, modifier = Modifier.fillMaxWidth()) { Text("處理同步衝突") }
+          Button(onClick = model::conflicts, enabled = writable, modifier = Modifier.fillMaxWidth()) { Text("處理同步衝突") }
         }
         if (game.hasMissingBlobs) {
-          Hint("伺服器最新版缺少部分存檔內容。可用這台裝置相同內容的檔案手動補傳，維持手動操作、不會自動重試。")
+          Hint("伺服器最新版缺少部分存檔內容。" + if (writable) {
+            "可用這台裝置相同內容的檔案手動補傳，維持手動操作、不會自動重試。"
+          } else "請先解封，再從持有相同檔案的裝置補傳。")
           OutlinedButton(
             onClick = model::repairMissing,
-            enabled = state.root != null && state.targets.any { it.hint != null },
+            enabled = writable && state.root != null && state.targets.any { it.hint != null },
             modifier = Modifier.fillMaxWidth()
           ) { Text("補傳遺失的存檔") }
         }
@@ -395,9 +411,9 @@ private fun GameDetail(model: SaveHubModel, state: Screen, game: Game, pickRoot:
         }
         Row(horizontalArrangement = spacing) {
           OutlinedButton(
-            onClick = model::scan, enabled = state.root != null && state.targets.any { it.hint != null }
+            onClick = model::scan, enabled = writable && state.root != null && state.targets.any { it.hint != null }
           ) { Text(if (state.scan == null) "掃描存檔" else "重新掃描") }
-          Button(onClick = model::compare, enabled = state.scan != null) { Text("比對進度") }
+          Button(onClick = model::compare, enabled = writable && state.scan != null) { Text("比對進度") }
         }
         HorizontalDivider()
         OutlinedButton(
@@ -409,16 +425,17 @@ private fun GameDetail(model: SaveHubModel, state: Screen, game: Game, pickRoot:
           TextButton(onClick = { model.versions(Source.HISTORY) }) { Text("歷史版本") }
           TextButton(onClick = { model.versions(Source.BACKUP) }) { Text("本機備份") }
         }
-        OutlinedButton(onClick = model::openGameSettings, modifier = Modifier.fillMaxWidth()) {
+        OutlinedButton(onClick = model::openGameSettings, enabled = writable, modifier = Modifier.fillMaxWidth()) {
           Text("遊戲設定與保留策略")
         }
+        if (writable) TextButton(onClick = { archiving = true }) { Text("封存遊戲") }
       }
     }
     item {
       Row(verticalAlignment = Alignment.CenterVertically) {
         Heading("同步目標")
         Spacer(Modifier.weight(1f))
-        TextButton(onClick = { adding = true }) { Text("新增目標") }
+        TextButton(onClick = { adding = true }, enabled = writable) { Text("新增目標") }
       }
     }
     items(state.targets, key = { it.id }) { target ->
@@ -432,7 +449,7 @@ private fun GameDetail(model: SaveHubModel, state: Screen, game: Game, pickRoot:
           if (target.hint != null) TextButton(onClick = { unbind = target }) { Text("解除綁定") }
         }
         if (target.directory) {
-          TextButton(onClick = { editingTarget = target }) { Text("編輯篩選規則") }
+          TextButton(onClick = { editingTarget = target }, enabled = writable) { Text("編輯篩選規則") }
         }
       }
     }
@@ -441,6 +458,19 @@ private fun GameDetail(model: SaveHubModel, state: Screen, game: Game, pickRoot:
     adding = false
     model.createTarget(key, directory)
   }
+  if (archiving) AlertDialog(
+    onDismissRequest = { archiving = false }, title = { Text("封存「${game.name}」？") },
+    text = {
+      Column(verticalArrangement = spacing) {
+        Text("所有裝置都會停止同步這款遊戲，直到解封為止。歷史版本會全部保留，本機存檔不會變更。")
+        if (game.id in state.pendingUploadGameIds) {
+          Text("尚未完成的上傳會作廢，解封後需重新掃描並上傳。", color = MaterialTheme.colorScheme.error)
+        }
+      }
+    },
+    confirmButton = { Button(onClick = { archiving = false; model.setArchived(true) }) { Text("封存") } },
+    dismissButton = { TextButton(onClick = { archiving = false }) { Text("取消") } }
+  )
   unbind?.let { target ->
     AlertDialog(
       onDismissRequest = { unbind = null }, title = { Text("解除「${target.key}」的綁定？") },
@@ -591,6 +621,8 @@ private fun Versions(model: SaveHubModel, list: VersionList, game: Game) {
   val trashed = !local && list.filter == HistoryFilter.TRASHED
   // 離線快取只有摘要；還原、釘選與發布都需要伺服器確認。
   val online = list.cachedAt == null
+  // 封存期間不可改動伺服器上的版本，本機備份不受影響。
+  val writable = local || !game.isArchived
   var publishing by remember(list, game.latestId) { mutableStateOf<Version?>(null) }
   LazyColumn(contentPadding = insets, verticalArrangement = spacing) {
     item {
@@ -608,6 +640,7 @@ private fun Versions(model: SaveHubModel, list: VersionList, game: Game) {
           }
         }
         val subtitle = when {
+          !local && game.isArchived -> "遊戲已封存，伺服器不會清理這些版本。仍可還原到本機；釘選與發布需先解封。"
           local -> "還原前自動建立，可離線使用。每款遊戲保留最近 ${model.screen.backupLimit} 份，釘選的備份另外保留。"
           list.filter == HistoryFilter.COMPLETED -> "選擇版本以比對差異。從這裡還原只會影響本機；釘選的版本不會被自動清理。"
           list.filter == HistoryFilter.CONFLICTED ->
@@ -657,15 +690,15 @@ private fun Versions(model: SaveHubModel, list: VersionList, game: Game) {
           if (!local) {
             TextButton(onClick = { model.listHistoryFiles(version) }) { Text("選擇檔案還原") }
           }
-          if (trashed) {
+          if (writable && trashed) {
             Button(onClick = { model.pin(version, true) }) { Text("釘選救回") }
-          } else {
+          } else if (writable) {
             TextButton(onClick = {
               if (local) model.pinBackup(version, !version.pinned) else model.pin(version, !version.pinned)
             }) { Text(if (version.pinned) "取消釘選" else "釘選") }
           }
         }
-        if (online && !local && !trashed && game.latestId != null && version.id != game.latestId) {
+        if (online && writable && !local && !trashed && game.latestId != null && version.id != game.latestId) {
           TextButton(onClick = { publishing = version }) { Text("發布為最新版") }
         }
       }

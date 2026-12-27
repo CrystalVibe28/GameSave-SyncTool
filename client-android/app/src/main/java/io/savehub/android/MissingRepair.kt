@@ -19,6 +19,8 @@ class MissingRepair(private val library: Library, private val api: Api, private 
   fun repair(game: Game): String {
     check(dao.pending() == null) { "請先復原上次中斷的操作" }
     val freshGame = library.refreshConfig(game.id).game
+    // 按 hash 補傳不屬於任何遊戲，伺服器無法代為拒絕，只能由這裡停止。
+    freshGame.requireActive()
     if (!freshGame.hasMissingBlobs) return "伺服器最新版目前已完整，不需要補傳。"
     if (freshGame.conflicts > 0 && Conflicts(library, api).hasOwnConflict(game.id)) {
       throw ApiError(409, "conflict_open", "請先處理這台裝置的衝突")

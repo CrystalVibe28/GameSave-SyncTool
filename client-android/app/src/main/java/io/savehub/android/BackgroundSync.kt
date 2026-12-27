@@ -78,8 +78,7 @@ internal fun attentionText(e: Exception): String = when (e) {
   else -> e.message
 } ?: "無法完成同步，請開啟 app 查看"
 
-// 整合點：Room 的 Game 加入 archivedAt 後，讀取清單的呼叫者可改用該欄位；
-// 上傳前與寫入本機前仍須以這個即時查詢為準，不可只依賴快取。
+// Room 也保存 archivedAt，但上傳前與寫入本機前仍須以這個即時查詢為準，不可只依賴快取。
 internal fun JSONObject.archived() = !isNull("archivedAt")
 
 data class BackgroundState(
