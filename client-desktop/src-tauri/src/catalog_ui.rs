@@ -141,6 +141,8 @@ pub struct ConfirmedPlanView {
     pub existing_game_id: Option<String>,
     pub existing_game_name: Option<String>,
     pub targets: Vec<ConfirmedTarget>,
+    /// 鎖定計劃時重新統計的結果，只含勾選的目標。
+    pub inspections: Vec<TargetInspection>,
     pub requires_first_link_confirmation: bool,
 }
 
@@ -589,6 +591,7 @@ pub(crate) async fn catalog_confirm_draft(
             existing_game_id: existing_id.clone(),
             existing_game_name: existing_name,
             targets: plan.targets().to_vec(),
+            inspections: draft.inspect(&existing).into_iter().filter(|t| t.selected).collect(),
             requires_first_link_confirmation: true,
         };
         let stored = StoredPlan {

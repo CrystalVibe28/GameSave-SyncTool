@@ -174,7 +174,14 @@ export interface TargetInspection {
   available: boolean;
   overlapPaths: string[];
   selected: boolean;
+  /** 阻擋確認的問題。 */
   messages: string[];
+  /** 依草稿目前的路徑與規則統計。 */
+  matchedFiles: number;
+  matchedBytes: number;
+  scanTruncated: boolean;
+  /** 不阻擋確認的提醒。 */
+  warnings: string[];
 }
 
 export interface DraftInspectionView {
@@ -201,6 +208,8 @@ export interface ConfirmedPlanView {
   existingGameId: string | null;
   existingGameName: string | null;
   targets: ConfirmedTarget[];
+  /** 鎖定計劃時重新統計的結果，只含勾選的目標。 */
+  inspections: TargetInspection[];
   requiresFirstLinkConfirmation: boolean;
 }
 

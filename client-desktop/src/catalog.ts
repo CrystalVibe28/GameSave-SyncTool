@@ -27,6 +27,7 @@ import {
   type SourceReference,
   type SubmissionPreview,
   type SubmissionStatus,
+  type TargetInspection,
   type TargetTemplate,
 } from "./catalog_api";
 import { h, replaceKeepingFocus, size, time } from "./dom";
@@ -114,6 +115,11 @@ function folderBaseName(pathText: string): string {
   const normalized = pathText.replace(/[\\/]+$/, "");
   const parts = normalized.split(/[\\/]/).filter(Boolean);
   return parts[parts.length - 1] ?? "";
+}
+
+function matchText(info: TargetInspection): string {
+  if (!info.available) return "路徑目前不可用，無法統計";
+  return `${info.matchedFiles} 個符合檔案（${size(info.matchedBytes)}）${info.scanTruncated ? "，已達掃描上限，僅供參考" : ""}`;
 }
 
 function renderSourcesList(sources: SourceReference[]): HTMLElement {
@@ -236,7 +242,8 @@ function openApplyDialog(
     dialog.remove();
   });
 
-  const suggestionByKey = new Map(suggestion.targets.map((t) => [t.key, t]));
+  /** 已修改但尚未重新統計的目標；不可繼續顯示修改前的檔案數。 */
+  const staleKeys = new Set<string>();
 
   // 開始時不重建畫面，否則編輯後直接按按鈕會點不到；確認時後端會重新檢查草稿
   const runInspect = async () => {
@@ -245,6 +252,7 @@ function openApplyDialog(
       const res = await catalogApi.inspectDraft(draft, mode === "existing" ? existingGameId : null);
       if (seq !== inspectSeq) return;
       inspection = res;
+      staleKeys.clear();
       inspectError = "";
     } catch (e) {
       if (seq !== inspectSeq) return;
@@ -351,9 +359,26 @@ function openApplyDialog(
 
     const targetCards = draft.targets.map((target: DraftTarget) => {
       const info = inspectMap.get(target.key);
-      const orig = suggestionByKey.get(target.key);
       const text = patternText.get(target.key)!;
       const hasMessages = (info?.messages.length ?? 0) > 0;
+      const staleText = "已修改，尚未重新統計（離開欄位或按「重新檢查」後更新）";
+      const stale = staleKeys.has(target.key);
+      const stats = h(
+        "span",
+        { class: "quiet" },
+        stale ? staleText : info ? matchText(info) : inspectError ? "無法統計" : "統計中…",
+      );
+      const warnings =
+        !stale && info && info.warnings.length > 0
+          ? h("ul", { class: "catalog-checks" }, ...info.warnings.map((w) => h("li", {}, w)))
+          : null;
+      const markEdited = () => {
+        staleKeys.add(target.key);
+        // 進行中的檢查用的是修改前的內容，結果作廢
+        inspectSeq++;
+        stats.textContent = staleText;
+        warnings?.remove();
+      };
 
       const pathInput = h("input", {
         type: "text",
@@ -361,6 +386,7 @@ function openApplyDialog(
         spellcheck: "false",
         input: (e) => {
           target.localPath = (e.target as HTMLInputElement).value;
+          markEdited();
         },
         change: () => {
           target.localPath = target.localPath.trim();
@@ -376,6 +402,7 @@ function openApplyDialog(
               const picked = await api.pickPath(target.kind);
               if (!picked) return;
               target.localPath = picked;
+              markEdited();
               actionError = "";
             } catch (e) {
               actionError = String(e);
@@ -395,6 +422,7 @@ function openApplyDialog(
           input: (e) => {
             text.include = (e.target as HTMLTextAreaElement).value;
             target.includePatterns = splitLines(text.include);
+            markEdited();
           },
           change: () => void runInspect(),
         },
@@ -408,6 +436,7 @@ function openApplyDialog(
           input: (e) => {
             text.exclude = (e.target as HTMLTextAreaElement).value;
             target.excludePatterns = splitLines(text.exclude);
+            markEdited();
           },
           change: () => void runInspect(),
         },
@@ -433,12 +462,7 @@ function openApplyDialog(
             }),
             h("strong", {}, `${target.key}（${target.kind === "directory" ? "資料夾" : "單一檔案"}）`),
           ),
-          orig &&
-            h(
-              "span",
-              { class: "quiet" },
-              `偵測預覽：${orig.matchedFiles} 個符合檔案（${size(orig.matchedBytes)}）${orig.scanTruncated ? "（已達掃描上限，僅供參考）" : ""}`,
-            ),
+          stats,
         ),
         h("div", { class: "field" }, h("label", {}, "本機存檔路徑", pathInput), browseBtn),
         h(
@@ -447,6 +471,7 @@ function openApplyDialog(
           h("label", {}, "includePatterns（每行一條，不可為空）", includeArea),
           h("label", {}, "excludePatterns（每行一條，選填）", excludeArea),
         ),
+        warnings,
         info && info.messages.length > 0 && h("ul", { class: "catalog-checks error" }, ...info.messages.map((m) => h("li", {}, m))),
         info &&
           info.overlapPaths.length > 0 &&
@@ -599,16 +624,19 @@ function openApplyDialog(
       h(
         "ul",
         { class: "catalog-list" },
-        ...plan.targets.map((t) =>
-          h(
+        ...plan.targets.map((t) => {
+          const info = plan.inspections.find((i) => i.key === t.key);
+          return h(
             "li",
             { class: "catalog-card" },
             h("strong", {}, `${t.key}（${t.kind === "directory" ? "資料夾" : "單一檔案"}）`),
             h("p", {}, `本機路徑：${t.localPath}`),
+            info && h("p", {}, `目前內容：${matchText(info)}`),
+            info && info.warnings.length > 0 && h("ul", { class: "catalog-checks error" }, ...info.warnings.map((w) => h("li", {}, w))),
             h("p", { class: "quiet" }, `include：${t.includePatterns.join(", ")}`),
             t.excludePatterns.length > 0 && h("p", { class: "quiet" }, `exclude：${t.excludePatterns.join(", ")}`),
-          ),
-        ),
+          );
+        }),
       ),
       actionError && h("p", { role: "alert", class: "error" }, actionError),
       h("div", { class: "actions" }, h("button", { type: "button", disabled: busy, click: closeDialog }, "取消"), backBtn, applyBtn),
@@ -1086,7 +1114,7 @@ export function createCatalogController(hooks: CatalogControllerHooks): CatalogC
                       `${t.key}（${t.kind === "directory" ? "資料夾" : "檔案"}）：${t.localPath} — ${
                         t.available ? `${t.matchedFiles} 個檔案，${size(t.matchedBytes)}` : "路徑目前不可用"
                       }`,
-                      t.overlapPaths.length > 0 && h("span", { class: "error" }, "（與既有綁定重疊）"),
+                      t.warnings.length > 0 && h("span", { class: "error" }, `（${t.warnings.join("；")}）`),
                     ),
                   ),
                 ),
