@@ -1476,7 +1476,7 @@ paths:
         | 1001 | Server 正在關閉 | 退避後重連 |
         | 1008 | Client 送出了資料訊息 | 修正 client |
         | 1013 | 通知來源暫時中斷 | 退避後重連 |
-        | 4401 | Access token 已過期、換新、登出或裝置被撤銷 | 使用目前的 token 重連；沒有有效的 token 時先 refresh，失敗則需重新登入 |
+        | 4401 | Access token 已過期、換新、登出或裝置被撤銷 | 若 refresh 正在進行，等它完成；否則 token 仍有效就直接重連，已失效則先 refresh，失敗需重新登入 |
         | 4409 | 同一裝置建立了較新的連線 | 不要自動重連 |
 
         連線與握手時的 access token 同壽命（最長 15 分鐘），refresh 後必須以新 token 重連。

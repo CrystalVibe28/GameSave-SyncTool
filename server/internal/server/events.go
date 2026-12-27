@@ -24,10 +24,11 @@ const (
 )
 
 var (
-	closeTokenInvalid = websocket.CloseError{Code: 4401, Reason: "access token expired or revoked"}
-	closeReplaced     = websocket.CloseError{Code: 4409, Reason: "replaced by a newer connection"}
-	closeUnavailable  = websocket.CloseError{Code: websocket.StatusTryAgainLater, Reason: "events unavailable"}
-	closeShutdown     = websocket.CloseError{Code: websocket.StatusGoingAway, Reason: "server shutting down"}
+	closeTokenInvalid   = websocket.CloseError{Code: 4401, Reason: "access token expired or revoked"}
+	closeReplaced       = websocket.CloseError{Code: 4409, Reason: "replaced by a newer connection"}
+	closeUnavailable    = websocket.CloseError{Code: websocket.StatusTryAgainLater, Reason: "events unavailable"}
+	closeShutdown       = websocket.CloseError{Code: websocket.StatusGoingAway, Reason: "server shutting down"}
+	closeUnexpectedData = websocket.CloseError{Code: websocket.StatusPolicyViolation, Reason: "unexpected data message"}
 )
 
 // event 只提示 client 該重讀什麼，不帶任何內容。
@@ -212,10 +213,20 @@ func (s *Server) events(w http.ResponseWriter, r *request) error {
 		return nil // Accept 已回應握手錯誤
 	}
 	defer c.CloseNow()
-	// 升級後不可再使用 r.Context()；此 ctx 在連線關閉時結束，client 送出資料訊息也會被關閉
-	err = s.serveEvents(c.CloseRead(context.Background()), c, sub, token)
+	// 升級後不可再使用 r.Context()
+	ctx, cancel := context.WithCancelCause(context.Background())
+	defer cancel(nil)
+	go func() {
+		// 持續讀取才會處理 pong 與 close。不用 CloseRead：它收到資料訊息時會等待自己 15 秒（coder/websocket#607）
+		_, _, err := c.Read(ctx)
+		if err == nil {
+			err = closeUnexpectedData
+		}
+		cancel(err)
+	}()
+	err = s.serveEvents(ctx, c, sub, token)
 	var reason websocket.CloseError
-	if errors.As(err, &reason) {
+	if errors.As(context.Cause(ctx), &reason) || errors.As(err, &reason) {
 		c.Close(reason.Code, reason.Reason)
 	}
 	return nil
