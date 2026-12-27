@@ -580,12 +580,13 @@ class SaveHubModel(application: Application) : AndroidViewModel(application) {
 
   fun saveExport(uri: Uri) {
     if (screen.stagedExport != null) return writeExport(uri)
-    // 選擇位置期間程序可能被回收，私有暫存已清除，只剩檔案供應者剛建立的空檔。
+    // 選擇位置期間程序可能被終止，私有暫存已清除，只剩檔案供應者剛建立的空檔。
     viewModelScope.launch {
-      val deleted = withContext(Dispatchers.IO) { snapshotExporter.deleteIfEmpty(resolver, uri) }
+      val deleted = withContext(Dispatchers.IO) { snapshotExporter.deleteLeftover(resolver, uri) }
       while (screen.busy != null) delay(500)
       screen = screen.copy(
-        message = "匯出暫存檔已清除，請重新匯出。" + if (deleted) "" else "所選位置若留有空的 ZIP，請手動刪除。"
+        message = "選擇位置期間 app 可能被系統終止，匯出暫存檔已清除，請重新匯出。" +
+          if (deleted) "" else "所選位置若留有剛建立的空檔，請確認後手動刪除。"
       )
     }
   }
@@ -596,10 +597,10 @@ class SaveHubModel(application: Application) : AndroidViewModel(application) {
   ) { state ->
     val staged = checkNotNull(state.stagedExport) { "沒有待儲存的匯出檔，請重新匯出" }
     try {
-      val result = snapshotExporter.writeToSaf(resolver, uri, staged)
+      val result = snapshotExporter.writeToSaf(resolver, uri, staged, current.dao.bindings())
       snapshotExporter.cleanup(staged)
       state.copy(stagedExport = null, message = formatExportSuccessMessage(result))
-    } catch (e: ExistingDestinationException) {
+    } catch (e: RejectedDestinationException) {
       state.copy(message = e.message)
     } catch (e: Exception) {
       snapshotExporter.cleanup(staged)

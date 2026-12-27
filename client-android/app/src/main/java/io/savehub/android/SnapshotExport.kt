@@ -31,7 +31,8 @@ internal interface StreamHandler {
   fun receive(connection: HttpsURLConnection, status: Int)
 }
 
-// 只用來擋住異常的伺服器回應；與 Rust core 的上限一致，不可低於伺服器允許的單檔大小（預設 10 GiB）。
+// 只用來擋住異常的伺服器回應。ZIP 與解壓總量上限和 Rust core 相同，不可低於伺服器允許的單檔大小（預設 10 GiB）；
+// manifest 上限是 32 MiB，比 Rust core 的 16 MiB 寬，因為整份會讀入記憶體解析，不宜再放大。
 data class ExportLimits(
   val maxArchiveBytes: Long = 1L shl 40,
   val maxEntries: Int = 20_000,
@@ -84,7 +85,8 @@ data class ExportWriteResult(
   val scope: ExportScopeSummary
 )
 
-class ExistingDestinationException(message: String) : IllegalStateException(message)
+// 只代表所選位置不可用；已驗證的下載仍保留，可改選其他位置。
+class RejectedDestinationException(message: String) : IllegalStateException(message)
 
 private val EXPORT_TARGET_KEY_REGEX = Regex("^[a-z0-9][a-z0-9_-]{0,63}$")
 private val EXPORT_WINDOWS_RESERVED_STEM = Regex("(?i)^(con|prn|aux|nul|com[0-9¹²³]|lpt[0-9¹²³])$")
@@ -685,40 +687,67 @@ class SnapshotExporter(
     }.getOrDefault(null to null)
   }
 
-  // 無法讀取時視為不是空檔：寧可拒絕，也不覆寫或刪除內容不明的檔案。
-  private fun isEmpty(resolver: ContentResolver, uri: Uri, size: Long?): Boolean =
-    (size ?: 0L) <= 0L && runCatching {
-      resolver.openInputStream(uri)?.use { it.read() == -1 }
-    }.getOrNull() == true
+  // null 代表無法讀取，不能確認是否為空。
+  private fun isEmpty(resolver: ContentResolver, uri: Uri, size: Long?): Boolean? =
+    if ((size ?: 0L) > 0L) false
+    else runCatching { resolver.openInputStream(uri)?.use { it.read() == -1 } }.getOrNull()
 
-  fun deleteIfEmpty(resolver: ContentResolver, uri: Uri): Boolean =
-    isEmpty(resolver, uri, querySafMeta(resolver, uri).second) &&
+  // SAF 不會告知檔案是新建還是既有。只清除確定為空、且沿用建議檔名格式的檔案，避免誤刪使用者的 0 位元組檔。
+  fun deleteLeftover(resolver: ContentResolver, uri: Uri): Boolean {
+    val (name, size) = querySafMeta(resolver, uri)
+    return name != null && name.startsWith("savehub-") && ".zip" in name && isEmpty(resolver, uri, size) == true &&
       runCatching { DocumentsContract.deleteDocument(resolver, uri) }.getOrDefault(false)
+  }
+
+  // 不同供應者可能指向同一個實體資料夾，但無法可靠辨識；這種情況只靠匯出對話框提醒。
+  private fun insideBinding(resolver: ContentResolver, uri: Uri, bindings: List<Binding>): Boolean {
+    val id = runCatching { DocumentsContract.getDocumentId(uri) }.getOrNull() ?: return false
+    return bindings.any { binding ->
+      val root = Uri.parse(binding.root)
+      root.authority == uri.authority && (id == binding.documentId ||
+        runCatching { Documents(resolver, root).contains(binding.documentId, id) }.getOrDefault(false))
+    }
+  }
 
   // 寫入 SAF 新建檔案並讀回比對長度與 SHA-256；不動既有非空檔案，失敗時嘗試刪除新建檔並明確回報供應者限制。
-  fun writeToSaf(resolver: ContentResolver, uri: Uri, staged: StagedExport): ExportWriteResult {
-    if (!staged.archiveBlob.matches(staged.tempFile)) {
-      val cleaned = deleteIfEmpty(resolver, uri)
-      throw VersionActionException("暫存的已驗證匯出檔已遺失或遭系統清除，請重新匯出。" +
-        if (cleaned) "" else "所選位置若留有空的 ZIP，請手動刪除。")
-    }
+  fun writeToSaf(
+    resolver: ContentResolver, uri: Uri, staged: StagedExport, bindings: List<Binding>
+  ): ExportWriteResult {
     val (queriedName, queriedSize) = querySafMeta(resolver, uri)
     val displayName = queriedName?.takeIf { it.isNotBlank() } ?: staged.suggestedFileName
-    if (!isEmpty(resolver, uri, queriedSize)) {
-      throw ExistingDestinationException(
-        "「$displayName」已有內容或無法確認是否為空，為避免覆寫已停止寫入；請改用新檔名或其他位置"
+    val leftoverHint = "若「$displayName」是剛建立的空檔，請確認後手動刪除。"
+    if (insideBinding(resolver, uri, bindings)) {
+      throw RejectedDestinationException(
+        "所選位置在已綁定的存檔位置內，ZIP 可能被當成存檔同步，因此未寫入；請改選其他位置。" +
+          if (deleteLeftover(resolver, uri)) "" else leftoverHint
+      )
+    }
+    when (isEmpty(resolver, uri, queriedSize)) {
+      true -> Unit
+      false -> throw RejectedDestinationException(
+        "「$displayName」已有內容，為避免覆寫已停止寫入；請改用新檔名或其他位置"
+      )
+      null -> throw RejectedDestinationException(
+        "無法讀取「$displayName」以確認是否為空，為避免覆寫已停止寫入；請改用其他位置。該處可能殘留空檔，$leftoverHint"
       )
     }
 
+    val transfer = api.transfer.value
+    val advance: (Int) -> Unit = { transfer?.advance(it.toLong()) }
+    var opened = false
     try {
-      val transfer = api.transfer.value
-      transfer?.begin(staged.archiveBlob.size)
+      // 重算暫存檔雜湊、寫入、讀回驗證各處理一次完整的 ZIP，都可取消。
+      transfer?.begin(staged.archiveBlob.size * 3)
+      if (!staged.archiveBlob.matches(staged.tempFile, advance)) {
+        throw VersionActionException("暫存的已驗證匯出檔已遺失或遭系統清除，請重新匯出")
+      }
       staged.tempFile.inputStream().use { input ->
         val output = checkNotNull(resolver.openOutputStream(uri, "wt")) {
           "檔案供應者無法開啟「$displayName」進行寫入"
         }
+        opened = true
         output.use { out ->
-          input.copyExactly(out, staged.archiveBlob.size) { transfer?.advance(it.toLong()) }
+          input.copyExactly(out, staged.archiveBlob.size, advance)
           out.flush()
           if (out is FileOutputStream) {
             try {
@@ -731,16 +760,19 @@ class SnapshotExporter(
       }
       val written = checkNotNull(resolver.openInputStream(uri)) {
         "寫入後無法讀回「$displayName」進行完整性驗證"
-      }.use { it.digest() }
+      }.use { it.digest(advance) }
       check(written == staged.archiveBlob) {
         "寫入「$displayName」後讀回的長度或 SHA-256 與驗證結果不符"
       }
     } catch (e: Exception) {
-      val deleted = runCatching { DocumentsContract.deleteDocument(resolver, uri) }.getOrDefault(false)
-      val cleanupNote = if (deleted) {
-        "已自動清除未完成的輸出檔，原本的遊戲存檔未受影響。"
-      } else {
-        "此檔案供應者不支援自動清除或刪除失敗，請至所選位置手動刪除未完成的「$displayName」；原本的遊戲存檔未受影響。"
+      // 開啟寫入後，檔案內只會有這次的內容；在那之前仍可能是使用者既有的空檔。
+      val deleted = if (opened) runCatching { DocumentsContract.deleteDocument(resolver, uri) }.getOrDefault(false)
+        else deleteLeftover(resolver, uri)
+      val cleanupNote = when {
+        deleted -> "已自動清除未完成的輸出檔，原本的遊戲存檔未受影響。"
+        opened ->
+          "此檔案供應者不支援自動清除或刪除失敗，請至所選位置手動刪除未完成的「$displayName」；原本的遊戲存檔未受影響。"
+        else -> leftoverHint
       }
       val reason = when (e) {
         is TransferCancelled -> "已取消"
