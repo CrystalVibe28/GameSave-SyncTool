@@ -802,7 +802,7 @@ paths:
         未綁定的目標由 server 在 complete 時從最新版補齊。
 
         - 內容與最新版相同：回 200，`status` 為 completed，`snapshotId` 為最新版，不建立新版本。
-          例外是最新版在所提交的目標中有遺失的 blob，見下方「修復遺失的 blob」。
+          例外是最新版在所提交的目標中有遺失的 blob，見下方「遺失 blob 的相容行為與建議補傳方式」。
         - 有變更：回 201，client 上傳 `missingBlobHashes` 後呼叫 complete。
 
         **重試**：相同 `operationId` 與相同內容會回傳原本的 snapshot 與目前仍缺少的 blob；內容不同則回 409。
@@ -810,11 +810,15 @@ paths:
         因此 client 必須在送出前保存 `operationId`，未收到回應時原樣重送，不可換新 ID。
         同一裝置在同一遊戲建立新的 snapshot 時，先前未完成的會標記為 failed。
 
-        **修復遺失的 blob**：內容與最新版相同，但所提交的目標在最新版中有遺失的 blob 時，仍回 201 建立修復版本，
-        `missingBlobHashes` 為需要補傳的 blob；補傳後照常呼叫 complete，它會成為內容相同的新最新版。
-        此時 server 以目前最新版取代送來的 `baseSnapshotId`，避免 base 較舊的裝置因修復而衝突；
-        補傳期間若其他裝置推進了最新版，complete 仍會判定衝突。
-        遺失的 blob 只在未提交的目標中時，視同內容相同，回 200。
+        **遺失 blob 的相容行為與建議補傳方式**：server 仍保留對舊 client 或一般上傳流程的相容支援——內容與最新版相同、
+        但所提交的目標在最新版中有遺失 blob 時回 201 建立修復版本，並以目前最新版作為其 `baseSnapshotId`，
+        補傳後 complete 成為內容相同的新最新版；遺失 blob 只在未提交目標中時則回 200。
+
+        不過本系統 client 在「只缺 blob、本機內容與遠端相同」時，**不呼叫 create / complete 修復 snapshot**，
+        而是對最新版 manifest 中本機持有相同 hash 的檔案直接按 hash `HEAD` / `PUT /blobs/{hash}` 補傳（見該端點說明）。
+        原因：blob 上傳完成即修復所有引用它的既有 snapshot 並立即清除 `hasMissingBlobs`，不需新最新版；
+        可完全避免多台裝置同時補傳時 complete 比對 base 造成的假衝突、重複推進版本與占用保留版數。
+        正常使用者上傳（本機有實際變更）仍走 create → 上傳 `missingBlobHashes` → complete 的原流程，不受影響。
 
         **衝突偵測**：此步驟不判斷衝突，一律在 complete 時判斷，因此衝突的本地版本也會完整保存在 server。
       parameters:
@@ -1093,10 +1097,10 @@ paths:
       tags: [blobs]
       summary: 檢查 blob 是否已上傳
       description: |
-        供中斷後續傳使用。只反映目前使用者上傳過的 blob，並與 `GET` 一致驗證磁碟檔案存在性與大小一致。
-        若磁碟檔案遺失或大小不符（且儲存區掛載正常），會標記為遺失並回傳 404 與 `Upload-Offset`。
+        供中斷後續傳使用。只反映目前使用者上傳過且未標記遺失的 blob，並與 `GET` 一致驗證磁碟檔案存在性與大小一致。
+        若磁碟檔案遺失、大小不符（且儲存區掛載正常）或已被標記遺失，會標記為遺失並回傳 404 與 `Upload-Offset`，可由持有相同內容的 client 重新補傳。
         200 時回傳與 `GET` 一致的標頭（`Content-Length`、`ETag`、`Accept-Ranges`、`Content-Type`、`Cache-Control: no-store, no-transform`）。
-        404 時 `Upload-Offset` 為已收到的位元組數（恆小於總長度），client 從該位置繼續上傳。
+        404 時 `Upload-Offset` 為已收到的位元組數（恆小於總長度），client 從該位置繼續上傳（按 hash 補傳前先核對本機內容 hash 與遠端清單相同）。
       parameters:
         - $ref: "#/components/parameters/BlobHash"
       responses:
@@ -1120,7 +1124,7 @@ paths:
         "401":
           description: 未授權
         "404":
-          description: 目前使用者沒有此 blob，或磁碟檔案遺失等待補傳
+          description: 目前使用者沒有此 blob，或磁碟檔案遺失／已標記遺失等待補傳
           headers:
             Upload-Offset:
               $ref: "#/components/headers/UploadOffset"
@@ -1241,6 +1245,12 @@ paths:
         收到完整檔案並落盤且 SHA-256 與路徑相符即完成保存並回 204（即使最後一段傳輸尾端伴隨連線異常，只要已收滿全部位元組且雜湊相符也會完成落盤，不會殘留 `Upload-Offset == total` 的卡死狀態）；還有剩餘部分則回 202。
         連線中斷時，已收到的部分會保留，以 `HEAD` 或回應的 `Upload-Offset` 得知續傳位置；收到 409 `upload_offset_mismatch` 或 `upload_in_progress` 時，client 應依 `Upload-Offset` 或 `HEAD` 做有限次重試。
         blob 已存在且磁碟檔案完整時直接回 204；只要上傳有實際進展（含傳輸途中、分段寫入、完成落盤或既有 blob 命中），server 皆會延長等待此 blob 的 pending snapshot 到期時間。超過 24 小時沒有進展的部分上傳會被清除。
+
+        **按 hash 補傳遺失 blob**：同一使用者的 blob 以 hash 去重共用。把遺失的 blob 直接補回後，所有引用該 hash 的既有
+        snapshot（含目前最新版）立即恢復可讀，`Game.hasMissingBlobs` 在所有缺檔都補上後即變為 false；
+        **不需建立或 complete snapshot，不會推進 `latest` 或產生衝突**。純缺檔修復應先以最新版 manifest 核對本機檔案
+        hash 相同再呼叫此端點，且先 `HEAD` 略過已存在的 blob。若兩台裝置同時上傳同一 blob 而收到 409 `upload_in_progress`，
+        代表對方正在傳同一份內容，依上述有限次重試或稍後以 `HEAD` 確認結果即可，不視為同步衝突。
       parameters:
         - $ref: "#/components/parameters/BlobHash"
         - name: Content-Range
@@ -2157,9 +2167,11 @@ components:
           description: |
             最新版是否引用了 server 上已遺失或沒有紀錄的 blob；尚無版本時為 false。
 
-            為 true 時，持有相同內容的 client 應重新掃描並呼叫 createSnapshot 補傳（見該端點的「修復遺失的 blob」），
-            即使本機與最新版相同。所有 blob 補齊後立即變為 false。
-            遺失的檔案也可能屬於此裝置未綁定或已從遊戲移除的目標，此時這台裝置無法修復，不可因此反覆重試。
+            為 true 時，持有相同內容的 client 應重新掃描，並對「已綁定目標、符合目前篩選規則、且路徑與 hash／size
+            都與最新版 manifest 相同」的本機檔案，直接以 `HEAD` / `PUT /blobs/{hash}` 按 hash 補傳 blob，
+            **不需建立或 complete snapshot**，也不改動本機 base 或遠端 manifest。所有最新版引用的 blob 補齊後立即變為 false。
+            遺失的檔案也可能屬於未綁定、已排除或已從遊戲移除的目標，或本機沒有相同內容；此時這台裝置無法完整修復，
+            不可因此反覆重試或建立版本，應明確提示由其他裝置補傳或從備份還原。
         createdAt:
           type: string
           format: date-time

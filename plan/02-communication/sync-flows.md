@@ -128,3 +128,14 @@ client 建立 A3 並上傳所有 blob
 - 還原失敗：以替換前寫入的 journal 與 backup 回復原狀；當機時於下次同步前先回復，不會把半新半舊的內容當成本機變更上傳。
 - 回復時保留中斷期間的其他變更。若回復後的內容與替換前不同，就可能新舊混合：該遊戲暫停同步並記錄在本機資料庫，重新啟動或檔案再變動都不解除，直到使用者預覽後選擇「使用目前的存檔」，或還原中斷前的備份或其他涵蓋所有目標的版本。沒有備份也沒有遠端版本時，列出目前的檔案供確認後繼續。
 - Hash 不符：中止套用。
+
+## 遺失 blob 補傳
+
+`Game.hasMissingBlobs` 為 true 代表最新版引用了遺失的 blob。blob 以 hash 共用，client 補傳 blob 本身即可修復既有最新版，**不建立或 complete snapshot**：
+
+1. client 重新掃描已綁定且符合篩選規則的目標，並取得該 `latest.id` 的完整 manifest。
+2. 只對本機檔案路徑、hash、size 都與 manifest 相同者，先 `HEAD /blobs/{hash}`（200 略過），404 才 `PUT /blobs/{hash}`（可先從 `Upload-Offset` 續傳）。不讀取或上傳未綁定、已排除路徑或本機內容不同的檔案。
+3. 補傳完成後重讀 `GET /games/{id}` 旗標。多台裝置同時補傳同一 hash 時，晚到者遇已存在 blob 得 204、遇 409 `upload_in_progress` 則稍後以 `HEAD` 確認；兩者都不是衝突，不進入 conflict，也不推進 `latest` 或改變任何裝置的 base。
+4. 若仍有本機提供不了的缺檔（未綁定、已移除或已排除目標、本機無相同內容），client 明確提示並停止自動重試；由持有完整內容的其他裝置補傳或由管理者從備份還原。
+
+舊版 server 未提供 `hasMissingBlobs` 時照常做一般同步。一般使用者上傳（本機內容有變更）仍使用 create 回傳的 `missingBlobHashes` 補齊後 complete 的原有流程。`createSnapshot` 對「內容相同但提交目標有缺檔」仍保留回 201 修復版本的 server 相容行為，供舊 client 使用；本系統 client 的純缺檔補傳不走這條路徑。

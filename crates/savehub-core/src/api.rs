@@ -32,6 +32,9 @@ pub struct Game {
     pub config_version: i64,
     pub latest: Option<Summary>,
     pub open_conflict_count: i64,
+    /// 最新版是否引用了遺失的 blob；舊版 server 未提供時為 false。
+    #[serde(default)]
+    pub has_missing_blobs: bool,
     pub deleted_at: Option<Timestamp>,
 }
 
@@ -962,10 +965,11 @@ mod tests {
     use std::time::{Duration, Instant};
 
     use jiff::Timestamp;
+    use serde_json::json;
 
     use super::{
-        Api, MAX_UPLOAD_CONFLICT_RETRIES, TokenStore, normalize_server, page_done, parse_content_range_206,
-        parse_content_range_416, snapshot_status,
+        Api, Game, MAX_UPLOAD_CONFLICT_RETRIES, TokenStore, normalize_server, page_done,
+        parse_content_range_206, parse_content_range_416, snapshot_status,
     };
     use crate::Error;
     use crate::hashing::hash_bytes;
@@ -1065,6 +1069,21 @@ mod tests {
             r#"{{"error":{{"code":"{code}","message":"{code}","requestId":"00000000-0000-0000-0000-000000000001"}}}}"#
         )
         .into_bytes()
+    }
+
+    #[test]
+    fn game_missing_flag_is_optional() {
+        let base = json!({
+            "id": "g1", "name": "game", "configVersion": 1, "latest": null,
+            "openConflictCount": 0, "deletedAt": null
+        });
+        let old: Game = serde_json::from_value(base.clone()).unwrap();
+        assert!(!old.has_missing_blobs);
+        let mut flagged = base;
+        flagged["hasMissingBlobs"] = json!(true);
+        let new: Game = serde_json::from_value(flagged).unwrap();
+        assert!(new.has_missing_blobs);
+        assert_eq!(serde_json::to_value(&new).unwrap()["hasMissingBlobs"], true);
     }
 
     #[test]
