@@ -107,3 +107,11 @@
 決策：以 `savehub-api user create <名稱>` 建立帳號。HTTP 註冊預設關閉，沒有「第一個帳號例外」。
 
 理由：服務直接公開外網，部署後、擁有者註冊前，任何人都能搶先註冊。
+
+## ADR-018：遊戲清單採自架伺服器內建清單、匯入更新與 NAS 管理員審核
+
+決策：Phase 5 遊戲規則清單內建於 NAS 的 Go API server 與 PostgreSQL（migration `0012_game_catalog.sql`），不另建公有多租戶服務，也不由 server 對外連線抓取清單。資料格式與 Rust `savehub-core` 的 `Catalog` / `CatalogGame` 對齊；NAS 管理者以本機指令 `savehub-api catalog` 審核、駁回、匯入更新與匯出已核准清單（匯入與匯出格式即 Rust `Catalog` JSON）。投稿一律預設 `pending`，只有本機管理指令能改變審核狀態。
+
+理由：自架 NAS 必須在離線環境可用，不引入外連依賴或公有多租戶營運成本；審核入口留在 NAS 本機可避免外網 HTTPS 暴露審核端點，並確保未審投稿不會進入一般搜尋。
+
+代價：外部清單更新需由管理者下載檔案後手動匯入（或匯入其他 NAS 匯出的清單），server 不會自動從網路更新。
