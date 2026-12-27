@@ -80,3 +80,5 @@
 以 `client-android/` 為獨立 Gradle 專案，使用 JDK 17、Gradle Wrapper 8.11.1、Android SDK 35，最低支援 Android 8.0（API 26）。
 
 同步只在使用者操作時進行，不會在背景排程。完整範圍見 [Android 客戶端計畫](../plan/03-platforms/client-android.md)。
+
+自架 NAS 遊戲清單搜尋、SAF 預覽套用、投稿與相容模式的說明見 [Android 自架遊戲清單介面](../docs/android-game-catalog.md)。
