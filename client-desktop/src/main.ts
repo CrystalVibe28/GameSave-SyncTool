@@ -2,6 +2,7 @@ import { listen } from "@tauri-apps/api/event";
 import { api, type AppState, type Backup, type Conflict, type DeletedGame, type Device, type Diffs, type Game, type HistoryStatus, type Kind, type Source, type Status, type Storage, type Summary, type Target } from "./api";
 import { ask, edit, h, size, time } from "./dom";
 import { createCatalogController } from "./catalog";
+import { renderUpdater } from "./updater";
 
 let state: AppState;
 let selected: string | null = null;
@@ -23,6 +24,7 @@ const deviceBox = h("section");
 const storageBox = h("section");
 const deletedBox = h("section");
 const appBox = h("section");
+const updaterBox = h("section");
 const alertBox = h("p", { role: "alert", class: "error" });
 const main = h("main");
 const catalogView = createCatalogController({
@@ -889,6 +891,9 @@ async function renderSettings() {
   };
   await Promise.all([
     load(appBox, "這台電腦與帳號", api.autostart, renderApp),
+    renderUpdater(updaterBox, (message) => {
+      alertBox.textContent = message;
+    }),
     load(deviceBox, "裝置", api.devices, ({ devices }) => renderDevices(devices)),
     load(storageBox, "伺服器空間", api.storage, renderStorage),
     load(deletedBox, "已刪除的遊戲", api.deletedGames, renderDeleted),
@@ -1019,7 +1024,7 @@ function render() {
     detailShown = "";
     if (!deviceBox.isConnected) {
       alertBox.textContent = "";
-      const boxes = [appBox, deviceBox, storageBox, deletedBox];
+      const boxes = [appBox, updaterBox, deviceBox, storageBox, deletedBox];
       for (const box of boxes) box.replaceChildren();
       main.replaceChildren(h("h1", {}, "SaveHub 設定"), alertBox, ...boxes);
       void renderSettings();

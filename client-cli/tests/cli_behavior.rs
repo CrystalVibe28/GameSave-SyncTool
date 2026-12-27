@@ -40,6 +40,8 @@ fn covers_all_planned_cli_commands_and_help_topics() {
         Some("export"),
         Some("conflict"),
         Some("watch"),
+        Some("daemon"),
+        Some("savehubd"),
     ];
     for topic in topics {
         let text = help_text(topic);
@@ -211,6 +213,22 @@ fn app_context_initializes_private_data_dir_and_enforces_single_instance_and_tok
     fs::set_permissions(&paths.token_file_path, fs::Permissions::from_mode(0o600)).unwrap();
     save_token_file(&paths.token_file_path, None).unwrap();
     assert!(!paths.token_file_path.exists());
+}
+
+/// 同時確認 `savehubd` 入口存在；參數錯誤時不會開啟資料目錄或連線。
+#[test]
+fn savehubd_reports_startup_errors_as_one_json_line() {
+    let output = std::process::Command::new(env!("CARGO_BIN_EXE_savehubd"))
+        .args(["--json", "--once"])
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(i32::from(exit_code::USAGE)));
+    assert!(output.stderr.is_empty());
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    assert_eq!(stdout.lines().count(), 1);
+    let error: serde_json::Value = serde_json::from_str(&stdout).unwrap();
+    assert_eq!(error["exitCode"], exit_code::USAGE);
+    assert!(error["error"].is_string());
 }
 
 #[test]
