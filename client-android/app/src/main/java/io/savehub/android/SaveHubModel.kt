@@ -18,6 +18,7 @@ import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import java.io.IOException
 import java.time.Instant
+import java.util.concurrent.ConcurrentHashMap
 
 data class VersionList(
   val source: Source,
@@ -58,6 +59,8 @@ class SaveHubModel(application: Application) : AndroidViewModel(application) {
   private val resolver = application.contentResolver
   private var library: Library? = null
   private var lastStorage: StorageInfo? = null
+  // 供診斷匯出使用，只留在記憶體且不含錯誤訊息原文。
+  private val failures = ConcurrentHashMap<String, String>()
   private val current get() = checkNotNull(library)
 
   val transfer = api.transfer.asStateFlow()
@@ -189,6 +192,7 @@ class SaveHubModel(application: Application) : AndroidViewModel(application) {
   }
 
   private fun explain(e: Exception): String {
+    failures[screen.game?.id.orEmpty()] = failureCode(e)
     explainServerSettingsError(e)?.let { return it }
     return when (e) {
     is ApiError -> when (e.code) {
@@ -256,6 +260,13 @@ class SaveHubModel(application: Application) : AndroidViewModel(application) {
         check(lib.dao.pending() == null) { "上次還原尚未復原完成，請先完成主畫面的復原操作後再使用遊戲清單" }
       }
       work(api, lib, getApplication<Application>())
+    }
+  }
+
+  // 不經 action：未登入或等待復原時也要能匯出，且不改變目前畫面。
+  internal suspend fun diagnostics(): String = withContext(Dispatchers.IO) {
+    operations.withLock {
+      diagnosticsReport(getApplication(), library, rootAccess(library?.root), schedule.state(), failures)
     }
   }
 

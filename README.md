@@ -43,4 +43,4 @@ docker compose -f deploy/compose.yaml up -d --build
 docker compose -f deploy/compose.yaml exec savehub-api savehub-api user create <名稱>   # 印出隨機密碼
 ```
 
-外網經過 Cloudflare 時的設定、備份與還原見 [部署規劃](plan/05-production/deployment.md)。
+日常維運、升級、備份還原與排障從 [NAS 管理員操作指南](docs/nas-operator-guide.md) 開始；完整的 Cloudflare 與還原步驟見 [部署規劃](plan/05-production/deployment.md)。

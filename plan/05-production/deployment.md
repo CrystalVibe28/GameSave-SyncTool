@@ -18,7 +18,7 @@
 caddy          Caddy HTTPS reverse proxy（image: caddy:2.11.9-alpine，不可低於 2.11.6-alpine）
 savehub-api    Go API（由 server/ 建置，或由 SAVEHUB_API_IMAGE 指定既有 image）
 postgres       PostgreSQL（預設 image: postgres:18-alpine）
-cloudflared    選用；profiles: [tunnel]，只在啟用 tunnel profile 時建立
+cloudflared    選用；profiles: [tunnel]，只在啟用 tunnel profile 時建立（image: cloudflare/cloudflared:2026.12.2）
 ```
 
 Volumes 與掛載：
@@ -150,6 +150,26 @@ docker compose -f deploy/compose.yaml up -d caddy
 docker compose -f deploy/compose.yaml exec caddy caddy version
 ```
 
+### cloudflared 版本
+
+`compose.yaml` 固定 `cloudflare/cloudflared:2026.12.2`，不使用浮動的 `latest`。查證時（2026-12-27）官方 GitHub Release `2026.12.2` 為當時最新穩定版，Docker Hub 同名 tag 與當時的 `latest` 都只提供 `linux/amd64` 與 `linux/arm64`，與既有 Tunnel 服務使用的多架構 tag 一致。Cloudflare 說明會支援距最新發布一年內的 `cloudflared` 版本。
+
+來源：
+
+- GitHub Releases：<https://github.com/cloudflare/cloudflared/releases>
+- 本次固定版本：<https://github.com/cloudflare/cloudflared/releases/tag/2026.12.2>
+- Docker Hub tags：<https://hub.docker.com/r/cloudflare/cloudflared/tags>
+- Cloudflare 下載與支援範圍：<https://developers.cloudflare.com/cloudflare-one/connections/connect-networks/downloads/>
+
+日後要更新 cloudflared，請先核對上述來源確認新的穩定 tag 仍提供 `linux/amd64` 與 `linux/arm64`，再改 `compose.yaml` 的版本號並看過該版 release notes，然後執行：
+
+```bash
+docker compose -f deploy/compose.yaml --profile tunnel pull cloudflared
+docker compose -f deploy/compose.yaml --profile tunnel up -d cloudflared
+```
+
+只執行 `pull cloudflared` 而不改 `compose.yaml` 的固定 tag，不會換成較新版本。
+
 ### HTTPS 直連（不經 Cloudflare）
 
 - `CADDY_SITE_ADDRESS=savehub.example.com`（填你的網域），Caddy 自動申請並續期 ACME 憑證。
@@ -191,7 +211,7 @@ Cloudflare Zero Trust 後台 Public Hostname 設定：
 - Service type：`HTTP`；URL：**`http://caddy:80`**。
 - **不要**把 Tunnel 直接指向 `http://savehub-api:8080`：繞過 Caddy 後不會有覆寫 `X-Real-IP` 與 `trusted_proxies` 保護，client 可偽造 `X-Real-IP` 繞過登入次數限制。指向 `http://caddy:80` 時，cloudflared 位於 Docker 內部網路（屬於 `private_ranges`），Caddy 會採信 Cloudflare 送來的 `CF-Connecting-IP` 並覆寫 `X-Real-IP` 給 API。
 - Tunnel 只需 NAS 對外建立連線（outbound），**不要在路由器對外開放／轉發 NAS 的 80 或 443**；若原本直連有做 port forwarding，切到 Tunnel 後應關掉外部轉發規則。`TRUSTED_PROXIES=private_ranges` 會信任所有私有網段，**必須同時把 Caddy 的 `ports` 改成只綁本機**（`HTTP_PORT=127.0.0.1:8080`、`HTTPS_PORT=127.0.0.1:8443`），否則內網裝置可以直連 Caddy 並用偽造的 `CF-Connecting-IP` 繞過登入次數限制。Tunnel 走的是 Docker 內部網路 `caddy:80`，不依賴主機發布埠；內網裝置也請走對外網域。
-- `cloudflared` 以 `--no-autoupdate run` 執行，更新 image 由管理者在 NAS 上 `docker compose ... pull cloudflared` 後重新 `up -d` 控制。
+- `cloudflared` 以 `--no-autoupdate run` 執行。image 已固定為 `cloudflare/cloudflared:2026.12.2`，更新時先改 `compose.yaml` 的版本號，再依上方「cloudflared 版本」拉取並重建該服務。
 
 ### 代理與寫入／讀取逾時（HTTPS 直連、Cloudflare、上層反向代理）
 
@@ -406,14 +426,14 @@ sudo deploy/backup.sh "/volume1/savehub-backups/$(date +%Y%m%d-%H%M%S)"
 - **不會**把 service 的 8080 發布到主機埠（不會和運行中的 API 搶埠），`--rm` 讓容器結束後自動刪除。
 - 可明確鎖定 `SAVEHUB_API_IMAGE` 版本，避免在線上容器裡手敲錯版本；也不會長駐一個額外的 HTTP server。
 
-指令（postgres 需已啟動；未啟動時 `run` 也會自動啟動它）：
+指令（postgres 需已啟動；未啟動時 `run` 也會自動啟動它）。image 只設 `CMD`、沒有 `ENTRYPOINT`，`run` 後面的內容會整段取代它，所以執行檔名稱 `savehub-api` 要再寫一次（前一個是 compose 服務名稱）：
 
 ```bash
 # 只套用 migration（會先 migrate 的就是這個指令本身）
-docker compose -f deploy/compose.yaml run --rm savehub-api migrate
+docker compose -f deploy/compose.yaml run --rm savehub-api savehub-api migrate
 
 # 完整 SHA-256 驗證（會先跑 Migrate，再檢查 blob 並更新 DB 的 missing 標記）
-docker compose -f deploy/compose.yaml run --rm savehub-api verify --checksum
+docker compose -f deploy/compose.yaml run --rm savehub-api savehub-api verify --checksum
 ```
 
 **重要原則**：
@@ -600,8 +620,8 @@ PG 大版本（例如 18 → 19）**不能用改 `POSTGRES_IMAGE` tag 後直接�
 7. 用**準備運行的 API 版本**（`SAVEHUB_API_IMAGE`）透過一次性容器套用 migration 並驗證：
 
    ```bash
-   docker compose -f deploy/compose.yaml run --rm savehub-api migrate
-   docker compose -f deploy/compose.yaml run --rm savehub-api verify --checksum
+   docker compose -f deploy/compose.yaml run --rm savehub-api savehub-api migrate
+   docker compose -f deploy/compose.yaml run --rm savehub-api savehub-api verify --checksum
    ```
 
    `verify` 本身也會先跑 `Migrate`（前一條 `migrate` 已確保 schema 就緒且成功，這裡的 `Migrate` 是 no-op），接著比對 DB 與原 `/data/blobs` 裡的檔案與 SHA-256。確認輸出為 `0 個有問題` 且 exit code 為 0。
@@ -730,10 +750,10 @@ BK=/volume1/savehub-backups/20261227-030015
 
    ```bash
    # 1) 明確先跑 migration，確保 schema 對這個版本就緒（若與備份版本相同，不會產生新變更）
-   docker compose -f deploy/compose.yaml run --rm savehub-api migrate
+   docker compose -f deploy/compose.yaml run --rm savehub-api savehub-api migrate
 
    # 2) 完整 checksum 驗證（會先執行一次 no-op Migrate 與 AttachStorage，再逐檔比對並更新 missing 旗標）
-   docker compose -f deploy/compose.yaml run --rm savehub-api verify --checksum
+   docker compose -f deploy/compose.yaml run --rm savehub-api savehub-api verify --checksum
    ```
 
    判讀結果：

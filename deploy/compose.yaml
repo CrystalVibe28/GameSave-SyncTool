@@ -28,7 +28,8 @@ services:
   # 只在使用 Cloudflare Tunnel 時啟動：docker compose --profile tunnel up -d
   cloudflared:
     <<: *common
-    image: cloudflare/cloudflared:latest
+    # 官方映像目前提供 linux/amd64 與 linux/arm64；固定完整版本，避免 latest 在未審閱時漂移
+    image: cloudflare/cloudflared:2026.12.2
     profiles: [tunnel]
     command: tunnel --no-autoupdate run
     environment:
