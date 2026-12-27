@@ -207,6 +207,13 @@ impl Engine {
         self.run(game_id, None, || Ok(()))
     }
 
+    /// 使用者明確要求重新檢查缺檔。只略過這一款遊戲的補傳快取；背景同步仍沿用防重試，
+    /// 且後續判斷仍走 held、排除規則與一般同步保護。
+    pub fn sync_repair(&self, game_id: &str) -> Result<Status> {
+        lock(&self.repair_misses).remove(game_id);
+        self.sync(game_id)
+    }
+
     /// 使用者確認要清空遠端目標。`seen` 是 `ConfirmEmpty` 的 token，已過期時會重新詢問。
     pub fn sync_confirm_empty(&self, game_id: &str, seen: &str) -> Result<Status> {
         self.run(game_id, Some(seen), || Ok(()))
@@ -869,11 +876,14 @@ impl Engine {
         };
         let attempt = (latest_id.to_string(), token(local), game.config_version);
         // 同一版本、設定與本機內容已試過仍缺檔時不重發整批 HEAD；旗標變 false 由輪詢直接帶來 Synced。
-        if lock(&self.repair_misses).get(&game.id).is_some_and(|prev| prev == &attempt) {
+        // 手動重新檢查會先清掉該遊戲快取，因此這裡仍只服務背景防重試。
+        let cached = lock(&self.repair_misses);
+        if skip_cached_repair(cached.get(&game.id), &attempt, false) {
             return Ok(Status::MissingBlobs {
                 message: missing_message(false),
             });
         }
+        drop(cached);
 
         // 以這個 latest id 的 manifest 為準，只挑已綁定、符合篩選且同 hash/size 的本機檔案
         let remote = self.api.snapshot(latest_id)?.files();
@@ -1400,4 +1410,23 @@ mod tests {
         }
         assert!(missing.is_empty(), "兩台裝置補完後所有遺失 hash 都補齊且不需改動 snapshot");
     }
+
+    #[test]
+    fn background_repair_skips_identical_cached_miss_but_manual_retry_does_not() {
+        let attempt = ("latest".to_string(), "token".to_string(), 3);
+        assert!(skip_cached_repair(Some(&attempt), &attempt, false));
+        assert!(!skip_cached_repair(Some(&attempt), &attempt, true));
+        let changed = ("latest".to_string(), "other".to_string(), 3);
+        assert!(!skip_cached_repair(Some(&attempt), &changed, false));
+    }
+}
+
+/// 背景同步在同一版本、設定與本機內容已確認無法補齊時略過整批 HEAD。
+/// 使用者明確要求重新檢查時必須重試。
+fn skip_cached_repair(
+    cached: Option<&(String, String, i64)>,
+    attempt: &(String, String, i64),
+    force: bool,
+) -> bool {
+    !force && cached.is_some_and(|prev| prev == attempt)
 }
