@@ -57,7 +57,10 @@ data class UploadState(
   val operation: String? = null,
   val digest: String? = null,
   val linkingIds: String? = null,
-  val pendingSnapshot: String? = null
+  val pendingSnapshot: String? = null,
+  val pendingCreateDigest: String? = null,
+  val pendingPublishSource: String? = null,
+  val pendingPublishExpected: String? = null
 )
 
 @Entity
@@ -162,9 +165,12 @@ private val linkMigration = object : Migration(2, 3) {
   }
 }
 
-private val pendingSnapshotMigration = object : Migration(3, 4) {
+private val pendingOperationsMigration = object : Migration(3, 4) {
   override fun migrate(db: SupportSQLiteDatabase) {
     db.execSQL("ALTER TABLE UploadState ADD COLUMN pendingSnapshot TEXT")
+    db.execSQL("ALTER TABLE UploadState ADD COLUMN pendingCreateDigest TEXT")
+    db.execSQL("ALTER TABLE UploadState ADD COLUMN pendingPublishSource TEXT")
+    db.execSQL("ALTER TABLE UploadState ADD COLUMN pendingPublishExpected TEXT")
   }
 }
 
@@ -202,7 +208,7 @@ data class SyncConfig(val game: Game, val unlinked: Set<String>)
 class Library(context: Context, val account: Account, private val api: Api) {
   private val scope = "${account.server}/${account.userId}/${account.deviceId}".sha256()
   private val db = Room.databaseBuilder(context, LibraryDatabase::class.java, "library-$scope.db")
-    .addMigrations(restoreMigration, linkMigration, pendingSnapshotMigration).build()
+    .addMigrations(restoreMigration, linkMigration, pendingOperationsMigration).build()
   private val storage = File(context.noBackupFilesDir, scope)
   private val settings = context.getSharedPreferences("library-$scope", Context.MODE_PRIVATE)
   val dao = db.dao()
@@ -219,12 +225,106 @@ class Library(context: Context, val account: Account, private val api: Api) {
         check(dao.end(backup.id) == 1)
         dao.saveBackup(backup)
       }
-      if (latest != null) dao.saveUpload(UploadState(gameId, latest))
+      if (latest != null) {
+        val existing = dao.upload(gameId)
+        dao.saveUpload(UploadState(
+          gameId = gameId,
+          base = latest,
+          pendingPublishSource = existing?.pendingPublishSource,
+          pendingPublishExpected = existing?.pendingPublishExpected
+        ))
+        clearPendingCreateFile(gameId)
+      }
     }
   }
 
-  // 上傳呼叫 complete 若回應遺失，在下次比對或下載前先確認伺服器最終狀態，避免以舊基準造成自我衝突。
+  private fun pendingCreateFile(gameId: String) = File(gameDirectory(gameId), "pending-create.json")
+
+  fun savePendingCreate(gameId: String, payload: String): String {
+    val dir = gameDirectory(gameId)
+    check(dir.isDirectory || dir.mkdirs()) { "無法建立暫存目錄" }
+    val temp = File(dir, "pending-create.json.tmp")
+    temp.outputStream().use {
+      it.write(payload.toByteArray())
+      it.fd.sync()
+    }
+    check(temp.renameTo(pendingCreateFile(gameId))) { "無法保存待確認上傳請求" }
+    return payload.sha256()
+  }
+
+  fun clearPendingCreateFile(gameId: String) {
+    pendingCreateFile(gameId).delete()
+    File(gameDirectory(gameId), "pending-create.json.tmp").delete()
+  }
+
+  private fun loadPendingCreate(gameId: String, expectedDigest: String): JSONObject {
+    val file = pendingCreateFile(gameId)
+    check(file.isFile) { "遺失待確認上傳請求，請先確認遠端版本與衝突清單" }
+    val text = file.readText()
+    check(text.sha256() == expectedDigest) { "待確認上傳請求已損毀，請先確認遠端版本與衝突清單" }
+    return JSONObject(text)
+  }
+
+  internal fun isTerminalClientError(e: ApiError) =
+    e.status in 400..499 && e.status !in setOf(401, 408, 429)
+
+  // 建立快照或 complete 若回應遺失，在下次比對或下載前以原請求／原 ID 協調伺服器最終狀態，避免自我衝突或覆寫後續更新。
   fun reconcilePendingUpload(gameId: String) {
+    reconcilePendingCreate(gameId)
+    reconcilePendingSnapshot(gameId)
+  }
+
+  private fun reconcilePendingCreate(gameId: String) {
+    val state = dao.upload(gameId) ?: return
+    val createDigest = state.pendingCreateDigest ?: return
+    val body = loadPendingCreate(gameId, createDigest)
+    val created = try {
+      api.json("POST", "/games/$gameId/snapshots", body)
+    } catch (e: ApiError) {
+      if (!isTerminalClientError(e)) throw e
+      // 若原請求已生效（含無變更上傳），伺服器會優先依 operationId 回傳原結果；確定性 4xx 表示原請求未生效。
+      if (e.status == 404) api.json("GET", "/games/$gameId")
+      clearPendingCreateFile(gameId)
+      dao.saveUpload(UploadState(
+        gameId = gameId,
+        base = state.base,
+        linkingIds = state.linkingIds,
+        pendingPublishSource = state.pendingPublishSource,
+        pendingPublishExpected = state.pendingPublishExpected
+      ))
+      return
+    }
+    val snapshot = created.getString("snapshotId")
+    clearPendingCreateFile(gameId)
+    when (created.getString("status")) {
+      "completed" -> dao.saveUpload(UploadState(
+        gameId = gameId,
+        base = snapshot,
+        pendingPublishSource = state.pendingPublishSource,
+        pendingPublishExpected = state.pendingPublishExpected
+      ))
+      "conflicted" -> dao.saveUpload(UploadState(
+        gameId = gameId,
+        base = state.base,
+        pendingPublishSource = state.pendingPublishSource,
+        pendingPublishExpected = state.pendingPublishExpected
+      ))
+      "failed" -> dao.saveUpload(UploadState(
+        gameId = gameId,
+        base = state.base,
+        linkingIds = state.linkingIds,
+        pendingPublishSource = state.pendingPublishSource,
+        pendingPublishExpected = state.pendingPublishExpected
+      ))
+      "pending" -> {
+        dao.saveUpload(state.copy(pendingCreateDigest = null, pendingSnapshot = snapshot))
+        reconcilePendingSnapshot(gameId)
+      }
+      else -> error("無法辨識待確認建立狀態")
+    }
+  }
+
+  private fun reconcilePendingSnapshot(gameId: String) {
     val state = dao.upload(gameId) ?: return
     val pending = state.pendingSnapshot ?: return
     val snapshot = try {
@@ -233,7 +333,13 @@ class Library(context: Context, val account: Account, private val api: Api) {
       if (e.code != "snapshot_not_found") throw e
       // 先確認遊戲未被刪除，避免誤清待確認紀錄。
       api.json("GET", "/games/$gameId")
-      dao.saveUpload(UploadState(gameId, state.base, linkingIds = state.linkingIds))
+      dao.saveUpload(UploadState(
+        gameId = gameId,
+        base = state.base,
+        linkingIds = state.linkingIds,
+        pendingPublishSource = state.pendingPublishSource,
+        pendingPublishExpected = state.pendingPublishExpected
+      ))
       return
     }
     check(snapshot.getString("id") == pending &&
@@ -242,20 +348,58 @@ class Library(context: Context, val account: Account, private val api: Api) {
       "待確認版本與目前裝置或遊戲不符"
     }
     when (snapshot.getString("status")) {
-      "completed" -> dao.saveUpload(UploadState(gameId, pending))
-      "conflicted" -> dao.saveUpload(UploadState(gameId, state.base))
-      "failed" -> dao.saveUpload(UploadState(gameId, state.base, linkingIds = state.linkingIds))
+      "completed" -> dao.saveUpload(UploadState(
+        gameId = gameId,
+        base = pending,
+        pendingPublishSource = state.pendingPublishSource,
+        pendingPublishExpected = state.pendingPublishExpected
+      ))
+      "conflicted" -> dao.saveUpload(UploadState(
+        gameId = gameId,
+        base = state.base,
+        pendingPublishSource = state.pendingPublishSource,
+        pendingPublishExpected = state.pendingPublishExpected
+      ))
+      "failed" -> dao.saveUpload(UploadState(
+        gameId = gameId,
+        base = state.base,
+        linkingIds = state.linkingIds,
+        pendingPublishSource = state.pendingPublishSource,
+        pendingPublishExpected = state.pendingPublishExpected
+      ))
       "pending" -> {
         try {
           api.json("POST", "/snapshots/$pending/fail")
-          dao.saveUpload(UploadState(gameId, state.base, linkingIds = state.linkingIds))
+          dao.saveUpload(UploadState(
+            gameId = gameId,
+            base = state.base,
+            linkingIds = state.linkingIds,
+            pendingPublishSource = state.pendingPublishSource,
+            pendingPublishExpected = state.pendingPublishExpected
+          ))
         } catch (e: ApiError) {
           when (e.code) {
-            "snapshot_already_completed" -> dao.saveUpload(UploadState(gameId, pending))
-            "snapshot_already_conflicted" -> dao.saveUpload(UploadState(gameId, state.base))
+            "snapshot_already_completed" -> dao.saveUpload(UploadState(
+              gameId = gameId,
+              base = pending,
+              pendingPublishSource = state.pendingPublishSource,
+              pendingPublishExpected = state.pendingPublishExpected
+            ))
+            "snapshot_already_conflicted" -> dao.saveUpload(UploadState(
+              gameId = gameId,
+              base = state.base,
+              pendingPublishSource = state.pendingPublishSource,
+              pendingPublishExpected = state.pendingPublishExpected
+            ))
             "snapshot_not_found" -> {
               api.json("GET", "/games/$gameId")
-              dao.saveUpload(UploadState(gameId, state.base, linkingIds = state.linkingIds))
+              dao.saveUpload(UploadState(
+                gameId = gameId,
+                base = state.base,
+                linkingIds = state.linkingIds,
+                pendingPublishSource = state.pendingPublishSource,
+                pendingPublishExpected = state.pendingPublishExpected
+              ))
             }
             else -> throw e
           }

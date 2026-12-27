@@ -124,7 +124,9 @@ class Upload(private val library: Library, private val api: Api, private val doc
     check(current.targets == expected.targets) { "本機存檔已變更，請重新掃描" }
 
     val state = dao.upload(game.id) ?: UploadState(game.id)
-    check(state.pendingSnapshot == null && state.base == review.previousBase) { "同步基準已變更，請重新比對" }
+    check(state.pendingSnapshot == null && state.pendingCreateDigest == null && state.base == review.previousBase) {
+      "同步基準已變更，請重新比對"
+    }
     // 首次選本機，或其他已連結目標的遠端內容沒變，才可採用已確認的最新版。
     // 任一舊目標有未同步進度就保留原基準，讓伺服器保存兩個版本。
     val base = if (review.willConflict) state.base else expected.game.latestId
@@ -148,18 +150,38 @@ class Upload(private val library: Library, private val api: Api, private val doc
     val digest = body.toString().sha256()
     val operation = state.operation?.takeIf { state.digest == digest } ?: UUID.randomUUID().toString()
     body.put("operationId", operation)
-    require(body.toString().toByteArray().size <= 16 * 1024 * 1024) { "存檔清單超過 16 MiB" }
+    val payload = body.toString()
+    require(payload.toByteArray().size <= 16 * 1024 * 1024) { "存檔清單超過 16 MiB" }
     // PUT linked=true 和建立版本不是同一筆交易。斷線後仍要讓使用者重新確認這些目標。
     val linking = current.targets.filter { it.target.key in review.first }
     val linkingIds = linking.takeIf { it.isNotEmpty() }?.joinToString(",") { it.target.id }
-    dao.saveUpload(state.copy(operation = operation, digest = digest, linkingIds = linkingIds))
+    val prepared = state.copy(operation = operation, digest = digest, linkingIds = linkingIds)
+    dao.saveUpload(prepared)
     if (linking.isNotEmpty()) library.link(linking)
 
-    val created = api.json("POST", "/games/${game.id}/snapshots", body)
+    // 送出建立快照前先持久化完整請求（含 operationId），即使無變更回應遺失且其他裝置推進最新版，也能原樣重送。
+    val createDigest = library.savePendingCreate(game.id, payload)
+    dao.saveUpload(prepared.copy(pendingCreateDigest = createDigest))
+    val created = try {
+      api.json("POST", "/games/${game.id}/snapshots", body)
+    } catch (e: ApiError) {
+      if (library.isTerminalClientError(e)) {
+        library.clearPendingCreateFile(game.id)
+        val resetOp = e.code == "operation_id_reused"
+        dao.saveUpload(prepared.copy(
+          operation = if (resetOp) null else operation,
+          digest = if (resetOp) null else digest,
+          pendingCreateDigest = null
+        ))
+      }
+      throw e
+    }
     val snapshot = created.getString("snapshotId")
+    library.clearPendingCreateFile(game.id)
     when (created.getString("status")) {
       "completed" -> Unit
       "pending" -> {
+        dao.saveUpload(prepared.copy(pendingCreateDigest = null))
         val missing = created.getJSONArray("missingBlobHashes")
         val limit = created.getLong("maxUploadBytes").coerceAtMost(2L * 1024 * 1024)
         check(limit > 0)
@@ -169,30 +191,57 @@ class Upload(private val library: Library, private val api: Api, private val doc
         }
         check(scan(game).targets == current.targets) { "上傳期間存檔已變更，請重新掃描" }
         // 送出 complete 前先持久化 snapshotId，即使回應遺失或中斷也能於下次比對前協調。
-        dao.saveUpload(state.copy(operation = operation, digest = digest, linkingIds = linkingIds, pendingSnapshot = snapshot))
+        dao.saveUpload(prepared.copy(pendingCreateDigest = null, pendingSnapshot = snapshot))
         val completed = try {
           api.json("POST", "/snapshots/$snapshot/complete")
         } catch (e: ApiError) {
           when (e.code) {
-            "snapshot_conflict" -> dao.saveUpload(UploadState(game.id, state.base))
+            "snapshot_conflict" -> dao.saveUpload(UploadState(
+              gameId = game.id,
+              base = state.base,
+              pendingPublishSource = state.pendingPublishSource,
+              pendingPublishExpected = state.pendingPublishExpected
+            ))
             "snapshot_already_failed", "snapshot_not_found", "snapshot_blobs_missing" ->
-              dao.saveUpload(UploadState(game.id, state.base, linkingIds = linkingIds))
+              dao.saveUpload(UploadState(
+                gameId = game.id,
+                base = state.base,
+                linkingIds = linkingIds,
+                pendingPublishSource = state.pendingPublishSource,
+                pendingPublishExpected = state.pendingPublishExpected
+              ))
           }
           throw e
         }
         check(completed.getString("status") == "completed" && completed.getString("id") == snapshot)
       }
       "failed" -> {
-        dao.saveUpload(UploadState(game.id, state.base, linkingIds = linkingIds))
+        dao.saveUpload(UploadState(
+          gameId = game.id,
+          base = state.base,
+          linkingIds = linkingIds,
+          pendingPublishSource = state.pendingPublishSource,
+          pendingPublishExpected = state.pendingPublishExpected
+        ))
         error("上傳已逾時，請重新比較後再上傳")
       }
       "conflicted" -> {
-        dao.saveUpload(UploadState(game.id, state.base))
+        dao.saveUpload(UploadState(
+          gameId = game.id,
+          base = state.base,
+          pendingPublishSource = state.pendingPublishSource,
+          pendingPublishExpected = state.pendingPublishExpected
+        ))
         throw ApiError(409, "snapshot_conflict", "兩個版本都已保存，請先處理同步衝突")
       }
       else -> error("無法辨識上傳狀態")
     }
-    dao.saveUpload(UploadState(game.id, snapshot))
+    dao.saveUpload(UploadState(
+      gameId = game.id,
+      base = snapshot,
+      pendingPublishSource = state.pendingPublishSource,
+      pendingPublishExpected = state.pendingPublishExpected
+    ))
   }
 
   private fun transfer(entry: Entry, limit: Long) {
