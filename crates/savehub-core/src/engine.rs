@@ -302,6 +302,7 @@ impl Engine {
     /// 關閉自動同步的遊戲只解封，不代替使用者同步，此時回傳 None。
     pub fn set_archived(&self, game_id: &str, archived: bool) -> Result<Option<Status>> {
         if !archived && !self.store.game(game_id)?.auto_sync {
+            let _running = self.running();
             let game_lock = self.game_lock(game_id);
             let _guard = lock(&game_lock);
             self.api.unarchive_game(game_id)?;
@@ -1355,6 +1356,8 @@ impl Engine {
 
     /// 匯出並驗證整個版本。拒絕寫入任何遊戲的存檔位置，否則 ZIP 會被當成存檔上傳。
     pub fn export_snapshot(&self, snapshot_id: &str, to: &Path) -> Result<ExportManifest> {
+        // 匯出途中結束程序會留下暫存檔
+        let _running = self.running();
         let dest = located(to);
         if self.store.all_paths()?.iter().any(|(_, row)| dest.starts_with(located(&row.path))) {
             return Err(Error::Invalid(
@@ -1592,13 +1595,20 @@ mod tests {
         assert!(engine.pause().is_none(), "操作進行中不可暫停");
         drop(running);
 
+        engine.store.set_options("manual", false, 5).unwrap();
         let paused = engine.pause().expect("沒有操作時可以暫停");
         std::thread::scope(|s| {
             let sync = s.spawn(|| engine.sync("game"));
+            let unarchive = s.spawn(|| engine.set_archived("manual", false));
+            let export = s.spawn(|| engine.export_snapshot("s1", &dir.path().join("s1.zip")));
             std::thread::sleep(std::time::Duration::from_millis(100));
             assert_eq!(engine.status("game"), None, "暫停期間不可開始同步");
+            assert!(!unarchive.is_finished(), "暫停期間不可解封");
+            assert!(!export.is_finished(), "暫停期間不可匯出");
             drop(paused);
             sync.join().unwrap().unwrap();
+            assert!(unarchive.join().unwrap().is_err(), "沒有登入時不可回報已解封");
+            assert!(export.join().unwrap().is_err());
         });
         assert!(engine.status("game").is_some(), "放開後要繼續同步");
     }
