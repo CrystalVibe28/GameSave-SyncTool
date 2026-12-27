@@ -50,15 +50,19 @@
 ```rust
 engine.set_archived(&game_id, true)?    // 封存；false 為解封，接著重新掃描同步
 engine.sync(&game_id)?                  // 封存時回 Status::Archived { pending }，不傳輸任何檔案
+engine.export_snapshot(&snapshot_id, &path)?  // 拒絕已綁定的存檔位置，其餘同 api.export_snapshot
 ```
 
 - `Status::Archived` 序列化為 `{"state": "archived", "pending": true}`；`pending` 表示本機有還沒同步的內容，檔案都留在原處。
 - `set_archived` 與同步、還原共用每款遊戲的互斥鎖：進行中的同步完成後才送出封存，封存前也先確認上次結果不明的上傳。
+- 本機關閉自動同步的遊戲，解封時只解除封存而不同步，`set_archived` 回 `None`。由其他裝置解封時，介面輪詢得知後呼叫 `clear_archived_status` 清除過期的封存狀態。
+- 上次的結果無法先確認時，封存、還原、發布等操作不會執行並回傳錯誤；得到 `Ok` 就代表操作已執行，其中的狀態是接著同步的結果。
 - `publish`、`resolve`、`upload_held`、`choose` 在封存時回 `Error::Api`，代碼為 `game_archived`。
+- 還原、選版、發布與解決衝突前都先確認版本屬於指定的遊戲，不符就拒絕，不寫入本機或 server。
 - 同步途中被其他裝置封存時，寫入得到 `game_archived` 後停止；自動下載在改寫本機檔案前再查一次。
-- `restore` 與 `restore_file` 照常。解封後仍是還原狀態，等使用者決定才上傳，即使封存前有一筆遺失回應的上傳已經成立。
+- `restore` 與 `restore_file` 照常。解封後仍是還原狀態，等使用者決定才上傳，即使封存前有一筆遺失回應的上傳已經成立，或還原的內容剛好等於本機過時的 base。
 - 封存期間可設定路徑；但上次上傳的結果還沒確認時會拒絕，需先解封並同步。
-- 封存與缺檔補傳：封存時不補傳，解封後的第一次同步會重新檢查，即使封存前已試過無法補齊。
+- 封存與缺檔補傳：封存時不補傳；補傳途中被封存時，傳完當下的檔案就停止。解封後的第一次同步會重新檢查，即使封存前已試過無法補齊。
 
 ## 匯出整款遊戲的指定版本
 
