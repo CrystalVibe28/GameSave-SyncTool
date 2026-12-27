@@ -98,6 +98,19 @@ GET  /api/v1/conflicts/{conflictId}
 POST /api/v1/conflicts/{conflictId}/resolve
 ```
 
+## Game Catalog
+
+```http
+GET  /api/v1/game-catalog/entries                        搜尋已核准規則
+GET  /api/v1/game-catalog/entries/{entryId}
+GET  /api/v1/game-catalog/bundle                         完整清單，供 client 離線快取
+POST /api/v1/game-catalog/submissions                    投稿，一律待審
+GET  /api/v1/game-catalog/submissions                    本人的投稿
+GET  /api/v1/game-catalog/submissions/{submissionId}
+```
+
+審核與匯入沒有 HTTP 端點，只能在 NAS 以 `savehub-api catalog` 執行。
+
 ## 錯誤格式
 
 ```json
