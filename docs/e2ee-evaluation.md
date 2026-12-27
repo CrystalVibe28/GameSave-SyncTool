@@ -49,8 +49,10 @@
 
 ### 2.5 備份與還原
 
-- **NAS 備份**：`deploy/backup.sh` 先 `pg_dump` 再 `rsync` blob 目錄（排除 `.tmp`、不帶 `--delete`）並複製 `.env` 到目的地。其一致性依賴 7 天寬限期內 dump 引用的 blob 不會被清理。
-- **Restore Drill**（`plan/05-production/deployment.md`）：還原 blob 與 `.env` → 還原 DB dump → `savehub-api verify --checksum` → 啟動 API/Caddy → client 登入下載。整個流程 server 端即可獨立驗證資料完整性，不需任何外部金鑰。
+> 註：NAS 備份實作與 `plan/05-production/deployment.md` 的備份／還原演練程序目前正由其他分支修正中，以下敘述刻意不綁定特定實作版本的指令先後順序、產物檔名、複製旗標或還原步驟編號，只列出與版本無關的不變量。
+
+- **NAS 備份**：備份流程（`deploy/backup.sh`）會保存 PostgreSQL 資料庫匯出與 NAS blob 目錄副本，並依部署規劃將部署環境設定（含 `POSTGRES_PASSWORD`、使用 Tunnel 時的 `TUNNEL_TOKEN` 等設定值）納入備份範圍。備份的一致性仰賴「資料庫匯出所引用的 blob 在複製完成前不會被清理」，也就是受 blob 寬限期（`PURGE_GRACE_DAYS`，預設 7 天）保護；至於新舊備份如何置換、是否保留先前檔案，取決於當時生效的備份實作。
+- **Restore Drill**（以 `plan/05-production/deployment.md` 當時生效的版本為準）：版本無關的核心不變量是「在隔離環境還原環境設定、blob 目錄（含儲存區識別標記 `.savehub-storage`）與資料庫匯出，完成必要的 schema migration 與 `savehub-api verify --checksum` 完整性檢查後，再以真實 client 登入並下載 snapshot 驗證可用性」。在現行明文架構下，這整段驗證都由 server 與一般帳密登入 client 獨立完成，不需任何外部加密金鑰。
 - **本地備份**：還原遠端 snapshot 前會先備份本機同步目標（預設每款遊戲保留 5 份）。無論是 Rust 核心（`crates/savehub-core/src/backup_restore.rs`）或 Android（`client-android/.../Backups.kt`），本地備份目錄與本機 manifest（如明文 `manifest.json`、journal）目前都以明文保存在本機磁碟，只靠 SHA-256 檢查檔案未損壞，並以本機 SQLite／Room 記錄路徑與雜湊。
 
 ### 2.6 多端登入、裝置撤銷與密碼重設
@@ -71,14 +73,14 @@
 | 風險情境 | 現行 HTTPS + NAS 明文 | NAS／磁碟層靜態加密 | E2EE（blob 或 manifest） |
 | --- | --- | --- | --- |
 | 網路傳輸被竊聽 | 已由 TLS 保護 | 與網路無關，仍需 TLS | 額外多一層加密，但 TLS 仍不可移除 |
-| NAS 硬碟報廢／外流、未加密離線備份外洩 | 內容與檔名可讀 | **可有效保護**（前提是開機掛載金鑰不與備份一起外流） | **可有效保護**（前提是金鑰不在 NAS／備份包內） |
+| NAS 硬碟報廢／外流、未加密離線備份外洩 | 內容、檔名與環境設定機密可讀 | 儲存於該加密媒體上的資料可受保護（前提是開機掛載金鑰與環境設定機密不與離線備份一起外流） | 已加密的 blob（與方案 C 的 manifest）內容可受保護（前提是金鑰不在 NAS／備份包內）；但方案 B 的檔名路徑、未加密的其他 DB 欄位與明文環境設定機密仍可能外流（見 §6.5） |
 | 已登入帳號的 session 被盜、API 遭未授權呼叫 | server 可讀出全部內容 | server 運行時已掛載解密磁碟，仍可讀出 | server 若只存密文則讀不到明文（前提是 server 不持有金鑰） |
 | NAS 系統被入侵、惡意或遭操控的 server 即時記錄請求 | 明文外洩 | server 在記憶體／磁碟層可取得明文 | server 若只收發密文則收不到明文；但若金鑰由登入密碼衍生且 server 能攔截密碼，保護會打折（見 §6） |
 | 個人裝置（Windows／Android）本機檔案或本地備份外洩 | 本機明文外洩 | 與本機無關 | 已還原到本機的存檔與本地備份仍是明文，不由此保護 |
 
 ### 3.2 E2EE 能做與不能做的事
 
-- **能做**：在 client 上傳前完成加密，使 NAS 上的 blob 檔案與 PostgreSQL 內的加密欄位在「server 不持有解密金鑰」的前提下只剩密文；`backup.sh` 產出的 DB dump 與 blob 複本同樣只剩密文。
+- **能做**：在 client 上傳前完成加密，使 NAS 上的 blob 檔案與 PostgreSQL 內的加密欄位在「server 不持有解密金鑰」的前提下只剩密文；NAS 備份中的這些加密 blob 與加密欄位在資料庫匯出與目錄副本裡同樣只剩密文。但備份中未被加密的其他欄位、（方案 B 下的）檔名路徑以及隨備份保存的部署環境設定機密並不因此變成密文（見 §6.5）。
 - **不能自動做到**：
   - 不能保護已下載／已還原到裝置上的明文存檔，也不能自動加密現有的本地備份與本機同步狀態庫。
   - 不能防止已撤銷裝置在撤銷前已下載到本地的資料或已複製出去的金鑰繼續被使用。
@@ -133,7 +135,7 @@
      - 只要採分塊格式，傳輸層仍是一條連續的密文位元組串流：`Content-Range` 與 `Upload-Offset` 完全針對「密文 byte offset」運作，server 的 `Append` 累積密文 SHA-256 不需讀懂 chunk 結構；client 下載 Range 時只要將 byte offset 對齊 chunk 邊界（或從前一個完整 chunk 起解）就能邊收邊解邊驗 tag。未對齊 chunk 的尾段補傳由 server 既有的位元組層續傳處理即可，因為 server 根本不碰解密。
   4. **Server 端歷史操作與衝突處理（方案 B 最大優勢）**：
      - 因為 `target_key`、`path`、`modified_at` 與（密文 blob）`hash` 都在 `snapshot_files` 明文中，server 的 `checkTargets`（`unchanged` 判斷、`target_link_required`、`empty_target_unconfirmed`）、`makeLatest`（分區補齊）、`publish`（發布歷史與衝突解決直接複製 `snapshot_files`）全部可以原樣運作，不需 client 重新加密或重傳。
-     - `verify`（針對密文大小與密文 SHA-256）在 B-1 下幾乎可直接沿用；Restore Drill 只需把最後一步「client 登入並下載」加強為「client 用正確金鑰實際解密並比對明文具體 hash／tag 成功」。
+     - `verify`（針對密文大小與密文 SHA-256）在 B-1 下幾乎可直接沿用；Restore Drill 則須在其「client 登入並下載 snapshot」的端到端驗證環節中，確認 client 能用正確金鑰實際解密並通過 AEAD tag／明文 hash 驗證（不依賴 Drill 的特定步驟編號）。
 - **適用條件**：重視「存檔內容本身不外流」，且能接受檔名路徑、大小、修改時間與關聯 metadata 仍對 server 可見；願意承擔金鑰跨裝置分發與遺失風險。
 
 ### 4.3 方案 C：含檔案清單（manifest）加密
@@ -171,7 +173,7 @@
 | 分區補齊（ADR-012）／清空保護 | 不變 | 可保留（需調整 `size` 語意，處理好 `path = '.'` 不受影響） | 大幅削弱或需改由 client 解密合併／判斷 |
 | 冪等重送（`operationId`） | 不變 | 若不重複改變已建立的 manifest 則影響小 | client 必須持久化已加密的 request payload 以重用 |
 | 歷史資料遷移 | 不需要 | 新舊格式並存或 client 重發新版本 | 同左，且新舊 manifest 結構差異更大 |
-| NAS 備份／Restore Drill | 不變 | 備份檔變密文；drill 需增加「持金鑰 client 實測解密」步驟 | 同方案 B |
+| NAS 備份／Restore Drill | 不變 | 備份中的 blob 變密文，但 DB 內檔名路徑與環境機密仍可能明文；drill 需增加「持金鑰 client 實測解密」驗證 | 備份中的 blob 與加密 manifest 變密文，但環境機密等未加密欄位仍需另保護；drill 同需實測解密 |
 | 跨裝置金鑰分發／遺失風險 | 無 | **有（核心新增負擔）** | **有（核心新增負擔）** |
 | 相對實作與維運成本 | 最低 | 中～高（主要在 hash／補傳／金鑰管理與本機對照表） | 高（協議、schema、server 交易邏輯與三端 client 全面改動） |
 
@@ -236,7 +238,7 @@
 
 ### 6.3 跨裝置分發與災難還原方案比較
 
-以下比較中，若採「把 wrapped ARK 存到 server DB」的做法，server 端只是多存一個不透明的加密封裝欄位（例如 `user_keys.wrapped_ark bytea`、`wrap_method`、KDF salt 與參數版本），DB 備份與 `backup.sh` 會自然把它一起備份，不需額外儲存機制。
+以下比較中，若採「把 wrapped ARK 存到 server DB」的做法，server 端只是多存一個不透明的加密封裝欄位（例如 `user_keys.wrapped_ark bytea`、`wrap_method`、KDF salt 與參數版本），PostgreSQL 的資料庫匯出通常會自然把該欄位一起保存，不需額外儲存機制（實際備份組成以當時生效的備份機制為準）。
 
 | 策略 | 新裝置體驗 | 對 server 的保密性 | 密碼重設相容性 | 主要風險／代價 | 評估 |
 | --- | --- | --- | --- | --- | --- |
@@ -268,16 +270,21 @@ UI 必須在啟用加密時要求使用者明確確認「已保存復原金鑰�
 
 ### 6.5 金鑰與備份分離、Restore Drill 改變
 
-- **禁止把解鎖金鑰放進 server 環境或 `.env`**：OWASP 強調金鑰應與加密資料分開儲存。目前 `deploy/backup.sh` 會把 `pg_dump`、`blobs/` 與 `.env` 收進同一個目的地目錄。若為了方便 server 自動掛載而把 ARK／主金鑰寫進 `.env` 或環境變數，會產生兩個後果：
+> 以下針對 E2EE 的備份要求以「概念性備份組成」表達；`deploy/backup.sh` 的具體暫存、置換與環境檔命名方式可能因正在進行的備份修正而改變，不在此假設特定實作版本。
+
+- **禁止把解鎖金鑰放進 server 環境或環境設定檔（`.env`）**：OWASP 強調金鑰應與加密資料分開儲存。NAS 備份流程的產物包含資料庫匯出與 blob 目錄副本，並可能依版本一併收錄環境設定副本。若為了方便 server 自動掛載而把 ARK／主金鑰寫進 `.env` 或環境變數，會產生兩個後果：
   1. server 本身持有金鑰 → 本質退化成 server-side 加密（類似磁碟加密的應用層版本），防不了已登入的 server／API 被未授權存取。
-  2. `backup.sh` 備份目的地同時擁有「所有密文」與「解密密鑰」→ 一旦備份外接硬碟或備份上傳目錄外流，E2EE 形同虛設。
-- **E2EE 下的正確備份姿勢**：
-  - NAS `backup.sh` 繼續只備份 DB（含 `wrapped_ark` 密文欄位）與加密後的 blob 目錄，不需也**不應**包含裸 ARK 或本機 KEK。這是 E2EE 對 NAS 備份管理的一大優點：備份檔本身即使放到外部雲端或外接硬碟也不洩漏內容與（在方案 C 下的）檔名。
-  - **使用者的復原金鑰（S1）必須離線、異地保存**（例如紙本、密碼管理器獨立條目或離線硬體媒介），且**絕對不要放進 NAS 上的同一個資料夾或 `backup.sh` 目的地**。
-  - 若採 NAS／檔案系統層加密而非 E2EE，LUKS 金鑰檔／復原金鑰同樣要與 `backup.sh` 備份分開保存，且要考慮 NAS 重開機時誰負責輸入 passphrase 解鎖（若自動解鎖金鑰放在 boot volume 且備份不含 boot volume，災難復原步驟也要重寫）。
-- **Restore Drill 必須調整**：
-  - 現行 Drill 第 3 步 `savehub-api verify --checksum` 在 E2EE 下仍然有用，但語意降為「確認 NAS 上的**密文 blob** 與 DB 記錄的密文 hash／大小一致」。
-  - `verify --checksum` **無法證明使用者手邊還有正確的金鑰**。因此 Drill 必須新增第 6 步：在一台乾淨的 client 環境登入帳號 → 輸入離線保存的復原金鑰（S1）解鎖 ARK → 實際下載並解密至少一個重要遊戲的最新與歷史 snapshot，確認 AEAD 驗證通過、還原後檔案可正常開啟，才算災難復原演練成功。若這一步沒做，NAS 管理員可能在金鑰早已遺失的情況下，看著 `verify` 全綠卻永遠救不回存檔。
+  2. 若環境設定又被納入備份產物，備份目的地就同時擁有「所有密文」與「解密密鑰」→ 一旦備份外接硬碟或備份目錄外流，E2EE 形同虛設。
+- **備份外流時仍會外洩的項目（不能樂觀宣稱「備份本身外放也不洩密」）**：
+  - **未加密的資料庫欄位**：資料庫匯出包含整個 DB，而不只是加密欄位。`users.username`、`devices.name`、`games.name`、`sync_targets` 設定與 `target_bindings.local_path_hint` 無論方案 B 或 C 都是明文；方案 B 的 `snapshot_files` 還包含明文 `path`（檔名與相對路徑）、`target_key`、`size` 與 `modified_at`。此外 `wrapped_ark` 雖是密文，仍會隨匯出保存，強度取決於復原金鑰熵值。
+  - **部署環境設定副本中的機密（如 `env`）**：依部署規劃，環境設定含必填的 `POSTGRES_PASSWORD`（資料庫密碼）以及使用 Cloudflare Tunnel 時的 `TUNNEL_TOKEN` 等敏感值。這些機密是 server／PostgreSQL／Tunnel 運作所需，**E2EE 完全不會加密它們**。如果環境設定以明文形式隨備份一起保存到同一目的地，備份一旦外流，對方取得的不只是部分明文中繼資料，還有資料庫連線密碼與 Tunnel 存取憑證——即使 blob 全是密文也一樣有嚴重的基礎設施安全後果。因此環境設定副本**必須另外加密或分開保管**（見下），不能只靠同機上的檔案權限（例如 `0600`）保護。
+- **E2EE 下正確的備份姿勢**：
+  - **環境設定副本二擇一妥善處理**：(a) 在寫入備份目的地前，先以獨立的備份加密金鑰加密環境設定副本——該金鑰不可存放在 NAS 常駐位置或同一備份媒體上（例如由執行備份的操作者當場提供 passphrase 加密，或使用僅離線保管私鑰的公鑰加密）；或 (b) 環境設定不隨一般備份產物一起保存，改由獨立的密碼管理器或秘密管理管道保管，災難復原時從該管道取回。若環境設定經加密後放入備份，Restore Drill 必須把「用獨立管道／金鑰解開環境設定」納入還原前置條件。
+  - **資料與金鑰不混放**：資料庫匯出（含密文 `wrapped_ark`）與加密 blob 副本中不包含裸 ARK 或本機 KEK。使用者的復原金鑰（S1）與環境設定的備份加密金鑰都必須離線、異地保存（例如紙本、密碼管理器獨立條目或離線硬體媒介），絕對不要放進 NAS 上的備份資料夾或備份目的地媒體。
+  - 若採 NAS／檔案系統層加密而非 E2EE，LUKS／ZFS 的掛載金鑰或復原金鑰同樣要與備份產物分開保存，且要考慮 NAS 重開機時誰負責輸入 passphrase 解鎖（若自動解鎖金鑰放在系統碟且系統碟不在備份範圍內，災難復原程序必須另外處理系統碟金鑰的還原）。
+- **Restore Drill 必須調整**（以下以功能階段描述，不引用任何特定版本的步驟編號，實際流程以當時生效的 `plan/05-production/deployment.md` 為準）：
+  - Drill 中的 `savehub-api verify --checksum`（或當時文件指定的等價完整性檢查）在 E2EE 下仍然有用，但語意降為「確認 NAS 上的**密文 blob** 與 DB 記錄的密文 hash／大小一致」。
+  - `verify --checksum` **無法證明使用者手邊還有正確的金鑰**。因此除了該完整性檢查外，Drill 還必須在其端到端 client 驗證環節（例如最終以 client 登入下載確認的階段）明確包含：在一台乾淨的 client 環境登入帳號 → 輸入離線保存的復原金鑰（S1）解鎖 ARK → 實際下載並解密至少一個重要遊戲的最新與歷史 snapshot，確認 AEAD 驗證通過、還原後檔案可正常開啟，才算災難復原演練成功。同時若環境設定副本已加密，也必須演練從獨立保管管道取回並正確套用它的過程。若缺少解密與環境設定的實測，NAS 管理員可能在金鑰或環境機密早已遺失的情況下，看著 `verify` 全綠卻永遠救不回存檔。
 
 ## 7. 歷史遷移與新舊格式共存策略
 
@@ -289,7 +296,7 @@ UI 必須在啟用加密時要求使用者明確確認「已保存復原金鑰�
    - 方案 B 因 `path` 與 `target_key` 本來就明文，跨格式歷史相容性最好；方案 C 的 client 則必須確保舊明文 `snapshot_files` 查詢與新加密 manifest 下載走同一套轉換介面。
 2. **新啟用加密只影響之後的新版本，不做 server 端批次轉檔**
    - Server 沒有金鑰、也沒有本機原始檔，不可能在 server 端自行把舊明文 blob 轉成加密 blob。若採 client 端遷移，正確做法是讓 client 將本機（或已下載驗證過）的內容走**標準新建 snapshot 流程**產生一個新的加密版本，舊的明文版本則繼續依現行 retention（20 版 + 每日一版 + 7 天寬限期）自然淘汰。
-   - 切記：在舊明文 snapshot 與其引用的明文 blob 完全淘汰並超過寬限期刪除之前，NAS 上仍然留有明文資料；而且**過去已執行過的 NAS 備份（`backup.sh` 產出的歷史目錄，因 `rsync` 不用 `--delete` 還會特別保留舊 blob）仍然包含完整明文**。因此對外溝通不能宣稱「開啟加密後 NAS 上就不再有任何明文」，必須另外處理舊備份與寬限期資料的清理或加密（此屬操作程序與使用者確認範圍）。
+   - 切記：在舊明文 snapshot 與其引用的明文 blob 完全淘汰並超過寬限期刪除之前，NAS 現役儲存上仍然留有明文資料；而且**啟用加密前已經產出、且尚未被重新製作的新備份取代或銷毀的既有備份集（例如已輪替到外接硬碟、異地位置或其他備份目錄的副本）仍然保存製作當時的明文內容與明文中繼資料**——無論當時或未來的備份實作如何處理單一目的地的舊檔置換，已離開 NAS 的舊備份副本都不會自動變成密文。因此對外溝通不能宣稱「開啟加密後所有 NAS 資料與備份就不再有明文」，必須另外處理舊備份集的汰換／銷毀與寬限期資料（此屬操作程序與使用者確認範圍）。
 3. **Blob 引用計數與清理安全性不可妥協**
    - 現行 `blobReferenced` SQL 以 `snapshot_files.hash = blobs.hash` 判斷引用，且無引用 blob 有 `unreferenced_since` 兩階段寬限期保護。加密遷移期間，無論新 manifest 欄位放在哪裡，都必須確保「加密 blob 的引用關聯」與現有清理鎖定機制（先寫引用再鎖 blob、清理時重新確認引用）完全一致，避免新版剛上傳的加密 blob 被當成無引用垃圾提前清掉。
    - 同一個明文檔在明文歷史與加密歷史中會佔用兩份儲存（一份明文 SHA-256 blob、一份密文 blob）直到舊版本淘汰；容量規劃（`MIN_FREE_BYTES` 與 NAS 剩餘空間監控）需把這段過渡期重複占用算進去。
