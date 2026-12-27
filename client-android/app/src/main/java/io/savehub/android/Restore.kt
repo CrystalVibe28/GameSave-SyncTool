@@ -56,7 +56,8 @@ class Restore(private val library: Library, private val api: Api, private val do
     if (plan.changes.isNotEmpty()) documents.verifyWrite()
   }
 
-  fun apply(plan: RestorePlan): String {
+  // guard 在下載與備份之後、第一次寫入本機之前執行，供背景同步確認仍可繼續。
+  fun apply(plan: RestorePlan, guard: () -> Unit = {}): String {
     val gameId = plan.scan.game.id
     val backups = Backups(library, documents, gameId)
     val needed = plan.changes.mapNotNull { it.new }.toSet()
@@ -64,12 +65,17 @@ class Restore(private val library: Library, private val api: Api, private val do
     val backup = if (plan.source == Source.BACKUP) {
       checkNotNull(dao.backups(gameId).find { it.id == plan.version.id }) { "找不到本機備份" }
     } else null
+    if (backup == null) api.transfer.value?.begin(needed.sumOf { it.size })
     for (blob in needed) {
       if (backup != null) backups.stageBackup(backup, blob)
       else api.download(blob, File(backups.stage, blob.hash))
     }
     val latest = plan.version.id.takeIf { plan.advanceBase }
-    backups.apply(plan, latest) { verify(plan) }
+    backups.apply(plan, latest) {
+      verify(plan)
+      guard()
+      api.transfer.value?.check()
+    }
     if (plan.source != Source.LATEST) return "本機已還原，遠端版本和同步基準維持不變"
     try {
       library.link(plan.selected)

@@ -11,7 +11,6 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.job
-import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import java.io.IOException
@@ -43,12 +42,9 @@ data class Screen(
 )
 
 class SaveHubModel(application: Application) : AndroidViewModel(application) {
-  private companion object {
-    // Activity 被關閉時，既有的檔案 IO 仍可能在執行。
-    val operations = Mutex()
-  }
-
-  private val api = Api(SessionStore(application))
+  // Activity 被關閉時，既有的檔案 IO 仍可能在執行；背景同步也使用同一把鎖。
+  private val operations = SyncRuntime.operations
+  private val api = SyncRuntime.api(application)
   private val resolver = application.contentResolver
   private var library: Library? = null
   private val current get() = checkNotNull(library)
