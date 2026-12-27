@@ -185,17 +185,21 @@ func TestIntegrityCheckAbortsWithoutMassMarkingOnUnmount(t *testing.T) {
 	// 情境二：巡檢中途儲存區突然卸載（標記與剩餘檔案消失），不得大批誤標
 	seen := 0
 	userDir := filepath.Join(e.dir, uid)
-	e.onPatrolBeforeBlob = func(blobstore.Key) {
+	unmount := func(blobstore.Key) {
 		seen++
 		if seen == 2 {
 			_ = os.Rename(marker, marker+".bak")
 			_ = os.Rename(userDir, userDir+".bak")
 		}
 	}
+	remount := func() {
+		e.onPatrolBeforeBlob = nil
+		_ = os.Rename(marker+".bak", marker)
+		_ = os.Rename(userDir+".bak", userDir)
+	}
+	e.onPatrolBeforeBlob = unmount
 	report, err = e.RunIntegrityCheck(context.Background())
-	e.onPatrolBeforeBlob = nil
-	_ = os.Rename(marker+".bak", marker)
-	_ = os.Rename(userDir+".bak", userDir)
+	remount()
 
 	if !errors.Is(err, blobstore.ErrUnavailable) {
 		t.Fatalf("mid-scan unmount err = %v, want ErrUnavailable", err)
@@ -205,6 +209,18 @@ func TestIntegrityCheckAbortsWithoutMassMarkingOnUnmount(t *testing.T) {
 	}
 	if got := e.count(`SELECT count(*) FROM blobs WHERE missing`); got != 0 {
 		t.Fatalf("mid-scan unmount falsely marked %d blobs missing", got)
+	}
+
+	// 情境三：手動 verify 途中卸載，同樣必須中止且不得誤標
+	seen = 0
+	e.onPatrolBeforeBlob = unmount
+	checked, bad, err := e.Verify(context.Background(), true)
+	remount()
+	if !errors.Is(err, blobstore.ErrUnavailable) || checked != 1 || bad != 0 {
+		t.Fatalf("verify during unmount: checked=%d bad=%d err=%v", checked, bad, err)
+	}
+	if got := e.count(`SELECT count(*) FROM blobs WHERE missing`); got != 0 {
+		t.Fatalf("verify during unmount falsely marked %d blobs missing", got)
 	}
 
 	alerts := getAlerts()

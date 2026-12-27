@@ -48,7 +48,7 @@
 
 | `event` | `severity` | 觸發條件 |
 | --- | --- | --- |
-| `storage_unavailable` | `critical` | 儲存區標記不符、未掛載、readiness 磁碟檢查失敗，或巡檢期間偵測到儲存區異常 / 權限錯誤。 |
+| `storage_unavailable` | `critical` | 儲存區標記不符、未掛載、readiness 磁碟檢查失敗，或上傳、清理、巡檢期間偵測到儲存區異常 / 權限錯誤。 |
 | `storage_low_space` | `warning` | 上傳遇到 `ErrNoSpace`，或背景巡檢檢查到可用空間低於 `MIN_FREE_BYTES`。 |
 | `blob_corruption` | `critical` | 背景完整性巡檢完成後發現一筆以上遺失或 SHA-256 / 大小不符的 blob。 |
 | `blob_unreadable` | `warning` | 背景完整性巡檢完成後有 blob 讀取失敗、無法判定是否損壞。 |

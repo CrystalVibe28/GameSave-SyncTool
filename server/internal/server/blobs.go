@@ -390,6 +390,7 @@ func (s *Server) putBlob(w http.ResponseWriter, r *request) error {
 		return fail(507, "storage_full", "NAS 剩餘空間不足")
 	case errors.Is(err, blobstore.ErrUnavailable):
 		slog.Error("storage unavailable", "error", err)
+		s.reportStorageUnavailable("upload")
 		return errStorageUnavailable
 	}
 

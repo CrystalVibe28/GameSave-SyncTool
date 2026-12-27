@@ -55,7 +55,7 @@ type Server struct {
 	metrics *metricsRegistry
 
 	integrityRunning   atomic.Bool
-	onPatrolBeforeBlob func(blobstore.Key) // 僅供測試注入巡檢中途狀態
+	onPatrolBeforeBlob func(blobstore.Key) // 僅供測試注入巡檢與 verify 中途狀態
 
 	readyMu   sync.Mutex
 	readyAt   time.Time

@@ -153,6 +153,7 @@ func (s *Server) collectBlobs(ctx context.Context) error {
 	}
 	if err := s.blobs.CleanTemp(pendingTTL); err != nil {
 		if errors.Is(err, blobstore.ErrUnavailable) {
+			s.reportStorageUnavailable("cleanup")
 			return errStorageUnavailable
 		}
 		return err
@@ -283,6 +284,7 @@ func (s *Server) purgeBlobDeletionLocked(ctx context.Context, k blobstore.Key) e
 		if !exists {
 			if err := s.blobs.Remove(k); err != nil {
 				if errors.Is(err, blobstore.ErrUnavailable) {
+					s.reportStorageUnavailable("cleanup")
 					return errStorageUnavailable
 				}
 				return err
@@ -314,7 +316,11 @@ func (s *Server) Verify(ctx context.Context, checksum bool) (checked, bad int, e
 	}
 	unreadable := 0
 	for _, b := range list {
-		verr := s.blobs.Verify(blobstore.Key{User: b.User, Hash: b.Hash}, b.Size, checksum)
+		k := blobstore.Key{User: b.User, Hash: b.Hash}
+		if s.onPatrolBeforeBlob != nil {
+			s.onPatrolBeforeBlob(k)
+		}
+		verr := s.blobs.Verify(k, b.Size, checksum)
 		if verr != nil {
 			// 若在檢查途中儲存區掛載消失，立刻中止，避免把完好的 blob 全數誤標為 missing
 			if cerr := s.blobs.Check(); cerr != nil {
