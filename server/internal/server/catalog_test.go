@@ -4,8 +4,11 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 )
@@ -98,7 +101,7 @@ func sampleCatalogGame() catalogGame {
 		ID:      "sample-save-game",
 		Name:    "Sample Save Game",
 		Aliases: []string{"SSG", "特別存檔遊戲"},
-		Engine:  catalogTestPtr("RPG Maker MV"),
+		Engine:  catalogTestPtr("Sample Engine"),
 		Kind:    "game",
 		Sources: []catalogSource{{
 			URL: "https://wiki.example.com/sample-save", Title: "官方 Wiki 說明", Kind: "official_wiki", VerifiedAt: "2026-12-27",
@@ -244,10 +247,12 @@ func TestCatalogSubmissionLifecycle(t *testing.T) {
 	a.do("POST", "/game-catalog/submissions", sampleCatalogGame()).want(409, "game_catalog_duplicate_submission")
 
 	// 未審內容絕不進入一般搜尋；他人也看不到投稿內容
-	if list := a.do("GET", "/game-catalog/entries?q=Sample", nil).want(200).get("entries").([]any); len(list) != 0 {
-		t.Fatalf("unapproved submission appeared in general search: %v", list)
+	for _, url := range []string{"/game-catalog/entries?q=Sample", "/game-catalog/entries?perPage=100", "/game-catalog/bundle"} {
+		if res := a.do("GET", url, nil).want(200); strings.Contains(string(res.raw), "sample-save-game") {
+			t.Fatalf("unapproved submission appeared in %s", url)
+		}
 	}
-	if e.count(`SELECT count(*) FROM game_catalog_entries`) != 0 {
+	if e.count(`SELECT count(*) FROM game_catalog_entries WHERE slug = 'sample-save-game'`) != 0 {
 		t.Fatal("pending submission must not write into game_catalog_entries")
 	}
 	if list := b.do("GET", "/game-catalog/submissions", nil).want(200).get("submissions").([]any); len(list) != 0 {
@@ -261,7 +266,7 @@ func TestCatalogSubmissionLifecycle(t *testing.T) {
 		t.Fatalf("catalog list failed: err=%v out=%s", err, out.String())
 	}
 	out.Reset()
-	if err := e.RunCatalogAdmin(ctx, []string{"show", subID}, strings.NewReader(""), &out); err != nil || !strings.Contains(out.String(), `"existingEntryVersion": null`) {
+	if err := e.RunCatalogAdmin(ctx, []string{"show", subID}, strings.NewReader(""), &out); err != nil || !strings.Contains(out.String(), `"existingEntry": null`) {
 		t.Fatalf("catalog show failed: err=%v out=%s", err, out.String())
 	}
 
@@ -287,7 +292,7 @@ func TestCatalogSubmissionLifecycle(t *testing.T) {
 		"/game-catalog/entries?q=%E7%89%B9%E5%88%A5%E5%AD%98%E6%AA%94&platform=windows", // q=特別存檔
 		"/game-catalog/entries?q=SSG",
 		"/game-catalog/entries?q=sample-save-game",
-		"/game-catalog/entries?q=RPG%20Maker",
+		"/game-catalog/entries?q=Sample%20Engine",
 		"/game-catalog/entries?platform=linux&q=Sample",
 	} {
 		res := a.do("GET", url, nil).want(200)
@@ -302,6 +307,29 @@ func TestCatalogSubmissionLifecycle(t *testing.T) {
 	a.do("GET", "/game-catalog/entries/00000000-0000-0000-0000-000000000000", nil).want(404, "game_catalog_entry_not_found")
 	if e.count(`SELECT count(*) FROM game_catalog_entries WHERE id = $1::uuid AND version = 1`, entryID) != 1 {
 		t.Fatal("entry version should still be 1")
+	}
+
+	// 投稿與已核准規則同 slug 但內容不同：未明確同意前不可覆寫，投稿仍待審
+	changed := sampleCatalogGame()
+	changed.Name = "Changed Name"
+	changedSub := b.do("POST", "/game-catalog/submissions", changed).want(201).str("id")
+	out.Reset()
+	if err := e.RunCatalogAdmin(ctx, []string{"show", changedSub}, strings.NewReader(""), &out); err != nil || !strings.Contains(out.String(), entryID) {
+		t.Fatalf("show must include the existing entry: err=%v out=%s", err, out.String())
+	}
+	revision := e.catalogRevision(t)
+	if err := e.RunCatalogAdmin(ctx, []string{"approve", changedSub}, strings.NewReader(""), &out); err == nil {
+		t.Fatal("approve overwrote an existing entry without consent")
+	}
+	if b.do("GET", "/game-catalog/submissions/"+changedSub, nil).want(200).str("status") != "pending" || e.catalogRevision(t) != revision {
+		t.Fatal("refused approval must leave everything unchanged")
+	}
+	if err := e.RunCatalogAdmin(ctx, []string{"approve", changedSub, "--on-conflict", "update"}, strings.NewReader(""), &out); err != nil {
+		t.Fatal(err)
+	}
+	updated := a.do("GET", "/game-catalog/entries/"+entryID, nil).want(200)
+	if updated.str("game.name") != "Changed Name" || updated.get("version") != float64(2) || e.catalogRevision(t) != revision+1 {
+		t.Fatalf("approved update not applied: %s", updated.raw)
 	}
 
 	// 駁回必須附原因，且駁回內容不進入已核准清單
@@ -328,11 +356,8 @@ func TestCatalogImportConflictPoliciesAndExport(t *testing.T) {
 	e := newEnv(t)
 	ctx := context.Background()
 
-	// 空白已核准清單匯出應回錯（Rust Catalog 至少需 1 筆）
 	var out bytes.Buffer
-	if err := e.RunCatalogAdmin(ctx, []string{"export", "-"}, strings.NewReader(""), &out); err == nil {
-		t.Fatal("export of empty catalog should fail")
-	}
+	seeded := e.count(`SELECT count(*) FROM game_catalog_entries`)
 
 	alpha := sampleCatalogGame()
 	alpha.ID, alpha.Name = "alpha-game", "Alpha Game"
@@ -348,12 +373,13 @@ func TestCatalogImportConflictPoliciesAndExport(t *testing.T) {
 	if err := e.RunCatalogAdmin(ctx, []string{"import", "-"}, bytes.NewReader(bundleBytes), &out); err != nil {
 		t.Fatal(err)
 	}
-	if !strings.Contains(out.String(), "新增 2 筆") || e.count(`SELECT count(*) FROM game_catalog_entries`) != 2 {
+	if !strings.Contains(out.String(), "新增 2 筆") || e.count(`SELECT count(*) FROM game_catalog_entries`) != seeded+2 {
 		t.Fatalf("unexpected initial import: %s", out.String())
 	}
 	// 匯入屬於管理員本機核准動作，可直接在一般搜尋查到
 	e.user("reader")
-	if list := e.login("reader", "pc").do("GET", "/game-catalog/entries?platform=windows", nil).want(200).get("entries").([]any); len(list) != 2 {
+	reader := e.login("reader", "pc")
+	if list := reader.do("GET", "/game-catalog/entries?platform=windows", nil).want(200).get("entries").([]any); len(list) != seeded+2 {
 		t.Fatalf("imported entries should be searchable: %d", len(list))
 	}
 
@@ -419,7 +445,7 @@ func TestCatalogImportConflictPoliciesAndExport(t *testing.T) {
 	if err := e.RunCatalogAdmin(ctx, []string{"import", "-"}, bytes.NewReader(mixedBytes), &out); err == nil {
 		t.Fatal("bundle with personal absolute path accepted")
 	}
-	if e.count(`SELECT count(*) FROM game_catalog_entries`) != 2 {
+	if e.count(`SELECT count(*) FROM game_catalog_entries`) != seeded+2 {
 		t.Fatal("failed import partially modified database")
 	}
 
@@ -434,7 +460,7 @@ func TestCatalogImportConflictPoliciesAndExport(t *testing.T) {
 		}
 	}
 
-	// 匯出 stdout 與檔案一致、按 slug 排序，且可原樣再匯入
+	// 匯出 stdout 與檔案一致，且可原樣再匯入
 	var stdoutExport bytes.Buffer
 	if err := e.RunCatalogAdmin(ctx, []string{"export", "-"}, strings.NewReader(""), &stdoutExport); err != nil {
 		t.Fatal(err)
@@ -443,12 +469,22 @@ func TestCatalogImportConflictPoliciesAndExport(t *testing.T) {
 	if err := json.Unmarshal(stdoutExport.Bytes(), &parsed); err != nil {
 		t.Fatalf("export is not valid Catalog JSON: %v", err)
 	}
-	if parsed.SchemaVersion != 1 || len(parsed.Games) != 2 || parsed.Games[0].ID != "alpha-game" || parsed.Games[1].ID != "zeta-game" {
-		t.Fatalf("unexpected export games order/content: %+v", parsed)
+	ids := []string{}
+	for _, g := range parsed.Games {
+		ids = append(ids, g.ID)
+	}
+	if parsed.SchemaVersion != 1 || len(ids) != seeded+2 || !slices.Contains(ids, "alpha-game") || !slices.Contains(ids, "zeta-game") {
+		t.Fatalf("unexpected export games: %v", ids)
 	}
 	out.Reset()
-	if err := e.RunCatalogAdmin(ctx, []string{"import", "-"}, bytes.NewReader(stdoutExport.Bytes()), &out); err != nil || !strings.Contains(out.String(), "未變更 2 筆") {
+	if err := e.RunCatalogAdmin(ctx, []string{"import", "-"}, bytes.NewReader(stdoutExport.Bytes()), &out); err != nil || !strings.Contains(out.String(), fmt.Sprintf("未變更 %d 筆", seeded+2)) {
 		t.Fatalf("re-importing exported bundle should be unchanged: err=%v out=%s", err, out.String())
+	}
+
+	// HTTP 完整清單就是同一份 Catalog JSON，可直接通過嚴格解析
+	raw := reader.do("GET", "/game-catalog/bundle", nil).want(200).raw
+	if _, err := parseCatalogBundle(raw); err != nil || !bytes.Equal(raw, stdoutExport.Bytes()) {
+		t.Fatalf("bundle differs from export: err=%v", err)
 	}
 
 	filePath := filepath.Join(t.TempDir(), "catalog.json")
@@ -468,4 +504,67 @@ func (e *env) catalogRevision(t *testing.T) int64 {
 		t.Fatal(err)
 	}
 	return rev
+}
+
+func TestCatalogSeedMatchesRust(t *testing.T) {
+	b, err := parseCatalogBundle(catalogSeed)
+	if err != nil {
+		t.Fatalf("embedded seed rejected: %v", err)
+	}
+	if len(b.Games) != 7 {
+		t.Fatalf("unexpected seed size %d", len(b.Games))
+	}
+	rust, err := os.ReadFile("../../../crates/savehub-core/data/game-catalog.json")
+	if errors.Is(err, os.ErrNotExist) {
+		t.Skip("此分支尚未合入 Rust 遊戲清單")
+	}
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(catalogSeed, rust) {
+		t.Fatal("seed/game-catalog.json 與 crates/savehub-core/data/game-catalog.json 不同步")
+	}
+}
+
+func TestCatalogSeedKeepsApprovedContent(t *testing.T) {
+	e := newEnv(t) // 已重複執行兩次 Migrate
+	ctx := context.Background()
+	if n := e.count(`SELECT count(*) FROM game_catalog_entries WHERE version = 1`); n != 7 || e.catalogRevision(t) != 2 {
+		t.Fatalf("seed should apply exactly once: entries=%d revision=%d", n, e.catalogRevision(t))
+	}
+	e.user("reader")
+	a := e.login("reader", "pc")
+	if res := a.do("GET", "/game-catalog/entries?q=rpgmz", nil).want(200); res.get("meta.total") != float64(1) {
+		t.Fatalf("seed alias not searchable: %s", res.raw)
+	}
+
+	// 管理員改過的規則在種子更新後必須保留，只補入缺少的規則
+	e.exec(`UPDATE game_catalog_entries SET data = jsonb_set(data, '{name}', '"Local Factorio"'), name = 'Local Factorio' WHERE slug = 'factorio'`)
+	e.exec(`DELETE FROM game_catalog_entries WHERE slug = 'terraria'`)
+	e.exec(`UPDATE game_catalog_state SET seed_revision = 0`)
+	if err := Migrate(ctx, e.db); err != nil {
+		t.Fatal(err)
+	}
+	if e.count(`SELECT count(*) FROM game_catalog_entries WHERE slug = 'terraria' OR name = 'Local Factorio'`) != 2 || e.catalogRevision(t) != 3 {
+		t.Fatal("newer seed must only add missing entries")
+	}
+}
+
+// 超過 Rust 端上限的清單會讓所有 client 無法載入，因此寫入時就要拒絕。
+func TestCatalogBundleSizeLimit(t *testing.T) {
+	e := newEnv(t)
+	e.exec(`INSERT INTO game_catalog_entries (slug, name, data)
+		SELECT 'bulk-' || i, 'Bulk', data FROM generate_series(1, 2500) i, game_catalog_entries WHERE slug = 'terraria'`)
+	revision := e.catalogRevision(t)
+	data, err := json.Marshal(catalogBundle{SchemaVersion: 1, Revision: 1, Games: []catalogGame{sampleCatalogGame()}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var out bytes.Buffer
+	if err := e.RunCatalogAdmin(context.Background(), []string{"import", "-"}, bytes.NewReader(data), &out); err == nil {
+		t.Fatal("import beyond the client limit accepted")
+	}
+	if e.count(`SELECT count(*) FROM game_catalog_entries WHERE slug = 'sample-save-game'`) != 0 || e.catalogRevision(t) != revision {
+		t.Fatal("refused import must be rolled back")
+	}
 }
