@@ -101,9 +101,9 @@ type catalogGame struct {
 
 // catalogBundle 對應 Rust Catalog，供本機匯入與匯出使用（可直接交給 Rust Catalog::from_json_str 載入）。
 type catalogBundle struct {
-	SchemaVersion int            `json:"schemaVersion"`
-	Revision      int64          `json:"revision"`
-	Games         []catalogGame  `json:"games"`
+	SchemaVersion int           `json:"schemaVersion"`
+	Revision      int64         `json:"revision"`
+	Games         []catalogGame `json:"games"`
 }
 
 // catalogEntry 是 HTTP 回傳的已核准規則包裝：Game 為完整 CatalogGame，可直接放進 Rust Catalog.games。
@@ -133,6 +133,7 @@ const catalogSubmissionSelect = `SELECT id, data, status, review_note, catalog_e
 func (s *Server) catalogRoutes() []route {
 	return []route{
 		{"GET /api/v1/game-catalog/entries", false, s.listCatalogEntries},
+		{"GET /api/v1/game-catalog/bundle", false, s.getCatalogBundle},
 		{"GET /api/v1/game-catalog/entries/{entryId}", false, s.getCatalogEntry},
 		{"POST /api/v1/game-catalog/submissions", false, s.createCatalogSubmission},
 		{"GET /api/v1/game-catalog/submissions", false, s.listMyCatalogSubmissions},
@@ -599,19 +600,42 @@ func (s *Server) listCatalogEntries(w http.ResponseWriter, r *request) error {
 		AND ($2 = '' OR strpos(lower(e.name), lower($2)) > 0 OR strpos(lower(e.slug), lower($2)) > 0
 			OR strpos(lower(coalesce(e.data->>'engine', '')), lower($2)) > 0
 			OR EXISTS (SELECT 1 FROM unnest(e.aliases) a WHERE strpos(lower(a), lower($2)) > 0))`
+	// revision 必須先於內容讀取：讀到較新的內容只會多抓一次，反過來則會把舊內容當成新 revision 快取
 	var total int
-	if err := s.db.QueryRow(r.Context(), `SELECT count(*) FROM game_catalog_entries e `+where, platform, q).Scan(&total); err != nil {
+	var revision int64
+	if err := s.db.QueryRow(r.Context(), `SELECT count(*), (SELECT revision FROM game_catalog_state WHERE only_row)
+		FROM game_catalog_entries e `+where, platform, q).Scan(&total, &revision); err != nil {
 		return err
 	}
 	list, err := queryCatalogEntries(r.Context(), s.db, where+` ORDER BY lower(e.name), e.slug LIMIT $3 OFFSET $4`, platform, q, p.PerPage, p.offset())
 	if err != nil {
 		return err
 	}
-	var revision int64
-	if err := s.db.QueryRow(r.Context(), `SELECT revision FROM game_catalog_state WHERE only_row`).Scan(&revision); err != nil {
+	return writeJSON(w, 200, map[string]any{"entries": list, "revision": revision, "meta": p.withTotal(total)})
+}
+
+// catalogBundleJSON 輸出全部已核准規則。revision 與內容由同一個 SQL 讀出，必定屬於同一個時間點。
+func catalogBundleJSON(ctx context.Context, q querier) (data []byte, games int, err error) {
+	b := catalogBundle{SchemaVersion: 1}
+	err = q.QueryRow(ctx, `SELECT revision, (SELECT coalesce(jsonb_agg(data ORDER BY slug), '[]') FROM game_catalog_entries)
+		FROM game_catalog_state WHERE only_row`).Scan(&b.Revision, &b.Games)
+	if err != nil {
+		return nil, 0, err
+	}
+	data, err = marshalCatalogIndent(b)
+	return data, len(b.Games), err
+}
+
+// getCatalogBundle 的 body 就是 Rust Catalog，不加外層；多餘欄位會被 Rust 端拒絕。
+func (s *Server) getCatalogBundle(w http.ResponseWriter, r *request) error {
+	data, _, err := catalogBundleJSON(r.Context(), s.db)
+	if err != nil {
 		return err
 	}
-	return writeJSON(w, 200, map[string]any{"entries": list, "revision": revision, "meta": p.withTotal(total)})
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(200)
+	_, _ = w.Write(data)
+	return nil
 }
 
 func (s *Server) getCatalogEntry(w http.ResponseWriter, r *request) error {

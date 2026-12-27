@@ -1530,6 +1530,31 @@ paths:
               schema:
                 $ref: "#/components/schemas/Error"
 
+  /api/v1/game-catalog/bundle:
+    get:
+      operationId: getGameCatalogBundle
+      tags: [game-catalog]
+      summary: 下載完整的已核准清單
+      description: |
+        Body 就是 Rust `Catalog` JSON（`schemaVersion`、`revision`、`games`），沒有外層，可直接交給 `Catalog::from_json_str`
+        並存成離線快取。內容與 `savehub-api catalog export` 相同，不含待審或已駁回的投稿。
+
+        `revision` 只能與同一台 server 先前的值比較，與 client 內建清單的 `revision` 無關；不同時就整份取代快取。
+        只想知道是否有更新時，以 `GET /api/v1/game-catalog/entries?perPage=1` 讀取 `revision` 即可。
+      responses:
+        "200":
+          description: 完整的已核准清單，最大 4 MiB
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/CatalogBundle"
+        "401":
+          description: Token 無效或過期
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+
   /api/v1/game-catalog/entries/{entryId}:
     get:
       operationId: getGameCatalogEntry

@@ -377,7 +377,7 @@ func (s *Server) catalogAdminImport(ctx context.Context, args []string, in io.Re
 	if err != nil {
 		return fmt.Errorf("匯入失敗（已整批回滾）：%w", err)
 	}
-	slog.Info("audit", "event", "game_catalog_imported", "on_conflict", onConflict,
+	slog.Info("audit", "event", "game_catalog_imported", "on_conflict", onConflict, "upstream_revision", b.Revision,
 		"inserted", inserted, "updated", updated, "unchanged", unchanged, "skipped", skipped)
 	fmt.Fprintf(out, "匯入完成（on-conflict=%s）：新增 %d 筆、更新 %d 筆、未變更 %d 筆、略過衝突 %d 筆\n",
 		onConflict, inserted, updated, unchanged, skipped)
@@ -396,30 +396,12 @@ func (s *Server) catalogAdminExport(ctx context.Context, args []string, out io.W
 	if len(pos) == 1 {
 		path = pos[0]
 	}
-	var data []byte
-	var count int
-	err = s.tx(ctx, func(tx pgx.Tx) error {
-		list, err := queryCatalogEntries(ctx, tx, `ORDER BY e.slug`)
-		if err != nil {
-			return err
-		}
-		if len(list) == 0 {
-			return errors.New("目前沒有已核准規則可匯出（Rust Catalog 要求至少 1 筆遊戲）")
-		}
-		var revision int64
-		if err := tx.QueryRow(ctx, `SELECT revision FROM game_catalog_state WHERE only_row`).Scan(&revision); err != nil {
-			return err
-		}
-		games := make([]catalogGame, 0, len(list))
-		for _, e := range list {
-			games = append(games, e.Game)
-		}
-		count = len(games)
-		data, err = marshalCatalogIndent(catalogBundle{SchemaVersion: 1, Revision: revision, Games: games})
-		return err
-	})
+	data, count, err := catalogBundleJSON(ctx, s.db)
 	if err != nil {
 		return err
+	}
+	if count == 0 {
+		return errors.New("目前沒有已核准規則可匯出（Rust Catalog 要求至少 1 筆遊戲）")
 	}
 	if path == "-" {
 		_, err = out.Write(data)

@@ -72,7 +72,7 @@ type route struct {
 }
 
 func (s *Server) routes() []route {
-	return []route{
+	return append([]route{
 		{"POST /api/v1/auth/register", true, s.register},
 		{"POST /api/v1/auth/login", true, s.login},
 		{"POST /api/v1/auth/refresh", true, s.refresh},
