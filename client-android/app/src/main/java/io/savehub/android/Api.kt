@@ -87,6 +87,9 @@ class Api(private val store: SessionStore) {
   fun json(method: String, path: String, body: JSONObject? = null) =
     request(method, path, body?.toString()?.toByteArray()).checked().json()
 
+  // 尚無有效 token 時回傳 null。換發只由 request 處理，不在這裡另開流程。
+  fun events() = session?.let { data -> accessToken?.let { eventsRequest(data.getString("server"), it) } }
+
   fun download(blob: Blob, file: File) {
     val transfer = transfer.value
     transfer?.check()

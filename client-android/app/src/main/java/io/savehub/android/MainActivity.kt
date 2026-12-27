@@ -40,10 +40,21 @@ import java.time.ZoneId
 import java.time.format.DateTimeFormatter
 
 class MainActivity : ComponentActivity() {
+  private val model by lazy { ViewModelProvider(this)[SaveHubModel::class.java] }
+
+  override fun onStart() {
+    super.onStart()
+    model.onForeground(true)
+  }
+
+  override fun onStop() {
+    model.onForeground(false)
+    super.onStop()
+  }
+
   override fun onCreate(savedInstanceState: Bundle?) {
     super.onCreate(savedInstanceState)
     enableEdgeToEdge()
-    val model = ViewModelProvider(this)[SaveHubModel::class.java]
     setContent {
       val colors = if (isSystemInDarkTheme()) darkColorScheme(
         primary = Color(0xFF8FB0FF), onPrimary = Color(0xFF101A30),

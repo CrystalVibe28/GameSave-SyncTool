@@ -9,6 +9,8 @@ import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.job
@@ -57,6 +59,9 @@ class SaveHubModel(application: Application) : AndroidViewModel(application) {
 
   var background by mutableStateOf(schedule.state())
     private set
+  private var foreground = false
+  private var followed: Account? = null
+  private var live: Job? = null
 
   init {
     viewModelScope.coroutineContext.job.invokeOnCompletion { library?.close() }
@@ -96,7 +101,62 @@ class SaveHubModel(application: Application) : AndroidViewModel(application) {
         }
       }
       background = schedule.state()
+      followAccount()
     }
+  }
+
+  fun onForeground(active: Boolean) {
+    foreground = active
+    background = schedule.state()
+    followAccount()
+  }
+
+  // 只在登入且 app 位於前景時連線與輪詢。
+  private fun followAccount() {
+    val account = screen.account.takeIf { foreground }
+    if (account == followed) return
+    followed = account
+    live?.cancel()
+    live = account?.let {
+      viewModelScope.launch {
+        try {
+          followEvents({ withContext(Dispatchers.IO) { operations.withLock { api.events() } } }, ::reread)
+        } catch (e: ApiError) {
+          if (screen.busy == null) screen = screen.copy(message = explain(e))
+        }
+      }
+    }
+  }
+
+  // 提示與輪詢共用的被動重讀：只更新畫面上的伺服器資料，不掃描、不傳輸，也不重送待確認的請求。
+  private suspend fun reread() {
+    while (true) {
+      while (screen.busy != null) delay(500)
+      val before = screen
+      val updated = withContext(Dispatchers.IO) { operations.withLock { fetch(before) } } ?: return
+      // 期間若有操作或切換畫面就捨棄結果重來，避免舊資料蓋過新畫面。
+      if (screen === before) {
+        screen = updated
+        return
+      }
+    }
+  }
+
+  private fun fetch(before: Screen): Screen? {
+    val library = library ?: return null
+    if (library.account != before.account || library.dao.pending() != null) return null
+    library.refreshGames()
+    val id = before.game?.id ?: return before.copy(games = library.dao.games())
+    if (library.dao.games().none { it.id == id }) return cached().copy(message = "這款遊戲已從伺服器移除")
+    library.refreshGame(id)
+    val fresh = cached(id)
+    return before.copy(
+      games = fresh.games, game = fresh.game, targets = fresh.targets, bindings = fresh.bindings,
+      versions = before.versions?.let {
+        if (it.source == Source.HISTORY) it.copy(versions = library.history(id, it.filter)) else it
+      },
+      conflicts = before.conflicts?.let { Conflicts(library, api).open(id) }
+    )
   }
 
   fun setBackground(enabled: Boolean, unmetered: Boolean, charging: Boolean) {
