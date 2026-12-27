@@ -54,6 +54,15 @@
 - lost create / complete / publish response is retried with the original request, also after restart, without overwriting newer remote progress。
 - conflict shows both versions.
 
+## Linux Daemon Tests
+
+- 從乾淨的 checkout 可建置 `savehub` 與 `savehubd`，封裝檔包含兩者與 systemd user unit。
+- 配額超額後斷線再連線不會重試上傳；本機存檔或遠端版本改變，或手動同步時才會。
+- 對關閉自動同步的遊戲執行 `savehub daemon sync` 並下載新版後，`savehubd` 閒置時不會每秒掃描。
+- `savehubd --json` 在正常停止與登入失效時，最後一行都是 `finished`。
+- 停止時等進行中的同步與 token 換發結束，重新啟動後不需重新登入。
+- 封存的遊戲在一般與具名同步時都不上傳也不下載。
+
 ## Android Tests
 
 - SAF permission persists after restart。

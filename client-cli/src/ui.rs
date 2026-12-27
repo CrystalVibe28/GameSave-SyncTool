@@ -100,6 +100,22 @@ pub fn print_json<T: Serialize>(value: &T) -> Result<(), CliError> {
     Ok(())
 }
 
+/// `savehub` 與 `savehubd` 結束前的錯誤輸出。
+pub fn emit_error(err: &CliError, json_mode: bool) {
+    if json_mode {
+        if !err.json_emitted {
+            let payload = serde_json::json!({
+                "error": err.message,
+                "exitCode": err.code,
+            });
+            // 單行輸出，`watch --json` 的逐行讀取端在啟動失敗時也能解析
+            println!("{payload}");
+        }
+    } else {
+        eprintln!("錯誤：{}", err.message);
+    }
+}
+
 /// 印出各目標的檔案差異清單：移除項目一律排最前且不截斷，其餘項目超過 200 筆時彙整剩餘數量。
 pub fn print_diff(targets: &BTreeMap<String, Diff>) {
     print_diff_keys(targets, None);

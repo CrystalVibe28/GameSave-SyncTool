@@ -1,6 +1,7 @@
 //! SaveHub Linux CLI 命令執行與與 `savehub-core` 整合層。
 
 use std::collections::{BTreeMap, HashSet};
+use std::sync::Arc;
 use std::path::{Path, PathBuf};
 
 use savehub_core::Error as CoreError;
@@ -27,7 +28,7 @@ use crate::ui;
 pub struct AppContext {
     pub paths: DataPaths,
     _lock: InstanceLock,
-    pub engine: Engine,
+    pub engine: Arc<Engine>,
     pub token_backend: TokenBackend,
     pub global: GlobalOptions,
 }
@@ -49,7 +50,7 @@ impl AppContext {
 
         let server = store.setting("server")?.unwrap_or_default();
         let api = Api::new(server, Box::new(token_store));
-        let engine = Engine::new(store, api, Box::new(|| {}));
+        let engine = Arc::new(Engine::new(store, api, Box::new(|| {})));
         Ok(Self {
             paths,
             _lock: lock,
@@ -345,6 +346,11 @@ pub fn execute(inv: Invocation) -> Result<(), CliError> {
             );
             crate::watch::run(&ctx, config)
         }
+        // 不開啟 AppContext：daemon 執行中時單實例鎖由它持有
+        #[cfg(target_os = "linux")]
+        Command::Daemon(sub) => crate::daemon::control(&inv.global, sub),
+        #[cfg(not(target_os = "linux"))]
+        Command::Daemon(_) => Err(CliError::general("savehubd 僅支援 Linux")),
     }
 }
 
@@ -518,7 +524,7 @@ fn cmd_status(ctx: &AppContext, game_query: Option<&str>) -> Result<(), CliError
             "deviceName": device_name,
             "tokenStore": ctx.token_backend.as_str(),
             "dataDir": ctx.paths.root,
-            "daemonSocketReserved": ctx.paths.daemon_socket_path(),
+            "daemonSocket": ctx.paths.daemon_socket_path().ok(),
             "remoteError": remote_error,
             "localBoundGames": local_by_game.len(),
             "games": game_rows,
@@ -2743,7 +2749,7 @@ fn unsupported_or(err: CoreError, feature: &str) -> CliError {
     }
 }
 
-fn archived_error(game: &Game) -> CliError {
+pub(crate) fn archived_error(game: &Game) -> CliError {
     CliError::action_required(format!(
         "遊戲「{}」已封存，不會上傳或下載。\n\
          - 恢復同步：savehub game unarchive {}\n\

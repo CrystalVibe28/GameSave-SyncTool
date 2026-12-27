@@ -105,7 +105,7 @@ SaveHub 的 Forgejo Actions 定義放在 [`.forgejo/workflows/`](../.forgejo/wor
 - Linux job 目前使用 `runs-on: docker`。Windows NSIS 使用 `runs-on: windows`。更換標籤前，先確認標籤與環境都存在。
 - `ci.yml` 的 server job 需要 PostgreSQL 服務與 `TEST_DATABASE_URL`。
 - `e2e.yml` 需要另一組獨立 PostgreSQL、可寫入的 blob 目錄，以及已啟動的測試 server。
-- Linux CLI 的 Cargo 套件名為 `savehub-cli`，執行檔名稱為 `savehub`（`target/release/savehub`）。
+- Linux 的 Cargo 套件名為 `savehub-cli`，執行檔為 `savehub` 與 `savehubd`（位於 `target/release/`）。
 - 不要把 secret、私鑰、keystore、`.env` 或真實存檔寫進 workflow 或倉庫。
 - `compose.yml` 只使用 `deploy/.env.example` 與檢查用佔位密碼；不要改成讀取 runner 或 NAS 上的真實 `deploy/.env`，也不要拿掉 `config -q`。
 - Windows Authenticode 程式碼簽章、自動對外發布與非 Windows 自動更新不在目前範圍。

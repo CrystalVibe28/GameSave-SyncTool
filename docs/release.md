@@ -157,7 +157,7 @@ cd client-android
 
 ## Linux CLI
 
-計劃中的 Linux 第一版是 CLI，Cargo 套件名稱為 `savehub-cli`，執行檔名稱為 `savehub`。
+Cargo 套件名稱為 `savehub-cli`，執行檔為 CLI `savehub` 與常駐同步 `savehubd`。
 
 預定建置：
 
@@ -165,16 +165,16 @@ cd client-android
 cargo build --release -p savehub-cli --locked
 ```
 
-預期執行檔為 `target/release/savehub`。`package.yml` 會將 `savehub` 打包成 `savehub-cli-linux.tar.gz`。在實際跑過建置與驗證前，不要把它當成可交付的 Linux 發行版。
+預期執行檔為 `target/release/savehub` 與 `target/release/savehubd`。`package.yml` 會將兩者與 [`savehubd.service`](../client-cli/systemd/savehubd.service) 打包成 `savehub-cli-linux.tar.gz`。在實際跑過建置與驗證前，不要把它當成可交付的 Linux 發行版。
 
-Linux 第一版不做 daemon、systemd service 或自動更新。
+安裝與啟動步驟見 [client-cli/README.md](../client-cli/README.md) 的「常駐同步」。更新時先停止 `savehubd`，替換兩個執行檔後再啟動。Linux 不做自動更新。
 
 ## 手動封裝 workflow
 
 有 runner 之後，可手動觸發 [`package.yml`](../.forgejo/workflows/package.yml)。各 job 工作區獨立，完成後到該次 Actions 執行頁取回站內 artifact：
 
 - `savehub-api`
-- `savehub-cli-linux`（內含 `savehub` 執行檔）
+- `savehub-cli-linux`（內含 `savehub`、`savehubd` 與 systemd user unit）
 - `savehub-android-debug`
 - `savehub-windows-nsis`（需要 Windows runner）
 
