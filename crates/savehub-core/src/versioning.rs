@@ -115,7 +115,7 @@ pub struct ExportGame {
 }
 
 /// `ExportManifest.files[]` 的項目：一般 manifest 項目加上 `archivePath`。
-#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
+#[derive(Clone, Debug, PartialEq, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ExportFile {
     pub archive_path: String,
@@ -124,7 +124,7 @@ pub struct ExportFile {
     pub file: FileEntry,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
+#[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ExportManifest {
     pub format_version: u32,
@@ -256,6 +256,7 @@ fn verify_zip(
 
     let mut seen = HashSet::with_capacity(expected.len());
     let mut verified_total = 0u64;
+    let mut buf = vec![0u8; 256 * 1024];
     on_progress(0);
     for index in 1..archive.len() {
         let mut file = archive.by_index(index).map_err(|e| zip_err("項目索引", e))?;
@@ -284,7 +285,6 @@ fn verify_zip(
 
         let mut hasher = Sha256::new();
         let mut count = 0u64;
-        let mut buf = vec![0u8; 256 * 1024];
         loop {
             let n = file.read(&mut buf).map_err(|e| entry_err(&format!("「{name}」內容"), e))?;
             if n == 0 {
@@ -375,12 +375,14 @@ fn validate_export_manifest<'a>(
     let mut expected: HashMap<&str, &ExportFile> = HashMap::with_capacity(manifest.files.len());
     let mut folded_paths = HashSet::with_capacity(manifest.files.len());
     let mut file_targets = HashSet::new();
+    let mut target_counts: HashMap<&str, usize> = HashMap::new();
     let mut dir_targets: HashMap<&str, Vec<FileEntry>> = HashMap::new();
     let mut total_bytes = 0u64;
     for entry in &manifest.files {
         if !target_keys.contains(entry.target_key.as_str()) {
             return Err(Error::Invalid(format!("項目 targetKey「{}」不在 targetKeys 中", entry.target_key)));
         }
+        *target_counts.entry(entry.target_key.as_str()).or_insert(0) += 1;
         if !valid_hash(&entry.file.hash) {
             return Err(Error::Invalid("manifest 含有格式錯誤的 SHA-256".into()));
         }
@@ -408,8 +410,7 @@ fn validate_export_manifest<'a>(
         check_paths(entries)?;
     }
     for key in file_targets {
-        let count = manifest.files.iter().filter(|e| e.target_key == key).count();
-        if count != 1 || dir_targets.contains_key(key) {
+        if target_counts.get(key) != Some(&1) || dir_targets.contains_key(key) {
             return Err(Error::Invalid(format!("單檔目標「{key}」含有多餘或混合項目")));
         }
     }
