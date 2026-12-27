@@ -254,8 +254,10 @@ fn rejects_missing_extra_duplicate_and_unlisted_zip_entries() {
     let mut duplicate_manifest = f.manifest_json_value();
     let first = duplicate_manifest["files"][0].clone();
     let added_size = first["size"].as_u64().unwrap();
-    duplicate_manifest["files"].as_array_mut().unwrap().push(first);
-    duplicate_manifest["snapshot"]["fileCount"] = json!(duplicate_manifest["files"].as_array().unwrap().len() as u64);
+    let files_array = duplicate_manifest["files"].as_array_mut().unwrap();
+    files_array.push(first);
+    let duplicate_count = files_array.len() as u64;
+    duplicate_manifest["snapshot"]["fileCount"] = json!(duplicate_count);
     duplicate_manifest["snapshot"]["totalBytes"] = json!(f.manifest.snapshot.total_bytes + added_size);
 
     let cases = [
