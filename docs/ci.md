@@ -17,7 +17,7 @@ SaveHub 的 Forgejo Actions 定義放在 [`.forgejo/workflows/`](../.forgejo/wor
 | [`compose.yml`](../.forgejo/workflows/compose.yml) | 以 `deploy/.env.example` 檢查 Compose 設定，不印出解析結果 | 僅手動 |
 | [`package.yml`](../.forgejo/workflows/package.yml) | 單一版本檢查，並產生 server 執行檔、Linux CLI 壓縮檔、Android debug APK，以及 Windows NSIS（含選用簽章更新產物） | 僅手動 |
 
-只跑測試或只檢查設定、不建置產物的 workflow（例如 `e2e.yml`）不核對版本。其餘 workflow 都會以 `.forgejo/scripts/check-version.mjs` 核對版本：`package.yml` 與 `image.yml` 的建置 job 以 `needs: version-check` 等待檢查通過；`android.yml`、`cli.yml` 與 `desktop.yml` 在建置前先檢查；`ci.yml` 則有獨立的 `version` job。版本不一致時不會產出產物。
+只跑測試的 `e2e.yml` 與只檢查設定的 `compose.yml` 不核對版本。其餘 workflow 都會以 `.forgejo/scripts/check-version.mjs` 核對版本：`package.yml` 與 `image.yml` 的建置 job 以 `needs: version-check` 等待檢查通過；`android.yml`、`cli.yml` 與 `desktop.yml` 在建置前先檢查；`ci.yml` 則有獨立的 `version` job。版本不一致時不會產出產物。
 
 各 job 的工作區彼此獨立。手動流程若有產物，會上傳成 **Forgejo 站內 artifact**，只供該次執行在站內取回。這不是公開 Release，也不會推到套件庫或映像庫。
 

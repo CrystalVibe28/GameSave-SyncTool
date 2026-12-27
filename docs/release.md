@@ -29,7 +29,7 @@ node .forgejo/scripts/check-version.mjs
 EXPECTED_VERSION=0.1.0 node .forgejo/scripts/check-version.mjs
 ```
 
-只跑測試或只檢查設定、不建置產物的 workflow（例如 `e2e.yml`）不核對版本，其餘 workflow 都會執行同一份核對腳本，見 [CI 維護](ci.md)。
+只跑測試的 `e2e.yml` 與只檢查設定的 `compose.yml` 不核對版本，其餘 workflow 都會執行同一份核對腳本，見 [CI 維護](ci.md)。
 
 ### 鎖檔更新
 
