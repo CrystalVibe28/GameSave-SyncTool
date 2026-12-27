@@ -145,6 +145,27 @@ class BackupRestoreProtectionTest {
     assertNotNull(library.dao.backups(game.id).firstOrNull())
   }
 
+  @Test
+  fun cleanupKeepsPinnedBackupsBeyondTheChosenLimit() {
+    val backups = Backups(library, documents, game.id)
+    library.setBackupLimit(2)
+    var pinned = ""
+    repeat(5) { index ->
+      val (from, to) = if (index % 2 == 0) "old" to "new" else "new" to "old"
+      FakeDocumentsProvider.tree.write("root/saves/slot1.sav", from.toByteArray())
+      val plan = overwritePlan(from, to)
+      stage(backups, to)
+      backups.apply(plan, latest = null) { }
+      if (index == 0) {
+        pinned = library.dao.backups(game.id).single().id
+        assertEquals(1, library.dao.pinBackup(pinned, true))
+      }
+    }
+    val kept = library.dao.backups(game.id)
+    assertEquals(3, kept.size)
+    backups.manifest(kept.single { it.id == pinned })
+  }
+
   private fun overwritePlan(from: String = "old", to: String = "new"): RestorePlan {
     val scan = Scan(game, Scanner(documents).scan(library.dao.targets(game.id), library.dao.bindings()))
     val oldBlob = blob(from)
