@@ -1,0 +1,19 @@
+name: android
+
+# 目前沒有 runner，只保留手動觸發；有 runner 後再加回 push 與 pull_request，並以 paths 限制為 client-android/
+# Android 已開始實作，因此獨立成此 workflow，避免改文件也觸發建置。
+on:
+  workflow_dispatch:
+
+jobs:
+  android:
+    runs-on: docker
+    container:
+      image: ghcr.io/cirruslabs/android-sdk:35
+    defaults:
+      run:
+        working-directory: client-android
+    steps:
+      - uses: https://data.forgejo.org/actions/checkout@v7
+      - run: chmod +x gradlew
+      - run: ./gradlew assembleDebug --no-daemon
