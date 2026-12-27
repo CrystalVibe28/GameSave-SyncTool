@@ -49,7 +49,13 @@ SaveHub 的 Forgejo Actions 定義放在 [`.forgejo/workflows/`](../.forgejo/wor
 
 ## Compose 設定檢查
 
-[`compose.yml`](../.forgejo/workflows/compose.yml) 在 runner 本機用 Docker Compose 檢查 `deploy/compose.yaml`。此 job 不使用 Linux 服務容器，因為需要 runner 上的 Docker Compose；沒有 Docker Compose 時會失敗。
+[`compose.yml`](../.forgejo/workflows/compose.yml) 用 Docker Compose 檢查 `deploy/compose.yaml`。
+
+執行環境的前提：
+
+- 此 job 沒有指定 `container`，環境由 runner 的 `docker` 標籤決定。Forgejo 的預設標籤可能對應到 job 映像，此時步驟在該映像內執行，runner 主機裝了 Docker 也用不到。
+- 該環境必須有 Docker CLI 與 Compose plugin，並能執行使用 Node 24 的 checkout action。一般的 Node 映像沒有 Docker CLI，會停在「確認 Docker Compose 可用」。請改用符合條件的 job 映像或標籤。
+- 只解析設定，不需要 Docker daemon，也不要為此掛載 `docker.sock`。
 
 檢查方式：
 
@@ -57,6 +63,7 @@ SaveHub 的 Forgejo Actions 定義放在 [`.forgejo/workflows/`](../.forgejo/wor
 - 以 `--env-file` 指向該暫存檔，分別對預設服務與 `--profile tunnel` 執行 `docker compose ... config -q`。
 - 使用 `-q`，成功時不把解析後的 Compose 設定印到 log。
 - 不讀取、不建立、不依賴真實的 `deploy/.env`，也不啟動服務、不建置、不拉取映像。
+- 環境變數的優先順序高於 `--env-file`。執行環境若已有 `POSTGRES_PASSWORD`、`COMPOSE_PROFILES` 等同名變數，會蓋過範本值，檢查結果就不代表範本。不要在 runner 或 job 映像預設這些變數。
 
 此 workflow 尚未在 runner 上跑過，不能當成已驗證的部署結果。
 

@@ -2,7 +2,9 @@ name: compose
 
 # 目前沒有 runner，只保留手動觸發。
 # 此 workflow 只檢查 deploy/compose.yaml 能否以非敏感範本完成插值，不啟動服務、不建置、不拉取映像、不印出解析後設定。
-# 不使用 job container，因為檢查需要 runner 上的 Docker Compose；若 runner 沒有 Docker Compose，此 job 會失敗。
+# 未指定 job container，實際環境由 runner 的 docker 標籤決定；Forgejo 的預設標籤可能對應到 job 映像，而不是 runner 主機。
+# 該環境必須有 Docker CLI 與 Compose plugin，並能執行 Node 24 的 checkout action，否則此 job 會失敗；不需要 Docker daemon 或掛載 docker.sock。
+# 環境中的同名變數（例如 POSTGRES_PASSWORD、COMPOSE_PROFILES）優先於 --env-file，執行環境不可預設這些變數，否則檢查的不是範本值。
 # 不讀取真實 deploy/.env，也不把 secret 寫進 workflow。
 on:
   workflow_dispatch:
