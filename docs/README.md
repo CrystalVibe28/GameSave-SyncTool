@@ -1,3 +1,6 @@
 # Docs
 
 實作文件放在這裡；產品與架構計劃目前放在 `../plan/`。
+
+- [CI 維護](ci.md)：Forgejo workflow、手動觸發與無 runner 限制。
+- [發行與封裝](release.md)：各平台預定產物、本機封裝步驟與發行前檢查。這些步驟尚未在 runner 上驗證。
