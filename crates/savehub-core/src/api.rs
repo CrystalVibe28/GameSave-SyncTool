@@ -32,6 +32,9 @@ pub struct Game {
     pub config_version: i64,
     pub latest: Option<Summary>,
     pub open_conflict_count: i64,
+    /// 最新版是否引用了遺失的 blob；舊版 server 未提供時為 false。
+    #[serde(default)]
+    pub has_missing_blobs: bool,
     pub deleted_at: Option<Timestamp>,
     /// 封存時間；舊版 server 未提供時視為未封存。
     #[serde(default)]
@@ -44,6 +47,9 @@ pub struct Summary {
     pub id: String,
     pub device_id: String,
     pub device_name: String,
+    /// completed、conflicted 等 server 端 snapshot 狀態。
+    #[serde(default)]
+    pub status: String,
     pub pinned: bool,
     pub file_count: u64,
     pub total_bytes: u64,
@@ -64,6 +70,7 @@ pub type SnapshotSummary = Summary;
 pub struct Snapshot {
     #[serde(flatten)]
     pub summary: Summary,
+    pub game_id: String,
     target_keys: Vec<String>,
     manifest: Manifest,
 }
@@ -463,9 +470,15 @@ impl Api {
     }
 
     pub fn snapshots(&self, game_id: &str, page: u32) -> Result<Value> {
+        self.snapshots_with_status(game_id, "completed", page)
+    }
+
+    /// 依狀態列出 snapshot 摘要：`completed`、`conflicted`（尚未淘汰的衝突版本）或 `trashed`（寬限期版本）。
+    pub fn snapshots_with_status(&self, game_id: &str, status: &str, page: u32) -> Result<Value> {
+        let status = snapshot_status(status);
         self.call(
             Method::GET,
-            &format!("/games/{game_id}/snapshots?perPage=20&page={page}"),
+            &format!("/games/{game_id}/snapshots?status={status}&perPage=20&page={page}"),
             None,
         )
     }
@@ -511,14 +524,32 @@ impl Api {
         )
     }
 
-    /// 指定遊戲所有未解決的衝突；每台裝置最多一個。
+    /// 指定遊戲所有未解決的衝突；每台裝置最多一個。超過一頁時會繼續載入後續頁，不漏掉其他裝置的衝突。
     pub fn open_conflicts(&self, game_id: &str) -> Result<Vec<Conflict>> {
+        const PER_PAGE: usize = 100;
+        #[derive(Deserialize)]
+        struct Meta {
+            #[serde(default, rename = "totalPages")]
+            total_pages: u32,
+        }
         #[derive(Deserialize)]
         struct List {
             conflicts: Vec<Conflict>,
+            #[serde(default)]
+            meta: Option<Meta>,
         }
-        let list: List = self.call(Method::GET, &format!("/conflicts?gameId={game_id}&perPage=100"), None)?;
-        Ok(list.conflicts)
+        let mut out = Vec::new();
+        for page in 1u32.. {
+            let path = format!("/conflicts?gameId={game_id}&status=open&perPage={PER_PAGE}&page={page}");
+            let list: List = self.call(Method::GET, &path, None)?;
+            let count = list.conflicts.len();
+            let total_pages = list.meta.as_ref().map(|m| m.total_pages);
+            out.extend(list.conflicts);
+            if page_done(page, count, PER_PAGE, total_pages) {
+                break;
+            }
+        }
+        Ok(out)
     }
 
     pub fn conflict(&self, id: &str) -> Result<ConflictDetail> {
@@ -793,6 +824,20 @@ impl Api {
     }
 }
 
+/// 白名單限制歷史查詢的 status 參數，避免未知值直接拼進 query。
+fn snapshot_status(status: &str) -> &'static str {
+    match status {
+        "conflicted" => "conflicted",
+        "trashed" => "trashed",
+        _ => "completed",
+    }
+}
+
+/// 判斷分頁是否已到最後一頁：優先依 server 回傳的 totalPages，並以防呆頁大小避免無限翻頁。
+fn page_done(page: u32, count: usize, per_page: usize, total_pages: Option<u32>) -> bool {
+    count < per_page || total_pages.is_some_and(|total| page >= total)
+}
+
 fn upload_offset(response: &Response<Body>) -> Option<u64> {
     parse_u64_digits(response.headers().get("Upload-Offset")?.to_str().ok()?.trim())
 }
@@ -929,10 +974,11 @@ mod tests {
     use std::time::{Duration, Instant};
 
     use jiff::Timestamp;
+    use serde_json::json;
 
     use super::{
-        Api, MAX_UPLOAD_CONFLICT_RETRIES, TokenStore, normalize_server, parse_content_range_206,
-        parse_content_range_416,
+        Api, Game, MAX_UPLOAD_CONFLICT_RETRIES, TokenStore, normalize_server, page_done,
+        parse_content_range_206, parse_content_range_416, snapshot_status,
     };
     use crate::Error;
     use crate::hashing::hash_bytes;
@@ -1035,6 +1081,21 @@ mod tests {
     }
 
     #[test]
+    fn game_missing_flag_is_optional() {
+        let base = json!({
+            "id": "g1", "name": "game", "configVersion": 1, "latest": null,
+            "openConflictCount": 0, "deletedAt": null
+        });
+        let old: Game = serde_json::from_value(base.clone()).unwrap();
+        assert!(!old.has_missing_blobs);
+        let mut flagged = base;
+        flagged["hasMissingBlobs"] = json!(true);
+        let new: Game = serde_json::from_value(flagged).unwrap();
+        assert!(new.has_missing_blobs);
+        assert_eq!(serde_json::to_value(&new).unwrap()["hasMissingBlobs"], true);
+    }
+
+    #[test]
     fn server_url_requires_https() {
         assert_eq!(normalize_server(" https://a.example/ ").unwrap(), "https://a.example");
         assert!(normalize_server("http://localhost:8080").is_ok());
@@ -1047,6 +1108,26 @@ mod tests {
         ] {
             assert!(normalize_server(url).is_err(), "{url}");
         }
+    }
+
+    #[test]
+    fn history_status_is_whitelisted() {
+        assert_eq!(snapshot_status("trashed"), "trashed");
+        assert_eq!(snapshot_status("conflicted"), "conflicted");
+        assert_eq!(snapshot_status("completed"), "completed");
+        assert_eq!(snapshot_status("deleted&page=99"), "completed");
+    }
+
+    #[test]
+    fn pagination_stops_without_dropping_pages() {
+        // totalPages 未知時，滿頁就繼續、不滿頁才停
+        assert!(!page_done(1, 100, 100, None));
+        assert!(page_done(2, 37, 100, None));
+        // totalPages 已知時，即使某頁恰好滿頁，超過總頁數仍須停止
+        assert!(!page_done(1, 100, 100, Some(3)));
+        assert!(!page_done(2, 100, 100, Some(3)));
+        assert!(page_done(3, 100, 100, Some(3)));
+        assert!(page_done(1, 0, 100, Some(1)));
     }
 
     #[test]
