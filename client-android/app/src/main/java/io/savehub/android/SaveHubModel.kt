@@ -132,6 +132,7 @@ class SaveHubModel(application: Application) : AndroidViewModel(application) {
   private suspend fun reread() {
     while (true) {
       while (screen.busy != null) delay(500)
+      background = schedule.state()
       val before = screen
       val updated = withContext(Dispatchers.IO) { operations.withLock { fetch(before) } } ?: return
       // 期間若有操作或切換畫面就捨棄結果重來，避免舊資料蓋過新畫面。

@@ -58,6 +58,12 @@
 - user can select local game library root。
 - manual upload / download works。
 - app does not require `/Android/data`。
+- 未開啟背景同步時沒有排程；開啟、重開、改條件後仍只有一個；登出或換帳號後為零。
+- 背景作業遇到封存、衝突、首次連結、移除、清空或覆寫時不寫入，且相同事項只通知一次。
+- 背景與前景同時需要換發 token 時，不會重複使用同一枚 refresh token。
+- 大量上傳與下載可從畫面及通知取消，再次同步可接續；還原寫入途中終止程序後可復原。
+- 從背景無法啟動前景服務時改為通知；Android 15 的 dataSync 時限到達時停止且不當機。
+- 離開前景時 WebSocket 關閉；提示不觸發掃描或傳輸。
 
 ## Large File Scenario
 

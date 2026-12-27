@@ -7,7 +7,7 @@ MVP 只用 polling（ADR-016）。有 WebSocket 提示時仍須保留。
 - `GET /games` 一次回傳所有遊戲的 `latest`、`configVersion` 與 `openConflictCount`，不必逐款查詢。
 - `configVersion` 改變時，先重新取得同步目標再掃描。
 - Windows / Linux：前景或常駐時定期 polling。
-- Android 前景：開啟畫面與手動同步時查詢；背景 polling 後期以 WorkManager 實作。
+- Android 前景：每分鐘查詢，WebSocket 連線時每 5 分鐘；只更新畫面，不自動同步。背景只有使用者開啟背景同步後，才由 WorkManager 約每 6 小時檢查。
 
 ## WebSocket 提示
 
@@ -72,7 +72,7 @@ Android 使用 WorkManager 條件：
 - network connected。
 - Wi-Fi only 可選。
 - battery not low。
-- charging for large jobs 可選。
+- charging 可選。
 
 可重試：網路錯誤、429、5xx（依 `Retry-After`）。其餘 4xx 不可原樣重試。
 
