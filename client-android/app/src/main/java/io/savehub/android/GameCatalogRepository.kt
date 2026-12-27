@@ -304,7 +304,7 @@ fun inspectCatalogTargets(
     }
 
     val includes = previewRules(t.includePatterns)
-    val excludes = previewRules(t.excludePatterns)
+    val excludes = previewRules(withSavehubExclude(t.excludePatterns))
     var matchedFiles = 0
     var matchedBytes = 0L
     var visited = 0
@@ -454,8 +454,10 @@ fun executeCatalogApply(
       )
       continue
     }
+    // 雙重保險：即使呼叫端傳入未補齊的清單，寫入前仍比照 Rust 補上預設排除 .savehub/**。
+    val effectiveExcludes = withSavehubExclude(item.excludePatterns)
     val patternError = checkPatternListForApply("includePatterns", item.includePatterns, false)
-      ?: checkPatternListForApply("excludePatterns", item.excludePatterns, true)
+      ?: checkPatternListForApply("excludePatterns", effectiveExcludes, true)
     if (patternError != null) {
       outcomeByKey[item.key] = CatalogApplyOutcome.Failed(item.key, "validate", patternError)
       continue
@@ -475,7 +477,7 @@ fun executeCatalogApply(
         .put("key", item.key)
         .put("kind", item.kind)
         .put("includePatterns", stringArray(item.includePatterns))
-        .put("excludePatterns", stringArray(item.excludePatterns))
+        .put("excludePatterns", stringArray(effectiveExcludes))
       val createdJson = api.json("POST", "/games/$gameId/sync-targets", body)
       val id = createdJson.optString("id", "")
       if (id.isEmpty()) throw IllegalStateException("伺服器未回傳新目標 ID")
@@ -502,7 +504,7 @@ fun executeCatalogApply(
         "PUT", "/sync-targets/$targetId",
         JSONObject()
           .put("includePatterns", stringArray(item.includePatterns))
-          .put("excludePatterns", stringArray(item.excludePatterns))
+          .put("excludePatterns", stringArray(effectiveExcludes))
       )
     } catch (ce: CancellationException) {
       throw ce
@@ -520,7 +522,7 @@ fun executeCatalogApply(
       val hintPlaceholder = Target(
         id = targetId, gameId = gameId, key = item.key, directory = item.directory,
         includes = stringArray(item.includePatterns).toString(),
-        excludes = stringArray(item.excludePatterns).toString(),
+        excludes = stringArray(effectiveExcludes).toString(),
         hint = null
       )
       val binding = documents.binding(hintPlaceholder, item.fullSafPath)

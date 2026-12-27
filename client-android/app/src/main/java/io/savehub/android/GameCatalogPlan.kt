@@ -105,7 +105,7 @@ fun planCatalogTargets(
       kind = template.kind,
       relativePath = rel,
       includePatterns = template.includePatterns,
-      excludePatterns = template.excludePatterns,
+      excludePatterns = withSavehubExclude(template.excludePatterns),
       fullSafPath = full,
       selected = template.key in selectedKeys && duplicate == null,
       duplicate = duplicate != null,

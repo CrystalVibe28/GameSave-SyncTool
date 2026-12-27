@@ -511,6 +511,28 @@ fun checkCatalogTargetPath(kind: String, relativePath: String): String? {
   return null
 }
 
+const val SAVEHUB_EXCLUDE_PATTERN = ".savehub/**"
+
+private fun isSavehubExcludeAsciiCase(pattern: String): Boolean {
+  if (pattern.length != SAVEHUB_EXCLUDE_PATTERN.length) return false
+  for (i in SAVEHUB_EXCLUDE_PATTERN.indices) {
+    val c = pattern[i]
+    val lower = if (c in 'A'..'Z') (c.code + 32).toChar() else c
+    if (lower != SAVEHUB_EXCLUDE_PATTERN[i]) return false
+  }
+  return true
+}
+
+/**
+ * 與 Rust confirmation.rs 的 with_savehub_exclude 一致：
+ * 保留原有排除規則順序；若沒有不分 ASCII 大小寫同值的 .savehub/** 則在結尾補上。
+ * 只在套用為同步目標時補齊，不改變 Catalog JSON 本身的 excludePatterns 格式。
+ */
+fun withSavehubExclude(excludePatterns: List<String>): List<String> {
+  if (excludePatterns.any(::isSavehubExcludeAsciiCase)) return excludePatterns
+  return excludePatterns + SAVEHUB_EXCLUDE_PATTERN
+}
+
 /** 與 server portableGlob 相同的跨平台 glob 子集。 */
 fun isPortableCatalogGlob(pattern: String): Boolean {
   val body = pattern.removePrefix("**/").removeSuffix("/**")
