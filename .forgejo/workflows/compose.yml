@@ -1,0 +1,30 @@
+name: compose
+
+# 目前沒有 runner，只保留手動觸發。
+# 此 workflow 只檢查 deploy/compose.yaml 能否以非敏感範本完成插值，不啟動服務、不建置、不拉取映像、不印出解析後設定。
+# 不使用 job container，因為檢查需要 runner 上的 Docker Compose；若 runner 沒有 Docker Compose，此 job 會失敗。
+# 不讀取真實 deploy/.env，也不把 secret 寫進 workflow。
+on:
+  workflow_dispatch:
+
+jobs:
+  compose-config:
+    runs-on: docker
+    steps:
+      - uses: https://data.forgejo.org/actions/checkout@v7
+      - name: 確認 Docker Compose 可用
+        run: |
+          set -eu
+          docker compose version
+      - name: 以非敏感範本檢查 Compose 設定
+        run: |
+          set -eu
+          umask 077
+          tmp_env="$(mktemp)"
+          trap 'rm -f "$tmp_env"' EXIT
+          # 範本的 POSTGRES_PASSWORD 為空，Compose 會拒絕插值；只在暫存檔寫入檢查用佔位值。
+          grep -v '^POSTGRES_PASSWORD=' deploy/.env.example > "$tmp_env"
+          printf '%s\n' 'POSTGRES_PASSWORD=compose-config-check' >> "$tmp_env"
+          docker compose --env-file "$tmp_env" -f deploy/compose.yaml config -q
+          docker compose --env-file "$tmp_env" -f deploy/compose.yaml --profile tunnel config -q
+          echo "Compose 設定檢查通過，未輸出解析結果"
