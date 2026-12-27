@@ -50,13 +50,13 @@ private class FakeServer(context: Context) : Api(SessionStore(context)) {
   override fun json(method: String, path: String, body: JSONObject?): JSONObject {
     calls += "$method $path"
     if (deleted) throw ApiError(404, "game_not_found", "找不到遊戲")
-    val reply = handle(method, path, body)
-    // 伺服器已處理，但手機沒收到回應。
+    val reply = runCatching { handle(method, path, body) }
+    // 伺服器已處理（包含判定為衝突），但手機沒收到回應。
     if (method == "POST" && lose?.let { path.endsWith(it) } == true) {
       lose = null
       throw IOException("回應遺失")
     }
-    return reply
+    return reply.getOrThrow()
   }
 
   private fun handle(method: String, path: String, body: JSONObject?): JSONObject {
@@ -71,6 +71,7 @@ private class FakeServer(context: Context) : Api(SessionStore(context)) {
       method == "GET" && path.startsWith("/snapshots/") -> snapshot(id)
       path.endsWith("/complete") -> complete(id)
       path.endsWith("/fail") -> JSONObject()
+      path.endsWith("/resolve") -> resolve(id.removePrefix("c-"), checkNotNull(body).getString("resolution"))
       method == "PUT" && path.endsWith("/binding") -> {
         targets.getValue(id.removePrefix("t-")).linked = checkNotNull(body).getBoolean("linked")
         JSONObject()
@@ -136,6 +137,16 @@ private class FakeServer(context: Context) : Api(SessionStore(context)) {
       targets.values.forEach { it.linked = true }
     }
     return snapshot(id)
+  }
+
+  private fun resolve(submitted: String, resolution: String): JSONObject {
+    if (resolution == "keep_local") {
+      val kept = "kept-$submitted"
+      snapshots[kept] = snapshots.getValue(checkNotNull(latest)) + pending.getValue(submitted).second
+      latest = kept
+    }
+    return JSONObject().put("id", "c-$submitted").put("gameId", "g").put("localSnapshotId", submitted)
+      .put("status", "resolved").put("resolution", resolution).put("resultSnapshotId", checkNotNull(latest))
   }
 }
 
@@ -266,14 +277,106 @@ class UploadFlowTest {
     }
   }
 
+  // 設定剛變成 v2，cfg.sav 在兩邊的內容不同，只能下載或保留兩版。
+  private fun Library.startWithUnsettledDifference() {
+    server.configVersion = 2
+    target("save")
+    server.publish("s1", "save" to files("a.sav" to "a1", "cfg.sav" to "remote"))
+    local = mapOf("save" to files("a.sav" to "a1", "cfg.sav" to "mine"))
+    start(base = "s1", confirmed = 1)
+  }
+
+  private fun Library.resolve(choice: Resolution) {
+    val id = server.conflicted.last()
+    val submitted = Version(id, "phone", TIME, TIME, 2, "conflicted")
+    val latest = versionOf(server.snapshot(checkNotNull(server.latest)))
+    Conflicts(this, server).resolve(Conflict("c-$id", "g", true, false, submitted, latest, listOf("save")), choice)
+  }
+
+  @Test
+  fun editingAfterAdoptingLocalIsAPlainUpload() {
+    withLibrary { library ->
+      library.startWithUnsettledDifference()
+      assertThrows(ApiError::class.java) { library.send(library.compare()) }
+      library.resolve(Resolution.SUBMITTED)
+      assertEquals(2, library.confirmedConfigVersion("g"))
+      assertEquals(UploadState("g", base = "kept-new-1"), library.dao.upload("g"))
+
+      // 解決後沒有先比對就繼續玩，手動與背景都不可再當成設定變更。
+      local = mapOf("save" to files("a.sav" to "a2", "cfg.sav" to "mine"))
+      assertEquals(AutoStep.UPLOAD, autoStep(library.compare(settleConfig = false)))
+      val review = library.compare()
+      assertFalse(review.configChanged || review.willConflict)
+      library.send(review)
+      assertBase("kept-new-1")
+      assertEquals(listOf("new-1"), server.conflicted)
+      assertEquals(local, server.snapshots.getValue(checkNotNull(server.latest)))
+    }
+  }
+
+  @Test
+  fun adoptingRemoteDoesNotConfirmConfigBeforeItIsApplied() {
+    withLibrary { library ->
+      library.startWithUnsettledDifference()
+      assertThrows(ApiError::class.java) { library.send(library.compare()) }
+      library.resolve(Resolution.LATEST)
+      assertEquals(1, library.confirmedConfigVersion("g"))
+      assertEquals(UploadState("g", base = "s1"), library.dao.upload("g"))
+    }
+  }
+
+  @Test
+  fun adoptingAPartiallyCoveringSubmissionDoesNotConfirmConfig() {
+    withLibrary { library ->
+      library.startWithUnsettledDifference()
+      assertThrows(ApiError::class.java) { library.send(library.compare()) }
+      // 提交後才綁定的目標不在該版本內。
+      target("extra", linked = false)
+      library.refreshGame("g")
+      library.resolve(Resolution.SUBMITTED)
+      assertEquals(1, library.confirmedConfigVersion("g"))
+      assertEquals(UploadState("g", base = "s1"), library.dao.upload("g"))
+    }
+  }
+
+  @Test
+  fun adoptingAnOldSubmissionDoesNotConfirmTheNewerConfig() {
+    withLibrary { library ->
+      library.startWithUnsettledDifference()
+      val review = library.compare()
+      server.lose = "/complete"
+      assertThrows(IOException::class.java) { library.send(review) }
+
+      server.configVersion = 3
+      library.refreshGames()
+      library.reconcilePendingUpload("g")
+      assertEquals(1, library.confirmedConfigVersion("g"))
+      library.resolve(Resolution.SUBMITTED)
+      assertEquals(2, library.confirmedConfigVersion("g"))
+
+      local = mapOf("save" to files("a.sav" to "a2", "cfg.sav" to "mine"))
+      needs(Attention.CONFIG, library.compare(settleConfig = false))
+      assertTrue(library.compare().willConflict)
+    }
+  }
+
+  @Test
+  fun adoptingABackgroundSubmissionDoesNotConfirmConfig() {
+    withLibrary { library ->
+      library.startWithUnsettledDifference()
+      // 先前的手動提交只對應它自己的版本。
+      library.rememberSubmission("g", "earlier", 2)
+      assertThrows(ApiError::class.java) { library.send(library.compare(settleConfig = false), settleConfig = false) }
+      library.resolve(Resolution.SUBMITTED)
+      assertEquals("kept-new-1", library.dao.upload("g")?.base)
+      assertEquals(1, library.confirmedConfigVersion("g"))
+    }
+  }
+
   @Test
   fun keepingBothVersionsReallyCreatesAConflict() {
     withLibrary { library ->
-      server.configVersion = 2
-      target("save")
-      server.publish("s1", "save" to files("a.sav" to "a1", "cfg.sav" to "remote"))
-      local = mapOf("save" to files("a.sav" to "a1", "cfg.sav" to "mine"))
-      library.start(base = "s1", confirmed = 1)
+      library.startWithUnsettledDifference()
 
       val review = library.compare()
       assertTrue(review.configChanged && review.willConflict)
@@ -482,5 +585,18 @@ class UploadFlowTest {
     withLibrary { it.confirmConfig("g", 3) }
     withLibrary(account.copy(userId = "u2")) { assertNull(it.confirmedConfigVersion("g")) }
     withLibrary { assertEquals(3, it.confirmedConfigVersion("g")) }
+  }
+
+  @Test
+  fun rememberedSubmissionIsSeparatedByAccount() {
+    withLibrary { it.rememberSubmission("g", "new-1", 2) }
+    withLibrary(account.copy(userId = "u2")) {
+      it.confirmSubmission("g", "new-1")
+      assertNull(it.confirmedConfigVersion("g"))
+    }
+    withLibrary {
+      it.confirmSubmission("g", "new-1")
+      assertEquals(2, it.confirmedConfigVersion("g"))
+    }
   }
 }
