@@ -538,36 +538,17 @@ fn build_suggestion(
             target_warnings.push(format!("缺少識別標記：{}", missing_markers.join("、")));
         }
 
-        let mut matched_files = 0;
-        let mut matched_bytes = 0;
-        let mut scan_truncated = false;
-        if available {
-            let rules = Rules::new(&template.include_patterns, &template.exclude_patterns)?;
-            match template.kind {
-                Kind::Directory if local_path.is_dir() => {
-                    let measured = measure_directory(&local_path, &rules);
-                    matched_files = measured.files;
-                    matched_bytes = measured.bytes;
-                    scan_truncated = measured.truncated;
-                    target_warnings.extend(measured.warnings);
-                }
-                Kind::File => {
-                    if let Ok(meta) = fs::metadata(&local_path) {
-                        if meta.is_file() {
-                            matched_files = 1;
-                            matched_bytes = meta.len();
-                        }
-                    }
-                }
-                Kind::Directory => {}
-            }
-            if matched_files == 0 {
-                target_warnings.push("目前沒有符合規則的檔案，確認前請先檢查路徑與過濾條件".into());
-            }
-            if scan_truncated {
-                target_warnings.push("檔案數量或深度超過預估上限，匹配統計僅供參考".into());
-            }
-        }
+        let measured = if available {
+            measure_target(
+                &local_path,
+                template.kind,
+                &template.include_patterns,
+                &template.exclude_patterns,
+            )?
+        } else {
+            Measurement::default()
+        };
+        target_warnings.extend(measured.warnings);
 
         let overlap_paths = overlaps_with_existing(&local_path, existing);
         if !overlap_paths.is_empty() {
@@ -582,9 +563,9 @@ fn build_suggestion(
             exclude_patterns: template.exclude_patterns.clone(),
             available,
             selected: available && overlap_paths.is_empty(),
-            matched_files,
-            matched_bytes,
-            scan_truncated,
+            matched_files: measured.files,
+            matched_bytes: measured.bytes,
+            scan_truncated: measured.truncated,
             overlap_paths,
             warnings: target_warnings,
         });
@@ -610,25 +591,37 @@ fn build_suggestion(
     })
 }
 
-struct Measurement {
-    files: u64,
-    bytes: u64,
+#[derive(Default)]
+pub(crate) struct Measurement {
+    pub(crate) files: u64,
+    pub(crate) bytes: u64,
     visited: usize,
-    truncated: bool,
-    warnings: Vec<String>,
+    pub(crate) truncated: bool,
+    pub(crate) warnings: Vec<String>,
 }
 
 /// 只計算統計資訊，不保留檔名清單、不 hash 檔案，並限制數量與深度避免卡死。
-fn measure_directory(root: &Path, rules: &Rules) -> Measurement {
-    let mut result = Measurement {
-        files: 0,
-        bytes: 0,
-        visited: 0,
-        truncated: false,
-        warnings: Vec::new(),
-    };
-    walk_measure(root, "", 0, rules, &mut result);
-    result
+pub(crate) fn measure_target(path: &Path, kind: Kind, include: &[String], exclude: &[String]) -> Result<Measurement> {
+    let rules = Rules::new(include, exclude)?;
+    let mut result = Measurement::default();
+    match kind {
+        Kind::Directory => walk_measure(path, "", 0, &rules, &mut result),
+        Kind::File => {
+            if let Ok(meta) = fs::metadata(path)
+                && meta.is_file()
+            {
+                result.files = 1;
+                result.bytes = meta.len();
+            }
+        }
+    }
+    if result.files == 0 {
+        result.warnings.push("目前沒有符合規則的檔案，確認前請先檢查路徑與過濾條件".into());
+    }
+    if result.truncated {
+        result.warnings.push("檔案數量或深度超過預估上限，匹配統計僅供參考".into());
+    }
+    Ok(result)
 }
 
 fn walk_measure(dir: &Path, prefix: &str, depth: usize, rules: &Rules, out: &mut Measurement) {

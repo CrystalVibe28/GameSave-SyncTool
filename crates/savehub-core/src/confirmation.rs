@@ -11,8 +11,8 @@ use serde::{Deserialize, Serialize};
 use crate::api::SyncTarget;
 use crate::catalog::{validate_patterns, validate_target_key, validate_text};
 use crate::detection::{
-    ExistingBinding, GameSuggestion, bindability_error, local_existing_bindings, overlaps_with_existing,
-    paths_overlap,
+    ExistingBinding, GameSuggestion, Measurement, bindability_error, local_existing_bindings, measure_target,
+    overlaps_with_existing, paths_overlap,
 };
 use crate::engine::Engine;
 use crate::hashing::hash_bytes;
@@ -38,7 +38,14 @@ pub struct TargetInspection {
     pub available: bool,
     pub overlap_paths: Vec<PathBuf>,
     pub selected: bool,
+    /// 阻擋確認的問題。
     pub messages: Vec<String>,
+    /// 依草稿目前的路徑與規則重新統計，不沿用偵測當時的結果。
+    pub matched_files: u64,
+    pub matched_bytes: u64,
+    pub scan_truncated: bool,
+    /// 不阻擋確認的提醒，例如沒有符合規則的檔案。
+    pub warnings: Vec<String>,
 }
 
 /// UI 可自由編輯的草稿；只有 `confirm` 通過完整驗證後才能轉成 `ConfirmedPlan`。
@@ -111,8 +118,16 @@ impl ConfirmationDraft {
                 if let Some(reason) = &unavailable {
                     messages.push(reason.clone());
                 }
-                if let Err(err) = validate_patterns(&target.include_patterns, &target.exclude_patterns) {
+                let mut measured = Measurement::default();
+                // 與實際寫入的規則一致，統計時也補上 `.savehub/**`
+                let exclude = with_savehub_exclude(&target.exclude_patterns);
+                if let Err(err) = validate_patterns(&target.include_patterns, &exclude) {
                     messages.push(err.to_string());
+                } else if unavailable.is_none() {
+                    match measure_target(&target.local_path, target.kind, &target.include_patterns, &exclude) {
+                        Ok(result) => measured = result,
+                        Err(err) => messages.push(err.to_string()),
+                    }
                 }
                 let overlap_paths = overlaps_with_existing(&target.local_path, existing);
                 if !overlap_paths.is_empty() {
@@ -124,6 +139,10 @@ impl ConfirmationDraft {
                     overlap_paths,
                     selected: target.selected,
                     messages,
+                    matched_files: measured.files,
+                    matched_bytes: measured.bytes,
+                    scan_truncated: measured.truncated,
+                    warnings: measured.warnings,
                 }
             })
             .collect()
@@ -590,6 +609,44 @@ mod tests {
         draft.targets[0].include_patterns = vec!["*.rpgsave".into()];
         draft.targets[0].local_path = temp.path().join("missing-dir");
         assert!(draft.confirm(&[]).is_err());
+    }
+
+    #[test]
+    fn inspect_measures_the_edited_path_and_rules() {
+        let temp = tempfile::tempdir().unwrap();
+        for (name, content) in [("a/one.sav", "123"), ("a/two.log", "1"), ("b/three.sav", "12345")] {
+            let path = temp.path().join(name);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, content).unwrap();
+        }
+        let mut draft = ConfirmationDraft {
+            catalog_id: "custom".into(),
+            catalog_revision: 1,
+            game_name: "重新統計".into(),
+            targets: vec![DraftTarget {
+                key: "save".into(),
+                kind: Kind::Directory,
+                local_path: temp.path().join("a"),
+                include_patterns: vec!["**/*".into()],
+                exclude_patterns: vec![],
+                selected: true,
+            }],
+        };
+        let stats = |draft: &ConfirmationDraft| {
+            let result = draft.inspect(&[]).remove(0);
+            assert!(result.messages.is_empty(), "提醒不可混入阻擋訊息：{:?}", result.messages);
+            (result.matched_files, result.matched_bytes, result.warnings.len())
+        };
+        assert_eq!(stats(&draft), (2, 4, 0));
+
+        draft.targets[0].include_patterns = vec!["*.sav".into()];
+        assert_eq!(stats(&draft), (1, 3, 0));
+
+        draft.targets[0].local_path = temp.path().join("b");
+        assert_eq!(stats(&draft), (1, 5, 0));
+
+        draft.targets[0].include_patterns = vec!["*.none".into()];
+        assert_eq!(stats(&draft), (0, 0, 1));
     }
 
     #[test]
