@@ -1,5 +1,9 @@
 pub mod api;
 pub mod backup_restore;
+pub mod catalog;
+pub mod catalog_client;
+pub mod confirmation;
+pub mod detection;
 pub mod engine;
 mod error;
 pub mod hashing;
@@ -7,7 +11,7 @@ pub mod manifest;
 pub mod scanner;
 pub mod store;
 pub mod sync_planner;
-pub mod catalog_client;
+pub mod versioning;
 
 pub use error::{Error, Result};
 

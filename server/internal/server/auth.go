@@ -263,15 +263,16 @@ func (s *Server) login(w http.ResponseWriter, r *request) error {
 	}
 
 	out.tokens = newTokens()
+	var deviceCreated bool
 	err = s.tx(ctx, func(tx pgx.Tx) error {
 		d := &out.Device
 		err := tx.QueryRow(ctx, `
 			INSERT INTO devices (user_id, installation_id, name, platform) VALUES ($1, $2, $3, $4)
 			ON CONFLICT (user_id, installation_id) WHERE revoked_at IS NULL
 			DO UPDATE SET name = excluded.name, platform = excluded.platform, last_seen_at = now()
-			RETURNING id, name, platform, last_seen_at, created_at`,
+			RETURNING id, name, platform, last_seen_at, created_at, (xmax = 0)`,
 			out.User.ID, installation, in.DeviceName, in.Platform).
-			Scan(&d.ID, &d.Name, &d.Platform, &d.LastSeenAt, &d.CreatedAt)
+			Scan(&d.ID, &d.Name, &d.Platform, &d.LastSeenAt, &d.CreatedAt, &deviceCreated)
 		if err != nil {
 			return err
 		}
@@ -284,6 +285,9 @@ func (s *Server) login(w http.ResponseWriter, r *request) error {
 	})
 	if err != nil {
 		return err
+	}
+	if deviceCreated {
+		slog.Info("audit", "event", "device_registered", "user_id", out.User.ID, "device_id", out.Device.ID, "platform", out.Device.Platform)
 	}
 	slog.Info("audit", "event", "login", "user_id", out.User.ID, "device_id", out.Device.ID)
 	return writeJSON(w, 200, out)

@@ -23,6 +23,7 @@ const markerName = ".savehub-storage"
 
 var (
 	ErrHashMismatch = errors.New("content does not match hash")
+	ErrSizeMismatch = errors.New("content does not match recorded size")
 	ErrNoSpace      = errors.New("not enough free space")
 	ErrUnavailable  = errors.New("blob directory is not the expected storage")
 )
@@ -31,6 +32,13 @@ var (
 type OffsetError struct{ Offset int64 }
 
 func (e *OffsetError) Error() string { return fmt.Sprintf("expected upload offset %d", e.Offset) }
+
+// DamageError 表示已確認 blob 不存在，或大小、雜湊不符。
+// Verify 的其他錯誤（I/O、權限等）只代表這次沒讀成功，不可據此判定 blob 遺失。
+type DamageError struct{ Err error }
+
+func (e *DamageError) Error() string { return e.Err.Error() }
+func (e *DamageError) Unwrap() error { return e.Err }
 
 // Key 識別一個 blob。呼叫端必須先驗證 User 是 UUID、Hash 是 64 位小寫 hex。
 type Key struct{ User, Hash string }
@@ -386,9 +394,12 @@ func (s *Store) CleanTemp(maxAge time.Duration) error {
 	return nil
 }
 
-// Verify 確認檔案存在且大小相符；checksum 為 true 時另外重算雜湊。
+// Verify 確認檔案存在且大小相符；checksum 為 true 時另外重算雜湊。確認遺失或損壞時回傳 *DamageError。
 func (s *Store) Verify(k Key, size int64, checksum bool) error {
 	f, err := s.Open(k)
+	if errors.Is(err, fs.ErrNotExist) {
+		return &DamageError{err}
+	}
 	if err != nil {
 		return err
 	}
@@ -398,7 +409,7 @@ func (s *Store) Verify(k Key, size int64, checksum bool) error {
 		return err
 	}
 	if fi.Size() != size {
-		return fmt.Errorf("size is %d, expected %d", fi.Size(), size)
+		return &DamageError{fmt.Errorf("%w: size is %d, expected %d", ErrSizeMismatch, fi.Size(), size)}
 	}
 	if !checksum {
 		return nil
@@ -408,7 +419,7 @@ func (s *Store) Verify(k Key, size int64, checksum bool) error {
 		return err
 	}
 	if hex.EncodeToString(h.Sum(nil)) != k.Hash {
-		return ErrHashMismatch
+		return &DamageError{ErrHashMismatch}
 	}
 	return nil
 }
