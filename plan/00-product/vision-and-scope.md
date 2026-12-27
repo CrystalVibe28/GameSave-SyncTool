@@ -48,4 +48,5 @@ SaveHub 要做成個人自架的遊戲存檔同步管理工具。第一版不假
 - 使用者可透過遊戲名稱搜尋並套用同步設定。
 - 社群提交與審核遊戲規則。
 - Linux daemon。
-- Android 排程同步與更完整 Winlator 引導。
+- Android 排程同步。
+- 更完整的 Winlator / mtool 引導；MVP 先提供遊戲庫內的選路說明。
