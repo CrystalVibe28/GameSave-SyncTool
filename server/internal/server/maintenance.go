@@ -109,7 +109,7 @@ func (s *Server) Cleanup(ctx context.Context) error {
 	}
 
 	// 每日一版會隨時間過期，因此要定期重算
-	rows, err := s.db.Query(ctx, `SELECT id, user_id FROM games WHERE deleted_at IS NULL`)
+	rows, err := s.db.Query(ctx, `SELECT id, user_id FROM games WHERE deleted_at IS NULL AND archived_at IS NULL`)
 	if err != nil {
 		return err
 	}
@@ -123,20 +123,20 @@ func (s *Server) Cleanup(ctx context.Context) error {
 			if _, err := lockGame(ctx, tx, g.User, g.ID); err != nil {
 				return err
 			}
-			return applyRetention(ctx, tx, g.ID)
+			if err := applyRetention(ctx, tx, g.ID); err != nil {
+				return err
+			}
+			// 必須持有遊戲鎖才刪除，否則會清掉剛封存的遊戲的版本
+			_, err := tx.Exec(ctx, `DELETE FROM snapshots WHERE game_id = $1 AND deleted_at < now() - make_interval(days => $2)`, g.ID, s.cfg.GraceDays)
+			return err
 		})
-		if err != nil && !errors.Is(err, errGameNotFound) {
+		if err != nil && !errors.Is(err, errGameNotFound) && !errors.Is(err, errGameArchived) {
 			return err
 		}
 	}
 
-	for _, sql := range []string{
-		`DELETE FROM snapshots WHERE deleted_at < now() - make_interval(days => $1)`,
-		`DELETE FROM games WHERE deleted_at < now() - make_interval(days => $1)`,
-	} {
-		if _, err := s.db.Exec(ctx, sql, s.cfg.GraceDays); err != nil {
-			return err
-		}
+	if _, err := s.db.Exec(ctx, `DELETE FROM games WHERE deleted_at < now() - make_interval(days => $1)`, s.cfg.GraceDays); err != nil {
+		return err
 	}
 	return s.collectBlobs(ctx)
 }
