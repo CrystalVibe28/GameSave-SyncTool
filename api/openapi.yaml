@@ -67,6 +67,8 @@ tags:
     description: 衝突偵測與解決
   - name: health
     description: 健康檢查
+  - name: game-catalog
+    description: 遊戲規則清單（部署於本機 NAS 的已核准規則查詢與投稿）
 
 # ──────────────────────────────────────────────
 # Paths
@@ -1454,6 +1456,202 @@ paths:
               schema:
                 $ref: "#/components/schemas/HealthResponse"
 
+  # ── Game Catalog ────────────────────────────
+  /api/v1/game-catalog/entries:
+    get:
+      operationId: listGameCatalogEntries
+      tags: [game-catalog]
+      summary: 搜尋已核准的遊戲規則
+      description: |
+        查詢本 NAS 已核准（經管理者本機指令審核或匯入）的遊戲規則，不需外連公有多租戶服務，離線 NAS 可直接查詢。
+        規則只作提示，client 套用前必須由使用者確認基準目錄與同步目標，不可無聲自動套用。
+        審核、拒絕、匯入與匯出不開放 HTTP 端點，只能由 NAS 管理者使用本機指令 `savehub-api catalog` 執行。
+      parameters:
+        - name: q
+          in: query
+          schema:
+            type: string
+            maxLength: 128
+          description: 搜尋字串；不分大小寫比對遊戲名稱或任一別名的子字串，空字串或省略時不篩選
+        - name: platform
+          in: query
+          schema:
+            type: string
+            enum:
+              - windows
+              - linux
+              - android
+          description: 依平台篩選；`android` 僅對應 Winlator / mtool 本地遊戲庫情境
+        - $ref: "#/components/parameters/Page"
+        - $ref: "#/components/parameters/PerPage"
+      responses:
+        "200":
+          description: 已核准規則清單
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/GameCatalogEntryListResponse"
+        "400":
+          description: 查詢參數錯誤
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "401":
+          description: Token 無效或過期
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+
+  /api/v1/game-catalog/entries/{entryId}:
+    get:
+      operationId: getGameCatalogEntry
+      tags: [game-catalog]
+      summary: 取得單一已核准遊戲規則
+      parameters:
+        - name: entryId
+          in: path
+          required: true
+          schema:
+            type: string
+            format: uuid
+          description: 已核准規則 ID
+      responses:
+        "200":
+          description: 已核准規則
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/GameCatalogEntry"
+        "401":
+          description: Token 無效或過期
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "404":
+          description: 已核准規則不存在（game_catalog_entry_not_found）
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+
+  /api/v1/game-catalog/submissions:
+    post:
+      operationId: createGameCatalogSubmission
+      tags: [game-catalog]
+      summary: 投稿遊戲規則
+      description: |
+        提交規則 metadata 供 NAS 管理者審核。投稿不會直接成為已核准規則；審核後才會出現在 `GET /game-catalog/entries`。
+
+        只接受 metadata：server 拒絕任何未在 schema 定義的欄位（含腳本、指令、網址欄位），拒絕腳本/可執行檔路徑、
+        個人絕對路徑（含 `/`、`~`、磁碟機路徑與反斜線）、環境變數路徑、疑似憑證或私鑰字串，以及超出跨平台 glob 子集的 pattern。
+        不接受任何真實存檔內容或 blob hash 清單。單次請求 JSON 上限 64 KiB。
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/CatalogRuleInput"
+      responses:
+        "201":
+          description: 投稿成功，狀態為 pending
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/GameCatalogSubmission"
+        "400":
+          description: 驗證失敗（validation_error）
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "401":
+          description: Token 無效或過期
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "409":
+          description: 同使用者已有同平台、同遊戲名稱（不分大小寫）的待審核投稿（game_catalog_duplicate_submission）
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "429":
+          description: 投稿過於頻繁（每小時最多 60 筆，rate_limited）
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+    get:
+      operationId: listMyGameCatalogSubmissions
+      tags: [game-catalog]
+      summary: 查看本人投稿狀態
+      description: 只回傳目前登入使用者自己的投稿（依建立時間新到舊排序）；不會回傳其他使用者的投稿或身分。
+      parameters:
+        - name: status
+          in: query
+          schema:
+            $ref: "#/components/schemas/GameCatalogSubmissionStatus"
+          description: 依狀態篩選；省略時回傳所有本人投稿
+        - $ref: "#/components/parameters/Page"
+        - $ref: "#/components/parameters/PerPage"
+      responses:
+        "200":
+          description: 本人投稿列表
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/GameCatalogSubmissionListResponse"
+        "400":
+          description: 查詢參數錯誤
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "401":
+          description: Token 無效或過期
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+
+  /api/v1/game-catalog/submissions/{submissionId}:
+    get:
+      operationId: getMyGameCatalogSubmission
+      tags: [game-catalog]
+      summary: 查看本人單筆投稿狀態
+      description: 只能讀取自己的投稿；存取他人投稿 ID 一律回 404。
+      parameters:
+        - name: submissionId
+          in: path
+          required: true
+          schema:
+            type: string
+            format: uuid
+          description: 投稿 ID
+      responses:
+        "200":
+          description: 投稿內容與審核狀態
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/GameCatalogSubmission"
+        "401":
+          description: Token 無效或過期
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "404":
+          description: 投稿不存在或不屬於目前使用者（game_catalog_submission_not_found）
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+
 # ──────────────────────────────────────────────
 # Components
 # ──────────────────────────────────────────────
@@ -1624,6 +1822,10 @@ components:
         - conflict_not_found
         - conflict_already_resolved
         - conflict_open
+        # Game Catalog
+        - game_catalog_entry_not_found
+        - game_catalog_submission_not_found
+        - game_catalog_duplicate_submission
         # General
         - validation_error
         - not_found
@@ -2570,3 +2772,244 @@ components:
               enum:
                 - ok
                 - error
+
+    # ── Game Catalog ──────────────────────────
+    CatalogGlobPattern:
+      type: string
+      minLength: 1
+      maxLength: 256
+      pattern: '^(?!/|.*//|.*/$)(\*\*/)?[^*?\[\]{}\\/]*\*?[^*?\[\]{}\\/]*(/[^*?\[\]{}\\/]*\*?[^*?\[\]{}\\/]*)*(/\*\*)?$'
+      description: |
+        跨平台解讀一致的 glob 子集（與 `fix/server-snapshot-integrity` 的同步目標 `GlobPattern` 約定一致），
+        對相對於目標根目錄的路徑比對，不分大小寫，`*` 不跨越 `/`：
+
+        - 一般名稱與 `/`；開頭不可為 `/`，也不可有空片段。
+        - 每段最多一個 `*`。
+        - `**` 只可用於開頭的 `**/`（任意層目錄，含零層）與結尾的 `/**`（目錄內的所有內容），兩者之間不可為空。
+
+        不支援 `?`、`[]`、`{}` 與反斜線；例如 `*.{sav,dat}` 請拆成 `*.sav` 與 `*.dat` 兩筆。
+        不符時回 400 `validation_error`。
+
+    CatalogTarget:
+      type: object
+      additionalProperties: false
+      required:
+        - key
+        - kind
+        - path
+      properties:
+        key:
+          $ref: "#/components/schemas/SyncTargetKey"
+          description: 同步目標的邏輯名稱；同一規則內不可重複，套用時直接作為 `CreateSyncTargetRequest.key`
+        kind:
+          type: string
+          enum:
+            - file
+            - directory
+        path:
+          type: string
+          minLength: 1
+          maxLength: 512
+          description: |
+            相對於本機遊戲基準目錄（由使用者在各裝置確認或選擇）的相對路徑，使用 `/` 分隔。
+
+            沿用跨平台相對路徑規則並拒絕：開頭或結尾的 `/`、空片段、`.`、`..`、反斜線、控制字元、`< > : " | ? *` 字元、
+            以空白或 `.` 結尾的片段、Windows 保留名稱、第一層 `.savehub`，以及 `~`、`$`、`%`（避免家目錄與環境變數路徑）。
+            `kind=directory` 時可用 `.` 表示基準目錄本身；`kind=file` 時必須是具體存檔檔案的相對路徑，且副檔名不可為
+            `.exe`、`.bat`、`.cmd`、`.ps1`、`.sh`、`.bash`、`.msi`、`.dll`、`.com`、`.scr`。
+            Server 只驗證字串格式，絕不開啟、掃描或上傳此路徑指向的檔案。
+        includePatterns:
+          type: array
+          maxItems: 100
+          default:
+            - "**/*"
+          items:
+            $ref: "#/components/schemas/CatalogGlobPattern"
+        excludePatterns:
+          type: array
+          maxItems: 100
+          default:
+            - ".savehub/**"
+          items:
+            $ref: "#/components/schemas/CatalogGlobPattern"
+
+    CatalogRuleInput:
+      type: object
+      additionalProperties: false
+      required:
+        - name
+        - platform
+        - targets
+      properties:
+        name:
+          type: string
+          minLength: 1
+          maxLength: 128
+          description: 遊戲正式名稱；不可含控制字元、絕對路徑、反斜線、網址或疑似憑證字串
+        aliases:
+          type: array
+          maxItems: 32
+          default: []
+          description: 別名列表；每筆 1 到 128 字，不可有大小寫不同的重複項
+          items:
+            type: string
+            minLength: 1
+            maxLength: 128
+        platform:
+          type: string
+          enum:
+            - windows
+            - linux
+            - android
+          description: 適用平台。依已確認決策，`android` 只服務 Winlator / mtool 本地遊戲庫，不包含一般 Android 原生遊戲
+        engine:
+          type: string
+          maxLength: 64
+          description: 選填遊戲引擎名稱或識別（例如 `rpgmaker_mv`、`rpgmaker_mz`、`rpgmaker_vx_ace`），只作 metadata 顯示
+        targets:
+          type: array
+          minItems: 1
+          maxItems: 32
+          items:
+            $ref: "#/components/schemas/CatalogTarget"
+
+    GameCatalogEntry:
+      type: object
+      required:
+        - id
+        - name
+        - aliases
+        - platform
+        - targets
+        - version
+        - createdAt
+        - updatedAt
+      properties:
+        id:
+          type: string
+          format: uuid
+          description: 已核准規則 ID
+        name:
+          type: string
+          minLength: 1
+          maxLength: 128
+        aliases:
+          type: array
+          items:
+            type: string
+        platform:
+          type: string
+          enum:
+            - windows
+            - linux
+            - android
+        engine:
+          type: string
+          maxLength: 64
+          description: 引擎名稱；為空字串時省略
+        targets:
+          type: array
+          items:
+            $ref: "#/components/schemas/CatalogTarget"
+        version:
+          type: integer
+          minimum: 1
+          description: 同一 `(platform, lower(name))` 規則內容被更新時遞增；client 可用 `(id, version)` 做離線快取比對
+        createdAt:
+          type: string
+          format: date-time
+        updatedAt:
+          type: string
+          format: date-time
+
+    GameCatalogSubmissionStatus:
+      type: string
+      enum:
+        - pending
+        - approved
+        - rejected
+      description: 投稿狀態；審核與拒絕只由 NAS 本機指令執行
+
+    GameCatalogSubmission:
+      type: object
+      required:
+        - id
+        - name
+        - aliases
+        - platform
+        - targets
+        - status
+        - reviewNote
+        - catalogEntryId
+        - createdAt
+        - reviewedAt
+      properties:
+        id:
+          type: string
+          format: uuid
+        name:
+          type: string
+        aliases:
+          type: array
+          items:
+            type: string
+        platform:
+          type: string
+          enum:
+            - windows
+            - linux
+            - android
+        engine:
+          type: string
+          maxLength: 64
+        targets:
+          type: array
+          items:
+            $ref: "#/components/schemas/CatalogTarget"
+        status:
+          $ref: "#/components/schemas/GameCatalogSubmissionStatus"
+        reviewNote:
+          type: string
+          maxLength: 500
+          description: 管理者審核備註或拒絕原因（拒絕時必填）；無備註時為空字串
+        catalogEntryId:
+          description: 核准後對應的已核准規則 ID；未核准時為 null
+          type:
+            - string
+            - "null"
+          format: uuid
+        createdAt:
+          type: string
+          format: date-time
+        reviewedAt:
+          description: 審核時間；pending 時為 null
+          type:
+            - string
+            - "null"
+          format: date-time
+
+    GameCatalogEntryListResponse:
+      type: object
+      required:
+        - entries
+        - meta
+      properties:
+        entries:
+          type: array
+          items:
+            $ref: "#/components/schemas/GameCatalogEntry"
+        meta:
+          $ref: "#/components/schemas/PaginationMeta"
+
+    GameCatalogSubmissionListResponse:
+      type: object
+      required:
+        - submissions
+        - meta
+      properties:
+        submissions:
+          type: array
+          items:
+            $ref: "#/components/schemas/GameCatalogSubmission"
+        meta:
+          $ref: "#/components/schemas/PaginationMeta"
