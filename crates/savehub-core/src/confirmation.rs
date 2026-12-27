@@ -65,7 +65,7 @@ impl ConfirmationDraft {
                     kind: target.kind,
                     local_path: target.local_path.clone(),
                     include_patterns: target.include_patterns.clone(),
-                    exclude_patterns: target.exclude_patterns.clone(),
+                    exclude_patterns: with_savehub_exclude(&target.exclude_patterns),
                     selected: target.selected,
                 })
                 .collect(),
@@ -89,6 +89,7 @@ impl ConfirmationDraft {
         include_patterns: Vec<String>,
         exclude_patterns: Vec<String>,
     ) -> Result<()> {
+        let exclude_patterns = with_savehub_exclude(&exclude_patterns);
         validate_patterns(&include_patterns, &exclude_patterns)?;
         let target = self
             .targets
@@ -162,9 +163,24 @@ impl From<&DraftTarget> for ConfirmedTarget {
             kind: target.kind,
             local_path: target.local_path.clone(),
             include_patterns: target.include_patterns.clone(),
-            exclude_patterns: target.exclude_patterns.clone(),
+            exclude_patterns: with_savehub_exclude(&target.exclude_patterns),
         }
     }
+}
+
+const SAVEHUB_EXCLUDE_PATTERN: &str = ".savehub/**";
+
+/// server 建立目標時預設 `excludePatterns = [".savehub/**"]`；更新規則若送空陣列會清掉該預設值。
+/// 因此在寫入前保留任何已有的同值規則（不分大小寫），缺少時補上 `.savehub/**`。
+fn with_savehub_exclude(exclude: &[String]) -> Vec<String> {
+    let mut patterns = exclude.to_vec();
+    if !patterns
+        .iter()
+        .any(|pattern| pattern.eq_ignore_ascii_case(SAVEHUB_EXCLUDE_PATTERN))
+    {
+        patterns.push(SAVEHUB_EXCLUDE_PATTERN.to_string());
+    }
+    patterns
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
@@ -329,9 +345,11 @@ impl ConfirmedPlan {
             };
             created_target_ids.push(created.id.clone());
 
+            // 雙重保險：即使未來有其他內部路徑建立 ConfirmedPlan，也不把空排除清單寫到 server。
+            let exclude_patterns = with_savehub_exclude(&target.exclude_patterns);
             let configured: SyncTarget = match engine
                 .api
-                .update_target(&created.id, &target.include_patterns, &target.exclude_patterns)
+                .update_target(&created.id, &target.include_patterns, &exclude_patterns)
             {
                 Ok(configured) => configured,
                 Err(error) => {
@@ -666,5 +684,46 @@ mod tests {
             bindings: vec![],
         }];
         assert!(ensure_keys_available(&plan, &existing).is_err());
+    }
+
+    #[test]
+    fn confirm_preserves_savehub_default_exclude() {
+        let temp = tempfile::tempdir().unwrap();
+        let draft_with = |exclude: Vec<String>| ConfirmationDraft {
+            catalog_id: "custom".into(),
+            catalog_revision: 1,
+            game_name: "保留預設排除".into(),
+            targets: vec![DraftTarget {
+                key: "save".into(),
+                kind: Kind::Directory,
+                local_path: temp.path().to_path_buf(),
+                include_patterns: vec!["**/*".into()],
+                exclude_patterns: exclude,
+                selected: true,
+            }],
+        };
+
+        let empty_plan = draft_with(Vec::new()).confirm(&[]).unwrap();
+        assert_eq!(empty_plan.targets()[0].exclude_patterns, vec![".savehub/**"]);
+        assert!(empty_plan.verify().is_ok());
+
+        let custom_plan = draft_with(vec!["*.tmp".into()]).confirm(&[]).unwrap();
+        assert_eq!(
+            custom_plan.targets()[0].exclude_patterns,
+            vec!["*.tmp", ".savehub/**"]
+        );
+
+        let existing_default = draft_with(vec![".SAVEHUB/**".into()]).confirm(&[]).unwrap();
+        assert_eq!(
+            existing_default.targets()[0].exclude_patterns,
+            vec![".SAVEHUB/**"],
+            "已含不分大小寫相同的預設排除時不重複新增"
+        );
+
+        let mut draft = draft_with(vec!["*.log".into()]);
+        draft
+            .update_target("save", temp.path().to_path_buf(), vec!["**/*".into()], Vec::new())
+            .unwrap();
+        assert_eq!(draft.targets[0].exclude_patterns, vec![".savehub/**"]);
     }
 }
