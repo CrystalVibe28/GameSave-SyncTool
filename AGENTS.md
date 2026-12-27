@@ -57,3 +57,4 @@
 - `t3/blob-reliability-review`：依複審修正 `fix/blob-reliability` 的短寫進度、刪檔目錄同步與未登記落盤檔案。
 - `fix/missing-blob-repair`：實作跨端最新版遺失 blob 的安全補傳、輪詢標記與手動提示。
 - `feat/linux-cli`：實作 Linux CLI（共用 Rust 核心、安全憑證處理、XDG 資料目錄、前景 watch 與後期 daemon 交界）。
+- `t3/linux-sync-daemon`：實作 Phase 6 Linux `savehubd` 常駐同步 daemon、本機 Unix socket 控制與狀態、inotify/輪詢備援、systemd user service、CLI 管理入口與回歸測試。
