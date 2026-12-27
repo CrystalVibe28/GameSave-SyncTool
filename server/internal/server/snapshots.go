@@ -44,6 +44,7 @@ type summary struct {
 	CompletedAt          *time.Time `json:"completedAt"`
 	PurgeAt              *time.Time `json:"purgeAt"`
 	TargetKeys           []string   `json:"-"`
+	Note                 string     `json:"note"`
 }
 
 type fileEntry struct {
@@ -70,6 +71,7 @@ func (s *Server) summaries(ctx context.Context, q querier, tail string, args ...
 	list, err := collect[summary](ctx, q, `
 		SELECT s.id, s.game_id, s.device_id, d.name, s.base_snapshot_id, s.source_snapshot_id, s.status, s.pinned,
 			f.n, f.bytes, f.modified, s.created_at, s.completed_at, s.deleted_at, s.target_keys
+			, s.note
 		FROM snapshots s JOIN devices d ON d.id = s.device_id
 		CROSS JOIN LATERAL (SELECT count(*)::int n, coalesce(sum(size), 0)::bigint bytes, max(modified_at) modified
 			FROM snapshot_files WHERE snapshot_id = s.id) f `+tail, args...)

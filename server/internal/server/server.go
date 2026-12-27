@@ -100,6 +100,7 @@ func (s *Server) routes() []route {
 		{"POST /api/v1/snapshots/{snapshotId}/complete", false, s.completeSnapshot},
 		{"POST /api/v1/snapshots/{snapshotId}/fail", false, s.failSnapshot},
 		{"PUT /api/v1/snapshots/{snapshotId}/pin", false, s.pinSnapshot},
+		{"PUT /api/v1/snapshots/{snapshotId}/note", false, s.updateNote},
 		{"POST /api/v1/snapshots/{snapshotId}/publish", false, s.publishSnapshot},
 		{"HEAD /api/v1/blobs/{hash}", false, s.headBlob},
 		{"GET /api/v1/blobs/{hash}", false, s.getBlob},
