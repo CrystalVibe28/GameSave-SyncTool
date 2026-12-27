@@ -1,0 +1,18 @@
+name: cli
+
+# 目前沒有 runner，只保留手動觸發；有 runner 後再加回 push 與 pull_request，並以 paths 限制為 client-cli/、crates/、Cargo.toml 與 Cargo.lock
+# Linux CLI 仍由其他工作補齊實作；此 workflow 只檢查並建置目前 workspace 內的 savehub-cli。
+on:
+  workflow_dispatch:
+
+jobs:
+  cli:
+    runs-on: docker
+    container:
+      image: node:24-bookworm
+    steps:
+      - uses: https://data.forgejo.org/actions/checkout@v7
+      - run: curl -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal
+      - run: ~/.cargo/bin/cargo test -p savehub-cli --locked
+      - run: ~/.cargo/bin/cargo build --release -p savehub-cli --locked
+      - run: mkdir -p dist && cp target/release/savehub-cli dist/savehub-cli && ls -l dist
