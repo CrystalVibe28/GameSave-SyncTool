@@ -1,7 +1,7 @@
 //! Windows / 桌面端遊戲規則清單 Tauri 命令模組。
 //!
 //! 獨立於 `main.rs` 以減少與其他桌面端分支的合併衝突，完整對接：
-//! - `savehub_core::catalog` / `detection` / `confirmation`（來自 `t3/game-catalog-detection`）
+//! - `savehub_core::catalog` / `detection` / `confirmation`（偵測、草稿與確認套用）
 //! - `savehub_core::catalog_client`（自架清單 API、分伺服器與帳號快取、投稿驗證）
 //!
 //! 安全邊界：
@@ -29,9 +29,10 @@ use savehub_core::detection::{DetectionContext, DetectionReport, Detector, GameS
 use savehub_core::engine::Engine;
 use serde::Serialize;
 use tauri::State;
+use uuid::Uuid;
 
 use crate::App;
-use crate::auto_sync::Message;
+use crate::auto_sync::{Message, Remote};
 
 type Reply<T> = Result<T, String>;
 
@@ -318,7 +319,7 @@ pub(crate) async fn catalog_search(
                 Err(err) => {
                     let fallback = load_active_catalog(&engine, &cache, false, false)?;
                     let note = if is_server_unsupported(&err) {
-                        "目前伺服器尚未支援線上遊戲清單查詢（舊版伺服器），已改用內建清單搜尋。".into()
+                        "目前伺服器尚未支援線上遊戲清單查詢（舊版伺服器），已改用本機清單搜尋。".into()
                     } else {
                         format!("線上搜尋暫時不可用，已改用本機清單搜尋（{err}）。")
                     };
@@ -580,7 +581,8 @@ pub(crate) async fn catalog_confirm_draft(
         }
 
         let view = ConfirmedPlanView {
-            token: plan.plan_token().to_string(),
+            // 內容相同但套用對象不同的計劃不可共用憑證，因此不用內容雜湊
+            token: Uuid::new_v4().to_string(),
             catalog_id: plan.catalog_id().to_string(),
             catalog_revision: plan.catalog_revision(),
             game_name: plan.game_name().to_string(),
@@ -619,6 +621,7 @@ pub(crate) async fn catalog_apply_plan(app: State<'_, App>, token: String) -> Re
     };
     let engine = app.engine.clone();
     let wake = app.wake.clone();
+    let remote = app.remote.clone();
 
     run_blocking(move || {
         let now_scope = current_scope(&engine)?;
@@ -628,6 +631,9 @@ pub(crate) async fn catalog_apply_plan(app: State<'_, App>, token: String) -> Re
 
         match stored.plan.apply(&engine, stored.existing_game_id.as_deref()) {
             Ok(report) => {
+                if report.created_game {
+                    show_new_game(&engine, &remote, &report.game_id);
+                }
                 let _ = wake.send(Message::Refresh);
                 Ok(ApplyOutcomeView {
                     ok: true,
@@ -637,6 +643,11 @@ pub(crate) async fn catalog_apply_plan(app: State<'_, App>, token: String) -> Re
             }
             Err(err) => {
                 let failure = handle_apply_error(&engine, &wake, err);
+                if failure.created_game
+                    && let Some(game_id) = failure.game_id.as_deref()
+                {
+                    show_new_game(&engine, &remote, game_id);
+                }
                 Ok(ApplyOutcomeView {
                     ok: false,
                     report: None,
@@ -646,6 +657,17 @@ pub(crate) async fn catalog_apply_plan(app: State<'_, App>, token: String) -> Re
         }
     })
     .await
+}
+
+/// 不等下一次輪詢就能顯示並前往新遊戲；讀取失敗時由輪詢補上。
+fn show_new_game(engine: &Engine, remote: &Mutex<Remote>, game_id: &str) {
+    let Ok(game) = engine.api.game(game_id) else {
+        return;
+    };
+    let mut remote = remote.lock().unwrap_or_else(|e| e.into_inner());
+    if remote.games.iter().all(|g| g.id != game.id) {
+        remote.games.push(game);
+    }
 }
 
 fn handle_apply_error(
