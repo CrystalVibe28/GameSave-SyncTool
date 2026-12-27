@@ -266,11 +266,11 @@ func (r *slowReader) Read(b []byte) (int, error) {
 	return n, err
 }
 
+// extendPendingSnapshots 延長等待此 blob 的 snapshot。固定依 ID 順序鎖定，否則會與其他上傳或封存互相死結。
 func (s *Server) extendPendingSnapshots(ctx context.Context, k blobstore.Key) error {
-	_, err := s.db.Exec(ctx, `UPDATE snapshots s
-		SET expires_at = GREATEST(coalesce(s.expires_at, now()), now() + $3::interval)
-		WHERE s.user_id = $1 AND s.status = 'pending'
-			AND EXISTS (SELECT 1 FROM snapshot_files f WHERE f.snapshot_id = s.id AND f.hash = $2)`,
+	_, err := s.db.Exec(ctx, `WITH p AS (SELECT s.id FROM snapshots s WHERE s.user_id = $1 AND s.status = 'pending'
+			AND EXISTS (SELECT 1 FROM snapshot_files f WHERE f.snapshot_id = s.id AND f.hash = $2) ORDER BY s.id FOR UPDATE)
+		UPDATE snapshots s SET expires_at = GREATEST(coalesce(s.expires_at, now()), now() + $3::interval) FROM p WHERE s.id = p.id`,
 		k.User, k.Hash, pendingTTL)
 	return err
 }
