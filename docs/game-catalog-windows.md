@@ -38,9 +38,24 @@
 
 - 不會覆寫既有目標：既有遊戲已有同名 key，或路徑與其他綁定重疊時會拒絕套用。
 - 每次確認只能套用一次。登出或換帳號後必須重新確認。
-- 套用本身不會改寫存檔，但**新遊戲預設開啟自動同步**，套用後很快就會在背景開始首次同步，不會再次詢問：伺服器上還沒有這些位置的存檔時會**自動上傳本機內容**，只有伺服器有存檔時會下載，兩邊都有且不同時才會請使用者選擇。加入既有遊戲時依該遊戲目前的設定，最終確認會寫明是開啟還是關閉。
-- 只套用一部分時，已建立的項目會保留並逐項列出。若是新建的遊戲，會先暫停它的自動同步；補齊後不會自動恢復，請到該遊戲的設定重新開啟。
+- 套用不會改寫存檔，也**不會開始同步**，要由你在該遊戲的頁面開始，見下一節。
+- 只套用一部分時，已建立的項目會保留並逐項列出。這款遊戲繼續等待，不會只上傳已完成的位置，也不會自動恢復。
 - 顯示「套用結果不明」代表建立請求已送出但沒有收到明確回應，伺服器可能已建立該遊戲或目標。請先看左側清單或返回草稿重新檢查，不要直接重建。
+
+### 開始首次同步
+
+套用後，該遊戲顯示「等待開始首次同步」：
+
+1. 按「檢視並開始首次同步…」。畫面列出每個位置的路徑、檔案數、大小，以及會上傳、下載、不傳輸或需要選擇。還沒設定位置的目標也會列出，它們不包含在這次同步。
+2. 按「開始首次同步」。伺服器沒有存檔的位置會上傳，這台電腦沒有存檔的位置會下載，兩邊不同時會先請你選擇。
+
+- 開始前，這款遊戲在這台電腦上的所有位置都暫停同步，包含加入規則前就有的位置。其他裝置照常同步。
+- 重新啟動、按「立即同步」、開啟自動同步或手動加入位置都不會開始。
+- 檢視期間存檔、位置或伺服器版本有變時會拒絕開始，請重新檢視。
+- 自動同步設定不會改變。關閉時，開始只會同步這一次。
+- 不透過清單、直接按「加入位置」設定的遊戲不受影響，加入後就會同步。
+
+更新後第一次開啟時資料庫會新增這個等待狀態。之後若改回舊版程式，舊版不認得它，會直接同步等待中的遊戲；降版前請先完成首次同步，或移除該遊戲在這台電腦的位置。
 
 ### 投稿規則
 
@@ -85,7 +100,11 @@ let report = detector.detect(&DetectionContext::for_platform(Platform::Linux), &
 // 使用者選定一筆建議、核對並明確確認後才執行
 let draft = ConfirmationDraft::from_suggestion(&report.suggestions[0]);
 let plan = draft.confirm(&existing)?;
-let applied = plan.apply(&engine, None); // Err(ApplyError) 會列出已完成與未完成的項目
+let applied = plan.apply(&engine, None)?; // Err(ApplyError) 會列出已完成與未完成的項目
+
+// 套用後遊戲停在 Status::AwaitingStart。印出每個位置會發生的事，使用者另外同意後才開始
+let seen = engine.first_sync(&applied.game_id)?;
+let status = engine.start_first_sync(&applied.game_id, &seen.token)?;
 ```
 
 | 用途 | API |
@@ -96,6 +115,8 @@ let applied = plan.apply(&engine, None); // Err(ApplyError) 會列出已完成�
 | 直接下載清單 | `Api::catalog_bundle` |
 | 手動指定位置 | `Detector::preview_anchor`；`game_root` 規則傳入遊戲資料夾，其他規則傳入存檔資料夾本身 |
 | 編輯後重新統計與檢查 | `ConfirmationDraft::inspect`；`messages` 會阻擋確認，`warnings` 只是提醒 |
+| 預覽首次同步 | `Engine::first_sync`；不改變狀態，也不算同意 |
+| 開始首次同步 | `Engine::start_first_sync(game_id, token)`；內容已改變時回傳錯誤並繼續等待 |
 | 投稿前檢查並取得預覽 | `prepare_catalog_submission(&CatalogGame)` |
 | 投稿（內部會再檢查一次） | `Api::submit_catalog_game(&CatalogGame)` |
 | 查詢自己的投稿 | `Api::my_catalog_submissions`、`Api::my_catalog_submission` |
@@ -104,15 +125,18 @@ let applied = plan.apply(&engine, None); // Err(ApplyError) 會列出已完成�
 CLI 串接時要遵守：
 
 - `detect`、`search` 與預覽預設不寫入任何設定，`apply` 必須由使用者以互動或獨立旗標明確觸發。
+- 開始首次同步是另一次同意，不可在 `apply` 後自動呼叫 `start_first_sync`，也不可由 `sync`、`watch` 或 `savehubd` 代為開始。建議的命令形式見[對接文件](game-catalog.md#5-各端串接狀態與清單)。
 - 投稿前先印出 `SubmissionPreview::pretty_json` 再要求確認。
 - 不提供審核或匯入功能，也不要自動開啟 `sources[].url`。
 - `POST` 遇到網路錯誤時結果不明，先查自己的投稿再決定是否重送。重複送出同一個 `id` 時，伺服器回 `game_catalog_duplicate_submission`。
 
 ## 測試
 
-測試原始碼在 `crates/savehub-core/src/` 的 `catalog_client.rs`、`detection.rs`、`confirmation.rs`，以及 `client-desktop/src-tauri/src/catalog_ui.rs`，涵蓋快取隔離、版號變小、舊版伺服器、離線、損壞清單、投稿檢查、手動選遊戲資料夾、編輯後重新統計、單次確認、部分失敗與結果不明。
+測試原始碼在 `crates/savehub-core/src/` 的 `catalog_client.rs`、`detection.rs`、`confirmation.rs`、`engine.rs`，以及 `client-desktop/src-tauri/src/catalog_ui.rs`，涵蓋快取隔離、版號變小、舊版伺服器、離線、損壞清單、投稿檢查、手動選遊戲資料夾、編輯後重新統計、單次確認、部分失敗、結果不明與等待開始。
 
-畫面沒有自動測試，登出後丟棄先前帳號的回應、修改後的統計標示與自動同步提示需要手動確認。
+`crates/savehub-core/tests/sync.rs` 對真正的 server 確認套用途中持續同步、部分失敗、重新啟動與過期預覽都不會上傳，需設定 `SAVEHUB_TEST_URL`，否則會略過。
+
+畫面沒有自動測試，登出後丟棄先前帳號的回應、修改後的統計標示，以及「檢視並開始首次同步」需要手動確認。
 
 依任務限制，本次**沒有執行**編譯、型別檢查或任何測試。合併前請執行：
 

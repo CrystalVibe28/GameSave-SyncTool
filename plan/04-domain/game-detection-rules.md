@@ -59,7 +59,7 @@ Rust `savehub-core` 提供三個模組（`catalog`、`detection`、`confirmation
 - 內建少量經公開官方支援、官方 wiki 或核心腳本核對的引擎與遊戲規則；不臆造未確認商業遊戲資料。Android 原生遊戲路徑與 Steam Cloud `userdata/<userID>` 路徑不納入自動建議。
 - 支援 Windows、Linux 原生與 Linux Steam Proton（含 `libraryfolders.vdf` 次要遊戲庫）路徑偵測，以及按名稱 / 別名搜尋後指定位置預覽。
 - 流程固定為：`偵測 / 搜尋` → `顯示建議、來源與警告` → `使用者編輯並勾選目標` → `confirm` 產生帶完整性 token 的計劃 → 使用者明確觸發 `apply`。
-- `apply` 只建立遊戲、更新目標 patterns 並以 `linked = false` 綁定路徑，不觸發同步、不改寫遊戲檔；後續走既有首次連結流程：伺服器沒有存檔時由自動同步上傳，兩邊都有且不同時由使用者選擇。
+- `apply` 只建立遊戲、更新目標 patterns 並以 `linked = false` 綁定路徑，不觸發同步、不改寫遊戲檔；後續必須由使用者完成既有首次連結流程才開始同步。Rust core 以保存在本機的等待狀態落實，見[套用清單規則後](../02-communication/sync-flows.md#套用清單規則後)。
 - `apply` 寫入 `excludePatterns` 時會保留 server 預設的 `.savehub/**`（若尚未存在則自動補上），避免把預設排除覆寫成空陣列。
 - 自架伺服器的本機管理指令（`savehub-api catalog`）與查詢、投稿、完整清單下載 API 已在 `master`（ADR-018），端點為 `/api/v1/game-catalog/*`。
 
