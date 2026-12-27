@@ -44,6 +44,7 @@ type Server struct {
 	blobs   *blobstore.Store
 	uploads chan struct{}
 	limiter limiter
+	quota   quotaTracker
 	hub     hub
 
 	readyMu   sync.Mutex

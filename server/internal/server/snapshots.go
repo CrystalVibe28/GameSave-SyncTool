@@ -339,6 +339,9 @@ func (s *Server) createSnapshot(w http.ResponseWriter, r *request) error {
 			// 只為補傳遺失的 blob：裝置內容就是最新版，舊 base 不該讓修復變成衝突
 			base = g.latest
 		}
+		if err := s.checkSnapshotQuota(ctx, tx, r.userID, in.Targets); err != nil {
+			return err
+		}
 
 		if _, err := tx.Exec(ctx, `UPDATE snapshots SET status = 'failed' WHERE game_id = $1 AND device_id = $2 AND status = 'pending'`, gameID, r.deviceID); err != nil {
 			return err

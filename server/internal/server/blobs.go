@@ -347,6 +347,15 @@ func (s *Server) putBlob(w http.ResponseWriter, r *request) error {
 		return fail(503, "server_busy", "同時上傳數已滿，請稍後再試")
 	}
 
+	quotaRes, err := s.reserveBlobQuota(r.Context(), k, total)
+	if err != nil {
+		if errors.Is(err, errQuotaExceeded) {
+			s.blobs.Discard(k)
+		}
+		return err
+	}
+	defer quotaRes.release()
+
 	uploadBody := &slowReader{
 		Reader: r.Body,
 		w:      w,
@@ -387,17 +396,16 @@ func (s *Server) putBlob(w http.ResponseWriter, r *request) error {
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(r.Context()), 10*time.Second)
 	defer cancel()
 	if done {
-		if dbErr := s.tx(ctx, func(tx pgx.Tx) error {
-			if _, err := tx.Exec(ctx, `INSERT INTO blobs (user_id, hash, size, missing, unreferenced_since)
-				VALUES ($1, $2, $3, false, NULL)
-				ON CONFLICT (user_id, hash) DO UPDATE
-					SET size = excluded.size, missing = false, unreferenced_since = NULL`, k.User, k.Hash, total); err != nil {
-				return err
+		if dbErr := s.commitBlobWithQuota(ctx, k, total, quotaRes); dbErr != nil {
+			if errors.Is(dbErr, errQuotaExceeded) {
+				// 改名前已記下待刪項目（此處補寫防漏），交由 purgeBlobDeletionLocked 安全刪檔；
+				// 若掛載中斷或刪檔暫時失敗，待刪記錄會保留，待清理任務安全回收，絕不留下無主孤兒檔
+				if _, qErr := s.db.Exec(ctx, `INSERT INTO blob_deletions (user_id, hash) VALUES ($1, $2) ON CONFLICT DO NOTHING`, k.User, k.Hash); qErr != nil {
+					slog.Error("queue quota-rejected blob deletion", "user_id", k.User, "hash", k.Hash, "error", qErr)
+				} else if pErr := s.purgeBlobDeletionLocked(ctx, k); pErr != nil {
+					slog.Error("purge quota-rejected blob", "user_id", k.User, "hash", k.Hash, "error", pErr)
+				}
 			}
-			// 清除上傳前記下的（或先前 GC 殘留的）待刪記錄，避免新檔案被回收
-			_, err := tx.Exec(ctx, `DELETE FROM blob_deletions WHERE user_id = $1 AND hash = $2`, k.User, k.Hash)
-			return err
-		}); dbErr != nil {
 			return dbErr
 		}
 	}
@@ -423,19 +431,24 @@ func (s *Server) putBlob(w http.ResponseWriter, r *request) error {
 
 func (s *Server) getStorage(w http.ResponseWriter, r *request) error {
 	out := struct {
-		Status     string `json:"status"`
-		UsedBytes  int64  `json:"usedBytes"`
-		FreeBytes  int64  `json:"freeBytes"`
-		TotalBytes int64  `json:"totalBytes"`
+		Status         string `json:"status"`
+		UsedBytes      int64  `json:"usedBytes"`
+		FreeBytes      int64  `json:"freeBytes"`
+		TotalBytes     int64  `json:"totalBytes"`
+		QuotaBytes     *int64 `json:"quotaBytes"`
+		QuotaUsedBytes int64  `json:"quotaUsedBytes"`
 	}{Status: "ok"}
 	if err := s.db.QueryRow(r.Context(), `SELECT coalesce(sum(size), 0)::bigint FROM blobs WHERE user_id = $1 AND NOT missing`, r.userID).Scan(&out.UsedBytes); err != nil {
+		return err
+	}
+	var err error
+	if out.QuotaBytes, out.QuotaUsedBytes, err = s.userQuotaStatus(r.Context(), s.db, r.userID); err != nil {
 		return err
 	}
 	if err := s.blobs.Check(); err != nil {
 		out.Status = "unavailable"
 		return writeJSON(w, 200, out)
 	}
-	var err error
 	if out.FreeBytes, out.TotalBytes, err = s.blobs.Space(); err != nil {
 		return err
 	}
