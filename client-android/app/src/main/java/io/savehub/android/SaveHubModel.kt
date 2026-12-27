@@ -167,6 +167,20 @@ class SaveHubModel(application: Application) : AndroidViewModel(application) {
     return loaded.copy(storage = storage)
   }
 
+  // 供自架遊戲清單沿用同一個 Api 與 refresh token 狀態，並與掃描、上傳、還原共用同一序列鎖。
+  internal suspend fun <T> catalogSession(
+    allowDuringRecovery: Boolean = false,
+    work: (Api, Library, android.content.Context) -> T
+  ): T = withContext(Dispatchers.IO) {
+    operations.withLock {
+      val lib = checkNotNull(library) { "遊戲庫尚未初始化，請稍後再試" }
+      if (!allowDuringRecovery) {
+        check(lib.dao.pending() == null) { "上次還原尚未復原完成，請先完成主畫面的復原操作後再使用遊戲清單" }
+      }
+      work(api, lib, getApplication<Application>())
+    }
+  }
+
   private fun reload(id: String?): Screen {
     return try {
       if (id == null) {

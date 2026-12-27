@@ -236,6 +236,7 @@ private val insets = PaddingValues(bottom = 30.dp)
 private fun Games(model: SaveHubModel, state: Screen, pickRoot: () -> Unit) {
   val account = checkNotNull(state.account)
   var adding by rememberSaveable { mutableStateOf(false) }
+  var catalogOpen by rememberSaveable { mutableStateOf(false) }
   LazyColumn(contentPadding = insets, verticalArrangement = spacing) {
     item {
       Panel {
@@ -260,6 +261,8 @@ private fun Games(model: SaveHubModel, state: Screen, pickRoot: () -> Unit) {
       Row(verticalAlignment = Alignment.CenterVertically) {
         Heading("我的遊戲 · ${state.games.size}")
         Spacer(Modifier.weight(1f))
+        TextButton(onClick = { catalogOpen = true }) { Text("遊戲清單") }
+        Spacer(Modifier.width(4.dp))
         Button(onClick = { adding = true }) { Text("新增遊戲") }
       }
     }
@@ -276,6 +279,9 @@ private fun Games(model: SaveHubModel, state: Screen, pickRoot: () -> Unit) {
   if (adding) AddDialog(null, { adding = false }) { name, _ ->
     adding = false
     model.createGame(name)
+  }
+  if (catalogOpen) {
+    GameCatalogScreen(model, state) { catalogOpen = false }
   }
 }
 
