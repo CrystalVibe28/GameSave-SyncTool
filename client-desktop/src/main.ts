@@ -566,9 +566,11 @@ async function renderHistory(g: Game) {
             class: historyView.filter === key ? "primary" : undefined,
             "aria-pressed": historyView.filter === key ? "true" : "false",
             click: () => {
-              if (historyView.filter === key) return;
-              historyView.filter = key;
-              historyView.pages = 1;
+              // 再按同一分頁也視為手動重新整理，保留已展開頁數
+              if (historyView.filter !== key) {
+                historyView.filter = key;
+                historyView.pages = 1;
+              }
               note.textContent = "";
               reload().catch((e) => (note.textContent = String(e)));
             },
@@ -931,7 +933,7 @@ async function renderDetails(g: Game, first: boolean) {
 }
 
 function render() {
-  const view = JSON.stringify([state, selected, settings]);
+  const view = JSON.stringify([state, selected, settings, detailRevision]);
   if (view === shown) return;
   const before: AppState | undefined = shown ? JSON.parse(shown)[0] : undefined;
   shown = view;
@@ -976,7 +978,7 @@ function render() {
     statusBox.append(h("p", {}, "有尚未選擇的版本（可能來自其他裝置）。", button("比較並選擇", () => showConflicts(g))));
   }
   const settled = g.status?.state !== "syncing";
-  const detail = JSON.stringify([g.id, g.latest?.id, g.configVersion, g.status, detailRevision]);
+  const detail = JSON.stringify([g.id, g.latest?.id, g.configVersion, g.status, g.openConflictCount, detailRevision]);
   if (!detailShown.includes(g.id)) {
     alertBox.textContent = "";
     for (const box of [targetBox, historyBox, backupBox, optionBox]) box.replaceChildren();
