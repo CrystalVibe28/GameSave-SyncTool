@@ -1,0 +1,230 @@
+//! Linux CLI 行為與安全性測試（不依賴外部網路與真實憑證）。
+
+use std::fs;
+use std::path::{Path, PathBuf};
+
+use savehub_cli::app::AppContext;
+use savehub_cli::cli::{
+    ChooseSide, Command, ConflictChoice, ConflictCommand, GameCommand, GlobalOptions, InterruptedAction,
+    RestoreSource, TargetCommand, exit_code, help_text, parse_args,
+};
+use savehub_cli::credentials::{
+    LinuxTokenStore, SecretString, TokenBackend, TokenStorePreference, load_token_file, save_token_file,
+};
+use savehub_cli::paths::{DataPaths, InstanceLock, resolve_daemon_socket_with, resolve_data_dir_with};
+use savehub_cli::watch::fingerprint_target;
+use savehub_core::api::TokenStore;
+use savehub_core::scanner::Kind;
+
+#[test]
+fn covers_all_planned_cli_commands_and_help_topics() {
+    let topics = [
+        None,
+        Some("login"),
+        Some("logout"),
+        Some("status"),
+        Some("password"),
+        Some("device"),
+        Some("storage"),
+        Some("game"),
+        Some("target"),
+        Some("sync"),
+        Some("upload"),
+        Some("pull"),
+        Some("history"),
+        Some("backup"),
+        Some("restore"),
+        Some("publish"),
+        Some("pin"),
+        Some("note"),
+        Some("export"),
+        Some("conflict"),
+        Some("watch"),
+    ];
+    for topic in topics {
+        let text = help_text(topic);
+        assert!(text.contains("用法："), "說明應含用法：{topic:?}");
+    }
+
+    let inv = parse_args(["game", "add", "--help"]).unwrap();
+    assert_eq!(inv.command, Command::Help(Some("game add".into())));
+
+    let inv = parse_args(["login", "--server=https://savehub.example", "-u", "player", "--password-stdin"]).unwrap();
+    assert_eq!(
+        inv.command,
+        Command::Login {
+            server: Some("https://savehub.example".into()),
+            username: Some("player".into()),
+            device_name: None,
+            password_stdin: true,
+            token_store: None,
+        }
+    );
+
+    let inv = parse_args([
+        "target",
+        "add",
+        "elden-ring",
+        "--key=save",
+        "--kind=directory",
+        "--path=/tmp/saves",
+    ])
+    .unwrap();
+    assert_eq!(
+        inv.command,
+        Command::Target(TargetCommand::Add {
+            game: "elden-ring".into(),
+            key: "save".into(),
+            kind: Kind::Directory,
+            path: "/tmp/saves".into(),
+        })
+    );
+
+    let inv = parse_args(["sync", "elden-ring", "--choose=local", "--interrupted=keep"]).unwrap();
+    assert_eq!(
+        inv.command,
+        Command::Sync {
+            game: Some("elden-ring".into()),
+            all: false,
+            choose: Some(ChooseSide::Local),
+            recover_remote: false,
+            confirm_empty_token: None,
+            interrupted: Some(InterruptedAction::KeepCurrent),
+        }
+    );
+
+    let inv = parse_args(["restore", "elden-ring", "snap-1", "--publish"]).unwrap();
+    assert_eq!(
+        inv.command,
+        Command::Restore {
+            game: "elden-ring".into(),
+            source: RestoreSource::Snapshot("snap-1".into()),
+            dry_run: false,
+            publish: true,
+        }
+    );
+
+    let inv = parse_args(["conflict", "resolve", "elden-ring", "c-1", "--keep-local"]).unwrap();
+    assert_eq!(
+        inv.command,
+        Command::Conflict(ConflictCommand::Resolve {
+            game: "elden-ring".into(),
+            conflict_id: Some("c-1".into()),
+            choice: Some(ConflictChoice::KeepLocal),
+            expected_latest: None,
+        })
+    );
+
+    let inv = parse_args(["game", "options", "elden-ring", "--auto-sync=false", "--backup-keep=10"]).unwrap();
+    assert_eq!(
+        inv.command,
+        Command::Game(GameCommand::Options {
+            game: "elden-ring".into(),
+            auto_sync: Some(false),
+            backup_keep: Some(10),
+        })
+    );
+}
+
+#[test]
+fn enforces_security_guards_on_password_and_empty_confirmation() {
+    for bad in [
+        vec!["login", "--password", "12345678"],
+        vec!["login", "-p", "12345678"],
+        vec!["login", "--password=12345678"],
+        vec!["password", "--passwd", "12345678"],
+    ] {
+        let err = parse_args(bad).unwrap_err();
+        assert_eq!(err.code, exit_code::USAGE);
+    }
+
+    // 禁止無條件布林確認清空，必須帶入核心核發的確認 token
+    let err = parse_args(["sync", "g1", "--confirm-empty"]).unwrap_err();
+    assert_eq!(err.code, exit_code::USAGE);
+    let err = parse_args(["upload", "g1", "--confirm-empty"]).unwrap_err();
+    assert_eq!(err.code, exit_code::USAGE);
+
+    // Token 必須綁定單一遊戲
+    let err = parse_args(["sync", "--confirm-empty-token", "tok"]).unwrap_err();
+    assert_eq!(err.code, exit_code::USAGE);
+
+    // SecretString 不可透過 Debug 洩漏
+    let secret = SecretString::new("top-secret".into());
+    assert_eq!(format!("{secret:?}"), "[REDACTED]");
+
+    assert_eq!(
+        TokenStorePreference::parse("secret-service").unwrap(),
+        TokenStorePreference::SecretService
+    );
+}
+
+#[test]
+fn xdg_paths_and_daemon_socket_follow_linux_conventions() {
+    let cwd = Path::new("/tmp");
+    let home = Path::new("/home/player");
+    let root = resolve_data_dir_with(None, None, Some(Path::new("/var/data")), Some(home), cwd).unwrap();
+    assert_eq!(root, PathBuf::from("/var/data/savehub"));
+
+    let sock = resolve_daemon_socket_with(Some(Path::new("/run/user/1000")), &root);
+    assert_eq!(sock, PathBuf::from("/run/user/1000/savehub/savehubd.sock"));
+}
+
+#[cfg(unix)]
+#[test]
+fn app_context_initializes_private_data_dir_and_enforces_single_instance_and_token_perms() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let temp = tempfile::tempdir().unwrap();
+    let data_dir = temp.path().join("savehub-data");
+    let global = GlobalOptions {
+        data_dir: Some(data_dir.clone()),
+        json: false,
+        yes: true,
+    };
+
+    let ctx = AppContext::open(global.clone(), Some(TokenBackend::File)).unwrap();
+    assert!(!ctx.engine.api.logged_in());
+    assert!(ctx.paths.db_path.exists());
+    let dir_mode = fs::metadata(&data_dir).unwrap().permissions().mode() & 0o777;
+    assert_eq!(dir_mode, 0o700);
+    let db_mode = fs::metadata(&ctx.paths.db_path).unwrap().permissions().mode() & 0o777;
+    assert_eq!(db_mode, 0o600);
+
+    // 同一個資料目錄同時開啟第二個 AppContext 必須被單實例鎖擋下
+    let second = AppContext::open(global, Some(TokenBackend::File));
+    assert!(second.is_err());
+
+    let paths = DataPaths::from_root(data_dir.clone());
+    assert!(InstanceLock::acquire(&paths.lock_path).is_err());
+    drop(ctx);
+
+    // 關閉後測試檔案憑證後端與權限防護
+    let store = LinuxTokenStore::new(&data_dir, paths.token_file_path.clone(), TokenBackend::File);
+    store.save(Some("refresh-token-value")).unwrap();
+    assert_eq!(store.load().as_deref(), Some("refresh-token-value"));
+    assert_eq!(
+        load_token_file(&paths.token_file_path).unwrap().as_deref(),
+        Some("refresh-token-value")
+    );
+    fs::set_permissions(&paths.token_file_path, fs::Permissions::from_mode(0o644)).unwrap();
+    assert!(store.verify_storage().is_err());
+    fs::set_permissions(&paths.token_file_path, fs::Permissions::from_mode(0o600)).unwrap();
+    save_token_file(&paths.token_file_path, None).unwrap();
+    assert!(!paths.token_file_path.exists());
+}
+
+#[test]
+fn watch_fingerprint_tracks_save_files_without_reading_savehub_internals() {
+    let temp = tempfile::tempdir().unwrap();
+    let save = temp.path().join("game-save");
+    fs::create_dir_all(save.join(".savehub/backups")).unwrap();
+    fs::write(save.join("save01.dat"), "abc").unwrap();
+    fs::write(save.join(".savehub/backups/old"), "123").unwrap();
+
+    let before = fingerprint_target(&save, Kind::Directory).unwrap();
+    fs::write(save.join(".savehub/backups/new"), "456").unwrap();
+    assert_eq!(before, fingerprint_target(&save, Kind::Directory).unwrap());
+
+    fs::write(save.join("save01.dat"), "abcdef").unwrap();
+    assert_ne!(before, fingerprint_target(&save, Kind::Directory).unwrap());
+}
