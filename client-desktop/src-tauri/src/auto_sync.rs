@@ -202,6 +202,10 @@ pub fn run(
                     .map(|err| format!("部分存檔位置暫時無法即時監看，將以定期掃描補上：{err}")),
                 None => Some("無法啟動檔案監看，將以每分鐘輪詢與定期掃描同步，並持續重試".into()),
             };
+            if rebuild_requested && watcher_error.is_none() {
+                // 尚未到退避時間重建前，先保留錯誤提示避免輪詢時閃爍消失
+                watcher_error = Some("檔案監看回報異常，將於下一次監看重整時重建並補掃描".into());
+            }
             watched = wanted;
 
             if do_poll {
