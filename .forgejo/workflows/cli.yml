@@ -1,8 +1,8 @@
 name: cli
 
 # 目前沒有 runner，只保留手動觸發；有 runner 後再加回 push 與 pull_request，並以 paths 限制為 client-cli/、crates/、Cargo.toml 與 Cargo.lock
-# Linux CLI 仍由其他工作補齊實作；此 workflow 只檢查並建置目前 workspace 內的 savehub-cli。
-# 產物檔名待後續確認。job 工作區獨立，建置結果上傳為 Forgejo 站內 artifact，不做公開發布。
+# Cargo 套件名為 savehub-cli，建置產出的執行檔名稱為 savehub。
+# job 工作區獨立，建置結果上傳為 Forgejo 站內 artifact，不做公開發布。
 on:
   workflow_dispatch:
 
@@ -19,9 +19,9 @@ jobs:
       - run: curl -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal
       - run: ~/.cargo/bin/cargo test -p savehub-cli --locked
       - run: ~/.cargo/bin/cargo build --release -p savehub-cli --locked
-      - run: mkdir -p dist && cp target/release/savehub-cli dist/savehub-cli && ls -l dist
+      - run: mkdir -p dist && cp target/release/savehub dist/savehub && ls -l dist
       - uses: https://data.forgejo.org/actions/upload-artifact@v4
         with:
           name: savehub-cli
-          path: dist/savehub-cli
+          path: dist/savehub
           if-no-files-found: error

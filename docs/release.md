@@ -155,7 +155,7 @@ cd client-android
 
 ## Linux CLI
 
-計劃中的 Linux 第一版是 CLI，套件名稱為 `savehub-cli`。另一項工作可能仍在補齊指令；目前 `master` 上的 CLI 仍可能只是骨架。**產物檔名待後續確認。**
+計劃中的 Linux 第一版是 CLI，Cargo 套件名稱為 `savehub-cli`，執行檔名稱為 `savehub`。
 
 預定建置：
 
@@ -163,7 +163,7 @@ cd client-android
 cargo build --release -p savehub-cli --locked
 ```
 
-預期執行檔目前暫寫為 `target/release/savehub-cli`。`package.yml` 暫做成 `savehub-cli-linux.tar.gz`。在 CLI 功能完成、檔名確認並實際跑過建置前，不要把它當成可交付的 Linux 發行版。
+預期執行檔為 `target/release/savehub`。`package.yml` 會將 `savehub` 打包成 `savehub-cli-linux.tar.gz`。在實際跑過建置與驗證前，不要把它當成可交付的 Linux 發行版。
 
 Linux 第一版不做 daemon、systemd service 或自動更新。
 
@@ -172,7 +172,7 @@ Linux 第一版不做 daemon、systemd service 或自動更新。
 有 runner 之後，可手動觸發 [`package.yml`](../.forgejo/workflows/package.yml)。各 job 工作區獨立，完成後到該次 Actions 執行頁取回站內 artifact：
 
 - `savehub-api`
-- `savehub-cli-linux`（檔名待確認）
+- `savehub-cli-linux`（內含 `savehub` 執行檔）
 - `savehub-android-debug`
 - `savehub-windows-nsis`（需要 Windows runner）
 
