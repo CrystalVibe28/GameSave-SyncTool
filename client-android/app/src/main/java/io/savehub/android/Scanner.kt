@@ -47,6 +47,20 @@ internal fun fold(name: String) = buildString {
   }
 }
 
+// 讓只差大小寫的目錄都採用先出現的寫法；伺服器會拒絕混用，因為它們在 Windows 上會合併。
+internal fun alignDirectories(paths: List<String>): List<String> {
+  val seen = mutableMapOf<String, String>()
+  return paths.map { path ->
+    val parts = path.split('/')
+    var parent = ""
+    for (part in parts.dropLast(1)) {
+      val next = childPath(parent, part)
+      parent = seen.getOrPut(fold(next)) { next }
+    }
+    childPath(parent, parts.last())
+  }
+}
+
 class TargetRules(target: Target) {
   private val includes = if (target.directory) patterns(target.includes) else emptyList()
   private val excludes = if (target.directory) patterns(target.excludes) else emptyList()

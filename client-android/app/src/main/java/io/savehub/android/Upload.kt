@@ -18,7 +18,8 @@ data class Review(
   val first: Set<String>,
   val remoteChanges: Set<String>,
   val downloadOnly: Boolean,
-  val remoteRemoved: Map<String, List<String>> = emptyMap()
+  val remoteRemoved: Map<String, List<String>> = emptyMap(),
+  val excluded: Map<String, List<JSONObject>> = emptyMap()
 ) {
   val willConflict get() = remoteChanges.isNotEmpty() && !downloadOnly
   val downloadKeys: Set<String> get() {
@@ -76,26 +77,27 @@ class Upload(private val library: Library, private val api: Api, private val doc
     val emptied = mutableSetOf<String>()
     val removed = mutableListOf<String>()
     val remoteRemoved = mutableMapOf<String, List<String>>()
+    val excluded = mutableMapOf<String, List<JSONObject>>()
     var changed = 0
     var localChanges = false
     for (part in scan.targets) {
       val key = part.target.key
       val ours = part.entries.associate { it.path to it.hash }
-      // 上傳差異使用完整清單（含因新規則停止同步的路徑），三方比對則套用目前的篩選規則。
       val rows = remote[key].orEmpty()
-      val raw = rows.associate { it.getString("path") to it.getString("hash") }
       val theirs = remoteFiles(part.target, rows).mapValues { it.value.hash }
+      // 遠端被規則排除的檔案不參與比較，上傳時原樣帶入，否則伺服器會當成刪除。
+      excluded[key] = rows.filter { it.getString("path") !in theirs }
+      // 可比較的內容相同就會送出與遠端一致的清單；只剩被排除檔案的未連結目標也由伺服器直接連結。
+      if (ours == theirs) continue
       val localOnly = (ours.keys - theirs.keys).sorted().map { "$key/$it" }
       if (localOnly.isNotEmpty()) remoteRemoved[key] = localOnly
-      if (ours == raw) continue
-      changed += ours.count { (path, hash) -> raw[path] != hash }
-      removed += (raw.keys - ours.keys).map { "$key/$it" }
+      changed += ours.count { (path, hash) -> theirs[path] != hash }
+      removed += (theirs.keys - ours.keys).map { "$key/$it" }
       if (ours.isEmpty()) emptied += key
-      if (raw.isNotEmpty() && (key in unlinked || base == null || part.target.id in linking)) {
+      if (rows.isNotEmpty() && (key in unlinked || base == null || part.target.id in linking)) {
         first += key
         continue
       }
-      if (ours == theirs) continue
       if (key !in remote) {
         localChanges = true
         continue
@@ -110,7 +112,7 @@ class Upload(private val library: Library, private val api: Api, private val doc
     val downloadOnly = first.any { it in emptied } ||
       (first.isEmpty() && remoteChanges.isNotEmpty() && !localChanges && !downloadWillRemove)
     return Review(scan.copy(game = game), removed.sorted(), changed, emptied, latest?.let(::versionOf),
-      base, unlinked, first, remoteChanges, downloadOnly, remoteRemoved)
+      base, unlinked, first, remoteChanges, downloadOnly, remoteRemoved, excluded)
   }
 
   fun submit(review: Review) {
@@ -135,11 +137,17 @@ class Upload(private val library: Library, private val api: Api, private val doc
     val targets = JSONArray()
     val blobs = mutableMapOf<String, Entry>()
     for (part in current.targets) {
+      val carried = review.excluded[part.target.key].orEmpty()
+      val paths = alignDirectories(part.entries.map { it.path } + carried.map { it.getString("path") })
       val entries = JSONArray()
-      for (entry in part.entries) {
-        entries.put(JSONObject().put("path", entry.path).put("hash", entry.hash)
+      for ((path, entry) in paths.zip(part.entries)) {
+        entries.put(JSONObject().put("path", path).put("hash", entry.hash)
           .put("size", entry.size).put("modifiedAt", entry.modifiedAt))
         blobs[entry.hash] = entry
+      }
+      for ((path, item) in paths.drop(part.entries.size).zip(carried)) {
+        entries.put(JSONObject().put("path", path).put("hash", item.getString("hash"))
+          .put("size", item.getLong("size")).put("modifiedAt", item.getString("modifiedAt")))
       }
       val target = JSONObject().put("key", part.target.key).put("entries", entries)
       if (part.target.key in review.emptied) target.put("confirmEmpty", true)
@@ -170,7 +178,7 @@ class Upload(private val library: Library, private val api: Api, private val doc
     }
     val hashes = created.getJSONArray("missingBlobHashes")
     val missing = List(hashes.length()) { i ->
-      checkNotNull(blobs[hashes.getString(i)]) { "伺服器要求了清單以外的檔案" }
+      checkNotNull(blobs[hashes.getString(i)]) { "伺服器缺少本機未同步的檔案，無法完成上傳" }
     }
     val limit = created.getLong("maxUploadBytes").coerceAtMost(2L * 1024 * 1024)
     check(limit > 0)

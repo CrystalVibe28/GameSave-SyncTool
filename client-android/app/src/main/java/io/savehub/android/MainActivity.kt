@@ -475,12 +475,13 @@ private fun ConfirmUpload(model: SaveHubModel, review: Review) {
           LazyColumn(Modifier.heightIn(max = 180.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
             items(review.removed) { path -> Hint("移除　$path") }
           }
+          Hint("若這些檔案先前被排除、最近才重新納入同步，請取消並改用「下載最新版」取得，避免從遠端移除。")
         }
         if (needsConfirm) {
           val confirmLabel = if (review.emptied.isNotEmpty()) {
             "我確認上傳的版本會清空目標「${review.emptied.joinToString("、")}」，並從遠端移除上述檔案"
           } else {
-            "我確認上傳的版本要從遠端移除上述 ${review.removed.size} 個檔案（含因排除規則停同步的路徑）"
+            "我確認上傳的版本要從遠端移除上述 ${review.removed.size} 個檔案"
           }
           Row(verticalAlignment = Alignment.CenterVertically) {
             Checkbox(checked = confirmed, onCheckedChange = { confirmed = it })
