@@ -4,13 +4,18 @@ export type Kind = "file" | "directory";
 
 export interface Summary {
   id: string;
+  deviceId: string;
   deviceName: string;
+  /** completed、conflicted 等伺服器端版本狀態。 */
+  status: string;
   pinned: boolean;
   fileCount: number;
   totalBytes: number;
   latestFileModifiedAt: string | null;
   createdAt: string;
   completedAt: string | null;
+  /** 寬限期版本預定永久刪除的時間；未進入寬限期時為 null。 */
+  purgeAt: string | null;
 }
 
 export type Status =
@@ -61,6 +66,7 @@ export interface AppState {
   deviceId: string;
   deviceName: string;
   offline: string | null;
+  watcherError: string | null;
   games: Game[];
 }
 
@@ -105,6 +111,8 @@ export interface Retention {
   keepDailyDays: number;
 }
 
+export type HistoryStatus = "completed" | "conflicted" | "trashed";
+
 /** 對應 src-tauri/src/main.rs 的命令。 */
 export const api = {
   state: () => invoke<AppState>("state"),
@@ -140,8 +148,8 @@ export const api = {
     invoke<void>("set_options", { gameId, autoSync, backupKeep }),
   retention: (gameId: string) => invoke<Retention>("retention", { gameId }),
   setRetention: (gameId: string, value: Retention) => invoke<Retention>("set_retention", { gameId, value }),
-  history: (gameId: string, page: number) =>
-    invoke<{ snapshots: Summary[]; meta: { totalPages: number } }>("history", { gameId, page }),
+  history: (gameId: string, page: number, status: HistoryStatus = "completed") =>
+    invoke<{ snapshots: Summary[]; meta: { totalPages: number } }>("history", { gameId, page, status }),
   backups: (gameId: string) => invoke<Backup[]>("backups", { gameId }),
   pin: (source: Source, pinned: boolean) => invoke<void>("pin", { source, pinned }),
   preview: (gameId: string, source: Source) => invoke<Preview>("preview", { gameId, source }),
@@ -153,7 +161,8 @@ export const api = {
     invoke<Status>("choose", { gameId, keys, useRemote, snapshotId, token }),
   publish: (gameId: string, snapshotId: string, expectedLatest: string) =>
     invoke<Status>("publish", { gameId, snapshotId, expectedLatest }),
-  conflicts: (gameId: string) => invoke<Conflict[]>("conflicts", { gameId }),
+  conflicts: (gameId: string) =>
+    invoke<{ localConflictId: string | null; conflicts: Conflict[] }>("conflicts", { gameId }),
   resolve: (gameId: string, conflictId: string, keepLocal: boolean, expectedLatest: string) =>
     invoke<Status>("resolve", { gameId, conflictId, keepLocal, expectedLatest }),
 };

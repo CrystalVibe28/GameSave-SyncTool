@@ -36,9 +36,13 @@ pub fn report(engine: &Engine, remote: &Mutex<Remote>, version: &str) -> Result<
     let host = authority.rsplit_once(':').map_or(authority, |(host, _)| host);
     private.push((host.into(), "<伺服器>"));
 
-    let (games, error) = {
+    let (games, error, watcher_error) = {
         let remote = remote.lock().unwrap_or_else(|e| e.into_inner());
-        (remote.games.clone(), remote.error.clone())
+        (
+            remote.games.clone(),
+            remote.error.clone(),
+            remote.watcher_error.clone(),
+        )
     };
     let mut rows = Vec::new();
     for game in games {
@@ -71,6 +75,7 @@ pub fn report(engine: &Engine, remote: &Mutex<Remote>, version: &str) -> Result<
         "arch": std::env::consts::ARCH,
         "loggedIn": engine.api.logged_in(),
         "connectionError": error.map(|e| redact(&e, &private)),
+        "watcherError": watcher_error.map(|e| redact(&e, &private)),
         "games": rows,
     }))
 }
