@@ -59,17 +59,17 @@
 
 ## Phase 5：公共遊戲清單庫
 
-- 公共 metadata service。
+- 內建於自架 server 的規則清單（ADR-018），不另建公有服務。
 - 遊戲名稱搜尋。
 - 引擎 / 存檔位置 / patterns。
 - 規則套用。
-- 使用者提交與審核。
+- 使用者投稿，由 NAS 管理員以本機指令審核、匯入與匯出。
 
 ## Phase 6：後期強化
 
 - Linux daemon。
 - Android WorkManager。
-- WebSocket 即時通知。
+- WebSocket 即時通知（server 與契約見 ADR-019，各平台 client 另行串接）。
 - Snapshot 備註、單檔還原、遊戲封存、整款匯出。
 - 定期完整性巡檢、NAS 通知。
 - quota。

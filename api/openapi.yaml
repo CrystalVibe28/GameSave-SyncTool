@@ -28,6 +28,9 @@ info:
 
     Client 以 `GET /api/v1/games` 輪詢，一次取得所有遊戲的最新版、設定版本與未解決衝突數。
 
+    `GET /api/v1/events` 另以 WebSocket 提示有資料變更，讓 client 提早重讀。它只是加速，client 必須保留輪詢：
+    連線可能被拒絕或中斷，部分變更（例如 blob 遺失狀態）也不會提示。
+
     ## 重試
 
     網路錯誤、429 與 5xx 可重試，有 `Retry-After` 時依其等待；其餘 4xx 不可原樣重試。
@@ -66,8 +69,12 @@ tags:
     description: Snapshot 保留策略
   - name: conflicts
     description: 衝突偵測與解決
+  - name: events
+    description: 即時通知（WebSocket）
   - name: health
     description: 健康檢查
+  - name: game-catalog
+    description: 遊戲規則清單（部署於本機 NAS 的已核准規則查詢與投稿）
 
 # ──────────────────────────────────────────────
 # Paths
@@ -1502,6 +1509,80 @@ paths:
               schema:
                 $ref: "#/components/schemas/Error"
 
+  # ── Events ──────────────────────────────────
+  /api/v1/events:
+    get:
+      operationId: subscribeEvents
+      tags: [events]
+      summary: 以 WebSocket 接收資料變更提示
+      description: |
+        以 WebSocket（RFC 6455）握手升級，生產環境使用 `wss://`。與其他端點相同，access token 只能放在握手請求的
+        `Authorization` 標頭；不接受 URL 參數或 subprotocol。沒有 subprotocol，也不支援壓縮。
+
+        Server 只送文字訊息，每則是一個 `ChangeEvent`。Client 不可送出任何文字或二進位訊息，否則以 1008 關閉。
+
+        ## 使用方式
+
+        1. 第一則訊息固定是 `resync`，代表訂閱已生效；收到時重讀所有資料。之後任何時候都可能再收到。
+        2. 收到其他事件時重讀對應的資料。事件只含 ID，可能重複、合併或亂序，也包含自己造成的變更，
+           不可當成資料本身或同步依據。收到不認得的 `type` 時視同 `resync`。
+        3. 短時間內的多則事件應合併成一次重讀。
+        4. 保留輪詢。連線期間可降低頻率，但不可停止。
+
+        ## 心跳
+
+        Server 至少每 30 秒送一次 ping，10 秒內沒有 pong 或寫入停滯就中斷。
+        Client 應視 75 秒內沒有收到任何 frame 為斷線；無法觀察 ping 的函式庫改由 client 定期送 ping。
+
+        ## 關閉碼
+
+        | 碼 | 意義 | Client 處理 |
+        |---|---|---|
+        | 1001 | Server 正在關閉 | 退避後重連 |
+        | 1008 | Client 送出了資料訊息 | 修正 client |
+        | 1013 | 通知來源暫時中斷 | 退避後重連 |
+        | 4401 | Access token 已過期、換新、登出或裝置被撤銷 | 若 refresh 正在進行，等它完成；否則 token 仍有效就直接重連，已失效則先 refresh，失敗需重新登入 |
+        | 4409 | 同一裝置建立了較新的連線 | 不要自動重連 |
+
+        連線與握手時的 access token 同壽命（最長 15 分鐘），refresh 後必須以新 token 重連。
+        其他斷線一律以指數退避加隨機延遲重連（建議 1 秒起、上限 60 秒）。
+
+        ## 上限
+
+        每台裝置一條連線，新連線確認可用後才取代舊連線，失敗的握手不影響舊連線。
+        每位使用者 16 條，整個 server 256 條，握手中與尚未關閉完成的連線也計入。
+      responses:
+        "101":
+          description: 已升級為 WebSocket；之後的每則文字訊息都是一個 ChangeEvent
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ChangeEvent"
+        "400":
+          description: WebSocket 握手標頭無效（純文字內容）
+        "401":
+          description: 未授權
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "403":
+          description: 帶有 `Origin` 標頭且與主機不符（純文字內容）
+        "426":
+          description: 不是 WebSocket 升級請求（純文字內容）
+        "429":
+          description: 連線數已達上限（too_many_connections），依 `Retry-After` 等待並繼續輪詢
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "503":
+          description: 通知來源暫時中斷或 server 正在關閉（events_unavailable），依 `Retry-After` 等待並繼續輪詢
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+
   # ── Health ──────────────────────────────────
   /api/v1/health:
     get:
@@ -1538,6 +1619,231 @@ paths:
             application/json:
               schema:
                 $ref: "#/components/schemas/HealthResponse"
+
+  # ── Game Catalog ────────────────────────────
+  /api/v1/game-catalog/entries:
+    get:
+      operationId: listGameCatalogEntries
+      tags: [game-catalog]
+      summary: 搜尋已核准的遊戲規則（依名稱、別名、平台）
+      description: |
+        查詢本 NAS 已核准的遊戲規則：隨 server 內建，或由 NAS 管理者以本機指令審核通過或匯入。
+        投稿一律預設 `pending`，未經管理員審核通過的內容絕不會出現在此端點。
+
+        完全由本機資料庫回應，不外連。需要離線快取或交給 Rust `Detector` 時，請改用 `GET /api/v1/game-catalog/bundle` 取得整份清單。
+
+        規則只作提示，client 套用前必須由使用者明確確認；審核、拒絕、匯入與匯出只開放 NAS 本機指令 `savehub-api catalog`，不提供 HTTP 審核端點。
+      parameters:
+        - name: q
+          in: query
+          schema:
+            type: string
+            maxLength: 128
+          description: 搜尋字串；不分大小寫比對遊戲名稱、清單 `id`（slug）、`engine` 或任一別名的子字串，省略或空字串時不篩選
+        - name: platform
+          in: query
+          schema:
+            type: string
+            enum:
+              - windows
+              - linux
+          description: 依平台篩選（回傳含至少一個該平台 profile 的完整 `CatalogGame`；平台值與 Rust `catalog::Platform` 對齊）
+        - $ref: "#/components/parameters/Page"
+        - $ref: "#/components/parameters/PerPage"
+      responses:
+        "200":
+          description: 已核准規則清單與目前清單 revision
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/GameCatalogEntryListResponse"
+        "400":
+          description: 查詢參數錯誤（validation_error）
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "401":
+          description: Token 無效或過期
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+
+  /api/v1/game-catalog/bundle:
+    get:
+      operationId: getGameCatalogBundle
+      tags: [game-catalog]
+      summary: 下載完整的已核准清單
+      description: |
+        Body 就是 Rust `Catalog` JSON（`schemaVersion`、`revision`、`games`），沒有外層，可直接交給 `Catalog::from_json_str`
+        並存成離線快取。內容與 `savehub-api catalog export` 相同，不含待審或已駁回的投稿。
+
+        `revision` 只能與同一台 server 先前的值比較，與 client 內建清單的 `revision` 無關；不同時就整份取代快取。
+        只想知道是否有更新時，以 `GET /api/v1/game-catalog/entries?perPage=1` 讀取 `revision` 即可。
+      responses:
+        "200":
+          description: 完整的已核准清單，最大 4 MiB
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/CatalogBundle"
+        "401":
+          description: Token 無效或過期
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+
+  /api/v1/game-catalog/entries/{entryId}:
+    get:
+      operationId: getGameCatalogEntry
+      tags: [game-catalog]
+      summary: 取得單一已核准遊戲規則
+      parameters:
+        - name: entryId
+          in: path
+          required: true
+          schema:
+            type: string
+            format: uuid
+          description: Server 已核准規則 ID（回應包裝上的 `id`，非清單 slug）
+      responses:
+        "200":
+          description: 已核准規則
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/GameCatalogEntry"
+        "401":
+          description: Token 無效或過期
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "404":
+          description: 已核准規則不存在（game_catalog_entry_not_found）
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+
+  /api/v1/game-catalog/submissions:
+    post:
+      operationId: createGameCatalogSubmission
+      tags: [game-catalog]
+      summary: 投稿遊戲規則（預設待審）
+      description: |
+        提交一筆與 Rust `CatalogGame` 完全同格式的 metadata 供 NAS 管理者審核。
+
+        - 投稿狀態一律由 server 設為 `pending`；body 不接受 `status` 欄位或任何未定義欄位（`additionalProperties: false`）。
+        - 僅 NAS 管理者可在本機使用 `savehub-api catalog approve` 或 `reject` 審核；審核通過前不會進入一般搜尋。
+        - 只接受 metadata：拒絕腳本/可執行檔路徑、個人絕對路徑（`/...`、`~`、`C:\...`、反斜線、UNC）、環境變數路徑、
+          非 `https://` 或含帳密的來源網址、疑似憑證或私鑰字串，以及不符合跨平台 glob 子集的 pattern。不接受任何真實存檔內容。
+        - 單次請求 JSON 上限 256 KiB。
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/CatalogGame"
+      responses:
+        "201":
+          description: 投稿成功，狀態固定為 pending
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/GameCatalogSubmission"
+        "400":
+          description: 驗證失敗（validation_error）
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "401":
+          description: Token 無效或過期
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "409":
+          description: 同使用者已有相同清單 `id`（slug）的待審核投稿（game_catalog_duplicate_submission）
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "429":
+          description: 投稿過於頻繁（每小時最多 60 筆，rate_limited）
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+    get:
+      operationId: listMyGameCatalogSubmissions
+      tags: [game-catalog]
+      summary: 查看本人投稿狀態
+      description: 只回傳目前登入使用者自己的投稿（依建立時間新到舊排序）；不會回傳其他使用者的投稿或身分。
+      parameters:
+        - name: status
+          in: query
+          schema:
+            $ref: "#/components/schemas/GameCatalogSubmissionStatus"
+          description: 依狀態篩選；省略時回傳所有本人投稿
+        - $ref: "#/components/parameters/Page"
+        - $ref: "#/components/parameters/PerPage"
+      responses:
+        "200":
+          description: 本人投稿列表
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/GameCatalogSubmissionListResponse"
+        "400":
+          description: 查詢參數錯誤
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "401":
+          description: Token 無效或過期
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+
+  /api/v1/game-catalog/submissions/{submissionId}:
+    get:
+      operationId: getMyGameCatalogSubmission
+      tags: [game-catalog]
+      summary: 查看本人單筆投稿狀態
+      description: 只能讀取自己的投稿；存取他人投稿 ID 一律回 404。
+      parameters:
+        - name: submissionId
+          in: path
+          required: true
+          schema:
+            type: string
+            format: uuid
+          description: 投稿 ID
+      responses:
+        "200":
+          description: 投稿內容與審核狀態
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/GameCatalogSubmission"
+        "401":
+          description: Token 無效或過期
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "404":
+          description: 投稿不存在或不屬於目前使用者（game_catalog_submission_not_found）
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
 
 # ──────────────────────────────────────────────
 # Components
@@ -1711,6 +2017,13 @@ components:
         - conflict_not_found
         - conflict_already_resolved
         - conflict_open
+        # Game Catalog
+        - game_catalog_entry_not_found
+        - game_catalog_submission_not_found
+        - game_catalog_duplicate_submission
+        # Events
+        - events_unavailable
+        - too_many_connections
         # General
         - validation_error
         - not_found
@@ -2673,6 +2986,36 @@ components:
           format: uuid
           description: 使用者看到的最新版 ID；與目前不符時拒絕
 
+    # ── Events ────────────────────────────────
+    ChangeEvent:
+      type: object
+      description: 資料變更提示，只說明該重讀什麼。日後可能增加 `type` 與欄位，client 必須容忍。
+      required:
+        - type
+      properties:
+        type:
+          type: string
+          description: |
+            - `resync`：可能漏掉提示，重讀所有資料；唯一沒有 `gameId` 的事件
+            - `game.changed`：`GET /games` 中的資料已改變，含建立、改名、刪除、救回、最新版、設定版本與保留設定
+            - `target.changed`：同步目標或任一裝置的綁定已改變
+            - `snapshot.changed`：版本歷史已改變，含完成、發布、釘選、移入寬限期與清除
+            - `conflict.changed`：衝突已建立、解決或清除
+          examples:
+            - resync
+            - game.changed
+            - target.changed
+            - snapshot.changed
+            - conflict.changed
+        gameId:
+          type: string
+          format: uuid
+          description: 受影響的遊戲；重讀時可能已不存在（404）
+      examples:
+        - type: resync
+        - type: game.changed
+          gameId: 0197b2c4-5d6e-7f80-9a1b-2c3d4e5f6071
+
     # ── Health Response ───────────────────────
     HealthResponse:
       type: object
@@ -2701,3 +3044,363 @@ components:
               enum:
                 - ok
                 - error
+
+    # ── Game Catalog ──────────────────────────
+    # 以下 Catalog* 資料結構與 Rust savehub-core `catalog` 模組（catalog.rs）逐欄位對齊：
+    # serde camelCase、deny_unknown_fields（對應 additionalProperties: false 與 server DisallowUnknownFields）。
+    CatalogSlug:
+      type: string
+      minLength: 1
+      maxLength: 64
+      pattern: "^[a-z0-9][a-z0-9-]{0,63}$"
+      description: 清單識別 slug（小寫英數字開頭，其餘為小寫英數字或 `-`），對應 Rust `CatalogGame.id` 或 `RuleProfile.id`
+
+    CatalogSourceKind:
+      type: string
+      enum:
+        - official_support
+        - official_wiki
+        - official_forum
+        - official_store
+        - runtime_source
+        - community_reference
+      description: 公開來源類型（對應 Rust `SourceKind`）
+
+    CatalogSourceReference:
+      type: object
+      additionalProperties: false
+      required:
+        - url
+        - title
+        - kind
+        - verifiedAt
+      properties:
+        url:
+          type: string
+          minLength: 9
+          maxLength: 2048
+          pattern: "^https://"
+          description: 公開來源網址，必須為 `https://`、不可含空白或帳密 userinfo（如 `user:pass@`）。僅作引用顯示，server 永不主動連線
+        title:
+          type: string
+          minLength: 1
+          maxLength: 200
+        kind:
+          $ref: "#/components/schemas/CatalogSourceKind"
+        verifiedAt:
+          type: string
+          pattern: "^[0-9]{4}-[0-9]{2}-[0-9]{2}$"
+          description: 核實日期 `YYYY-MM-DD`（月份 1–12、日 1–31）
+
+    CatalogTarget:
+      type: object
+      additionalProperties: false
+      description: 對應 Rust `TargetTemplate`（`relativePath` 相對於 profile 的 anchor，空字串代表 anchor 本身，不可填 `.`）
+      required:
+        - key
+        - kind
+        - relativePath
+      properties:
+        key:
+          $ref: "#/components/schemas/SyncTargetKey"
+          description: 同步目標 key；同一 profile 內唯一
+        kind:
+          type: string
+          enum:
+            - file
+            - directory
+        relativePath:
+          type: string
+          maxLength: 1024
+          description: |
+            相對於 profile anchor 的 POSIX 相對路徑；`kind=directory` 時可用空字串 `""` 代表 anchor 本身。
+            拒絕：開頭或結尾 `/`、空片段、`.`、`..`、以空白或 `.` 結尾的片段、反斜線、控制字元、`< > : " | ? *`、任一層 `.savehub`，
+            以及 `~`、`$`、`%`；每段最多 255 bytes，全長最多 1024 bytes。
+            `kind=file` 時不可為空，且副檔名不可為 `.exe`、`.bat`、`.cmd`、`.ps1`、`.sh`、`.bash`、`.msi`、`.dll`、`.com`、`.scr`。
+            同一 profile 內各 target 的 `relativePath` 不可互相重疊（前綴目錄關係視為重疊，大小寫不敏感）。
+        includePatterns:
+          type: array
+          minItems: 1
+          maxItems: 100
+          default:
+            - "**/*"
+          description: 省略時預設 `["**/*"]`；不可為空陣列 `[]`，也不可以 `./` 開頭或含 `..` 片段
+          items:
+            $ref: "#/components/schemas/GlobPattern"
+        excludePatterns:
+          type: array
+          maxItems: 100
+          default: []
+          items:
+            $ref: "#/components/schemas/GlobPattern"
+
+    CatalogProfile:
+      type: object
+      additionalProperties: false
+      description: 對應 Rust `RuleProfile`；跨欄位限制與 Rust `validate_profile` 一致
+      required:
+        - id
+        - platforms
+        - base
+        - targets
+      properties:
+        id:
+          $ref: "#/components/schemas/CatalogSlug"
+          description: Profile ID；同一遊戲的 `profiles` 內唯一
+        platforms:
+          type: array
+          minItems: 1
+          maxItems: 2
+          uniqueItems: true
+          items:
+            type: string
+            enum:
+              - windows
+              - linux
+          description: 對齊 Rust `catalog::Platform`（目前僅 `windows` 與 `linux`；與平台基底交叉限制同 Rust）
+        runtime:
+          type: string
+          enum:
+            - native
+            - proton
+          default: native
+          description: `proton` 時必須 `base=proton_user`、`platforms=["linux"]` 且遊戲帶有 `steamAppId`；`native` 不可使用 `proton_user`
+        base:
+          type: string
+          enum:
+            - user_profile
+            - documents
+            - app_data
+            - local_app_data
+            - home
+            - xdg_data_home
+            - game_root
+            - proton_user
+          description: 基底目錄類型（`LocationBase`）。`user_profile`/`documents`/`app_data`/`local_app_data` 不可配 Linux；`home`/`xdg_data_home` 不可配 Windows
+        anchorPath:
+          type: string
+          maxLength: 1024
+          default: ""
+          description: 相對於 `base` 的相對路徑，空字串 `""` 代表 `base` 目錄本身（不可填 `.`）
+        markers:
+          type: array
+          maxItems: 16
+          default: []
+          description: 相對於 anchor 的識別檔或目錄相對路徑（不可為空字串）
+          items:
+            type: string
+            minLength: 1
+            maxLength: 1024
+        installDirNames:
+          type: array
+          maxItems: 8
+          default: []
+          description: 遊戲安裝目錄單層資料夾名稱（不可含 `/`），僅 `base=game_root` 時允許非空
+          items:
+            type: string
+            minLength: 1
+            maxLength: 255
+        targets:
+          type: array
+          minItems: 1
+          maxItems: 32
+          items:
+            $ref: "#/components/schemas/CatalogTarget"
+        note:
+          type: string
+          minLength: 1
+          maxLength: 512
+          description: 選填說明（1–512 字，無控制字元）；省略時 JSON 不含此欄位，不可為空字串或 null
+
+    CatalogGame:
+      type: object
+      additionalProperties: false
+      description: 對應 Rust `CatalogGame`；投稿與 `entries[].game` 共用的完整 metadata 結構
+      required:
+        - id
+        - name
+        - kind
+        - sources
+        - profiles
+      properties:
+        id:
+          $ref: "#/components/schemas/CatalogSlug"
+          description: 清單遊戲識別（如 `rpg-maker-mv`）；在一份 Catalog 內唯一，也是 server 核准與匯入更新的識別鍵
+        name:
+          type: string
+          minLength: 1
+          maxLength: 128
+          description: 遊戲或引擎名稱（不可含控制字元、絕對路徑、反斜線或疑似憑證字串）
+        aliases:
+          type: array
+          maxItems: 32
+          default: []
+          description: 別名；每筆 1–128 字，不可與 `name` 或其他別名不分大小寫重複
+          items:
+            type: string
+            minLength: 1
+            maxLength: 128
+        engine:
+          type: string
+          minLength: 1
+          maxLength: 64
+          description: 選填引擎名稱；省略時輸出 JSON 不含此欄位，不可為空字串
+        kind:
+          type: string
+          enum:
+            - game
+            - engine
+          description: 條目種類（對應 Rust `EntryKind`，JSON 欄位名為 `kind`）
+        steamAppId:
+          type: integer
+          format: int64
+          minimum: 1
+          maximum: 4294967295
+          description: 選填 Steam App ID（u32 正整數）；使用 Proton profile 時必填
+        sources:
+          type: array
+          minItems: 1
+          maxItems: 16
+          items:
+            $ref: "#/components/schemas/CatalogSourceReference"
+        profiles:
+          type: array
+          minItems: 1
+          maxItems: 16
+          items:
+            $ref: "#/components/schemas/CatalogProfile"
+
+    CatalogBundle:
+      type: object
+      additionalProperties: false
+      description: 本機匯入與匯出的檔案格式，逐欄位對應 Rust `Catalog`；匯出的 JSON 可直接由 `Catalog::from_json_str` 載入驗證
+      required:
+        - schemaVersion
+        - revision
+        - games
+      properties:
+        schemaVersion:
+          type: integer
+          const: 1
+          description: 清單結構版本，固定為 1
+        revision:
+          type: integer
+          format: int64
+          minimum: 1
+          description: |
+            匯入時必須 ≥ 1（伺服器不直接採用檔案內 revision，而是依自身已核准內容變更遞增 revision）；
+            匯出時為 NAS 伺服器目前的清單 `revision`。
+        games:
+          type: array
+          minItems: 1
+          maxItems: 10000
+          description: 至少 1 筆、最多 10000 筆，且 `id`（slug）不可重複
+          items:
+            $ref: "#/components/schemas/CatalogGame"
+
+    GameCatalogEntry:
+      type: object
+      required:
+        - id
+        - version
+        - game
+        - createdAt
+        - updatedAt
+      properties:
+        id:
+          type: string
+          format: uuid
+          description: Server 內部已核准規則 ID（用於 `GET /game-catalog/entries/{entryId}`）
+        version:
+          type: integer
+          minimum: 1
+          description: 此 slug 的已核准內容實際變更時遞增（未變更或 skip 不遞增）
+        game:
+          $ref: "#/components/schemas/CatalogGame"
+          description: 完整 `CatalogGame`；其 `id` 為清單 slug
+        createdAt:
+          type: string
+          format: date-time
+        updatedAt:
+          type: string
+          format: date-time
+
+    GameCatalogEntryListResponse:
+      type: object
+      required:
+        - entries
+        - revision
+        - meta
+      properties:
+        entries:
+          type: array
+          items:
+            $ref: "#/components/schemas/GameCatalogEntry"
+        revision:
+          type: integer
+          format: int64
+          minimum: 1
+          description: 本 NAS 已核准清單的全域 revision（供離線快取與 Rust `Catalog.revision` 使用）
+        meta:
+          $ref: "#/components/schemas/PaginationMeta"
+
+    GameCatalogSubmissionStatus:
+      type: string
+      enum:
+        - pending
+        - approved
+        - rejected
+      description: 投稿狀態；投稿建立時固定 `pending`，只有 NAS 本機管理指令能核准或駁回
+
+    GameCatalogSubmission:
+      type: object
+      required:
+        - id
+        - game
+        - status
+        - reviewNote
+        - catalogEntryId
+        - createdAt
+        - reviewedAt
+      properties:
+        id:
+          type: string
+          format: uuid
+          description: 投稿 ID
+        game:
+          $ref: "#/components/schemas/CatalogGame"
+          description: 投稿的完整 `CatalogGame` metadata
+        status:
+          $ref: "#/components/schemas/GameCatalogSubmissionStatus"
+        reviewNote:
+          type: string
+          maxLength: 500
+          description: 管理者審核備註或駁回原因（`reject` 必填）；無備註時為空字串
+        catalogEntryId:
+          description: 核准後對應的已核准規則 ID（`GameCatalogEntry.id`）；未核准時為 null
+          type:
+            - string
+            - "null"
+          format: uuid
+        createdAt:
+          type: string
+          format: date-time
+        reviewedAt:
+          description: 審核時間；pending 時為 null
+          type:
+            - string
+            - "null"
+          format: date-time
+
+    GameCatalogSubmissionListResponse:
+      type: object
+      required:
+        - submissions
+        - meta
+      properties:
+        submissions:
+          type: array
+          items:
+            $ref: "#/components/schemas/GameCatalogSubmission"
+        meta:
+          $ref: "#/components/schemas/PaginationMeta"

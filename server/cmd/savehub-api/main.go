@@ -27,7 +27,9 @@ const usage = `用法：
   savehub-api user set-quota <名稱> <大小>     設定使用者儲存配額（如 10GiB、500MB）
   savehub-api user clear-quota <名稱>          解除使用者儲存配額（恢復無限制）
   savehub-api migrate                          只套用 migration
-  savehub-api verify [--checksum]              比對資料庫與磁碟上的 blob`
+  savehub-api verify [--checksum]              比對資料庫與磁碟上的 blob
+  savehub-api catalog list|show|approve|reject|import|export
+                                               遊戲規則清單本機審核與匯入匯出（詳見 docs/game-catalog-server.md）`
 
 func main() {
 	slog.SetDefault(slog.New(slog.NewJSONHandler(os.Stderr, nil)))
@@ -50,6 +52,7 @@ func run(ctx context.Context, args []string) error {
 	}
 	isUser := cmd == "user" && len(args) == 2 && (args[0] == "create" || args[0] == "reset-password")
 	isQuota := isUserQuotaCommand(cmd, args)
+	isCatalog := cmd == "catalog"
 	flags := flag.NewFlagSet(cmd, flag.ContinueOnError)
 	checksum := flags.Bool("checksum", false, "重算每個檔案的 SHA-256")
 	if cmd == "verify" {
@@ -58,7 +61,7 @@ func run(ctx context.Context, args []string) error {
 		}
 		args = flags.Args()
 	}
-	if !isUser && !isQuota && (len(args) > 0 || (cmd != "serve" && cmd != "migrate" && cmd != "verify")) {
+	if !isUser && !isQuota && !isCatalog && (len(args) > 0 || (cmd != "serve" && cmd != "migrate" && cmd != "verify")) {
 		return errors.New(usage)
 	}
 	if isQuota {
@@ -99,6 +102,9 @@ func run(ctx context.Context, args []string) error {
 	if isQuota {
 		return runUserQuotaCommand(ctx, srv, args, os.Stdout)
 	}
+	if isCatalog {
+		return srv.RunCatalogAdmin(ctx, args, os.Stdin, os.Stdout)
+	}
 	if err := server.AttachStorage(ctx, db, blobs); err != nil {
 		return err
 	}
@@ -125,6 +131,11 @@ func serve(ctx context.Context, srv *server.Server) error {
 		// 讀寫期限由 handler 依進度延長；全域逾時會中斷大檔傳輸
 	}
 	go srv.RunCleanup(ctx)
+	eventsDone := make(chan struct{})
+	go func() {
+		defer close(eventsDone)
+		srv.RunEvents(ctx)
+	}()
 	failed := make(chan error, 1)
 	go func() { failed <- hs.ListenAndServe() }()
 	slog.Info("listening", "addr", hs.Addr, "version", server.Version)
@@ -136,7 +147,12 @@ func serve(ctx context.Context, srv *server.Server) error {
 	slog.Info("shutting down")
 	shutdown, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
-	return hs.Shutdown(shutdown)
+	err := hs.Shutdown(shutdown)
+	select {
+	case <-eventsDone: // Shutdown 不等待 WebSocket 連線
+	case <-shutdown.Done():
+	}
+	return err
 }
 
 func waitForDB(ctx context.Context, db *pgxpool.Pool) error {
