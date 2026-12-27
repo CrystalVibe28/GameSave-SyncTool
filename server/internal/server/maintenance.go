@@ -96,9 +96,11 @@ func (s *Server) RunCleanup(ctx context.Context) {
 }
 
 func (s *Server) Cleanup(ctx context.Context) error {
-	if _, err := s.db.Exec(ctx, `UPDATE snapshots SET status = 'failed' WHERE status = 'pending' AND expires_at < now()`); err != nil {
+	tag, err := s.db.Exec(ctx, `UPDATE snapshots SET status = 'failed' WHERE status = 'pending' AND expires_at < now()`)
+	if err != nil {
 		return err
 	}
+	s.recordSnapshotsExpired(tag.RowsAffected())
 	// 失敗的 snapshot 多留一個 TTL，讓 client 重試時能得到明確結果
 	if _, err := s.db.Exec(ctx, `DELETE FROM snapshots WHERE status = 'failed' AND expires_at < now() - $1::interval`, pendingTTL); err != nil {
 		return err
@@ -126,13 +128,11 @@ func (s *Server) Cleanup(ctx context.Context) error {
 		}
 	}
 
-	for _, sql := range []string{
-		`DELETE FROM snapshots WHERE deleted_at < now() - make_interval(days => $1)`,
-		`DELETE FROM games WHERE deleted_at < now() - make_interval(days => $1)`,
-	} {
-		if _, err := s.db.Exec(ctx, sql, s.cfg.GraceDays); err != nil {
-			return err
-		}
+	if err := s.purgeExpiredSnapshots(ctx); err != nil {
+		return err
+	}
+	if _, err := s.db.Exec(ctx, `DELETE FROM games WHERE deleted_at < now() - make_interval(days => $1)`, s.cfg.GraceDays); err != nil {
+		return err
 	}
 	return s.collectBlobs(ctx)
 }

@@ -357,6 +357,9 @@ func (s *Server) createSnapshot(w http.ResponseWriter, r *request) error {
 	if err != nil {
 		return err
 	}
+	if status == 201 {
+		s.recordSnapshotCreated(r, gameID, out.SnapshotID)
+	}
 	return writeJSON(w, status, out)
 }
 
@@ -528,6 +531,7 @@ func (s *Server) completeSnapshot(w http.ResponseWriter, r *request) error {
 		return err
 	}
 	if conflictID != "" {
+		s.metrics.incSnapshotConflict()
 		slog.Info("audit", "event", "conflict_created", "user_id", r.userID, "device_id", r.deviceID, "game_id", gameID, "conflict_id", conflictID)
 		e := fail(409, "snapshot_conflict", "最新版已被其他裝置更新，本地版本已保存，請選擇要保留哪一版")
 		e.conflictID = conflictID
@@ -572,6 +576,7 @@ func (s *Server) failSnapshot(w http.ResponseWriter, r *request) error {
 		return err
 	}
 	ctx := r.Context()
+	changed := false
 	err = s.tx(ctx, func(tx pgx.Tx) error {
 		if _, err := lockGame(ctx, tx, r.userID, gameID); err != nil {
 			return err
@@ -585,12 +590,18 @@ func (s *Server) failSnapshot(w http.ResponseWriter, r *request) error {
 			return fail(409, "snapshot_already_completed", "Snapshot 已完成")
 		case "conflicted":
 			return fail(409, "snapshot_already_conflicted", "Snapshot 已進入衝突")
+		case "failed":
+			return nil
 		}
+		changed = true
 		_, err := tx.Exec(ctx, `UPDATE snapshots SET status = 'failed' WHERE id = $1`, id)
 		return err
 	})
 	if err != nil {
 		return err
+	}
+	if changed {
+		s.recordSnapshotFailed(r, gameID, id)
 	}
 	return s.writeSnapshot(w, r, id)
 }
@@ -710,19 +721,20 @@ func applyRetention(ctx context.Context, tx pgx.Tx, gameID string) error {
 	const free = `s.game_id = $1 AND s.deleted_at IS NULL AND NOT s.pinned AND NOT EXISTS (
 		SELECT 1 FROM conflicts c WHERE c.game_id = s.game_id AND c.resolved_at IS NULL AND s.id IN (c.local_snapshot_id, c.remote_snapshot_id))`
 	// 以 UTC 分日
-	if _, err := tx.Exec(ctx, `
+	if err := trashSnapshots(ctx, tx, gameID, "retention", `
 		WITH ranked AS (
 			SELECT s.id, s.completed_at, row_number() OVER (ORDER BY s.seq DESC) AS n,
 				row_number() OVER (PARTITION BY (s.completed_at AT TIME ZONE 'UTC')::date ORDER BY s.seq DESC) AS day_n
 			FROM snapshots s WHERE s.status = 'completed' AND `+free+`)
 		UPDATE snapshots s SET deleted_at = now() FROM ranked r, games g
 		WHERE s.id = r.id AND g.id = $1 AND s.id <> g.latest_snapshot_id AND r.n > g.max_snapshots
-			AND NOT (r.day_n = 1 AND r.completed_at > now() - make_interval(days => g.keep_daily_days))`, gameID); err != nil {
+			AND NOT (r.day_n = 1 AND r.completed_at > now() - make_interval(days => g.keep_daily_days))
+		RETURNING s.id, s.user_id`); err != nil {
 		return err
 	}
 	// 已解決衝突的落選版本
-	_, err := tx.Exec(ctx, `UPDATE snapshots s SET deleted_at = now() WHERE s.status = 'conflicted' AND `+free, gameID)
-	return err
+	return trashSnapshots(ctx, tx, gameID, "conflict_superseded",
+		`UPDATE snapshots s SET deleted_at = now() WHERE s.status = 'conflicted' AND `+free+` RETURNING s.id, s.user_id`)
 }
 
 func validHash(r *request) (string, error) {

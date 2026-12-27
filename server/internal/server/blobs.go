@@ -26,6 +26,7 @@ var (
 func (s *Server) checkStorage() error {
 	if err := s.blobs.Check(); err != nil {
 		slog.Error("storage unavailable", "error", err)
+		s.reportStorageUnavailable("storage_check")
 		return errStorageUnavailable
 	}
 	return nil
@@ -92,16 +93,23 @@ func (s *Server) getBlob(w http.ResponseWriter, r *request) error {
 	_ = http.NewResponseController(w).SetReadDeadline(time.Time{})
 	w.Header().Set("Content-Type", "application/octet-stream")
 	w.Header().Set("ETag", `"`+hash+`"`)
-	http.ServeContent(slowWriter{w}, r.Request, "", time.Time{}, f)
+	http.ServeContent(slowWriter{w, s.metrics}, r.Request, "", time.Time{}, f)
 	return nil
 }
 
 // slowWriter 每次寫入都延長期限，只中斷停滯的下載。
-type slowWriter struct{ http.ResponseWriter }
+type slowWriter struct {
+	http.ResponseWriter
+	metrics *metricsRegistry
+}
 
 func (w slowWriter) Write(b []byte) (int, error) {
 	_ = http.NewResponseController(w.ResponseWriter).SetWriteDeadline(time.Now().Add(ioTimeout))
-	return w.ResponseWriter.Write(b)
+	n, err := w.ResponseWriter.Write(b)
+	if n > 0 {
+		w.metrics.addBlobDownloadBytes(int64(n))
+	}
+	return n, err
 }
 
 type slowReader struct {
@@ -179,6 +187,11 @@ func (s *Server) putBlob(w http.ResponseWriter, r *request) error {
 
 	offset, done, err := s.blobs.Append(k, start, r.ContentLength, total, whole, body)
 	var wrong *blobstore.OffsetError
+	if !errors.As(err, &wrong) {
+		if written := offset - start; written > 0 {
+			s.metrics.addBlobUploadBytes(written)
+		}
+	}
 	switch {
 	case errors.As(err, &wrong):
 		w.Header().Set("Upload-Offset", strconv.FormatInt(wrong.Offset, 10))
@@ -187,6 +200,7 @@ func (s *Server) putBlob(w http.ResponseWriter, r *request) error {
 		return fail(400, "blob_hash_mismatch", "內容與 hash 不符")
 	case errors.Is(err, blobstore.ErrNoSpace):
 		slog.Error("storage full", "user_id", r.userID)
+		s.reportStorageLowSpace("upload", r.userID)
 		return fail(507, "storage_full", "NAS 剩餘空間不足")
 	}
 
