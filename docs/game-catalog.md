@@ -72,7 +72,7 @@ TargetTemplate
 
 - `includePatterns` / `excludePatterns` 各最多 100 筆，每筆 1..=256 字元、不含控制字元、非純空白，符合 server `checkPatterns` 與 OpenAPI 限制。
 - 實際呼叫既有 `scanner::Rules::new` 編譯 `GlobSet`（不分大小寫、`*` 不跨 `/`、`.savehub` 永遠排除）。
-- glob 必須是相對模式：禁止反斜線、開頭 `/`、開頭 `./`、空片段與 `..` 片段。
+- **對齊最新 server `portableGlob` / OpenAPI `GlobPattern`**：每段最多一個 `*`，`**` 只能用於開頭 `**/` 或結尾 `/**`，不支援 `?`、`[]`、`{}` 與反斜線；另外禁止開頭 `./` 與 `..` 片段。所有 catalog 與 `ConfirmationDraft` patterns 都必須通過此檢查，因此 `ConfirmedPlan::apply` 新建目標後呼叫 `api.update_target` 時不會觸發 server 的 `validation_error`，也不依賴舊規則豁免（與 `fix/server-snapshot-integrity` 合入後的 server 規則一致）。
 - 若使用者想同步整個資料夾，必須明確使用 `["**/*"]`，不允許用空 `includePatterns` 隱含全選。
 - `anchorPath`、`relativePath` 與 `markers` 拒絕絕對路徑、反斜線、`.`、`..`、空片段、Windows 不合法字元與 `.savehub` 片段。
 

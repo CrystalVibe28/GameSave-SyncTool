@@ -425,17 +425,29 @@ pub(crate) fn validate_patterns(include: &[String], exclude: &[String]) -> Resul
         }
         for pattern in list {
             validate_text(pattern, 1, 256, label)?;
-            if pattern.contains('\\')
-                || pattern.starts_with('/')
+            if !is_portable_glob(pattern)
                 || pattern.starts_with("./")
-                || pattern.split('/').any(|part| part == ".." || part.is_empty())
+                || pattern.split('/').any(|part| part == "..")
             {
-                return Err(invalid(format!("{label} 必須是使用 / 的相對 glob，不可含 .. 或空片段：{pattern}")));
+                return Err(invalid(format!(
+                    "{label} 必須符合跨平台 glob 子集（每段最多一個 *、開頭 **/ 與結尾 /**）且不可含 ..：{pattern}"
+                )));
             }
         }
     }
     Rules::new(include, exclude)?;
     Ok(())
+}
+
+/// 與 server `games.go` 的 `portableGlob`（OpenAPI `GlobPattern` 語意）一致；
+/// 這樣新建立的目標在 `update_target` 不會需要依賴 server 的舊規則豁免。
+fn is_portable_glob(pattern: &str) -> bool {
+    let body = pattern.strip_prefix("**/").unwrap_or(pattern);
+    let body = body.strip_suffix("/**").unwrap_or(body);
+    if body.chars().any(|c| matches!(c, '?' | '[' | ']' | '{' | '}' | '\\')) {
+        return false;
+    }
+    body.split('/').all(|seg| !seg.is_empty() && seg.matches('*').count() <= 1)
 }
 
 fn validate_rel_path(path: &str, allow_empty: bool, label: &str) -> Result<()> {
