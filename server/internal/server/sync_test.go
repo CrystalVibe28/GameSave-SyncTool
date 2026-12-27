@@ -140,6 +140,66 @@ func TestUnmanagedTargetsAreKept(t *testing.T) {
 	wantFiles(t, got, map[string]string{"save/f": "v3"})
 }
 
+// 建立之後才改變的綁定，其本機內容不在這次上傳中，不可被 complete 標記為已連結。
+func TestCompleteLinksOnlySubmittedBindings(t *testing.T) {
+	e := newEnv(t)
+	a, b, game, save := pair(e)
+	config, extra := a.target(game, "config", "file"), a.target(game, "extra", "file")
+	a.bind(config)
+	a.bind(extra)
+	a.sync(game, map[string]files{"save": {"f": "v1"}, "config": {".": "cfg"}, "extra": {".": "x"}}).want(200)
+	b.base = a.base
+	linked := func(target string) (ok bool) {
+		t.Helper()
+		if err := e.db.QueryRow(context.Background(), `SELECT linked FROM target_bindings WHERE target_id = $1 AND device_id = $2`,
+			target, b.device).Scan(&ok); err != nil {
+			t.Fatal(err)
+		}
+		return ok
+	}
+
+	// 途中補綁 config、移除 extra
+	id := b.begin(game, map[string]files{"save": {"f": "v2"}})
+	b.bind(config)
+	a.do("DELETE", "/sync-targets/"+extra, nil).want(204)
+	b.base = b.do("POST", "/snapshots/"+id+"/complete", nil).want(200).str("id")
+	if linked(config) || !linked(save) {
+		t.Fatal("complete linked the wrong bindings")
+	}
+	_, got := a.latest(game)
+	wantFiles(t, got, map[string]string{"save/f": "v2", "config/.": "cfg"})
+	url := "/games/" + game + "/snapshots"
+	b.do("POST", url, b.snapshotBody(game, map[string]files{"save": {"f": "v2"}, "config": {".": "default"}})).want(409, "target_link_required")
+
+	// 途中換路徑；途中解除後以原路徑重新綁定；途中明確重設連結
+	b.bind(config, true)
+	for i, change := range []func(){
+		func() { b.do("PUT", "/sync-targets/"+save+"/binding", obj{"localPathHint": "/elsewhere"}).want(200) },
+		func() {
+			b.do("DELETE", "/sync-targets/"+save+"/binding", nil).want(204)
+			b.bind(save)
+		},
+		func() { b.bind(save, false) },
+	} {
+		b.bind(save, true)
+		id = b.begin(game, map[string]files{"save": {"f": "v" + string(rune('3'+i))}, "config": {".": "cfg"}})
+		change()
+		b.base = b.do("POST", "/snapshots/"+id+"/complete", nil).want(200).str("id")
+		if linked(save) {
+			t.Fatalf("change %d: rebound target was linked", i)
+		}
+	}
+
+	// 沒有改變的新綁定照常連結
+	c := e.login("alice", "third")
+	c.base = b.base
+	c.bind(c.target(game, "fresh", "directory"))
+	c.sync(game, map[string]files{"fresh": {"n": "1"}}).want(200)
+	if e.count(`SELECT count(*) FROM target_bindings WHERE device_id = $1 AND linked`, c.device) != 1 {
+		t.Fatal("submitted binding was not linked")
+	}
+}
+
 func TestConcurrentCompleteHasOneWinner(t *testing.T) {
 	e := newEnv(t)
 	a, b, game, _ := pair(e)

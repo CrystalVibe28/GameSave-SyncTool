@@ -323,8 +323,9 @@ func (s *Server) createSnapshot(w http.ResponseWriter, r *request) error {
 			keys = append(keys, t.Key)
 		}
 		status, out.Status = 201, "pending"
-		err = tx.QueryRow(ctx, `INSERT INTO snapshots (user_id, game_id, device_id, base_snapshot_id, operation_id, request_hash, status, target_keys, expires_at)
-			VALUES ($1, $2, $3, $4, $5, $6, 'pending', $7, $8) RETURNING id`,
+		err = tx.QueryRow(ctx, `INSERT INTO snapshots (user_id, game_id, device_id, base_snapshot_id, operation_id, request_hash, status, target_keys, expires_at, binding_revisions)
+			VALUES ($1, $2, $3, $4, $5, $6, 'pending', $7, $8, (SELECT array_agg(b.revision) FROM target_bindings b
+				JOIN sync_targets t ON t.id = b.target_id WHERE t.game_id = $2 AND b.device_id = $3)) RETURNING id`,
 			r.userID, gameID, r.deviceID, base, in.OperationID, digest[:], keys, time.Now().Add(pendingTTL)).Scan(&out.SnapshotID)
 		if err != nil {
 			return err
@@ -457,7 +458,7 @@ func checkTargets(ctx context.Context, tx pgx.Tx, gameID, deviceID string, lates
 	return unchanged, nil
 }
 
-// linkBindings 在裝置的內容成為（或等於）最新版後，標記其所有綁定已連結。
+// linkBindings 在裝置目前所有綁定的內容都等於最新版時，標記它們已連結。
 func linkBindings(ctx context.Context, tx pgx.Tx, gameID, deviceID string) error {
 	_, err := tx.Exec(ctx, `UPDATE target_bindings b SET linked = true FROM sync_targets t
 		WHERE t.id = b.target_id AND t.game_id = $1 AND b.device_id = $2 AND NOT b.linked`, gameID, deviceID)
@@ -519,7 +520,9 @@ func (s *Server) completeSnapshot(w http.ResponseWriter, r *request) error {
 		if err := makeLatest(ctx, tx, gameID, id, g.latest); err != nil {
 			return err
 		}
-		if err := linkBindings(ctx, tx, gameID, deviceID); err != nil {
+		// 只連結這次實際上傳的綁定；上傳途中新增或換路徑的綁定仍須處理遠端內容
+		if _, err := tx.Exec(ctx, `UPDATE target_bindings b SET linked = true FROM snapshots s
+			WHERE s.id = $1 AND b.device_id = s.device_id AND b.revision = ANY(s.binding_revisions) AND NOT b.linked`, id); err != nil {
 			return err
 		}
 		return applyRetention(ctx, tx, gameID)

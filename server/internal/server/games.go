@@ -432,7 +432,9 @@ func (s *Server) bindTarget(w http.ResponseWriter, r *request) error {
 		_, err := tx.Exec(r.Context(), `
 			INSERT INTO target_bindings VALUES ($1, $2, $3, coalesce($4, false))
 			ON CONFLICT (target_id, device_id) DO UPDATE SET local_path_hint = excluded.local_path_hint,
-				linked = coalesce($4, target_bindings.linked AND target_bindings.local_path_hint = excluded.local_path_hint)`,
+				linked = coalesce($4, target_bindings.linked AND target_bindings.local_path_hint = excluded.local_path_hint),
+				revision = CASE WHEN target_bindings.local_path_hint = excluded.local_path_hint AND $4 IS DISTINCT FROM false
+					THEN target_bindings.revision ELSE excluded.revision END`,
 			id, r.deviceID, in.LocalPathHint, in.Linked)
 		return err
 	})

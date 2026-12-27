@@ -889,6 +889,9 @@ paths:
         3. 一致則從原 latest 補齊未提交的目標，標記為 completed 並成為 latest；
            不一致則標記為 `conflicted`、建立 conflict record 並回傳 409，latest 不變。
 
+        成為 latest 時，只有建立 snapshot 之後沒有改變的綁定會標記為 `linked`。
+        途中新增、換路徑、解除後重綁或以 `linked: false` 重設的綁定維持原狀，下次上傳前仍須處理遠端內容。
+
         可安全重送：已 completed 回 200；已 `conflicted` 回相同的 409 與 `conflictId`。
       parameters:
         - $ref: "#/components/parameters/SnapshotId"
