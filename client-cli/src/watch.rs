@@ -1,0 +1,671 @@
+//! 前景 `savehub watch` 自動同步排程與後期 `savehubd` daemon 交界定義。
+//!
+//! # 與後期 Linux Daemon（`savehubd`）的交界
+//!
+//! 依 `plan/03-platforms/client-linux.md`，第一版只實作前景 CLI `watch`；
+//! 後期導入 `savehubd`（systemd user service + inotify/fallback + Unix socket IPC）時，
+//! 可直接承接以下介面與不變量：
+//! 1. 狀態目錄與單實例協調：共用 `DataPaths`（`$XDG_DATA_HOME/savehub/client.db`）與
+//!    `InstanceLock`（`savehub.lock`），避免 CLI 與 daemon 同時換發 refresh token。
+//! 2. IPC 預留路徑：`$XDG_RUNTIME_DIR/savehub/savehubd.sock`（由 `DataPaths::daemon_socket_path` 提供）。
+//! 3. 排程與事件抽象：`WatchConfig`、`WatchEvent` 與 `WatchEventSink` 與終端輸出解耦，
+//!    daemon 可將 `WatchEvent` 寫入 journald / IPC 推送，並替換本機變更偵測器為 inotify。
+//! 4. 安全保護不變量：遇到 `Conflict`、`Choose`、`ConfirmEmpty`、`Interrupted`、`Held` 時一律暫停
+//!    該遊戲自動同步並僅發出單次提示，由使用者透過 CLI 明確確認後才繼續。
+
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::fs;
+use std::io;
+use std::path::{Path, PathBuf};
+use std::thread;
+use std::time::{Duration, Instant, SystemTime};
+
+use savehub_core::api::Game;
+use savehub_core::engine::Status;
+use savehub_core::manifest::fold;
+use savehub_core::scanner::Kind;
+use savehub_core::{APP_DIR, Error as CoreError};
+use serde::Serialize;
+
+use crate::app::{AppContext, resolve_game_from_list};
+use crate::cli::CliError;
+use crate::ui;
+
+const FULL_SCAN_INTERVAL: Duration = Duration::from_secs(600);
+const SLEEP_SLICE: Duration = Duration::from_millis(200);
+const RETRY_BACKOFF: [Duration; 4] = [
+    Duration::from_secs(30),
+    Duration::from_secs(120),
+    Duration::from_secs(600),
+    Duration::from_secs(3600),
+];
+
+/// 前景 watch 與後期 daemon 共用的排程設定。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WatchConfig {
+    pub game_filters: Vec<String>,
+    pub interval: Duration,
+    pub debounce: Duration,
+    pub poll: Duration,
+    pub full_scan: Duration,
+    pub once: bool,
+    pub include_disabled: bool,
+}
+
+impl WatchConfig {
+    pub fn from_cli(
+        game_filters: Vec<String>,
+        interval_secs: u64,
+        debounce_secs: u64,
+        poll_secs: u64,
+        once: bool,
+        include_disabled: bool,
+    ) -> Self {
+        Self {
+            game_filters,
+            interval: Duration::from_secs(interval_secs.max(1)),
+            debounce: Duration::from_secs(debounce_secs),
+            poll: Duration::from_secs(poll_secs.max(5)),
+            full_scan: FULL_SCAN_INTERVAL,
+            once,
+            include_disabled,
+        }
+    }
+}
+
+/// 監看與同步過程產生的結構化事件（供前景 CLI 輸出，也作為後期 daemon 事件匯流排模型）。
+#[derive(Clone, Debug, Serialize)]
+#[serde(tag = "event", rename_all = "camelCase")]
+pub enum WatchEvent {
+    #[serde(rename_all = "camelCase")]
+    Started {
+        data_dir: String,
+        daemon_socket_reserved: String,
+        interval_secs: u64,
+        debounce_secs: u64,
+        poll_secs: u64,
+        once: bool,
+    },
+    #[serde(rename_all = "camelCase")]
+    LocalChangeDetected {
+        game_id: String,
+        game_name: String,
+    },
+    #[serde(rename_all = "camelCase")]
+    SyncResult {
+        game_id: String,
+        game_name: String,
+        status: Status,
+    },
+    #[serde(rename_all = "camelCase")]
+    SyncError {
+        game_id: String,
+        game_name: String,
+        message: String,
+    },
+    #[serde(rename_all = "camelCase")]
+    RemotePollFailed {
+        message: String,
+    },
+    Stopping,
+}
+
+/// 事件輸出介面，與終端機格式解耦以便後期 daemon 重用。
+pub trait WatchEventSink {
+    fn emit(&mut self, event: &WatchEvent);
+}
+
+pub struct TerminalSink {
+    pub json: bool,
+}
+
+impl WatchEventSink for TerminalSink {
+    fn emit(&mut self, event: &WatchEvent) {
+        if self.json {
+            if let Ok(line) = serde_json::to_string(event) {
+                println!("{line}");
+            }
+            return;
+        }
+        match event {
+            WatchEvent::Started {
+                data_dir,
+                interval_secs,
+                debounce_secs,
+                poll_secs,
+                once,
+                ..
+            } => {
+                if *once {
+                    println!("開始執行單輪監看同步（資料目錄：{data_dir}）…");
+                } else {
+                    println!(
+                        "前景監看已啟動（資料目錄：{data_dir} | 掃描：{interval_secs}s | 靜止等待：{debounce_secs}s | 遠端輪詢：{poll_secs}s）"
+                    );
+                    println!("按 Ctrl-C 可安全結束。");
+                }
+            }
+            WatchEvent::LocalChangeDetected { game_name, .. } => {
+                println!("[{game_name}] 偵測到本機存檔變動，等待靜止後同步…");
+            }
+            WatchEvent::SyncResult {
+                game_id,
+                game_name,
+                status,
+            } => match status {
+                Status::Synced => println!("[{game_name}] {}", ui::ok_badge("已同步")),
+                Status::NoTargets => println!("[{game_name}] 尚未綁定本機同步目標，略過。"),
+                Status::Offline { pending } => {
+                    if *pending {
+                        println!("[{game_name}] 離線，本機有未上傳變更，稍後重試。");
+                    } else {
+                        println!("[{game_name}] 離線，稍後重試。");
+                    }
+                }
+                Status::Held => {
+                    println!(
+                        "[{game_name}] 目前為本機還原保留狀態（Held），已暫停自動同步；上傳請執行 `savehub upload {game_id} --from-held`。"
+                    );
+                }
+                Status::Interrupted { backup_id } => {
+                    println!(
+                        "[{game_name}] {}（備份 ID：{}）。請先關閉遊戲並執行 `savehub sync {game_id}` 檢視差異與選擇。",
+                        ui::warn_badge("上次更新存檔中斷且有後續變動，已暫停自動同步"),
+                        backup_id.as_deref().unwrap_or("無")
+                    );
+                }
+                Status::Conflict { conflict_id } => {
+                    println!(
+                        "[{game_name}] {}（衝突 ID：{conflict_id}）。請執行 `savehub conflict resolve {game_id} {conflict_id}` 處理。",
+                        ui::warn_badge("偵測到同步衝突，已暫停此遊戲自動同步")
+                    );
+                }
+                Status::Choose { keys } => {
+                    println!(
+                        "[{game_name}] 首次連結需選擇版本（目標：{}），已暫停此遊戲自動同步。請執行 `savehub sync {game_id}`。",
+                        keys.join("、")
+                    );
+                }
+                Status::ConfirmEmpty { keys, token } => {
+                    println!(
+                        "[{game_name}] {}（目標：{}，確認 token：{token}）。請執行 `savehub pull {game_id} --use-remote` 取回，或 `savehub sync {game_id} --confirm-empty-token {token}` 確認清空。",
+                        ui::warn_badge("本機目標為空而遠端仍有存檔，已暫停自動同步"),
+                        keys.join("、")
+                    );
+                }
+                Status::Error { message } => {
+                    eprintln!("[{game_name}] {}：{message}", ui::warn_badge("同步失敗"));
+                }
+                Status::Syncing { .. } => {}
+            },
+            WatchEvent::SyncError { game_name, message, .. } => {
+                eprintln!("[{game_name}] {}：{message}", ui::warn_badge("同步錯誤"));
+            }
+            WatchEvent::RemotePollFailed { message } => {
+                eprintln!("遠端輪詢失敗（稍後重試）：{message}");
+            }
+            WatchEvent::Stopping => {
+                println!("收到結束訊號，已安全停止前景監看。");
+            }
+        }
+    }
+}
+
+/// 單一目標的輕量檔案中繼資料指紋（不讀檔、不計算 SHA-256，降低閒置 I/O）。
+pub type TargetFingerprint = BTreeMap<String, (u64, Option<SystemTime>)>;
+pub type GameFingerprint = BTreeMap<PathBuf, Option<TargetFingerprint>>;
+
+/// 計算單一同步目標的中繼資料指紋；忽略 `.savehub` 與符號連結。
+/// 發生 I/O 錯誤時回傳 `None`，避免將暫時未掛載的磁碟誤判為空目錄。
+pub fn fingerprint_target(path: &Path, kind: Kind) -> Option<TargetFingerprint> {
+    let mut out = BTreeMap::new();
+    match kind {
+        Kind::File => match fs::symlink_metadata(path) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() {
+                    return Some(out);
+                }
+                if !meta.is_file() {
+                    return None;
+                }
+                out.insert(".".into(), (meta.len(), meta.modified().ok()));
+                Some(out)
+            }
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                let parent = path.parent().unwrap_or(Path::new("/"));
+                if parent.is_dir() {
+                    Some(out)
+                } else {
+                    None
+                }
+            }
+            Err(_) => None,
+        },
+        Kind::Directory => {
+            let meta = fs::symlink_metadata(path).ok()?;
+            if meta.file_type().is_symlink() || !meta.is_dir() {
+                return None;
+            }
+            walk_fingerprint(path, "", &mut out).ok()?;
+            Some(out)
+        }
+    }
+}
+
+fn walk_fingerprint(dir: &Path, prefix: &str, out: &mut TargetFingerprint) -> io::Result<()> {
+    for entry in fs::read_dir(dir)? {
+        let entry = entry?;
+        let ft = entry.file_type()?;
+        if ft.is_symlink() {
+            continue;
+        }
+        let name = entry.file_name();
+        let name_str = name.to_string_lossy();
+        if fold(&name_str) == APP_DIR {
+            continue;
+        }
+        let rel = if prefix.is_empty() {
+            name_str.into_owned()
+        } else {
+            format!("{prefix}/{name_str}")
+        };
+        let path = entry.path();
+        if ft.is_dir() {
+            walk_fingerprint(&path, &rel, out)?;
+        } else if ft.is_file() {
+            let meta = entry.metadata()?;
+            out.insert(rel, (meta.len(), meta.modified().ok()));
+        }
+    }
+    Ok(())
+}
+
+pub fn fingerprint_game(targets: &[(PathBuf, Kind)]) -> GameFingerprint {
+    targets
+        .iter()
+        .map(|(path, kind)| (path.clone(), fingerprint_target(path, *kind)))
+        .collect()
+}
+
+type RemoteMarker = (Option<String>, i64, i64);
+
+struct LastSync {
+    marker: RemoteMarker,
+    at: Instant,
+    failures: usize,
+}
+
+fn remote_marker(game: &Game) -> RemoteMarker {
+    (
+        game.latest.as_ref().map(|s| s.id.clone()),
+        game.config_version,
+        game.open_conflict_count,
+    )
+}
+
+/// 依重試次數回傳退避時間（與桌面端一致：30s -> 2m -> 10m -> 1h）。
+pub fn retry_delay(failures: usize) -> Duration {
+    let idx = failures.saturating_sub(1).min(RETRY_BACKOFF.len() - 1);
+    RETRY_BACKOFF[idx]
+}
+
+fn alert_signature(status: &Status) -> Option<String> {
+    match status {
+        Status::Conflict { conflict_id } => Some(format!("conflict:{conflict_id}")),
+        Status::Choose { keys } => Some(format!("choose:{}", keys.join(","))),
+        Status::ConfirmEmpty { keys, token } => Some(format!("confirm_empty:{}:{token}", keys.join(","))),
+        Status::Interrupted { backup_id } => {
+            Some(format!("interrupted:{}", backup_id.as_deref().unwrap_or("")))
+        }
+        Status::Held => Some("held".into()),
+        _ => None,
+    }
+}
+
+/// 啟動前景監看迴圈（或 `--once` 單輪同步）。
+pub fn run(ctx: &AppContext, config: WatchConfig) -> Result<(), CliError> {
+    ctx.require_logged_in()?;
+    signals::install();
+    let mut sink = TerminalSink { json: ctx.global.json };
+    run_with_sink(ctx, config, &mut sink)
+}
+
+fn run_with_sink(ctx: &AppContext, config: WatchConfig, sink: &mut dyn WatchEventSink) -> Result<(), CliError> {
+    sink.emit(&WatchEvent::Started {
+        data_dir: ctx.paths.root.display().to_string(),
+        daemon_socket_reserved: ctx.paths.daemon_socket_path().display().to_string(),
+        interval_secs: config.interval.as_secs(),
+        debounce_secs: config.debounce.as_secs(),
+        poll_secs: config.poll.as_secs(),
+        once: config.once,
+    });
+
+    let mut games: Vec<Game> = Vec::new();
+    let mut online = false;
+    let mut next_poll = Instant::now();
+    let mut fingerprints: HashMap<String, GameFingerprint> = HashMap::new();
+    let mut dirty: HashMap<String, Instant> = HashMap::new();
+    let mut last: HashMap<String, LastSync> = HashMap::new();
+    let mut last_alerts: HashMap<String, String> = HashMap::new();
+    let mut poll_error_shown = false;
+
+    loop {
+        if signals::requested() {
+            sink.emit(&WatchEvent::Stopping);
+            return Ok(());
+        }
+
+        // 1. 定期輪詢伺服器遊戲清單與版本標記
+        if Instant::now() >= next_poll {
+            next_poll = Instant::now() + config.poll;
+            match ctx.engine.api.games() {
+                Ok(remote_games) => {
+                    if let Ok(text) = serde_json::to_string(&remote_games) {
+                        let _ = ctx.engine.store.set_setting("games", &text);
+                    }
+                    games = select_watched_games(&remote_games, &config.game_filters)?;
+                    online = true;
+                    poll_error_shown = false;
+                }
+                Err(CoreError::LoggedOut) => {
+                    return Err(CliError::auth("登入狀態已失效，前景監看已停止，請重新執行 `savehub login`"));
+                }
+                Err(e) => {
+                    online = false;
+                    if games.is_empty()
+                        && let Ok(Some(cached)) = ctx.engine.store.setting("games")
+                        && let Ok(parsed) = serde_json::from_str::<Vec<Game>>(&cached)
+                    {
+                        games = select_watched_games(&parsed, &config.game_filters).unwrap_or_default();
+                    }
+                    if !poll_error_shown {
+                        sink.emit(&WatchEvent::RemotePollFailed {
+                            message: e.to_string(),
+                        });
+                        poll_error_shown = true;
+                    }
+                }
+            }
+        }
+
+        // 2. 掃描本機已綁定目標的中繼資料指紋
+        let paths_by_game = group_watch_paths(ctx.engine.watch_paths().unwrap_or_default());
+        for game in &games {
+            if !should_watch_game(ctx, game, &paths_by_game, config.include_disabled) {
+                continue;
+            }
+            let targets = paths_by_game.get(&game.id).map(Vec::as_slice).unwrap_or(&[]);
+            let current = fingerprint_game(targets);
+            match fingerprints.get(&game.id) {
+                None => {
+                    fingerprints.insert(game.id.clone(), current);
+                }
+                Some(prev) if *prev != current => {
+                    fingerprints.insert(game.id.clone(), current);
+                    let was_dirty = dirty.insert(game.id.clone(), Instant::now()).is_some();
+                    if !was_dirty {
+                        sink.emit(&WatchEvent::LocalChangeDetected {
+                            game_id: game.id.clone(),
+                            game_name: game.name.clone(),
+                        });
+                    }
+                }
+                Some(_) => {}
+            }
+        }
+
+        // 3. 檢查每一款到期遊戲並執行安全三方同步
+        for game in &games {
+            if signals::requested() {
+                sink.emit(&WatchEvent::Stopping);
+                return Ok(());
+            }
+            if !should_watch_game(ctx, game, &paths_by_game, config.include_disabled) {
+                continue;
+            }
+            let marker = remote_marker(game);
+            let due = if config.once {
+                true
+            } else {
+                match (dirty.get(&game.id), last.get(&game.id)) {
+                    (Some(at), _) => at.elapsed() >= config.debounce,
+                    (None, None) => true,
+                    (None, Some(l)) if l.failures > 0 => l.at.elapsed() >= retry_delay(l.failures),
+                    (None, Some(l)) => {
+                        online && (l.marker != marker || l.at.elapsed() >= config.full_scan)
+                    }
+                }
+            };
+            if !due {
+                continue;
+            }
+
+            // 同步前先清除 dirty，確保同步期間的新存檔會於下一輪再次觸發
+            dirty.remove(&game.id);
+            match ctx.engine.sync(&game.id) {
+                Ok(status) => {
+                    // 重新抓取指紋，避免自己剛下載寫入的檔案又被誤判為本機變動
+                    if let Some(targets) = paths_by_game.get(&game.id) {
+                        fingerprints.insert(game.id.clone(), fingerprint_game(targets));
+                    }
+
+                    let failed = matches!(status, Status::Error { .. } | Status::Offline { .. });
+                    let paused_sig = alert_signature(&status);
+                    let should_emit = match &paused_sig {
+                        Some(sig) => last_alerts.get(&game.id) != Some(sig),
+                        None => {
+                            last_alerts.remove(&game.id);
+                            true
+                        }
+                    };
+                    if let Some(sig) = paused_sig {
+                        last_alerts.insert(game.id.clone(), sig);
+                    }
+                    if should_emit {
+                        sink.emit(&WatchEvent::SyncResult {
+                            game_id: game.id.clone(),
+                            game_name: game.name.clone(),
+                            status: status.clone(),
+                        });
+                    }
+                    if !failed && matches!(status, Status::Synced) {
+                        next_poll = Instant::now();
+                    }
+                    let failures = if failed {
+                        last.get(&game.id).map_or(0, |l| l.failures) + 1
+                    } else {
+                        0
+                    };
+                    last.insert(
+                        game.id.clone(),
+                        LastSync {
+                            marker,
+                            at: Instant::now(),
+                            failures,
+                        },
+                    );
+                }
+                Err(CoreError::LoggedOut) => {
+                    return Err(CliError::auth("登入狀態已失效，前景監看已停止，請重新執行 `savehub login`"));
+                }
+                Err(e) => {
+                    sink.emit(&WatchEvent::SyncError {
+                        game_id: game.id.clone(),
+                        game_name: game.name.clone(),
+                        message: e.to_string(),
+                    });
+                    let failures = last.get(&game.id).map_or(0, |l| l.failures) + 1;
+                    last.insert(
+                        game.id.clone(),
+                        LastSync {
+                            marker,
+                            at: Instant::now(),
+                            failures,
+                        },
+                    );
+                }
+            }
+        }
+
+        if config.once {
+            return Ok(());
+        }
+
+        sleep_interruptible(config.interval);
+    }
+}
+
+fn select_watched_games(remote: &[Game], filters: &[String]) -> Result<Vec<Game>, CliError> {
+    if filters.is_empty() {
+        return Ok(remote.to_vec());
+    }
+    let mut seen = HashSet::new();
+    let mut out = Vec::new();
+    for query in filters {
+        let game = resolve_game_from_list(remote, query)?;
+        if seen.insert(game.id.clone()) {
+            out.push(game);
+        }
+    }
+    Ok(out)
+}
+
+fn group_watch_paths(rows: Vec<(String, PathBuf, Kind)>) -> HashMap<String, Vec<(PathBuf, Kind)>> {
+    let mut map: HashMap<String, Vec<(PathBuf, Kind)>> = HashMap::new();
+    for (game_id, path, kind) in rows {
+        map.entry(game_id).or_default().push((path, kind));
+    }
+    map
+}
+
+fn should_watch_game(
+    ctx: &AppContext,
+    game: &Game,
+    paths_by_game: &HashMap<String, Vec<(PathBuf, Kind)>>,
+    include_disabled: bool,
+) -> bool {
+    if !paths_by_game.contains_key(&game.id) {
+        return false;
+    }
+    if include_disabled {
+        return true;
+    }
+    ctx.engine
+        .store
+        .game(&game.id)
+        .is_ok_and(|row| row.auto_sync)
+}
+
+fn sleep_interruptible(total: Duration) {
+    let start = Instant::now();
+    while start.elapsed() < total {
+        if signals::requested() {
+            return;
+        }
+        let remaining = total.saturating_sub(start.elapsed());
+        thread::sleep(remaining.min(SLEEP_SLICE));
+    }
+}
+
+#[cfg(unix)]
+mod signals {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    static SHUTDOWN: AtomicBool = AtomicBool::new(false);
+
+    extern "C" fn handle_signal(_sig: libc::c_int) {
+        SHUTDOWN.store(true, Ordering::SeqCst);
+    }
+
+    pub fn install() {
+        SHUTDOWN.store(false, Ordering::SeqCst);
+        let f: extern "C" fn(libc::c_int) = handle_signal;
+        let handler = f as usize as libc::sighandler_t;
+        unsafe {
+            libc::signal(libc::SIGINT, handler);
+            libc::signal(libc::SIGTERM, handler);
+        }
+    }
+
+    pub fn requested() -> bool {
+        SHUTDOWN.load(Ordering::SeqCst)
+    }
+}
+
+#[cfg(not(unix))]
+mod signals {
+    pub fn install() {}
+    pub fn requested() -> bool {
+        false
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn fingerprint_detects_changes_and_ignores_savehub_dir_and_symlinks() {
+        let dir = tempfile::tempdir().unwrap();
+        let save = dir.path().join("save");
+        fs::create_dir_all(save.join(".savehub/staging")).unwrap();
+        fs::write(save.join("slot1.sav"), "v1").unwrap();
+        fs::write(save.join(".savehub/staging/tmp"), "ignored").unwrap();
+
+        let fp1 = fingerprint_target(&save, Kind::Directory).unwrap();
+        assert!(fp1.contains_key("slot1.sav"));
+        assert!(!fp1.keys().any(|k| k.contains(".savehub")));
+
+        // 修改 .savehub 內容不得改變指紋
+        fs::write(save.join(".savehub/staging/tmp"), "changed-ignored").unwrap();
+        let fp2 = fingerprint_target(&save, Kind::Directory).unwrap();
+        assert_eq!(fp1, fp2);
+
+        // 修改真實存檔內容會改變指紋
+        fs::write(save.join("slot1.sav"), "v2-longer").unwrap();
+        let fp3 = fingerprint_target(&save, Kind::Directory).unwrap();
+        assert_ne!(fp1, fp3);
+
+        #[cfg(unix)]
+        {
+            let outside = tempfile::tempdir().unwrap();
+            fs::write(outside.path().join("secret"), "x").unwrap();
+            std::os::unix::fs::symlink(outside.path(), save.join("link")).unwrap();
+            let fp4 = fingerprint_target(&save, Kind::Directory).unwrap();
+            assert!(!fp4.keys().any(|k| k.starts_with("link")));
+        }
+    }
+
+    #[test]
+    fn fingerprint_missing_directory_returns_none_but_missing_file_returns_empty() {
+        let dir = tempfile::tempdir().unwrap();
+        assert!(fingerprint_target(&dir.path().join("missing-dir"), Kind::Directory).is_none());
+        let missing_file = fingerprint_target(&dir.path().join("slot.sav"), Kind::File).unwrap();
+        assert!(missing_file.is_empty());
+        assert!(fingerprint_target(&dir.path().join("missing/slot.sav"), Kind::File).is_none());
+    }
+
+    #[test]
+    fn retry_delay_caps_at_one_hour() {
+        assert_eq!(retry_delay(1), Duration::from_secs(30));
+        assert_eq!(retry_delay(2), Duration::from_secs(120));
+        assert_eq!(retry_delay(3), Duration::from_secs(600));
+        assert_eq!(retry_delay(4), Duration::from_secs(3600));
+        assert_eq!(retry_delay(99), Duration::from_secs(3600));
+    }
+
+    #[test]
+    fn alert_signature_covers_paused_safety_states() {
+        assert!(alert_signature(&Status::Synced).is_none());
+        assert!(alert_signature(&Status::Conflict { conflict_id: "c1".into() }).is_some());
+        assert!(alert_signature(&Status::ConfirmEmpty {
+            keys: vec!["save".into()],
+            token: "tok1".into(),
+        })
+        .is_some());
+        assert!(alert_signature(&Status::Interrupted {
+            backup_id: Some("b1".into()),
+        })
+        .is_some());
+    }
+}

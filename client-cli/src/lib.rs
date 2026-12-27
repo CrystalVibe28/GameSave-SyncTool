@@ -5,3 +5,4 @@ pub mod cli;
 pub mod credentials;
 pub mod paths;
 pub mod ui;
+pub mod watch;

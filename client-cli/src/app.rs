@@ -284,7 +284,25 @@ pub fn execute(inv: Invocation) -> Result<(), CliError> {
             let ctx = AppContext::open(inv.global, None)?;
             cmd_conflict(&ctx, sub)
         }
-        Command::Watch { .. } => Err(CliError::general("前景 watch 尚未掛載")),
+        Command::Watch {
+            games,
+            interval_secs,
+            debounce_secs,
+            poll_secs,
+            once,
+            include_disabled,
+        } => {
+            let ctx = AppContext::open(inv.global, None)?;
+            let config = crate::watch::WatchConfig::from_cli(
+                games,
+                interval_secs,
+                debounce_secs,
+                poll_secs,
+                once,
+                include_disabled,
+            );
+            crate::watch::run(&ctx, config)
+        }
     }
 }
 
