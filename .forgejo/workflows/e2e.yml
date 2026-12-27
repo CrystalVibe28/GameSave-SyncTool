@@ -1,0 +1,66 @@
+name: e2e
+
+# 目前沒有 runner，只保留手動觸發。
+# 一般 rust / cli job 未設定 SAVEHUB_TEST_URL 時，同步測試會靜默略過；那種略過不算 E2E 成功。
+# 此 job 自備 PostgreSQL 與測試 server，並要求 SAVEHUB_TEST_URL；若仍出現略過訊息則失敗。
+on:
+  workflow_dispatch:
+
+jobs:
+  rust-e2e:
+    runs-on: docker
+    container:
+      image: node:24-bookworm
+    services:
+      postgres:
+        image: postgres:18-alpine
+        env:
+          POSTGRES_PASSWORD: test
+    env:
+      SAVEHUB_TEST_URL: http://127.0.0.1:8080
+      DATABASE_URL: postgres://postgres:test@postgres:5432/postgres?sslmode=disable
+      ALLOW_REGISTRATION: "true"
+      LOGIN_PER_MINUTE: "100000"
+      MAX_UPLOAD_BYTES: "1048576"
+      BLOB_DIR: /tmp/savehub-e2e-blobs
+      PORT: "8080"
+    steps:
+      - uses: https://data.forgejo.org/actions/checkout@v7
+      - uses: https://data.forgejo.org/actions/setup-go@v7
+        with:
+          go-version-file: server/go.mod
+          cache: false
+      - run: curl -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal
+      - name: 確認 E2E 必要環境
+        run: |
+          set -eu
+          test -n "${SAVEHUB_TEST_URL}"
+          test -n "${DATABASE_URL}"
+          test "${ALLOW_REGISTRATION}" = "true"
+      - name: 啟動測試 server
+        working-directory: server
+        run: |
+          set -eu
+          mkdir -p "${BLOB_DIR}"
+          go build -trimpath -o /tmp/savehub-api ./cmd/savehub-api
+          /tmp/savehub-api >/tmp/savehub-api.log 2>&1 &
+          echo $! >/tmp/savehub-api.pid
+          for i in $(seq 1 60); do
+            if curl -fsS "${SAVEHUB_TEST_URL}/api/v1/health" >/dev/null; then
+              exit 0
+            fi
+            sleep 1
+          done
+          echo "測試 server 未在時限內就緒"
+          cat /tmp/savehub-api.log
+          exit 1
+      - name: 執行 Rust 同步 E2E
+        run: |
+          set -eu
+          set -o pipefail
+          test -n "${SAVEHUB_TEST_URL}"
+          ~/.cargo/bin/cargo test -p savehub-core --locked -- --nocapture 2>&1 | tee /tmp/savehub-e2e.log
+          if grep -F "未設定 SAVEHUB_TEST_URL，略過" /tmp/savehub-e2e.log; then
+            echo "E2E 測試被略過，不可視為成功"
+            exit 1
+          fi
