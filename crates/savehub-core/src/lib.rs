@@ -7,6 +7,7 @@ pub mod manifest;
 pub mod scanner;
 pub mod store;
 pub mod sync_planner;
+pub mod catalog_client;
 
 pub use error::{Error, Result};
 

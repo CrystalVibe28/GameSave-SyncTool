@@ -233,6 +233,16 @@ impl Api {
         self.tokens.load().is_some()
     }
 
+    /// 目前連線的伺服器位址（尚未設定時為空字串）。
+    pub fn server(&self) -> String {
+        self.session().server.clone()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_test_access_token(&self, token: &str) {
+        self.session().access = Some((token.into(), Instant::now() + Duration::from_secs(300)));
+    }
+
     fn keep(&self, session: &mut Session, t: Tokens) -> Result<()> {
         self.tokens.save(Some(&t.refresh_token)).map_err(Error::Invalid)?;
         // 提早一分鐘換新，避免大檔送到一半才過期
@@ -335,7 +345,7 @@ impl Api {
         .map_err(network)
     }
 
-    fn request(&self, method: Method, path: &str, body: Option<&Value>) -> Result<Response<Body>> {
+    pub(crate) fn request(&self, method: Method, path: &str, body: Option<&Value>) -> Result<Response<Body>> {
         let (server, token) = self.access(None)?;
         let response = self.send(&server, method.clone(), path, Some(&token), body)?;
         if response.status() != 401 {
@@ -345,7 +355,7 @@ impl Api {
         self.send(&server, method, path, Some(&token), body)
     }
 
-    fn call<T: DeserializeOwned>(&self, method: Method, path: &str, body: Option<Value>) -> Result<T> {
+    pub(crate) fn call<T: DeserializeOwned>(&self, method: Method, path: &str, body: Option<Value>) -> Result<T> {
         read(self.request(method, path, body.as_ref())?)
     }
 
@@ -867,7 +877,7 @@ fn validate_content_length(response: &Response<Body>, expected: u64) -> Result<(
     Ok(())
 }
 
-fn check(mut response: Response<Body>) -> Result<Response<Body>> {
+pub(crate) fn check(mut response: Response<Body>) -> Result<Response<Body>> {
     #[derive(Deserialize)]
     struct Envelope {
         error: Detail,
