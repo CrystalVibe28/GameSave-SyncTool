@@ -10,7 +10,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use uuid::Uuid;
 
-use crate::api::{Api, Game, Summary, SyncTarget, normalize_server};
+use crate::api::{Api, Game, Snapshot, Summary, SyncTarget, normalize_server};
 use crate::backup_restore::{self as restore, Change};
 use crate::hashing::hash_bytes;
 use crate::manifest::{Diff, FileEntry, Files, align_dirs, diff, fold, same, token};
@@ -154,6 +154,14 @@ fn archived_error() -> Error {
         message: "遊戲已封存，請先解除封存".into(),
         conflict_id: None,
     }
+}
+
+/// 版本 ID 由呼叫端指定，寫入本機或伺服器前必須先確認它屬於這款遊戲。
+fn owned(game_id: &str, snapshot: Snapshot) -> Result<Snapshot> {
+    if snapshot.game_id != game_id {
+        return Err(Error::Invalid("這個版本不屬於這款遊戲".into()));
+    }
+    Ok(snapshot)
 }
 
 fn covered(target: &Target, files: &Files) -> Option<Vec<FileEntry>> {
@@ -996,7 +1004,7 @@ impl Engine {
 
     fn source_files(&self, game_id: &str, source: &Source) -> Result<(Files, Option<Backup>)> {
         match source {
-            Source::Snapshot { id } => Ok((self.api.snapshot(id)?.files(), None)),
+            Source::Snapshot { id } => Ok((owned(game_id, self.api.snapshot(id)?)?.files(), None)),
             Source::Backup { id } => {
                 let backup = self.store.backups(game_id)?.into_iter().find(|b| b.id == *id);
                 let backup = backup.ok_or_else(|| Error::Invalid("備份已不存在".into()))?;
@@ -1014,9 +1022,9 @@ impl Engine {
     pub fn preview(&self, game_id: &str, source: &Source) -> Result<Preview> {
         let game_lock = self.game_lock(game_id);
         let _guard = lock(&game_lock);
+        let (files, _) = self.source_files(game_id, source)?;
         let bound = self.bound(game_id)?;
         let local = self.scan_all(&bound)?;
-        let (files, _) = self.source_files(game_id, source)?;
         let targets = bound
             .iter()
             .filter_map(|b| {
@@ -1057,8 +1065,8 @@ impl Engine {
             if self.api.game(game_id)?.is_archived() {
                 return Err(archived_error());
             }
+            let snapshot = owned(game_id, self.api.snapshot(snapshot_id)?)?;
             let (bound, local) = self.confirmed(game_id, seen)?;
-            let snapshot = self.api.snapshot(snapshot_id)?;
             let local = use_remote.then_some(&local);
             self.take(game_id, &bound, keys, &snapshot.files(), Some(snapshot_id), local)
         })
@@ -1067,8 +1075,8 @@ impl Engine {
     /// 只還原到本機，不改動 base。封存的遊戲也可以還原，解封後仍等待使用者決定是否上傳。
     pub fn restore(&self, game_id: &str, source: &Source, seen: &str) -> Result<Status> {
         self.run(game_id, None, || {
-            let (bound, mut local) = self.confirmed(game_id, seen)?;
             let (files, backup) = self.source_files(game_id, source)?;
+            let (bound, mut local) = self.confirmed(game_id, seen)?;
             let changes: Vec<_> = bound
                 .iter()
                 .filter_map(|b| {
@@ -1210,6 +1218,13 @@ impl Engine {
                 Some((id, expected)) if id == snapshot_id => (expected, true),
                 _ => (expected_latest.into(), false),
             };
+            if let Err(e) = self.api.snapshot(snapshot_id).and_then(|s| owned(game_id, s)) {
+                // 來源版本已不存在，重送也只會被拒絕，不必再等待先前的結果
+                if retried && rejected(&e) {
+                    self.store.set_publishing(game_id, None)?;
+                }
+                return Err(e);
+            }
             self.store.set_publishing(game_id, Some((snapshot_id, expected.as_str())))?;
             let result = self.api.publish(snapshot_id, &expected);
             // 封存時的拒絕只說明這一次沒有生效，先前結果不明的那次仍要保留
@@ -1247,6 +1262,7 @@ impl Engine {
     pub fn resolve(&self, game_id: &str, conflict_id: &str, keep_local: bool, expected_latest: &str) -> Result<Status> {
         let resolution = if keep_local { "keep_local" } else { "keep_remote" };
         self.run(game_id, None, || {
+            owned(game_id, self.api.conflict(conflict_id)?.local_snapshot)?;
             self.api.resolve(conflict_id, resolution, expected_latest)
         })
     }

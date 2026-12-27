@@ -1133,6 +1133,40 @@ fn retried_publish_keeps_the_latest_seen_the_first_time() {
 }
 
 #[test]
+fn versions_of_another_game_are_refused_before_anything_is_written() {
+    let Some((one, _two)) = pair() else { return };
+    let latest = one.latest();
+    let other = one.engine.api.create_game("other").unwrap().id;
+    let dir = one.dir.path().join("other");
+    fs::create_dir(&dir).unwrap();
+    fs::write(dir.join("a"), "other").unwrap();
+    one.engine
+        .add_target(&other, "save", Kind::Directory, dir.to_str().unwrap())
+        .unwrap();
+    assert_eq!(one.engine.sync(&other).unwrap(), Status::Synced);
+    let latest_of_other = || one.engine.api.game(&other).unwrap().latest.unwrap().id;
+    let foreign = latest_of_other();
+
+    let mine = Source::Snapshot { id: latest.clone() };
+    let token = one.engine.preview(&one.game, &mine).unwrap().token;
+    let source = Source::Snapshot { id: foreign.clone() };
+    let keys = ["save".to_string()];
+    let refused = [
+        one.engine.preview(&one.game, &source).unwrap_err(),
+        one.engine.restore(&one.game, &source, &token).unwrap_err(),
+        one.engine.choose(&one.game, &keys, true, &foreign, &token).unwrap_err(),
+        one.engine.publish(&one.game, &foreign, &latest).unwrap_err(),
+    ];
+    for e in refused {
+        assert!(e.to_string().contains("不屬於這款遊戲"), "{e}");
+    }
+    let row = one.engine.store.game(&one.game).unwrap();
+    assert_eq!((row.base_id, row.held, row.publishing), (Some(latest.clone()), None, None));
+    assert!(one.engine.store.backups(&one.game).unwrap().is_empty());
+    assert_eq!((one.read("a").as_str(), one.latest(), latest_of_other()), ("1", latest, foreign));
+}
+
+#[test]
 fn archived_game_pauses_sync_but_can_be_restored_locally() {
     let Some((one, two)) = pair() else { return };
     let first = one.latest();
@@ -1252,12 +1286,13 @@ fn publish_refused_while_archived_keeps_an_earlier_unanswered_one() {
 fn unanswered_operations_survive_restart() {
     let dir = tempfile::tempdir().unwrap();
     let engine = offline(dir.path());
-    for expected in ["latest", "newer"] {
-        assert!(matches!(
-            engine.publish("game", "old", expected),
-            Err(Error::Network(_))
-        ));
-    }
+    let publish = |expected| engine.publish("game", "old", expected);
+    // 還沒確認版本屬於這款遊戲，沒有送出發布，不留下記錄
+    assert!(matches!(publish("latest"), Err(Error::Network(_))));
+    assert_eq!(engine.store.game("game").unwrap().publishing, None);
+    // 已送出而結果不明的發布，保留第一次的最新版
+    engine.store.set_publishing("game", Some(("old", "latest"))).unwrap();
+    assert!(matches!(publish("newer"), Err(Error::Network(_))));
     drop(engine);
     let store = offline(dir.path()).store;
     let publishing = store.game("game").unwrap().publishing;
