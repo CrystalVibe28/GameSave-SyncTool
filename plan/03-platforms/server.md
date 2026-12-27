@@ -41,7 +41,7 @@ savehub-api verify [--checksum]           比對資料庫與磁碟上的 blob
 
 只支援單一 API 實例；blob 的上傳與清理以程序內的鎖互斥。
 
-即時通知（ADR-018）另佔一條資料庫連線接收 `NOTIFY`；資料庫連線不可經過 transaction pooling 的連線池。
+即時通知（ADR-019）另佔一條資料庫連線接收 `NOTIFY`；資料庫連線不可經過 transaction pooling 的連線池。
 
 ## 不做
 

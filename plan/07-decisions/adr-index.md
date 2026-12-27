@@ -98,7 +98,7 @@
 
 ## ADR-016：WebSocket 延後
 
-> 後期已由 ADR-018 補上 WebSocket 提示；「輪詢是唯一的正確性來源」仍然有效。
+> 後期已由 ADR-019 補上 WebSocket 提示；「輪詢是唯一的正確性來源」仍然有效。
 
 決策：MVP 只用 polling，契約先移除 WebSocket 與相關事件。`GET /games` 一次回傳所有遊戲的最新版與衝突數。
 
@@ -110,7 +110,7 @@
 
 理由：服務直接公開外網，部署後、擁有者註冊前，任何人都能搶先註冊。
 
-## ADR-018：WebSocket 只作重讀提示，來源是 PostgreSQL 觸發器
+## ADR-019：WebSocket 只作重讀提示，來源是 PostgreSQL 觸發器
 
 決策：後期新增 `GET /api/v1/events`（WebSocket）。訊息只有事件類型與遊戲 ID，client 收到後照常以 REST 重讀；ADR-016 的輪詢保留，未使用 WebSocket 的 client 不受影響。
 

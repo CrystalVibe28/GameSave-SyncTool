@@ -11,7 +11,7 @@ MVP 只用 polling（ADR-016）。有 WebSocket 提示時仍須保留。
 
 ## WebSocket 提示
 
-後期功能（ADR-018），完整契約見 `api/openapi.yaml` 的 `/api/v1/events`。它只讓 client 提早做原本輪詢會做的事，不是資料來源。
+後期功能（ADR-019），完整契約見 `api/openapi.yaml` 的 `/api/v1/events`。它只讓 client 提早做原本輪詢會做的事，不是資料來源。
 
 | 事件 | 重讀 |
 |---|---|
