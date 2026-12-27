@@ -134,6 +134,18 @@ class SingleFileRestoreTest {
   }
 
   @Test
+  fun refusesExcludedDirectoryFile() {
+    val saves = Target("t-dir", game.id, "saves", true, "[]", "[\"*.tmp\"]", "SAF/saves")
+    val local = scan(
+      ScannedTarget(saves, binding(saves, "saves", "d-dir"), listOf(entry("keep.sav", hashC, "d2")))
+    )
+    val files = listOf(SnapshotFile("saves", "skip.tmp", Blob(hashA, 4)))
+    assertRefused("排除") {
+      planSingleFileRestore(local, version, game.id, FilePick(version.id, "saves", "skip.tmp"), files)
+    }
+  }
+
+  @Test
   fun refusesWhenAnotherPathMustBeRemoved() {
     val saves = dirTarget("t-dir", "saves")
     val local = scan(

@@ -60,8 +60,18 @@ class Restore(private val library: Library, private val api: Api, private val do
     check(version.id == pick.snapshotId) { "版本已變更，請重新比對" }
     val plan = planSingleFileRestore(local, version, data.getString("gameId"), pick, files)
     if (plan.changes.isNotEmpty()) {
-      documents.verifyWrite()
-      plan.changes.forEach(documents::preflight)
+      try {
+        documents.verifyWrite()
+        plan.changes.forEach(documents::preflight)
+      } catch (e: Exception) {
+        if (plan.changes.any { it.location.path == "." }) {
+          throw IllegalStateException(
+            "無法寫入單檔目標「${pick.targetKey}」，已保留原檔。${e.message ?: "請重新授權並允許寫入。"}",
+            e
+          )
+        }
+        throw e
+      }
     }
     return plan
   }
