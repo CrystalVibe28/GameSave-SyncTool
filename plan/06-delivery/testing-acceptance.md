@@ -53,6 +53,9 @@
 - restoring one file changes only that file, keeps the base, and waits for the user before uploading。
 - lost create / complete / publish response is retried with the original request, also after restart, without overwriting newer remote progress。
 - conflict shows both versions.
+- 封存期間不上傳、下載、發布或補傳，本機變更與結果不明的上傳都保留；仍可還原到本機。
+- 解封後重新掃描，以新的 `operationId` 上傳；封存前未完成的版本不會被完成，封存期間還原的內容不會自動上傳。
+- 遺失回應的發布在封存期間再次發布被拒後，解封再發布仍得到第一次的結果。
 
 ## Android Tests
 

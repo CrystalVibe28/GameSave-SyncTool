@@ -114,6 +114,14 @@ client 建立 A3 並上傳所有 blob
 
 離線太久、base 已被 server 清除時，一樣進入 conflict。
 
+## 封存期間
+
+- 讀到 `archivedAt` 或收到 `game_archived` 時，停止上傳、自動下載、發布、解決衝突與缺檔補傳。本機檔案、base 與結果不明的上傳都保留，不自動重試，也不自動解封。
+- 明確還原到本機照常，仍不改動 base。解封後還是等使用者決定才上傳。
+- 解封後先確認封存前沒有收到回應的上傳，再重新掃描；需要上傳時使用新的 `operationId`。封存前未完成的版本已失敗，不會被完成。
+
+完整規則見 [版本管理](../../docs/version-management.md)。
+
 ## 失敗保證
 
 - 上傳失敗：snapshot 不可成為 completed。

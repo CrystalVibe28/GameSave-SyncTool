@@ -40,8 +40,25 @@
    - 失敗紀錄最多保留到封存後約 48 小時（上傳期限加 24 小時），封存期間也照常清除。之後 `complete` 回 404 `snapshot_not_found`，
      重送建立請求則會被當成**新的上傳**，可能把過時的內容送出。
    - 例外是封存前已完成、但回應遺失的上傳：只要該版本還在，解封後重送原請求會得到原本的結果。
+   - Rust core 無法分辨這兩種情況，因此解封後原樣重送一次來確認，且**只採用 `completed` 的結果**；其他結果一律以 `fail` 放棄，
+     再重新掃描並以新的 `operationId` 上傳，不會完成過時的內容。
 5. `archivedAt` 有值且 `hasMissingBlobs` 為 true 時不可自動修復，也不得建立修復 snapshot（`createSnapshot` 會得到 `game_archived`）。顯示缺檔警告並提示使用者先解封，
    解封後再依一般修復流程按 hash 補傳 blob（不建立新 snapshot）。封存期間匯出或下載也可能發現損壞，使 `hasMissingBlobs` 變成 true。
+
+### Rust core 與 Windows 桌面版
+
+```rust
+engine.set_archived(&game_id, true)?    // 封存；false 為解封，接著重新掃描同步
+engine.sync(&game_id)?                  // 封存時回 Status::Archived { pending }，不傳輸任何檔案
+```
+
+- `Status::Archived` 序列化為 `{"state": "archived", "pending": true}`；`pending` 表示本機有還沒同步的內容，檔案都留在原處。
+- `set_archived` 與同步、還原共用每款遊戲的互斥鎖：進行中的同步完成後才送出封存，封存前也先確認上次結果不明的上傳。
+- `publish`、`resolve`、`upload_held`、`choose` 在封存時回 `Error::Api`，代碼為 `game_archived`。
+- 同步途中被其他裝置封存時，寫入得到 `game_archived` 後停止；自動下載在改寫本機檔案前再查一次。
+- `restore` 與 `restore_file` 照常。解封後仍是還原狀態，等使用者決定才上傳，即使封存前有一筆遺失回應的上傳已經成立。
+- 封存期間可設定路徑；但上次上傳的結果還沒確認時會拒絕，需先解封並同步。
+- 封存與缺檔補傳：封存時不補傳，解封後的第一次同步會重新檢查，即使封存前已試過無法補齊。
 
 ## 匯出整款遊戲的指定版本
 
