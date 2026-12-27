@@ -47,27 +47,15 @@ impl DataPaths {
         ensure_private_dir(&self.root)
     }
 
-    /// 後期 `savehubd` daemon 的 IPC socket 預留路徑（優先使用 `$XDG_RUNTIME_DIR/savehub/savehubd.sock`）。
-    pub fn daemon_socket_path(&self) -> PathBuf {
-        let xdg_runtime = std::env::var_os("XDG_RUNTIME_DIR").map(PathBuf::from);
-        resolve_daemon_socket_with(xdg_runtime.as_deref(), &self.root)
-    }
-
-    /// 依優先序解析 `savehubd` 本機控制 socket 路徑：
-    /// `--socket` > `SAVEHUB_DAEMON_SOCKET` > `$XDG_RUNTIME_DIR/savehub/savehubd.sock` > `<data_dir>/savehubd.sock`。
-    pub fn resolve_daemon_socket(&self, override_socket: Option<&Path>) -> Result<PathBuf, String> {
-        let env_socket = std::env::var_os("SAVEHUB_DAEMON_SOCKET").map(PathBuf::from);
-        let xdg_runtime = std::env::var_os("XDG_RUNTIME_DIR").map(PathBuf::from);
-        let home = std::env::var_os("HOME").map(PathBuf::from);
-        let cwd = std::env::current_dir().map_err(|e| format!("無法取得目前工作目錄：{e}"))?;
-        let path = resolve_daemon_socket_override_with(
-            override_socket,
-            env_socket.as_deref(),
-            xdg_runtime.as_deref(),
-            &self.root,
-            home.as_deref(),
-            &cwd,
-        );
+    /// `savehubd` 控制 socket：`SAVEHUB_DAEMON_SOCKET` > `$XDG_RUNTIME_DIR/savehub/savehubd.sock` > `<資料目錄>/savehubd.sock`。
+    pub fn daemon_socket_path(&self) -> Result<PathBuf, String> {
+        let path = match std::env::var_os("SAVEHUB_DAEMON_SOCKET").filter(|v| !v.is_empty()) {
+            Some(raw) => PathBuf::from(raw),
+            None => {
+                let xdg_runtime = std::env::var_os("XDG_RUNTIME_DIR").map(PathBuf::from);
+                resolve_daemon_socket_with(xdg_runtime.as_deref(), &self.root)
+            }
+        };
         validate_unix_socket_path(&path)?;
         Ok(path)
     }
@@ -97,7 +85,7 @@ pub fn resolve_data_dir_with(
     Err("無法判斷 Linux 資料目錄，請設定 HOME、XDG_DATA_HOME 或以 --data-dir 指定位置".into())
 }
 
-/// 依 XDG 規範解析後期 daemon IPC socket 路徑。
+/// 依 XDG 規範解析 `savehubd` 控制 socket 的預設路徑。
 pub fn resolve_daemon_socket_with(xdg_runtime_dir: Option<&Path>, data_root: &Path) -> PathBuf {
     if let Some(runtime) = xdg_runtime_dir.filter(|p| p.is_absolute()) {
         lexical_clean(&runtime.join("savehub").join("savehubd.sock"))
@@ -106,28 +94,10 @@ pub fn resolve_daemon_socket_with(xdg_runtime_dir: Option<&Path>, data_root: &Pa
     }
 }
 
-/// 依完整優先序解析 daemon IPC socket 路徑（含 `--socket` 與 `SAVEHUB_DAEMON_SOCKET`）。
-pub fn resolve_daemon_socket_override_with(
-    override_socket: Option<&Path>,
-    env_socket: Option<&Path>,
-    xdg_runtime_dir: Option<&Path>,
-    data_root: &Path,
-    home: Option<&Path>,
-    cwd: &Path,
-) -> PathBuf {
-    if let Some(sock) = override_socket.filter(|p| !p.as_os_str().is_empty()) {
-        return normalize_path_with(sock, home, cwd);
-    }
-    if let Some(sock) = env_socket.filter(|p| !p.as_os_str().is_empty()) {
-        return normalize_path_with(sock, home, cwd);
-    }
-    resolve_daemon_socket_with(xdg_runtime_dir, data_root)
-}
-
-/// 檢查 Unix domain socket 路徑長度（Linux `sockaddr_un.sun_path` 上限為 108 位元組含結尾 NUL）。
+/// 檢查 Unix domain socket 路徑為絕對路徑（daemon 與 CLI 的工作目錄不同）且長度合法（Linux `sockaddr_un.sun_path` 上限為 108 位元組含結尾 NUL）。
 pub fn validate_unix_socket_path(path: &Path) -> Result<(), String> {
-    if path.as_os_str().is_empty() {
-        return Err("Unix socket 路徑不可為空".into());
+    if !path.is_absolute() {
+        return Err(format!("Unix socket 路徑必須是絕對路徑：{}", path.display()));
     }
     #[cfg(unix)]
     {
@@ -136,7 +106,7 @@ pub fn validate_unix_socket_path(path: &Path) -> Result<(), String> {
         let len = path.as_os_str().as_bytes().len();
         if len > MAX_UNIX_SOCKET_BYTES {
             return Err(format!(
-                "Unix socket 路徑過長（{len} 位元組，上限 {MAX_UNIX_SOCKET_BYTES} 位元組）：{}。請以 --socket 或 SAVEHUB_DAEMON_SOCKET 指定較短路徑。",
+                "Unix socket 路徑過長（{len} 位元組，上限 {MAX_UNIX_SOCKET_BYTES} 位元組）：{}。請以 SAVEHUB_DAEMON_SOCKET 指定較短路徑。",
                 path.display()
             ));
         }
@@ -316,43 +286,6 @@ impl InstanceLock {
         }
         Ok(Self { _file: file })
     }
-
-    /// 以非阻塞方式檢查鎖定檔目前是否正被其他程序持有（不建立新檔案，也不干擾既有程序）。
-    pub fn is_held(lock_path: &Path) -> bool {
-        let meta = match fs::symlink_metadata(lock_path) {
-            Ok(m) if !m.file_type().is_symlink() && m.is_file() => m,
-            _ => return false,
-        };
-        let _ = meta;
-        let mut opts = OpenOptions::new();
-        opts.read(true).write(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            opts.custom_flags(libc::O_NOFOLLOW);
-        }
-        let Ok(file) = opts.open(lock_path) else {
-            return false;
-        };
-        #[cfg(unix)]
-        {
-            use std::os::unix::io::AsRawFd;
-            let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
-            if rc != 0 {
-                let err = io::Error::last_os_error();
-                return err.kind() == io::ErrorKind::WouldBlock
-                    || err.raw_os_error() == Some(libc::EWOULDBLOCK)
-                    || err.raw_os_error() == Some(libc::EAGAIN);
-            }
-            let _ = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_UN) };
-            false
-        }
-        #[cfg(not(unix))]
-        {
-            let _ = file;
-            false
-        }
-    }
 }
 
 /// 取得 Linux 預設裝置名稱（上限 64 字元，符合 API 規格）。
@@ -455,6 +388,14 @@ mod tests {
             resolve_daemon_socket_with(None, root),
             PathBuf::from("/home/bob/.local/share/savehub/savehubd.sock")
         );
+    }
+
+    #[test]
+    fn socket_path_must_be_absolute_and_short() {
+        assert!(validate_unix_socket_path(Path::new("/run/user/1000/savehub/savehubd.sock")).is_ok());
+        assert!(validate_unix_socket_path(Path::new("savehubd.sock")).is_err());
+        assert!(validate_unix_socket_path(Path::new("")).is_err());
+        assert!(validate_unix_socket_path(&Path::new("/run").join("a".repeat(120))).is_err());
     }
 
     #[cfg(unix)]

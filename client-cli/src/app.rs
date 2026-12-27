@@ -475,7 +475,7 @@ fn cmd_status(ctx: &AppContext, game_query: Option<&str>) -> Result<(), CliError
             "deviceName": device_name,
             "tokenStore": ctx.token_backend.as_str(),
             "dataDir": ctx.paths.root,
-            "daemonSocketReserved": ctx.paths.daemon_socket_path(),
+            "daemonSocket": ctx.paths.daemon_socket_path().ok(),
             "remoteError": remote_error,
             "localBoundGames": local_by_game.len(),
             "games": game_rows,
@@ -2391,6 +2391,7 @@ mod tests {
             open_conflict_count: 0,
             has_missing_blobs: false,
             deleted_at: None,
+            archived_at: None,
         }
     }
 
