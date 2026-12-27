@@ -140,6 +140,51 @@ func TestAlertNotifierDeliveryDedupeAndSanitization(t *testing.T) {
 	}
 }
 
+func TestAlertNotifierFailureOnlyBacksOffBriefly(t *testing.T) {
+	var hits atomic.Int32
+	var healthy atomic.Bool
+	ts := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		hits.Add(1)
+		if !healthy.Load() {
+			w.WriteHeader(http.StatusBadGateway)
+		}
+	}))
+	defer ts.Close()
+
+	n := newAlertNotifier(ts.URL, "", time.Hour, 5*time.Second, nil)
+	n.client.Transport = ts.Client().Transport
+	now := time.Date(2026, 12, 27, 12, 0, 0, 0, time.UTC)
+	n.now = func() time.Time { return now }
+	// 每次都等傳送結束才推進時間，避免與背景傳送同時存取 now
+	notify := func() bool {
+		sent := n.notify(AlertStorageUnavailable, "critical", "儲存區無法存取", nil)
+		n.wait()
+		return sent
+	}
+
+	if !notify() {
+		t.Fatal("first alert should be dispatched")
+	}
+	now = now.Add(alertRetryBackoff - time.Second)
+	if notify() {
+		t.Fatal("alert during backoff should be suppressed")
+	}
+	healthy.Store(true)
+	now = now.Add(time.Second)
+	if !notify() {
+		t.Fatal("failed delivery must not suppress alerts for the whole cooldown")
+	}
+	// 送達後恢復完整冷卻
+	now = now.Add(time.Hour - time.Second)
+	if notify() {
+		t.Fatal("delivered alert should be deduped within cooldown")
+	}
+	now = now.Add(time.Second)
+	if !notify() || hits.Load() != 3 {
+		t.Fatalf("expected 3 deliveries, got %d", hits.Load())
+	}
+}
+
 func TestAlertNotifierTimeoutAndNoSecretLeakInLogs(t *testing.T) {
 	var hits atomic.Int32
 	block := make(chan struct{})

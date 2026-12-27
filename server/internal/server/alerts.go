@@ -25,6 +25,7 @@ const (
 
 	defaultAlertCooldown = time.Hour
 	defaultAlertTimeout  = 10 * time.Second
+	alertRetryBackoff    = time.Minute // 傳送失敗後的退避；短於冷卻時間，接收端恢復後很快就能再送
 	alertMaxConcurrency  = 2
 	alertMaxRespDrain    = 4096
 )
@@ -69,10 +70,10 @@ type alertNotifier struct {
 	sem        chan struct{}
 	onResult   func(event, result string)
 
-	mu       sync.Mutex
-	lastSent map[string]time.Time
-	now      func() time.Time
-	wg       sync.WaitGroup
+	mu     sync.Mutex
+	nextAt map[string]time.Time // 各事件下次可傳送的時間
+	now    func() time.Time
+	wg     sync.WaitGroup
 }
 
 func newAlertNotifier(rawURL, token string, cooldown, timeout time.Duration, onResult func(event, result string)) *alertNotifier {
@@ -119,7 +120,7 @@ func newAlertNotifier(rawURL, token string, cooldown, timeout time.Duration, onR
 		},
 		sem:      make(chan struct{}, alertMaxConcurrency),
 		onResult: onResult,
-		lastSent: map[string]time.Time{},
+		nextAt:   map[string]time.Time{},
 		now:      time.Now,
 	}
 }
@@ -133,13 +134,15 @@ func (n *alertNotifier) record(event, result string) {
 }
 
 // notify 非同步排程一次告警；受冷卻時間去重與並發上限保護，不阻塞呼叫端。
+// 傳送失敗只退避 alertRetryBackoff，之後同類事件再發生即可重送。
+// shortcut: 失敗的告警不會自動重送，要保證送達時改為保存內容並定時重試
 func (n *alertNotifier) notify(event, severity, summary string, details map[string]any) bool {
 	if n == nil {
 		return false
 	}
 	now := n.now()
 	n.mu.Lock()
-	if prev, ok := n.lastSent[event]; ok && now.Sub(prev) < n.cooldown {
+	if now.Before(n.nextAt[event]) {
 		n.mu.Unlock()
 		n.record(event, "deduped")
 		return false
@@ -152,7 +155,8 @@ func (n *alertNotifier) notify(event, severity, summary string, details map[stri
 		slog.Warn("alert webhook dropped", "event", event, "reason", "concurrency_limit")
 		return false
 	}
-	n.lastSent[event] = now
+	// 傳送期間先以完整冷卻擋下重複事件，失敗後再縮短
+	n.nextAt[event] = now.Add(n.cooldown)
 	n.mu.Unlock()
 
 	payload := alertPayload{
@@ -170,7 +174,11 @@ func (n *alertNotifier) notify(event, severity, summary string, details map[stri
 			<-n.sem
 			n.wg.Done()
 		}()
-		n.send(payload)
+		if !n.send(payload) {
+			n.mu.Lock()
+			n.nextAt[event] = n.now().Add(min(alertRetryBackoff, n.cooldown))
+			n.mu.Unlock()
+		}
 	}()
 	return true
 }
@@ -181,12 +189,13 @@ func (n *alertNotifier) wait() {
 	}
 }
 
-func (n *alertNotifier) send(payload alertPayload) {
+// send 回報接收端是否以 2xx 收下告警。
+func (n *alertNotifier) send(payload alertPayload) bool {
 	body, err := json.Marshal(payload)
 	if err != nil {
 		slog.Error("alert webhook failed", "event", payload.Event, "reason", "marshal_error")
 		n.record(payload.Event, "failed")
-		return
+		return false
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), n.timeout)
 	defer cancel()
@@ -195,7 +204,7 @@ func (n *alertNotifier) send(payload alertPayload) {
 	if err != nil {
 		slog.Error("alert webhook failed", "event", payload.Event, "reason", "request_error")
 		n.record(payload.Event, "failed")
-		return
+		return false
 	}
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("User-Agent", "savehub-api/"+Version)
@@ -208,7 +217,7 @@ func (n *alertNotifier) send(payload alertPayload) {
 		// 嚴禁直接記錄 err，因為 *url.Error 會包含完整的 webhook 網址與查詢參數
 		slog.Error("alert webhook failed", "event", payload.Event, "reason", classifyWebhookError(err))
 		n.record(payload.Event, "failed")
-		return
+		return false
 	}
 	defer resp.Body.Close()
 	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, alertMaxRespDrain))
@@ -216,10 +225,11 @@ func (n *alertNotifier) send(payload alertPayload) {
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		slog.Error("alert webhook failed", "event", payload.Event, "reason", "unexpected_status", "status", resp.StatusCode)
 		n.record(payload.Event, "failed")
-		return
+		return false
 	}
 	slog.Info("alert webhook sent", "event", payload.Event, "status", resp.StatusCode)
 	n.record(payload.Event, "sent")
+	return true
 }
 
 // sanitizeAlertDetails 只允許數值與布林欄位進入外部 Webhook，防止誤帶入路徑、個資或憑證。

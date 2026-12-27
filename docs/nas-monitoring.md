@@ -11,7 +11,7 @@
 | `INTEGRITY_CHECK_INTERVAL` | `24h` | 背景 SHA-256 完整性巡檢週期。填 `0`、`0s`、`off`、`false` 或 `disabled` 可關閉；啟用時不可小於 `1m`。 |
 | `ALERT_WEBHOOK_URL` | 空（停用） | NAS 告警 HTTPS Webhook 網址。唯有管理員明確設定才會啟用；僅接受 `https://` 且不可內嵌帳號密碼。 |
 | `ALERT_WEBHOOK_TOKEN` | 空 | 選填，以 `Authorization: Bearer <token>` 隨 Webhook 送出。未設定 `ALERT_WEBHOOK_URL` 時不會生效。 |
-| `ALERT_COOLDOWN` | `1h` | 同類告警去重冷卻時間，最小 `1m`。 |
+| `ALERT_COOLDOWN` | `1h` | 同類告警成功送達後的去重冷卻時間，最小 `1m`。 |
 | `ALERT_TIMEOUT` | `10s` | 單次 Webhook HTTP 請求逾時上限，範圍 `1s`–`1m`。 |
 | `METRICS_ADDR` | 空（停用） | 內網維運指標監聽位址（例如 `:9090` 或 `127.0.0.1:9090`）。僅提供 `GET`/`HEAD /metrics`，不經由 Caddy 對外公開。 |
 
@@ -76,7 +76,8 @@
 
 ### 去重、隔離與防洩漏設計
 
-- **冷卻去重**：同一 `event` 在 `ALERT_COOLDOWN`（預設 `1h`）內只會送出一次，避免 NAS 磁碟異常時引發告警風暴；不同類型事件各自獨立計算冷卻。
+- **冷卻去重**：同一 `event` 在 `ALERT_COOLDOWN`（預設 `1h`）內只會成功送達一次，避免 NAS 磁碟異常時引發告警風暴；不同類型事件各自獨立計算冷卻。
+- **失敗退避**：逾時、連線錯誤或非 2xx 回應不會占用整段冷卻，只退避 1 分鐘；之後同類事件再發生就會重新傳送。失敗的那一則**不會自動重送**：`storage_unavailable` 等會持續觸發的事件很快就會補上，但 `blob_corruption`、`blob_unreadable` 只在巡檢完成時觸發，要等下一輪巡檢。可用指標 `alert_webhook_total{result="failed"}` 監控傳送失敗。
 - **非同步隔離與逾時**：Webhook 由獨立 HTTP client（TLS 1.2+、獨立連線池、禁止自動跳轉 3xx）在背景發送，受並發上限（2）與 `ALERT_TIMEOUT` 限制，絕不阻塞 API 請求、上傳或巡檢。
 - **不洩漏敏感資訊**：
   - 啟動設定錯誤與執行期日誌皆不輸出 `ALERT_WEBHOOK_URL`、`ALERT_WEBHOOK_TOKEN`、主機名稱、查詢參數或遠端回應內文（錯誤一律歸類為 `timeout`、`tls_error`、`dns_error`、`network_error`、`unexpected_status` 等固定代碼）。
@@ -141,7 +142,7 @@
   - `integrity_check_last_duration_seconds`
   - `integrity_check_last_checked_blobs`
   - `integrity_check_last_bad_blobs`
-  - `alert_webhook_total{event="...",result="sent|deduped|failed|dropped"}`
+  - `alert_webhook_total{event="...",result="sent|deduped|failed|dropped"}`（`deduped` 含失敗退避期間略過的次數）
 
 ---
 
