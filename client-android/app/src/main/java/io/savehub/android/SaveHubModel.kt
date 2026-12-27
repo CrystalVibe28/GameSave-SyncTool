@@ -9,9 +9,11 @@ import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.job
-import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import java.io.IOException
@@ -49,19 +51,24 @@ data class Screen(
 )
 
 class SaveHubModel(application: Application) : AndroidViewModel(application) {
-  private companion object {
-    // Activity 被關閉時，既有的檔案 IO 仍可能在執行。
-    val operations = Mutex()
-  }
-
-  private val api = Api(SessionStore(application))
+  // Activity 被關閉時，既有的檔案 IO 仍可能在執行；背景同步也使用同一把鎖。
+  private val operations = SyncRuntime.operations
+  private val api = SyncRuntime.api(application)
+  private val schedule = BackgroundSync(application)
   private val resolver = application.contentResolver
   private var library: Library? = null
   private var lastStorage: StorageInfo? = null
   private val current get() = checkNotNull(library)
 
+  val transfer = api.transfer.asStateFlow()
   var screen by mutableStateOf(Screen())
     private set
+
+  var background by mutableStateOf(schedule.state())
+    private set
+  private var foreground = false
+  private var followed: Account? = null
+  private var live: Job? = null
 
   init {
     viewModelScope.coroutineContext.job.invokeOnCompletion { library?.close() }
@@ -73,7 +80,8 @@ class SaveHubModel(application: Application) : AndroidViewModel(application) {
   private fun recoveryScreen(job: RestoreJob) =
     Screen(account = current.account, root = job.root, pending = job)
 
-  private fun action(label: String, recovery: Boolean = false, work: (Screen) -> Screen) {
+  // transfer 表示這項操作會收發存檔，需要進度、取消，以及大量傳輸時的前景服務。
+  private fun action(label: String, recovery: Boolean = false, transfer: Boolean = false, work: (Screen) -> Screen) {
     if (screen.busy != null) return
     val before = screen.copy(message = null, review = null, restore = null, sessionExpired = false)
     screen = before.copy(busy = label)
@@ -82,7 +90,13 @@ class SaveHubModel(application: Application) : AndroidViewModel(application) {
         operations.withLock {
           try {
             val job = library?.dao?.pending()
-            val result = if (job != null && !recovery) recoveryScreen(job) else work(before)
+            val result = when {
+              job != null && !recovery -> recoveryScreen(job)
+              transfer -> api.track(Transfer(label) {
+                if (it.progress.value.total > LARGE_TRANSFER) TransferWorker.start(getApplication())
+              }) { work(before) }
+              else -> work(before)
+            }
             if (result.account == null) lastStorage = null
             else if (result.storage != null) lastStorage = result.storage
             val pendingUploads = if (result.account != null) currentPendingUploadIds() else emptySet()
@@ -108,7 +122,70 @@ class SaveHubModel(application: Application) : AndroidViewModel(application) {
           }
         }
       }
+      background = schedule.state()
+      followAccount()
     }
+  }
+
+  fun onForeground(active: Boolean) {
+    foreground = active
+    background = schedule.state()
+    followAccount()
+  }
+
+  // 只在登入且 app 位於前景時連線與輪詢。
+  private fun followAccount() {
+    val account = screen.account.takeIf { foreground }
+    if (account == followed) return
+    followed = account
+    live?.cancel()
+    live = account?.let {
+      viewModelScope.launch {
+        try {
+          followEvents({ withContext(Dispatchers.IO) { operations.withLock { api.events() } } }, ::reread)
+        } catch (e: ApiError) {
+          if (screen.busy == null) screen = screen.copy(message = explain(e), sessionExpired = isSessionExpiredError(e))
+        }
+      }
+    }
+  }
+
+  // 提示與輪詢共用的被動重讀：只更新畫面上的伺服器資料，不掃描、不傳輸，也不重送待確認的請求。
+  private suspend fun reread() {
+    while (true) {
+      while (screen.busy != null) delay(500)
+      background = schedule.state()
+      val before = screen
+      val updated = withContext(Dispatchers.IO) { operations.withLock { fetch(before) } } ?: return
+      // 期間若有操作或切換畫面就捨棄結果重來，避免舊資料蓋過新畫面。
+      if (screen === before) {
+        screen = updated
+        return
+      }
+    }
+  }
+
+  private fun fetch(before: Screen): Screen? {
+    val library = library ?: return null
+    if (library.account != before.account || library.dao.pending() != null) return null
+    library.refreshGames()
+    val id = before.game?.id ?: return before.copy(games = library.dao.games())
+    if (library.dao.games().none { it.id == id }) return cached().copy(message = "這款遊戲已從伺服器移除", storage = before.storage)
+    library.refreshGame(id)
+    val fresh = cached(id)
+    return before.copy(
+      games = fresh.games, game = fresh.game, targets = fresh.targets, bindings = fresh.bindings,
+      versions = before.versions?.let {
+        if (it.source == Source.HISTORY) it.copy(versions = library.history(id, it.filter)) else it
+      },
+      conflicts = before.conflicts?.let { Conflicts(library, api).open(id) }
+    )
+  }
+
+  fun setBackground(enabled: Boolean, unmetered: Boolean, charging: Boolean) {
+    val account = screen.account ?: return
+    if (enabled) schedule.enable(account, unmetered, charging) else schedule.disable()
+    background = schedule.state()
   }
 
   private fun explain(e: Exception): String {
@@ -157,6 +234,7 @@ class SaveHubModel(application: Application) : AndroidViewModel(application) {
   }
 
   private fun connect(account: Account): Screen {
+    schedule.keepOnly(account)
     library?.close()
     lastStorage = null
     library = Library(getApplication(), account, api)
@@ -204,11 +282,16 @@ class SaveHubModel(application: Application) : AndroidViewModel(application) {
     connect(api.login(server, user, password, device))
   }
 
-  fun logout() = action("登出中") {
-    val failure = runCatching { api.logout() }.exceptionOrNull()
-    current.close()
-    library = null
-    Screen(message = if (failure != null) "已離開帳號，無法確認伺服器登出狀態" else null)
+  fun logout() {
+    if (screen.busy != null) return
+    // 登出要等同步鎖，因此先撤銷排程，讓執行中的背景同步停下。
+    schedule.disable()
+    action("登出中") {
+      val failure = runCatching { api.logout() }.exceptionOrNull()
+      current.close()
+      library = null
+      Screen(message = if (failure != null) "已離開帳號，無法確認伺服器登出狀態" else null)
+    }
   }
 
   fun refresh() = action("更新中") { state ->
@@ -309,7 +392,7 @@ class SaveHubModel(application: Application) : AndroidViewModel(application) {
     cached(review.scan.game.id).copy(scan = review.scan, review = review)
   }
 
-  fun upload(review: Review) = action("複查並上傳存檔") {
+  fun upload(review: Review) = action("複查並上傳存檔", transfer = true) {
     try {
       uploader().submit(review)
     } catch (e: ApiError) {
@@ -320,7 +403,7 @@ class SaveHubModel(application: Application) : AndroidViewModel(application) {
     updated.copy(message = updated.message ?: "已同步至伺服器")
   }
 
-  fun repairMissing() = action("檢查並補傳遺失存檔") { state ->
+  fun repairMissing() = action("檢查並補傳遺失存檔", transfer = true) { state ->
     val game = checkNotNull(state.game)
     val message = try {
       MissingRepair(current, api, documents()).repair(game)
@@ -450,7 +533,7 @@ class SaveHubModel(application: Application) : AndroidViewModel(application) {
     updated.copy(message = listOfNotNull(message, updated.message).joinToString("\n"))
   }
 
-  fun restore(plan: RestorePlan) = action("驗證檔案、備份並套用版本") {
+  fun restore(plan: RestorePlan) = action("驗證檔案、備份並套用版本", transfer = true) {
     val result = Restore(current, api, documents()).apply(plan)
     cached(plan.scan.game.id).copy(message = result)
   }
@@ -534,6 +617,7 @@ class SaveHubModel(application: Application) : AndroidViewModel(application) {
     val client = serverClient()
     client.revokeDevice(device.id)
     if (device.isCurrent) {
+      schedule.disable()
       runCatching { api.logout() }
       current.close()
       library = null
