@@ -1,11 +1,11 @@
 //! 自架遊戲規則清單（ADR-018）的共用客戶端 API、分伺服器與帳號隔離快取，以及投稿安全預檢。
 //!
-//! 本模組對接自架伺服器 `/api/v1/game-catalog/*` 端點與 `crate::catalog`（來自 `t3/game-catalog-detection`）：
+//! 本模組對接自架伺服器 `/api/v1/game-catalog/*` 端點與 `crate::catalog`：
 //! - 完整清單下載（`GET /game-catalog/bundle`）一律通過 `Catalog::from_json_str` 驗證後才寫入本機快取。
 //! - 快取以「正規化伺服器位址 + 帳號」隔離，避免跨伺服器或跨帳號污染。
 //! - `revision` 只與同一伺服器與帳號的既有快取比對（不同即整份更新，支援 NAS 備份還原造成版號變小），
 //!   絕不與內建清單的 `revision` 混比。
-//! - 離線、舊版伺服器（404 / 405 / 501）或伺服器清單驗證失敗時，不阻擋手動同步，安全回退到同範圍快取或內建清單。
+//! - 離線、舊版伺服器（404 / 405 / 501）或伺服器清單驗證失敗時，不阻擋手動同步，沿用同範圍快取，沒有快取才用內建清單。
 //! - 投稿只送出純 metadata 的 `CatalogGame`（狀態由 server 固定為 `pending`），送出前驗證無本機絕對路徑、
 //!   無腳本或憑證字樣；管理員審核與匯入更新只存在於 NAS 本機 `savehub-api catalog` CLI。
 
@@ -29,7 +29,8 @@ use crate::{Error, Result};
 pub const MAX_SUBMISSION_BYTES: usize = 256 * 1024;
 const CACHE_ENVELOPE_VERSION: u32 = 1;
 const CACHE_SOURCE_SERVER: &str = "server";
-const MAX_CACHE_FILE_BYTES: u64 = (MAX_CATALOG_BYTES as u64) + 32 * 1024;
+// 清單以 JSON 字串存入快取，引號、反斜線與換行跳脫後最多變成兩倍大
+const MAX_CACHE_FILE_BYTES: u64 = 2 * (MAX_CATALOG_BYTES as u64) + 32 * 1024;
 const MAX_QUERY_CHARS: usize = 128;
 
 const EXECUTABLE_SUFFIXES: &[&str] = &[
@@ -355,7 +356,7 @@ impl CatalogCache {
     /// 與自架伺服器同步已核准清單。
     ///
     /// - 只比對**同一伺服器與帳號**的伺服器快取 `revision`（不同就整份下載取代，絕不與內建清單版本比對）。
-    /// - 舊版伺服器（404/405/501）保留內建清單；斷線或驗證失敗時保留同範圍快取，無快取則保留內建清單。
+    /// - 舊版伺服器（404/405/501）、斷線或驗證失敗時沿用同範圍快取，無快取則用內建清單。
     pub fn sync(
         &self,
         api: &Api,
@@ -452,14 +453,12 @@ fn fallback_from_error(
             Some("登入狀態已失效，目前使用內建遊戲規則清單；請重新登入。".into()),
         );
     }
-    if is_server_unsupported(&err) {
-        return builtin_resolved(
-            Some(CatalogFallbackReason::ServerUnsupported),
-            Some("目前連線的伺服器尚未提供遊戲規則清單（舊版伺服器），已保留內建清單。".into()),
-        );
-    }
 
     let (reason, prefix) = match &err {
+        err if is_server_unsupported(err) => (
+            CatalogFallbackReason::ServerUnsupported,
+            "目前連線的伺服器尚未提供遊戲規則清單（舊版伺服器）",
+        ),
         Error::Network(_) => (
             CatalogFallbackReason::Offline,
             "目前無法連線到伺服器",
@@ -654,6 +653,7 @@ pub fn prepare_catalog_submission(game: &CatalogGame) -> Result<SubmissionPrevie
     }
     for source in &normalized.sources {
         check_safe_source_url(&source.url)?;
+        check_no_secret("來源網址", &source.url)?;
         check_safe_metadata_text("來源標題", &source.title)?;
     }
     for profile in &normalized.profiles {
@@ -669,6 +669,16 @@ pub fn prepare_catalog_submission(game: &CatalogGame) -> Result<SubmissionPrevie
         }
         for target in &profile.targets {
             check_safe_rel_path("relativePath", &target.relative_path)?;
+            // glob 驗證不擋冒號，磁碟機路徑必須在這裡拒絕
+            for pattern in target.include_patterns.iter().chain(&target.exclude_patterns) {
+                check_safe_rel_path("include / exclude 規則", pattern)?;
+                if contains_drive_path(pattern) {
+                    return Err(Error::Invalid(format!(
+                        "include / exclude 規則不可使用本機絕對路徑：{pattern}"
+                    )));
+                }
+                check_no_secret("include / exclude 規則", pattern)?;
+            }
             if target.kind == Kind::File {
                 let lower = target.relative_path.to_ascii_lowercase();
                 if EXECUTABLE_SUFFIXES.iter().any(|ext| lower.ends_with(ext)) {
@@ -718,16 +728,25 @@ fn check_safe_metadata_text(field: &str, value: &str) -> Result<()> {
     if value.contains('`') || value.contains("$(") {
         return Err(Error::Invalid(format!("{field} 不可包含指令替換語法")));
     }
+    check_no_secret(field, value)
+}
+
+fn check_no_secret(field: &str, value: &str) -> Result<()> {
+    let lower = value.to_ascii_lowercase();
     if SECRET_MARKERS.iter().any(|marker| lower.contains(marker)) {
         return Err(Error::Invalid(format!("{field} 疑似包含憑證或密鑰內容，請先移除")));
     }
     Ok(())
 }
 
+/// 磁碟機代號前面不會是英數字，`https://` 的 `s:/` 不算。
 fn contains_drive_path(value: &str) -> bool {
     let bytes = value.as_bytes();
-    bytes.windows(3).any(|w| {
-        w[0].is_ascii_alphabetic() && w[1] == b':' && matches!(w[2], b'/' | b'\\')
+    bytes.windows(3).enumerate().any(|(i, w)| {
+        w[0].is_ascii_alphabetic()
+            && w[1] == b':'
+            && matches!(w[2], b'/' | b'\\')
+            && (i == 0 || !bytes[i - 1].is_ascii_alphanumeric())
     })
 }
 
@@ -993,6 +1012,11 @@ mod tests {
         let loaded = cache.load(&s1_alice).unwrap().unwrap();
         assert_eq!(loaded.revision, 4);
         assert_eq!(loaded.catalog.games[0].id, "game-a");
+
+        // 接近 4 MiB 上限的清單跳脫後約兩倍大，仍須能從快取讀回
+        let padded = format!("{}{raw_a}", "\n".repeat(MAX_CATALOG_BYTES - raw_a.len()));
+        cache.save(&s1_alice, &padded, &cat_a).unwrap();
+        assert_eq!(cache.load(&s1_alice).unwrap().unwrap().revision, 4);
     }
 
     #[test]
@@ -1061,6 +1085,19 @@ mod tests {
         assert_eq!(res.source, CatalogSource::Builtin);
         assert_eq!(res.fallback_reason, Some(CatalogFallbackReason::ServerUnsupported));
         assert!(handle.join().unwrap().len() == 1);
+
+        // 伺服器降版後沿用先前的同範圍快取，與離線偵測使用的清單一致
+        let (downgraded_url, handle) =
+            spawn_mock(vec![b"HTTP/1.1 404 Not Found\r\nConnection: close\r\nContent-Length: 0\r\n\r\n".to_vec()]);
+        let downgraded_scope = CatalogCacheScope::new(&downgraded_url, "alice").unwrap();
+        let old_raw = bundle_json(5, sample_game("before-downgrade", "Before Downgrade"));
+        cache
+            .save(&downgraded_scope, &old_raw, &Catalog::from_json_str(&old_raw).unwrap())
+            .unwrap();
+        let res = cache.sync(&api_for(downgraded_url), Some(&downgraded_scope), false).unwrap();
+        assert_eq!(res.source, CatalogSource::ServerCache);
+        assert_eq!(res.fallback_reason, Some(CatalogFallbackReason::ServerUnsupported));
+        handle.join().unwrap();
 
         // 斷線時：沒有快取 -> 內建清單；有同範圍快取 -> 沿用快取
         let dead_url = "http://127.0.0.1:1".to_string();
@@ -1168,10 +1205,26 @@ mod tests {
         env_path.profiles[0].anchor_path = "%APPDATA%/Game".into();
         assert!(prepare_catalog_submission(&env_path).is_err());
 
+        // glob 也不可夾帶絕對路徑、家目錄或環境變數
+        for pattern in ["C:/Users/alice/*.sav", "~/saves/*", "%APPDATA%/Game/*"] {
+            let mut leaky_glob = base.clone();
+            leaky_glob.profiles[0].targets[0].include_patterns = vec![pattern.into()];
+            assert!(prepare_catalog_submission(&leaky_glob).is_err(), "{pattern}");
+        }
+
+        // 說明中的一般網址不是磁碟機路徑
+        let mut link_note = base.clone();
+        link_note.profiles[0].note = Some("見 https://example.com/guide".into());
+        assert!(prepare_catalog_submission(&link_note).is_ok());
+
         // 憑證字樣
         let mut secret = base.clone();
         secret.profiles[0].note = Some("token=abcd1234".into());
         assert!(prepare_catalog_submission(&secret).is_err());
+
+        let mut secret_url = base.clone();
+        secret_url.sources[0].url = "https://example.com/wiki?token=abcd1234".into();
+        assert!(prepare_catalog_submission(&secret_url).is_err());
 
         // 含帳密的來源網址
         let mut userinfo = base.clone();
