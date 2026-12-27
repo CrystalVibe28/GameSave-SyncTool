@@ -12,6 +12,7 @@
 //!    daemon 可將 `WatchEvent` 寫入 journald / IPC 推送，並替換本機變更偵測器為 inotify。
 //! 4. 安全保護不變量：遇到 `Conflict`、`Choose`、`ConfirmEmpty`、`Interrupted`、`Held` 時一律暫停
 //!    該遊戲自動同步並僅發出單次提示，由使用者透過 CLI 明確確認後才繼續。
+//!    配額超額（`quota_exceeded`）同樣不自動重試，直到本機檔案或遠端標記改變，或使用者手動同步。
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
@@ -324,6 +325,16 @@ struct LastSync {
     marker: RemoteMarker,
     at: Instant,
     failures: usize,
+    /// 配額超額後暫停自動重試，直到本機檔案或遠端標記改變。
+    quota_paused: bool,
+}
+
+fn is_quota_exceeded_message(message: &str) -> bool {
+    message.contains("quota_exceeded")
+}
+
+fn is_quota_exceeded_status(status: &Status) -> bool {
+    matches!(status, Status::Error { message } if is_quota_exceeded_message(message))
 }
 
 fn remote_marker(game: &Game) -> RemoteMarker {
@@ -336,9 +347,10 @@ fn remote_marker(game: &Game) -> RemoteMarker {
 }
 
 /// 由離線恢復連線時清除失敗退避，讓先前進入長時間退避的遊戲立即重試。
+/// 配額暫停不可被重連清掉，否則會立刻再上傳並再次超額。
 fn reset_backoff_on_reconnect(was_online: bool, online: bool, last: &mut HashMap<String, LastSync>) {
     if !was_online && online {
-        last.retain(|_, l| l.failures == 0);
+        last.retain(|_, l| l.failures == 0 && !l.quota_paused);
     }
 }
 
@@ -561,6 +573,8 @@ fn run_with_sink(ctx: &AppContext, config: WatchConfig, sink: &mut dyn WatchEven
                 match (dirty.get(&game.id), last.get(&game.id)) {
                     (Some(at), _) => at.elapsed() >= config.debounce,
                     (None, None) => true,
+                    // 配額超額不走退避重試，也不因定期完整掃描再試；只等本機變動或遠端標記改變
+                    (None, Some(l)) if l.quota_paused => online && l.marker != marker,
                     (None, Some(l)) if l.failures > 0 => l.at.elapsed() >= retry_delay(l.failures),
                     (None, Some(l)) => {
                         online && (l.marker != marker || l.at.elapsed() >= config.full_scan)
@@ -585,8 +599,13 @@ fn run_with_sink(ctx: &AppContext, config: WatchConfig, sink: &mut dyn WatchEven
                         }
                     }
 
-                    let failed = matches!(status, Status::Error { .. } | Status::Offline { .. });
-                    let paused_sig = alert_signature(&status);
+                    let quota_paused = is_quota_exceeded_status(&status);
+                    let failed = !quota_paused && matches!(status, Status::Error { .. } | Status::Offline { .. });
+                    let paused_sig = if quota_paused {
+                        Some("quota_exceeded".into())
+                    } else {
+                        alert_signature(&status)
+                    };
                     let should_emit = match &paused_sig {
                         Some(sig) => last_alerts.get(&game.id) != Some(sig),
                         None => {
@@ -623,6 +642,7 @@ fn run_with_sink(ctx: &AppContext, config: WatchConfig, sink: &mut dyn WatchEven
                             marker,
                             at: Instant::now(),
                             failures,
+                            quota_paused,
                         },
                     );
                 }
@@ -641,13 +661,19 @@ fn run_with_sink(ctx: &AppContext, config: WatchConfig, sink: &mut dyn WatchEven
                             CliError::general(format!("遊戲「{}」同步錯誤：{e}", game.name)),
                         );
                     }
-                    let failures = last.get(&game.id).map_or(0, |l| l.failures) + 1;
+                    let quota_paused = is_quota_exceeded_message(&e.to_string());
+                    let failures = if quota_paused {
+                        0
+                    } else {
+                        last.get(&game.id).map_or(0, |l| l.failures) + 1
+                    };
                     last.insert(
                         game.id.clone(),
                         LastSync {
                             marker,
                             at: Instant::now(),
                             failures,
+                            quota_paused,
                         },
                     );
                 }
@@ -864,6 +890,7 @@ mod tests {
                 marker: (None, 1, 0, false),
                 at: Instant::now(),
                 failures: 4,
+                quota_paused: false,
             },
         );
         last.insert(
@@ -872,11 +899,34 @@ mod tests {
                 marker: (None, 1, 0, false),
                 at: Instant::now(),
                 failures: 0,
+                quota_paused: false,
+            },
+        );
+        last.insert(
+            "quota".into(),
+            LastSync {
+                marker: (None, 1, 0, false),
+                at: Instant::now(),
+                failures: 0,
+                quota_paused: true,
             },
         );
         reset_backoff_on_reconnect(false, true, &mut last);
         assert!(!last.contains_key("failed"));
         assert!(last.contains_key("ok"));
+        assert!(last.contains_key("quota"), "配額暫停不可被重連清掉");
+    }
+
+    #[test]
+    fn quota_exceeded_is_detected_from_core_error_text() {
+        assert!(is_quota_exceeded_status(&Status::Error {
+            message: "已超過使用者儲存配額（quota_exceeded）".into(),
+        }));
+        assert!(!is_quota_exceeded_status(&Status::Error {
+            message: "boom".into(),
+        }));
+        assert!(!is_quota_exceeded_status(&Status::Synced));
+        assert!(is_quota_exceeded_message("上傳失敗：quota_exceeded"));
     }
 
     #[test]
