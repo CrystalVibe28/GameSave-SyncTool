@@ -115,6 +115,34 @@ struct StorageInfo {
     used_bytes: u64,
     free_bytes: u64,
     total_bytes: u64,
+    /// 配額上限；null 表示無限制。
+    #[serde(default)]
+    quota_bytes: Option<u64>,
+    /// 計入配額的用量；舊版 server 不提供時為 null。
+    #[serde(default)]
+    quota_used_bytes: Option<u64>,
+}
+
+impl StorageInfo {
+    fn quota_text(&self) -> String {
+        let Some(used) = self.quota_used_bytes else {
+            return "伺服器未提供（版本較舊）".into();
+        };
+        let Some(limit) = self.quota_bytes else {
+            return format!("無限制（計入配額 {}）", ui::format_bytes(used));
+        };
+        let text = format!(
+            "已用 {} / {}，剩餘 {}",
+            ui::format_bytes(used),
+            ui::format_bytes(limit),
+            ui::format_bytes(limit.saturating_sub(used))
+        );
+        if used >= limit {
+            ui::warn_badge(&format!("{text} — 已達上限，新存檔無法上傳"))
+        } else {
+            text
+        }
+    }
 }
 
 enum SyncIntent {
@@ -649,6 +677,7 @@ fn cmd_storage(ctx: &AppContext) -> Result<(), CliError> {
     };
     println!("伺服器儲存狀態：{status_label}");
     println!("  你的存檔占用：{}", ui::format_bytes(info.used_bytes));
+    println!("  你的配額：{}（含寬限期版本）", info.quota_text());
     if info.status != "unavailable" {
         println!("  NAS 剩餘空間：{}", ui::format_bytes(info.free_bytes));
         println!("  NAS 總空間：{}", ui::format_bytes(info.total_bytes));
@@ -2436,6 +2465,19 @@ mod tests {
             exclude_patterns: vec![],
             bindings: vec![],
         }
+    }
+
+    #[test]
+    fn storage_distinguishes_unlimited_full_and_unsupported_quota() {
+        let text = |extra: serde_json::Value| {
+            let mut value = json!({ "status": "ok", "usedBytes": 1, "freeBytes": 2, "totalBytes": 3 });
+            value.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+            serde_json::from_value::<StorageInfo>(value).unwrap().quota_text()
+        };
+        assert!(text(json!({})).contains("未提供"));
+        assert!(text(json!({ "quotaBytes": null, "quotaUsedBytes": 5 })).contains("無限制"));
+        assert!(!text(json!({ "quotaBytes": 10, "quotaUsedBytes": 5 })).contains("已達上限"));
+        assert!(text(json!({ "quotaBytes": 10, "quotaUsedBytes": 12 })).contains("已達上限"));
     }
 
     #[test]

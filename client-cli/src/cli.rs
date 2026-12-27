@@ -1642,7 +1642,9 @@ const HELP_STORAGE: &str = "\
   savehub storage
 
 說明：
-  顯示伺服器端 NAS 儲存空間使用量、剩餘空間與健康狀態（ok / low_space / unavailable）。";
+  顯示伺服器端 NAS 儲存空間使用量、剩餘空間與健康狀態（ok / low_space / unavailable），
+  以及目前帳號的儲存配額。配額只能由 NAS 管理員在本機調整；用量包含寬限期內的版本，
+  因此刪除遊戲或降低保留版數後，要等寬限期結束才會釋放。";
 
 const HELP_GAME: &str = "\
 用法：
