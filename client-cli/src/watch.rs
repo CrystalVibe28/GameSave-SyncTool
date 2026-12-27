@@ -19,7 +19,7 @@ use std::time::{Duration, Instant, SystemTime};
 use savehub_core::api::Game;
 use savehub_core::engine::{Engine, Status};
 use savehub_core::events::{
-    ConnectionState, DEFAULT_CONNECTED_POLL_INTERVAL, EventConfig, EventNotice, EventSubscriber,
+    ConnectionState, DEFAULT_CONNECTED_POLL_INTERVAL, EventConfig, EventNotice, EventSubscriber, StopReason,
 };
 use savehub_core::manifest::fold;
 use savehub_core::scanner::Kind;
@@ -127,9 +127,10 @@ impl WatchControl {
         self.wake(|s| s.requests.poll = true);
     }
 
-    /// 即時通知連線狀態改變：只調整輪詢間隔，不直接同步。
+    /// 即時通知連線狀態改變：只調整輪詢間隔，不直接同步。登入失效時立即輪詢，由監看迴圈確認並結束。
     pub fn set_ws_state(&self, state: ConnectionState) {
         self.wake(|s| {
+            s.requests.poll |= state == ConnectionState::Stopped(StopReason::LoggedOut);
             s.ws_state = Some(state);
             s.interval_changed = true;
         });
@@ -1098,6 +1099,18 @@ mod tests {
         assert!(!control.stopping());
         control.request_stop();
         assert!(control.stopping());
+    }
+
+    #[test]
+    fn websocket_state_requests_poll_only_when_logged_out() {
+        let control = WatchControl::default();
+        control.set_ws_state(ConnectionState::Connected);
+        assert!(control.take_interval_changed());
+        assert_eq!(control.take_requests(), Requests::default());
+
+        control.set_ws_state(ConnectionState::Stopped(StopReason::LoggedOut));
+        let requests = control.take_requests();
+        assert!(requests.poll && !requests.sync_all && requests.games.is_empty());
     }
 
     #[test]
