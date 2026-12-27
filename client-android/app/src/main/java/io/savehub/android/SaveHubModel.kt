@@ -305,14 +305,14 @@ class SaveHubModel(application: Application) : AndroidViewModel(application) {
     // 登出要等同步鎖，因此先撤銷排程，讓執行中的背景同步停下。
     schedule.disable()
     action("登出中") {
-      val failure = runCatching { api.logout() }.exceptionOrNull()
       val leftover = leaveLibrary()
+      val failure = runCatching { api.logout() }.exceptionOrNull()
       val note = if (failure != null) "已離開帳號，無法確認伺服器登出狀態" else null
       Screen(message = listOfNotNull(note, leftover).joinToString("\n").ifEmpty { null })
     }
   }
 
-  // 登出後不留下離線歷史。綁定、同步基準與本機備份仍保留，同一帳號在這台裝置重新登入後可繼續使用。
+  // 登出後不留下離線歷史。必須在清除登入資訊前呼叫，程序若中途被終止才不會留下已登出帳號的歷史。綁定、同步基準與本機備份仍保留，同一帳號在這台裝置重新登入後可繼續使用。
   private fun leaveLibrary(): String? {
     val failure = runCatching { current.clearHistoryCache() }.exceptionOrNull()
     current.close()
@@ -678,8 +678,8 @@ class SaveHubModel(application: Application) : AndroidViewModel(application) {
     client.revokeDevice(device.id)
     if (device.isCurrent) {
       schedule.disable()
-      runCatching { api.logout() }
       val leftover = leaveLibrary()
+      runCatching { api.logout() }
       lastStorage = null
       val note = "已撤銷目前裝置「${device.name}」並登出。本機存檔與備份未受影響。"
       return@action Screen(message = listOfNotNull(note, leftover).joinToString("\n"))
