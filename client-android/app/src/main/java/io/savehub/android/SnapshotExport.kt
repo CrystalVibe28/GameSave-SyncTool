@@ -692,13 +692,6 @@ class SnapshotExporter(
     if ((size ?: 0L) > 0L) false
     else runCatching { resolver.openInputStream(uri)?.use { it.read() == -1 } }.getOrNull()
 
-  // SAF 不會告知檔案是新建還是既有。只清除確定為空、且沿用建議檔名格式的檔案，避免誤刪使用者的 0 位元組檔。
-  fun deleteLeftover(resolver: ContentResolver, uri: Uri): Boolean {
-    val (name, size) = querySafMeta(resolver, uri)
-    return name != null && name.startsWith("savehub-") && ".zip" in name && isEmpty(resolver, uri, size) == true &&
-      runCatching { DocumentsContract.deleteDocument(resolver, uri) }.getOrDefault(false)
-  }
-
   // 不同供應者可能指向同一個實體資料夾，但無法可靠辨識；這種情況只靠匯出對話框提醒。
   private fun insideBinding(resolver: ContentResolver, uri: Uri, bindings: List<Binding>): Boolean {
     val id = runCatching { DocumentsContract.getDocumentId(uri) }.getOrNull() ?: return false
@@ -709,17 +702,19 @@ class SnapshotExporter(
     }
   }
 
-  // 寫入 SAF 新建檔案並讀回比對長度與 SHA-256；不動既有非空檔案，失敗時嘗試刪除新建檔並明確回報供應者限制。
+  // 寫入空的 SAF 檔案並讀回比對長度與 SHA-256；不動既有非空檔案。
+  // SAF 不會告知檔案是新建還是既有，檔名與大小也不能證明來源，因此只有開啟寫入後的失敗才刪除目的檔。
   fun writeToSaf(
     resolver: ContentResolver, uri: Uri, staged: StagedExport, bindings: List<Binding>
   ): ExportWriteResult {
     val (queriedName, queriedSize) = querySafMeta(resolver, uri)
     val displayName = queriedName?.takeIf { it.isNotBlank() } ?: staged.suggestedFileName
-    val leftoverHint = "若「$displayName」是剛建立的空檔，請確認後手動刪除。"
+    val leftoverHint =
+      "所選位置可能留有空檔「$displayName」；app 無法確認它是否由這次匯出建立，因此未刪除，請確認後自行處理。"
     if (insideBinding(resolver, uri, bindings)) {
       throw RejectedDestinationException(
         "所選位置在已綁定的存檔位置內，ZIP 可能被當成存檔同步，因此未寫入；請改選其他位置。" +
-          if (deleteLeftover(resolver, uri)) "" else leftoverHint
+          leftoverHint + "留在存檔位置內的空檔也可能被同步。"
       )
     }
     when (isEmpty(resolver, uri, queriedSize)) {
@@ -728,7 +723,7 @@ class SnapshotExporter(
         "「$displayName」已有內容，為避免覆寫已停止寫入；請改用新檔名或其他位置"
       )
       null -> throw RejectedDestinationException(
-        "無法讀取「$displayName」以確認是否為空，為避免覆寫已停止寫入；請改用其他位置。該處可能殘留空檔，$leftoverHint"
+        "無法讀取「$displayName」以確認是否為空，為避免覆寫已停止寫入；請改用其他位置。$leftoverHint"
       )
     }
 
@@ -766,8 +761,8 @@ class SnapshotExporter(
       }
     } catch (e: Exception) {
       // 開啟寫入後，檔案內只會有這次的內容；在那之前仍可能是使用者既有的空檔。
-      val deleted = if (opened) runCatching { DocumentsContract.deleteDocument(resolver, uri) }.getOrDefault(false)
-        else deleteLeftover(resolver, uri)
+      val deleted = opened &&
+        runCatching { DocumentsContract.deleteDocument(resolver, uri) }.getOrDefault(false)
       val cleanupNote = when {
         deleted -> "已自動清除未完成的輸出檔，原本的遊戲存檔未受影響。"
         opened ->
