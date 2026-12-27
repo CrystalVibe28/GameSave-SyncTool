@@ -210,6 +210,8 @@ open class Upload(private val library: Library, private val api: Api, private va
     check(scan(game).targets == current.targets) { "上傳期間存檔已變更，請重新掃描" }
     // 送出 complete 前先保存 snapshotId，回應遺失時才能確認結果。
     val ready = prepared.copy(pendingSnapshot = created.getString("snapshotId"))
+    // 若成為衝突，使用者選擇採用本機後才能確認這次的設定。
+    if (settleConfig) library.rememberSubmission(game.id, created.getString("snapshotId"), game.configVersion)
     dao.saveUpload(ready)
     library.complete(ready)
     if (settleConfig) library.confirmConfig(game.id, game.configVersion)

@@ -236,6 +236,17 @@ class Library(context: Context, val account: Account, private val api: Api) {
 
   private fun configKey(gameId: String) = "config:$gameId"
 
+  // 記下使用者手動提交的版本與當時的設定。版本 id 由伺服器產生，因此不會和其他提交混淆。
+  fun rememberSubmission(gameId: String, snapshotId: String, version: Int) {
+    check(settings.edit().putString("submitted:$gameId", "$version:$snapshotId").commit()) { "無法保存上傳時的同步設定" }
+  }
+
+  // 只有這個版本是手動提交時才確認設定，而且只確認提交當時的設定版本。
+  fun confirmSubmission(gameId: String, snapshotId: String) {
+    val saved = settings.getString("submitted:$gameId", null) ?: return
+    if (saved.substringAfter(':') == snapshotId) confirmConfig(gameId, saved.substringBefore(':').toInt())
+  }
+
   fun close() = db.close()
 
   fun gameDirectory(gameId: String) = File(storage, gameId.sha256())
