@@ -6,6 +6,7 @@
 
 use std::fmt::Display;
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
@@ -13,13 +14,19 @@ use minisign_verify::PublicKey;
 use serde::Serialize;
 use serde_json::Value;
 use tauri::{AppHandle, Manager, State};
-use tauri_plugin_updater::{Update, UpdaterExt};
+use tauri_plugin_updater::{Update, UpdaterBuilder, UpdaterExt};
 
 use crate::App;
 
 type Reply<T> = Result<T, String>;
 
 const SUPPORTED_PLATFORM: bool = cfg!(target_os = "windows");
+
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
+/// 每次等待資料的上限，收到資料就重新計時，因此不限制大型安裝檔的總下載時間。
+const READ_TIMEOUT: Duration = Duration::from_secs(30);
+/// 向一個端點檢查更新的總時間上限；plugin 不會把它套用到下載。
+const CHECK_TIMEOUT: Duration = Duration::from_secs(60);
 
 const DISABLED_UNCONFIGURED: &str = "此建置未配置受信任 HTTPS 更新端點與簽章公鑰，已停用簽章更新。";
 const DISABLED_UNSUPPORTED_OS: &str = "目前僅在 Windows NSIS 建置提供選用簽章更新。";
@@ -253,6 +260,16 @@ fn is_disallowed_host(host: &str) -> bool {
         || trimmed.ends_with(".test")
 }
 
+/// 檢查與下載共用的連線限制。`https_only` 也涵蓋轉址，plugin 預設會跟著轉址降為 HTTP，而且沒有逾時。
+fn restrict(builder: UpdaterBuilder) -> UpdaterBuilder {
+    builder.timeout(CHECK_TIMEOUT).configure_client(|client| {
+        client
+            .https_only(true)
+            .connect_timeout(CONNECT_TIMEOUT)
+            .read_timeout(READ_TIMEOUT)
+    })
+}
+
 fn summarize(update: &Update) -> UpdateInfo {
     let date = update
         .raw_json
@@ -314,8 +331,8 @@ pub async fn updater_check(
         }
     };
 
-    let checker = handle
-        .updater()
+    let checker = restrict(handle.updater_builder())
+        .build()
         .map_err(|e| format!("無法初始化簽章更新器：{e}"))?;
     let found = checker
         .check()
@@ -450,6 +467,31 @@ mod tests {
             let state = start(config, || -> Result<(), String> { panic!("不可註冊 plugin") });
             assert!(!state.enabled && state.reason.is_some());
         }
+    }
+
+    /// 即使 plugin 的設定允許明文，`restrict` 仍要在連線前擋下。
+    #[test]
+    fn plain_http_is_refused_before_connecting() {
+        let server = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        server.set_nonblocking(true).unwrap();
+        let mut context = tauri::test::mock_context(tauri::test::noop_assets());
+        context.config_mut().plugins.0.insert(
+            "updater".into(),
+            json!({
+                "pubkey": SAMPLE_PUBKEY,
+                "endpoints": [format!("http://{}/latest.json", server.local_addr().unwrap())],
+                "dangerousInsecureTransportProtocol": true
+            }),
+        );
+        let app = tauri::test::mock_builder()
+            .plugin(tauri_plugin_updater::Builder::new().build())
+            .build(context)
+            .unwrap();
+
+        let updater = restrict(app.handle().updater_builder()).build().unwrap();
+        assert!(tauri::async_runtime::block_on(updater.check()).is_err());
+        let refused = server.accept().expect_err("不可建立明文連線");
+        assert_eq!(refused.kind(), std::io::ErrorKind::WouldBlock);
     }
 
     #[test]
