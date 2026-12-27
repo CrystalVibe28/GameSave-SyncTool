@@ -9,6 +9,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"syscall"
 	"testing"
 	"testing/iotest"
 	"time"
@@ -162,6 +163,75 @@ func TestCleanTempKeepsActiveUploads(t *testing.T) {
 	s.CleanTemp(0)
 	if s.Offset(k) != 0 {
 		t.Fatal("stale upload kept")
+	}
+}
+
+// shortWriter 在寫滿 left 位元組後短寫並回傳 err。
+type shortWriter struct {
+	w    io.Writer
+	left int
+	err  error
+}
+
+func (w *shortWriter) Write(b []byte) (int, error) {
+	if len(b) <= w.left {
+		w.left -= len(b)
+		return w.w.Write(b)
+	}
+	n, err := w.w.Write(b[:w.left])
+	w.left -= n
+	if err == nil {
+		err = w.err
+	}
+	return n, err
+}
+
+func TestShortWriteKeepsOffsetAndHashConsistent(t *testing.T) {
+	for name, writeErr := range map[string]error{"error": syscall.EIO, "short without error": nil} {
+		t.Run(name, func(t *testing.T) {
+			s := newStore(t)
+			data := bytes.Repeat([]byte("save-data"), 20_000)
+			k, total := keyOf(data), int64(len(data))
+			if err := os.MkdirAll(filepath.Join(s.dir, ".tmp"), 0o700); err != nil {
+				t.Fatal(err)
+			}
+			f, err := os.Create(s.tmp(k, ".part"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer f.Close()
+
+			// 寫入端在某個區塊中途失敗，磁碟上會多出未雜湊的尾端
+			const onDisk = 100_000
+			want := writeErr
+			if want == nil {
+				want = io.ErrShortWrite
+			}
+			h := sha256.New()
+			n, err := copyHashed(&shortWriter{f, onDisk, writeErr}, h, bytes.NewReader(data), total)
+			if !errors.Is(err, want) || n <= 0 || n >= onDisk {
+				t.Fatalf("n=%d err=%v", n, err)
+			}
+			if fi, err := f.Stat(); err != nil || fi.Size() != onDisk {
+				t.Fatalf("part file: %v %v", fi, err)
+			}
+			if sum := sha256.Sum256(data[:n]); !bytes.Equal(h.Sum(nil), sum[:]) {
+				t.Fatalf("hash does not cover exactly %d bytes", n)
+			}
+
+			if err := s.savePartial(k, partial{Offset: n, Total: total}, h); err != nil {
+				t.Fatal(err)
+			}
+			if got := s.Offset(k); got != n {
+				t.Fatalf("offset = %d, want %d", got, n)
+			}
+			if _, done, err := s.Append(k, n, total-n, total, false, bytes.NewReader(data[n:])); !done || err != nil {
+				t.Fatalf("resume: done=%v err=%v", done, err)
+			}
+			if !bytes.Equal(read(t, s, k), data) {
+				t.Fatal("content differs")
+			}
+		})
 	}
 }
 

@@ -226,11 +226,7 @@ func (s *Store) Append(k Key, start, n, total int64, restart bool, r io.Reader) 
 		return p.Offset, false, err
 	}
 
-	// MultiWriter 先寫檔再雜湊，因此 written 只計入兩者都成功的位元組
-	written, copyErr := io.Copy(io.MultiWriter(f, h), io.LimitReader(r, n))
-	if copyErr == nil && written < n {
-		copyErr = io.ErrUnexpectedEOF
-	}
+	written, copyErr := copyHashed(f, h, r, n)
 	p.Offset, p.Total = p.Offset+written, total
 	if errors.Is(copyErr, syscall.ENOSPC) {
 		s.discard(k)
@@ -281,6 +277,24 @@ func (s *Store) Append(k Key, start, n, total int64, restart bool, r io.Reader) 
 			return total, true, nil
 		}
 	}
+}
+
+type countWriter int64
+
+func (c *countWriter) Write(b []byte) (int, error) {
+	*c += countWriter(len(b))
+	return len(b), nil
+}
+
+// copyHashed 複製 n 位元組，回傳完整寫入 dst 且已納入 h 的位元組數。
+// 不可採用 io.Copy 的計數：dst 短寫時它會計入尚未雜湊的部分；多寫的尾端由下次 Append 截掉。
+func copyHashed(dst io.Writer, h hash.Hash, r io.Reader, n int64) (int64, error) {
+	var done countWriter
+	_, err := io.Copy(io.MultiWriter(dst, h, &done), io.LimitReader(r, n))
+	if err == nil && int64(done) < n {
+		err = io.ErrUnexpectedEOF
+	}
+	return int64(done), err
 }
 
 func (s *Store) savePartial(k Key, p partial, h hash.Hash) (err error) {
