@@ -1277,7 +1277,11 @@ fn unanswered_operations_survive_restart() {
     // 還連不上時繼續保留
     let engine = offline(dir.path());
     assert!(matches!(engine.sync("game").unwrap(), Status::Offline { .. }));
-    assert_eq!(store.game("game").unwrap().pending, Some(create));
+    // 封存期間還原到本機完成時也一樣
+    let held = Files::new();
+    store.finish_restore("game", Some(&held)).unwrap();
+    let row = store.game("game").unwrap();
+    assert_eq!((row.pending, row.held), (Some(create), Some(held)));
 
     // 較早的版本只記錄等待完成的上傳
     rusqlite::Connection::open(dir.path().join("client.db"))

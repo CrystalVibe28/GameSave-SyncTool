@@ -1458,6 +1458,19 @@ mod tests {
     }
 
     #[test]
+    fn archived_refusal_does_not_settle_unanswered_requests() {
+        assert!(paused(&archived_error()));
+        assert!(!rejected(&archived_error()));
+        let failed = Error::Api {
+            status: 409,
+            code: "snapshot_already_failed".into(),
+            message: String::new(),
+            conflict_id: None,
+        };
+        assert!(rejected(&failed) && !paused(&failed));
+    }
+
+    #[test]
     fn repair_sources_protect_excluded_unbound_and_local_progress() {
         let bound = vec![bound("save", &["logs/**"])];
         // 遠端含本機目前規則排除的 logs/debug.txt，local 掃描不會包含它
