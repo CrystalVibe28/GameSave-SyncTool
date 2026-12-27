@@ -73,8 +73,10 @@ class Conflicts(private val library: Library, private val api: Api) {
       val state = library.dao.upload(conflict.gameId) ?: UploadState(conflict.gameId)
       val submittedKeys = conflict.keys.toSet()
       val allCovered = library.dao.targets(conflict.gameId).all { it.hint == null || it.key in submittedKeys }
-      val base = if (choice == Resolution.SUBMITTED && allCovered) resultId else state.base
-      library.dao.saveUpload(state.settled(base))
+      val adopted = choice == Resolution.SUBMITTED && allCovered
+      library.dao.saveUpload(state.settled(if (adopted) resultId else state.base))
+      // 不確認的話，之後每次修改都會再被當成設定變更而產生假衝突。
+      if (adopted) library.confirmSubmission(conflict.gameId, conflict.submitted.id)
     }
     return resultId
   }

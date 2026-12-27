@@ -273,6 +273,18 @@ class ServerSettingsTest {
   }
 
   @Test
+  fun oldServerIgnoringDeletedQueryDoesNotTreatLiveGamesAsRecoverable() {
+    val listed = recoverableDeletedGames(
+      listOf(
+        JSONObject("""{"id":"live","name":"Live","deletedAt":null}"""),
+        JSONObject("""{"id":"gone","name":"Gone","deletedAt":"2026-12-27T09:00:00Z"}"""),
+        JSONObject("""{"id":"legacy","name":"Legacy"}""")
+      )
+    )
+    assertEquals(listOf("gone"), listed.map { it.id })
+  }
+
+  @Test
   fun validateRetentionEnforcesRangesAndDetectsLowering() {
     val current = RetentionInfo("game-1", maxSnapshots = 20, keepDailyDays = 7)
 

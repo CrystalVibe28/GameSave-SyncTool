@@ -168,6 +168,7 @@ export const api = {
   deleteTarget: (gameId: string, targetId: string) => invoke<void>("delete_target", { gameId, targetId }),
   /** `confirmEmpty` 是畫面上 `confirmEmpty` 狀態的 token。 */
   sync: (gameId: string, confirmEmpty?: string) => invoke<Status>("sync", { gameId, confirmEmpty }),
+  repair: (gameId: string) => invoke<Status>("repair", { gameId }),
   keepInterrupted: (gameId: string, token: string) => invoke<Status>("keep_interrupted", { gameId, token }),
   uploadHeld: (gameId: string) => invoke<Status>("upload_held", { gameId }),
   setOptions: (gameId: string, autoSync: boolean, backupKeep: number) =>

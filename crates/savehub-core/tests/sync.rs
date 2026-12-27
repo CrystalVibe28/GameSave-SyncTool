@@ -4,7 +4,7 @@ use std::fs;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, SystemTime};
@@ -216,6 +216,21 @@ struct Lossy {
     lose: Arc<Mutex<Option<(usize, &'static str)>>>,
     /// 收到的 POST：路徑與內容。
     posts: Arc<Mutex<Vec<(String, String)>>>,
+    /// 為真時，回應中的遊戲都改成最新版缺檔。
+    missing: Arc<AtomicBool>,
+    /// 收到的 HEAD 次數，也就是檢查 blob 的次數。
+    heads: Arc<AtomicUsize>,
+}
+
+/// 把缺檔旗標改為真。用空格補齊長度，不必改動 Content-Length。
+fn flag_missing(reply: &mut [u8]) {
+    let (from, to) = (b"\"hasMissingBlobs\":false", b"\"hasMissingBlobs\":true ");
+    for start in 0..reply.len().saturating_sub(from.len() - 1) {
+        let part = &mut reply[start..start + from.len()];
+        if part == from {
+            part.copy_from_slice(to);
+        }
+    }
 }
 
 impl Lossy {
@@ -226,8 +241,11 @@ impl Lossy {
             url: format!("http://{}", listener.local_addr().unwrap()),
             lose: Arc::default(),
             posts: Arc::default(),
+            missing: Arc::default(),
+            heads: Arc::default(),
         };
         let (lose, posts) = (proxy.lose.clone(), proxy.posts.clone());
+        let (missing, heads) = (proxy.missing.clone(), proxy.heads.clone());
         thread::spawn(move || {
             for client in listener.incoming() {
                 let mut client = client.unwrap();
@@ -259,6 +277,12 @@ impl Lossy {
                 server.write_all(&body).unwrap();
                 let mut reply = Vec::new();
                 server.read_to_end(&mut reply).unwrap();
+                if missing.load(Ordering::SeqCst) {
+                    flag_missing(&mut reply);
+                }
+                if first.starts_with("HEAD ") {
+                    heads.fetch_add(1, Ordering::SeqCst);
+                }
                 let mut words = first.split(' ');
                 if words.next() == Some("POST") {
                     let path = words.next().unwrap().to_string();
@@ -1071,6 +1095,43 @@ fn lost_complete_response_is_not_a_conflict() {
     one.restart(&user);
     assert_eq!((one.sync(), one.versions()), (Status::Synced, 3));
     assert_eq!(one.pending(), None);
+}
+
+#[test]
+fn only_manual_repair_rechecks_blobs_that_stayed_missing() {
+    let Some((one, _two, proxy, _user)) = lossy_pair() else {
+        return;
+    };
+    let heads = || proxy.heads.load(Ordering::SeqCst);
+    let missing = |on: bool| proxy.missing.store(on, Ordering::SeqCst);
+    let repair = || one.engine.sync_repair(&one.game).unwrap();
+
+    missing(true);
+    let before = heads();
+    assert!(matches!(one.sync(), Status::MissingBlobs { .. }));
+    let first = heads();
+    assert!(first > before);
+    // 背景同步不重發 HEAD；手動每次都要重新檢查，即使背景剛留下快取
+    assert!(matches!(one.sync(), Status::MissingBlobs { .. }));
+    assert_eq!(heads(), first);
+    assert!(matches!(repair(), Status::MissingBlobs { .. }));
+    let manual = heads();
+    assert!(manual > first);
+    assert!(matches!(one.sync(), Status::MissingBlobs { .. }));
+    assert_eq!((heads(), one.versions()), (manual, 1));
+    missing(false);
+    assert_eq!(repair(), Status::Synced);
+
+    // 只還原到本機的內容不可因手動補傳而上傳
+    let source = Source::Snapshot { id: one.latest() };
+    one.write("a", "2");
+    assert_eq!(one.sync(), Status::Synced);
+    let token = one.engine.preview(&one.game, &source).unwrap().token;
+    assert_eq!(one.engine.restore(&one.game, &source, &token).unwrap(), Status::Held);
+    missing(true);
+    let held = heads();
+    assert_eq!(repair(), Status::Held);
+    assert_eq!((heads(), one.versions()), (held, 2));
 }
 
 #[test]
