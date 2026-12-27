@@ -215,8 +215,10 @@ enum class HistoryFilter(val wire: String, val label: String) {
 
 data class SyncConfig(val game: Game, val unlinked: Set<String>)
 
+val Account.scope: String get() = "$server/$userId/$deviceId".sha256()
+
 class Library(context: Context, val account: Account, private val api: Api) {
-  private val scope = "${account.server}/${account.userId}/${account.deviceId}".sha256()
+  private val scope = account.scope
   private val db = Room.databaseBuilder(context, LibraryDatabase::class.java, "library-$scope.db")
     .addMigrations(restoreMigration, linkMigration, pendingOperationsMigration).build()
   private val storage = File(context.noBackupFilesDir, scope)
