@@ -365,7 +365,7 @@ impl WatchEventSink for TerminalSink {
             // 錯誤由 main 統一輸出到 stderr
             WatchEvent::Finished { checked_games, .. } => match checked_games {
                 Some(0) => println!(
-                    "沒有檢查任何遊戲：需先綁定本機路徑、開啟自動同步（或加上 --include-disabled），且遊戲未封存。"
+                    "沒有檢查任何遊戲：需先綁定本機路徑、開啟自動同步（`savehub watch` 可改用 --include-disabled），且遊戲未封存。"
                 ),
                 Some(n) => println!("監看結束，共檢查 {n} 款遊戲。"),
                 None => {}
@@ -570,11 +570,20 @@ pub fn run(ctx: &AppContext, config: WatchConfig) -> Result<(), CliError> {
         .require_logged_in()
         .and_then(|()| run_with_sink(ctx, config, &mut sink, &control, None));
     stop_realtime(realtime);
-    sink.emit(&finished_event(&result, signals::requested()));
+    finish(&mut sink, result, control.stopping())
+}
+
+/// 輸出最後的 `Finished` 事件並轉成程序結果；`watch` 與 `savehubd` 都必須以此結束。
+pub(crate) fn finish(
+    sink: &mut TerminalSink,
+    result: Result<usize, CliError>,
+    cancelled: bool,
+) -> Result<(), CliError> {
+    sink.emit(&finished_event(&result, cancelled));
     match result {
         Ok(_) => Ok(()),
         // 錯誤已包含在 Finished 事件，不可再輸出第二份 JSON
-        Err(err) if ctx.global.json => Err(err.with_json_emitted()),
+        Err(err) if sink.json => Err(err.with_json_emitted()),
         Err(err) => Err(err),
     }
 }
@@ -1239,6 +1248,17 @@ mod tests {
         let prior = stopped(true, 1, Some(CliError::offline("離線"))).unwrap_err();
         assert_eq!(prior.code, exit_code::OFFLINE);
         assert_eq!(prior.message, "離線");
+    }
+
+    #[test]
+    fn finish_marks_json_errors_as_already_emitted() {
+        for json in [true, false] {
+            let mut sink = TerminalSink { json };
+            assert!(finish(&mut sink, Ok(1), true).is_ok());
+            let err = finish(&mut sink, Err(CliError::auth("登入失效")), false).unwrap_err();
+            assert_eq!(err.code, exit_code::AUTH);
+            assert_eq!(err.json_emitted, json, "JSON 模式的錯誤已在 finished 事件中，不可重複輸出");
+        }
     }
 
     #[test]

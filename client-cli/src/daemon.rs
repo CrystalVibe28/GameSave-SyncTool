@@ -98,8 +98,7 @@ pub fn run(global: GlobalOptions, mut config: WatchConfig) -> Result<(), CliErro
         inotify.is_some().then_some(&watch_dir as watch::WatchDir),
     );
     watch::stop_realtime(realtime);
-    result?;
-    Ok(())
+    watch::finish(&mut sink, result, control.stopping())
 }
 
 /// 已綁定的控制 socket；結束時移除 socket 檔。
