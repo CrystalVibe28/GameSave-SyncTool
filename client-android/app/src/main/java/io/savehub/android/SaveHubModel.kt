@@ -117,7 +117,12 @@ class SaveHubModel(application: Application) : AndroidViewModel(application) {
 
   private fun reload(id: String?): Screen {
     return try {
-      if (id == null) current.refreshGames() else current.refreshGame(id)
+      if (id == null) {
+        current.refreshGames()
+      } else {
+        current.reconcilePendingUpload(id)
+        current.refreshGame(id)
+      }
       cached(id)
     } catch (e: Exception) {
       cached(id).copy(message = "顯示本機快取。進度未更新。\n${explain(e)}")
@@ -227,6 +232,7 @@ class SaveHubModel(application: Application) : AndroidViewModel(application) {
   }
 
   private fun conflictList(gameId: String, message: String? = null): Screen {
+    current.reconcilePendingUpload(gameId)
     current.refreshGame(gameId)
     val conflicts = Conflicts(current, api).open(gameId)
     return cached(gameId).copy(conflicts = conflicts, message = message)

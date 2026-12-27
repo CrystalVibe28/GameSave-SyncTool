@@ -44,6 +44,7 @@ class Upload(private val library: Library, private val api: Api, private val doc
   }
 
   fun review(scan: Scan): Review {
+    library.reconcilePendingUpload(scan.game.id)
     val (game, unlinked) = verify(scan)
     val upload = dao.upload(game.id)
     val base = upload?.base
@@ -111,7 +112,7 @@ class Upload(private val library: Library, private val api: Api, private val doc
     check(current.targets == expected.targets) { "本機存檔已變更，請重新掃描" }
 
     val state = dao.upload(game.id) ?: UploadState(game.id)
-    check(state.base == review.previousBase) { "同步基準已變更，請重新比對" }
+    check(state.pendingSnapshot == null && state.base == review.previousBase) { "同步基準已變更，請重新比對" }
     // 首次選本機，或其他已連結目標的遠端內容沒變，才可採用已確認的最新版。
     // 任一舊目標有未同步進度就保留原基準，讓伺服器保存兩個版本。
     val base = if (review.willConflict) state.base else expected.game.latestId
@@ -155,7 +156,18 @@ class Upload(private val library: Library, private val api: Api, private val doc
           transfer(entry, limit)
         }
         check(scan(game).targets == current.targets) { "上傳期間存檔已變更，請重新掃描" }
-        val completed = api.json("POST", "/snapshots/$snapshot/complete")
+        // 送出 complete 前先持久化 snapshotId，即使回應遺失或中斷也能於下次比對前協調。
+        dao.saveUpload(state.copy(operation = operation, digest = digest, linkingIds = linkingIds, pendingSnapshot = snapshot))
+        val completed = try {
+          api.json("POST", "/snapshots/$snapshot/complete")
+        } catch (e: ApiError) {
+          when (e.code) {
+            "snapshot_conflict" -> dao.saveUpload(UploadState(game.id, state.base))
+            "snapshot_already_failed", "snapshot_not_found", "snapshot_blobs_missing" ->
+              dao.saveUpload(UploadState(game.id, state.base, linkingIds = linkingIds))
+          }
+          throw e
+        }
         check(completed.getString("status") == "completed" && completed.getString("id") == snapshot)
       }
       "failed" -> {

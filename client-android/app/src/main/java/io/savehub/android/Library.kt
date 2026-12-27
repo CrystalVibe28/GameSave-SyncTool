@@ -56,7 +56,8 @@ data class UploadState(
   val base: String? = null,
   val operation: String? = null,
   val digest: String? = null,
-  val linkingIds: String? = null
+  val linkingIds: String? = null,
+  val pendingSnapshot: String? = null
 )
 
 @Entity
@@ -161,9 +162,15 @@ private val linkMigration = object : Migration(2, 3) {
   }
 }
 
+private val pendingSnapshotMigration = object : Migration(3, 4) {
+  override fun migrate(db: SupportSQLiteDatabase) {
+    db.execSQL("ALTER TABLE UploadState ADD COLUMN pendingSnapshot TEXT")
+  }
+}
+
 @Database(
   entities = [Game::class, Target::class, Binding::class, UploadState::class, Backup::class, RestoreJob::class],
-  version = 3, exportSchema = false
+  version = 4, exportSchema = false
 )
 abstract class LibraryDatabase : RoomDatabase() {
   abstract fun dao(): LibraryDao
@@ -189,7 +196,7 @@ data class SyncConfig(val game: Game, val unlinked: Set<String>)
 class Library(context: Context, val account: Account, private val api: Api) {
   private val scope = "${account.server}/${account.userId}/${account.deviceId}".sha256()
   private val db = Room.databaseBuilder(context, LibraryDatabase::class.java, "library-$scope.db")
-    .addMigrations(restoreMigration, linkMigration).build()
+    .addMigrations(restoreMigration, linkMigration, pendingSnapshotMigration).build()
   private val storage = File(context.noBackupFilesDir, scope)
   private val settings = context.getSharedPreferences("library-$scope", Context.MODE_PRIVATE)
   val dao = db.dao()
@@ -207,6 +214,48 @@ class Library(context: Context, val account: Account, private val api: Api) {
         dao.saveBackup(backup)
       }
       if (latest != null) dao.saveUpload(UploadState(gameId, latest))
+    }
+  }
+
+  // 上傳呼叫 complete 若回應遺失，在下次比對或下載前先確認伺服器最終狀態，避免以舊基準造成自我衝突。
+  fun reconcilePendingUpload(gameId: String) {
+    val state = dao.upload(gameId) ?: return
+    val pending = state.pendingSnapshot ?: return
+    val snapshot = try {
+      api.json("GET", "/snapshots/$pending")
+    } catch (e: ApiError) {
+      if (e.code != "snapshot_not_found") throw e
+      // 先確認遊戲未被刪除，避免誤清待確認紀錄。
+      api.json("GET", "/games/$gameId")
+      dao.saveUpload(UploadState(gameId, state.base, linkingIds = state.linkingIds))
+      return
+    }
+    check(snapshot.getString("id") == pending &&
+      snapshot.getString("gameId") == gameId &&
+      snapshot.getString("deviceId") == account.deviceId) {
+      "待確認版本與目前裝置或遊戲不符"
+    }
+    when (snapshot.getString("status")) {
+      "completed" -> dao.saveUpload(UploadState(gameId, pending))
+      "conflicted" -> dao.saveUpload(UploadState(gameId, state.base))
+      "failed" -> dao.saveUpload(UploadState(gameId, state.base, linkingIds = state.linkingIds))
+      "pending" -> {
+        try {
+          api.json("POST", "/snapshots/$pending/fail")
+          dao.saveUpload(UploadState(gameId, state.base, linkingIds = state.linkingIds))
+        } catch (e: ApiError) {
+          when (e.code) {
+            "snapshot_already_completed" -> dao.saveUpload(UploadState(gameId, pending))
+            "snapshot_already_conflicted" -> dao.saveUpload(UploadState(gameId, state.base))
+            "snapshot_not_found" -> {
+              api.json("GET", "/games/$gameId")
+              dao.saveUpload(UploadState(gameId, state.base, linkingIds = state.linkingIds))
+            }
+            else -> throw e
+          }
+        }
+      }
+      else -> error("無法辨識待確認版本狀態")
     }
   }
 
