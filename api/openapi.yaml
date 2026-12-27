@@ -303,7 +303,8 @@ paths:
       tags: [storage]
       summary: 取得儲存空間狀態
       description: |
-        供 client 在 NAS 快滿或儲存區異常時提醒使用者。
+        回傳 NAS 磁碟空間狀態，以及目前使用者的儲存配額（`quotaBytes`，無限制時為 null）與計入配額的實際去重容量（`quotaUsedBytes`，包含寬限期內版本）。
+        供 client 在接近配額、NAS 快滿或儲存區異常時提醒使用者。
       responses:
         "200":
           description: 儲存空間狀態
@@ -829,6 +830,12 @@ paths:
             application/json:
               schema:
                 $ref: "#/components/schemas/Error"
+        "403":
+          description: 超過使用者儲存配額（quota_exceeded），不應自動重試
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
         "404":
           description: 遊戲不存在
           content:
@@ -1189,6 +1196,12 @@ paths:
                 $ref: "#/components/schemas/Error"
         "401":
           description: 未授權
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "403":
+          description: 超過使用者儲存配額（quota_exceeded），部分暫存會清除，不應自動重試
           content:
             application/json:
               schema:
@@ -1620,6 +1633,7 @@ components:
         # Storage
         - storage_full
         - storage_unavailable
+        - quota_exceeded
         # Conflict
         - conflict_not_found
         - conflict_already_resolved
@@ -2111,6 +2125,8 @@ components:
         - usedBytes
         - freeBytes
         - totalBytes
+        - quotaBytes
+        - quotaUsedBytes
       properties:
         status:
           type: string
@@ -2123,7 +2139,7 @@ components:
           type: integer
           minimum: 0
           format: int64
-          description: 目前使用者的 blob 總大小（去重後）
+          description: 目前使用者的健康 blob 總大小（去重後，不含 missing 檔案）
         freeBytes:
           type: integer
           minimum: 0
@@ -2134,6 +2150,18 @@ components:
           minimum: 0
           format: int64
           description: NAS 總空間；unavailable 時為 0
+        quotaBytes:
+          type:
+            - integer
+            - "null"
+          minimum: 0
+          format: int64
+          description: 目前使用者的儲存配額上限（bytes）；無限制時為 null
+        quotaUsedBytes:
+          type: integer
+          minimum: 0
+          format: int64
+          description: 目前使用者計入配額的實際去重容量（bytes），包含寬限期內的軟刪除遊戲、trashed snapshot、未過寬限期的無引用 blob，以及待修復的 missing blob 記錄
 
     # ── Auth Request/Response ─────────────────
     RegisterRequest:
