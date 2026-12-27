@@ -7,13 +7,21 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
 	"sync"
 	"testing"
 	"time"
+	"uuid"
+
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgxpool"
+
+	"savehub/server/internal/blobstore"
 )
 
 func int64Ptr(v int64) *int64 { return &v }
@@ -56,6 +64,26 @@ func TestQuotaDeltaAndExceeds(t *testing.T) {
 	}
 	if !exceedsQuota(int64Ptr(50), 100, 0, 1) {
 		t.Fatal("positive delta when already over quota must be rejected")
+	}
+
+	// 進行中的 hash 取預留量與 .part 檔案大小的較大值，排除自身 hash 並計入閒置 .part
+	st := &userQuotaState{inFlight: map[string]int64{
+		"h1": 60,
+		"h2": 30,
+		"h3": 50,
+	}}
+	parts := map[string]int64{
+		"h1": 25, // 小於 inFlight，不重複扣算 -> 取 60
+		"h2": 45, // 大於 inFlight -> 取 45
+		"h3": 40, // excludeHash -> 排除
+		"h4": 20, // 閒置 .part -> 計 20
+	}
+	if got := st.pendingOtherLocked("h3", parts); got != 60+45+20 {
+		t.Fatalf("pendingOtherLocked = %d, want %d", got, 60+45+20)
+	}
+	stOverflow := &userQuotaState{inFlight: map[string]int64{"a": math.MaxInt64 - 5}}
+	if got := stOverflow.pendingOtherLocked("x", map[string]int64{"b": 100}); got != math.MaxInt64 {
+		t.Fatalf("pendingOtherLocked overflow = %d, want MaxInt64", got)
 	}
 }
 
@@ -530,9 +558,12 @@ func TestQuotaMidUploadLowerRejectsCommitWithoutResidue(t *testing.T) {
 		t.Fatalf("got %d %s, want 403 quota_exceeded", status, raw)
 	}
 
-	// 提交複驗被拒後，不可殘留資料庫記錄、正式 blob 檔或暫存檔
+	// 提交複驗被拒後，不可殘留資料庫記錄、待刪記錄、正式 blob 檔或暫存檔
 	if n := e.count(`SELECT count(*) FROM blobs WHERE user_id = $1`, uid); n != 0 {
 		t.Fatalf("blobs count = %d, want 0", n)
+	}
+	if n := e.count(`SELECT count(*) FROM blob_deletions WHERE user_id = $1`, uid); n != 0 {
+		t.Fatalf("blob_deletions count = %d, want 0", n)
 	}
 	blobPath := filepath.Join(e.dir, uid, hash[:2], hash)
 	if _, err := os.Stat(blobPath); !os.IsNotExist(err) {
@@ -542,4 +573,298 @@ func TestQuotaMidUploadLowerRejectsCommitWithoutResidue(t *testing.T) {
 		t.Fatalf("temp files left behind: %d", len(entries))
 	}
 	wantStorageQuota(t, c.do("GET", "/storage", nil).want(200), int64Ptr(20), 0, 0)
+}
+
+// A1 回歸測試：極小 DB 連線池下，同時大量建立 snapshot 與上傳 blob 不可因 u.mu 與 pool 互等而卡死。
+func TestQuotaSmallDBPoolNoDeadlock(t *testing.T) {
+	admin := os.Getenv("TEST_DATABASE_URL")
+	if admin == "" {
+		t.Skip("未設定 TEST_DATABASE_URL")
+	}
+	t.Parallel()
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+
+	conn, err := pgx.Connect(ctx, admin)
+	if err != nil {
+		t.Fatal(err)
+	}
+	name := "savehub_test_" + strings.ReplaceAll(uuid.New().String(), "-", "")
+	if _, err := conn.Exec(ctx, "CREATE SCHEMA "+name); err != nil {
+		conn.Close(ctx)
+		t.Fatal(err)
+	}
+	cfg, err := pgxpool.ParseConfig(admin)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg.ConnConfig.RuntimeParams["search_path"] = name
+	cfg.MaxConns = 2 // 刻意壓小連線池，重現 pool 與 u.mu 鎖序反轉風險
+	db, err := pgxpool.NewWithConfig(ctx, cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		db.Close()
+		cleanupCtx := context.Background()
+		conn.Exec(cleanupCtx, "DROP SCHEMA "+name+" CASCADE")
+		conn.Close(cleanupCtx)
+	})
+	if err := Migrate(ctx, db); err != nil {
+		t.Fatal(err)
+	}
+	dir := t.TempDir()
+	blobs := blobstore.New(dir, 0)
+	if err := AttachStorage(ctx, db, blobs); err != nil {
+		t.Fatal(err)
+	}
+	s := New(Config{MaxUploadBytes: 1 << 20, MaxBlobBytes: 8 << 20, GraceDays: 7, LoginPerMinute: 1000}, db, blobs)
+	ts := httptest.NewServer(s.Handler())
+	t.Cleanup(ts.Close)
+	e := &env{Server: s, t: t, url: ts.URL, dir: dir}
+
+	e.user("alice")
+	if _, err := e.SetUserQuota(ctx, "alice", 2000); err != nil {
+		t.Fatal(err)
+	}
+	c := e.login("alice", "pc")
+	games := make([]string, 4)
+	for i := range games {
+		games[i] = c.game(fmt.Sprintf("G%d", i))
+		c.bind(c.target(games[i], "save", "directory"))
+	}
+
+	var wg sync.WaitGroup
+	// 4 個併發建立 snapshot + 4 個併發 PUT，連線池僅 2 條連線
+	for i := range 4 {
+		gameID := games[i]
+		body := c.snapshotBody(gameID, map[string]files{"save": {"f": fmt.Sprintf("snap-%d-%s", i, strings.Repeat("s", 20))}})
+		wg.Go(func() {
+			for j := range 4 {
+				reqBody := obj{
+					"operationId":    uuid.New().String(),
+					"baseSnapshotId": body["baseSnapshotId"],
+					"configVersion":  body["configVersion"],
+					"targets":        body["targets"],
+				}
+				r := c.do("POST", "/games/"+gameID+"/snapshots", reqBody)
+				if r.status != 201 && r.status != 403 {
+					t.Errorf("snap(%d,%d) unexpected status %d: %s", i, j, r.status, r.raw)
+				}
+			}
+		})
+	}
+	for i := range 4 {
+		idx := i
+		wg.Go(func() {
+			for j := range 4 {
+				payload := fmt.Sprintf("put-%d-%d-%s", idx, j, strings.Repeat("p", 32))
+				r := c.put(payload)
+				if r.status != 204 && r.status != 403 && r.status != 503 {
+					t.Errorf("put(%d,%d) unexpected status %d: %s", idx, j, r.status, r.raw)
+				}
+			}
+		})
+	}
+	wg.Wait()
+	if ctx.Err() != nil {
+		t.Fatalf("small pool concurrency timed out (possible deadlock): %v", ctx.Err())
+	}
+}
+
+// A2 回歸測試：部分暫存檔必須受配額限制（含重啟後），超額時自動清除閒置部分檔但不干擾進行中上傳。
+func TestQuotaPartialFilesBoundedAndIdleEvicted(t *testing.T) {
+	e := newEnv(t)
+	ctx := context.Background()
+	e.user("alice")
+	if _, err := e.SetUserQuota(ctx, "alice", 100); err != nil {
+		t.Fatal(err)
+	}
+	c := e.login("alice", "pc")
+	uid := e.userID("alice")
+
+	// 連續對多個不同 hash 各宣告 90 bytes 並上傳 80 bytes 後中斷：
+	// 舊的閒置 .part 必須被回收，磁碟 .tmp 總大小不可累積超過配額
+	dA := bytes.Repeat([]byte("a"), 90)
+	dB := bytes.Repeat([]byte("b"), 90)
+	dC := bytes.Repeat([]byte("c"), 90)
+	urlA := "/api/v1/blobs/" + sum(string(dA))
+	urlB := "/api/v1/blobs/" + sum(string(dB))
+	urlC := "/api/v1/blobs/" + sum(string(dC))
+
+	c.send("PUT", urlA, bytes.NewReader(dA[:80]), "Content-Range", "bytes 0-79/90").want(202)
+	c.send("PUT", urlB, bytes.NewReader(dB[:80]), "Content-Range", "bytes 0-79/90").want(202)
+	if off := c.send("HEAD", urlA, nil).want(404).header.Get("Upload-Offset"); off != "0" {
+		t.Fatalf("idle partial A not evicted, Upload-Offset = %q", off)
+	}
+	c.send("PUT", urlC, bytes.NewReader(dC[:80]), "Content-Range", "bytes 0-79/90").want(202)
+	if off := c.send("HEAD", urlB, nil).want(404).header.Get("Upload-Offset"); off != "0" {
+		t.Fatalf("idle partial B not evicted, Upload-Offset = %q", off)
+	}
+	parts, err := e.blobs.PartSizes(uid)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var totalTmp int64
+	for _, sz := range parts {
+		totalTmp += sz
+	}
+	if totalTmp > 100 {
+		t.Fatalf(".tmp partial bytes = %d, exceeded quota 100", totalTmp)
+	}
+
+	// 模擬 server 重啟（全新 Server 實例，記憶體 inFlight 為空）：磁碟上的 C.part (80 bytes) 仍須納入計算
+	s2 := New(e.cfg, e.db, e.blobs)
+	ts2 := httptest.NewServer(s2.Handler())
+	t.Cleanup(ts2.Close)
+	e2 := &env{Server: s2, t: t, url: ts2.URL, dir: e.dir}
+	c2 := &client{e: e2, token: c.token, refresh: c.refresh, device: c.device, username: c.username, installation: c.installation}
+
+	// 本身即超過配額（120 > 100）的請求應直接回 403，且不可無端清掉原本可續傳的 C.part
+	c2.put(strings.Repeat("x", 120)).want(403, "quota_exceeded")
+	if off := c2.send("HEAD", urlC, nil).want(404).header.Get("Upload-Offset"); off != "80" {
+		t.Fatalf("C.part needlessly evicted by impossible upload, Upload-Offset = %q", off)
+	}
+
+	// 合法的 50 bytes 上傳（80 + 50 > 100）會清掉閒置的 C.part 並成功完成
+	c2.put(strings.Repeat("e", 50)).want(204)
+	if off := c2.send("HEAD", urlC, nil).want(404).header.Get("Upload-Offset"); off != "0" {
+		t.Fatalf("C.part not evicted after restart, Upload-Offset = %q", off)
+	}
+	wantStorageQuota(t, c2.do("GET", "/storage", nil).want(200), int64Ptr(100), 50, 50)
+
+	// 正在進行中的上傳不可被其他請求誤清，且計入 max(inFlight, partSize) 防止並發超額
+	e.user("bob")
+	if _, err := e.SetUserQuota(ctx, "bob", 100); err != nil {
+		t.Fatal(err)
+	}
+	bob := e.login("bob", "pc")
+	bobUID := e.userID("bob")
+
+	activeData := bytes.Repeat([]byte("f"), 70)
+	pr := &pausedReader{data: activeData, pauseAt: 30, proceed: make(chan struct{})}
+	req, err := http.NewRequest("PUT", e.url+"/api/v1/blobs/"+sum(string(activeData)), pr)
+	if err != nil {
+		t.Fatal(err)
+	}
+	req.ContentLength = int64(len(activeData))
+	req.Header.Set("Authorization", "Bearer "+bob.token)
+
+	var activeStatus int
+	var activeErr error
+	var wg sync.WaitGroup
+	wg.Go(func() {
+		res, err := http.DefaultClient.Do(req)
+		if err != nil {
+			activeErr = err
+			return
+		}
+		defer res.Body.Close()
+		activeStatus = res.StatusCode
+		_, _ = io.ReadAll(res.Body)
+	})
+	waitInFlight(t, e, bobUID, 70)
+
+	// 併發送入 50 bytes（70 + 50 > 100）：必須被拒，且進行中的 F 不可受損
+	bob.put(strings.Repeat("g", 50)).want(403, "quota_exceeded")
+	close(pr.proceed)
+	wg.Wait()
+	if activeErr != nil || activeStatus != 204 {
+		t.Fatalf("active upload disrupted: status=%d err=%v", activeStatus, activeErr)
+	}
+	wantStorageQuota(t, bob.do("GET", "/storage", nil).want(200), int64Ptr(100), 70, 70)
+}
+
+// A3 回歸測試：commitBlobWithQuota 原子重設 unreferenced_since 並清除 blob_deletions，
+// 上傳中續期 pending snapshot，且掛載異常導致超額刪檔失敗時保留待刪記錄供後續清理回收。
+func TestQuotaCommitIntegratesBlobDeletionsUnreferencedAndPending(t *testing.T) {
+	e := newEnv(t)
+	ctx := context.Background()
+	e.user("alice")
+	if _, err := e.SetUserQuota(ctx, "alice", 100); err != nil {
+		t.Fatal(err)
+	}
+	c := e.login("alice", "pc")
+	uid := e.userID("alice")
+
+	// 1. 既有 missing=true、unreferenced_since 非空且殘留 blob_deletions 的 blob 修復時，
+	// commitBlobWithQuota 必須於同交易原子清除 unreferenced_since 與 blob_deletions
+	content := "repair-me!" // 10 bytes
+	h := sum(content)
+	e.exec(`INSERT INTO blobs (user_id, hash, size, missing, unreferenced_since) VALUES ($1, $2, $3, true, now() - interval '10 days')`, uid, h, len(content))
+	e.exec(`INSERT INTO blob_deletions (user_id, hash) VALUES ($1, $2)`, uid, h)
+
+	// 同時驗證 pending snapshot 在上傳期間會續期
+	game := c.game("G")
+	c.bind(c.target(game, "save", "directory"))
+	created := c.do("POST", "/games/"+game+"/snapshots", c.snapshotBody(game, map[string]files{"save": {"a": content}})).want(201)
+	snapID := created.str("snapshotId")
+	e.exec(`UPDATE snapshots SET expires_at = now() - interval '1 minute' WHERE id = $1`, snapID)
+
+	c.put(content).want(204)
+
+	var missing bool
+	var unref *time.Time
+	if err := e.db.QueryRow(ctx, `SELECT missing, unreferenced_since FROM blobs WHERE user_id = $1 AND hash = $2`, uid, h).Scan(&missing, &unref); err != nil {
+		t.Fatal(err)
+	}
+	if missing || unref != nil {
+		t.Fatalf("after commit: missing=%v unreferenced_since=%v, want false and nil", missing, unref)
+	}
+	if n := e.count(`SELECT count(*) FROM blob_deletions WHERE user_id = $1 AND hash = $2`, uid, h); n != 0 {
+		t.Fatalf("blob_deletions not cleared: %d", n)
+	}
+	e.cleanup() // pending snapshot 已續期，不應過期失敗
+	c.do("POST", "/snapshots/"+snapID+"/complete", nil).want(200)
+
+	// 2. 模擬提交複驗因配額被拒，但刪檔瞬間掛載消失：
+	// purgeBlobDeletionLocked 必須回報錯誤並保留 blob_deletions，待掛載恢復後由清理回收孤兒檔
+	orphan := strings.Repeat("q", 50)
+	okKey := blobstore.Key{User: uid, Hash: sum(orphan)}
+	unlockOrphan, locked := e.blobs.TryLock(okKey)
+	if !locked {
+		t.Fatal("TryLock(okKey) failed")
+	}
+	if _, done, err := e.blobs.Append(okKey, 0, int64(len(orphan)), int64(len(orphan)), true, strings.NewReader(orphan)); err != nil || !done {
+		unlockOrphan()
+		t.Fatalf("append orphan: done=%v err=%v", done, err)
+	}
+	e.exec(`INSERT INTO blob_deletions (user_id, hash) VALUES ($1, $2) ON CONFLICT DO NOTHING`, uid, okKey.Hash)
+	if _, err := e.SetUserQuota(ctx, "alice", 20); err != nil {
+		unlockOrphan()
+		t.Fatal(err)
+	}
+	if err := e.commitBlobWithQuota(ctx, okKey, int64(len(orphan)), nil); !errors.Is(err, errQuotaExceeded) {
+		unlockOrphan()
+		t.Fatalf("commitBlobWithQuota err = %v, want errQuotaExceeded", err)
+	}
+
+	marker := filepath.Join(e.dir, ".savehub-storage")
+	if err := os.Rename(marker, marker+".bak"); err != nil {
+		unlockOrphan()
+		t.Fatal(err)
+	}
+	if err := e.purgeBlobDeletionLocked(ctx, okKey); !errors.Is(err, errStorageUnavailable) {
+		os.Rename(marker+".bak", marker)
+		unlockOrphan()
+		t.Fatalf("purgeBlobDeletionLocked without marker err = %v, want errStorageUnavailable", err)
+	}
+	unlockOrphan()
+	if n := e.count(`SELECT count(*) FROM blob_deletions WHERE user_id = $1 AND hash = $2`, uid, okKey.Hash); n != 1 {
+		os.Rename(marker+".bak", marker)
+		t.Fatalf("blob_deletions lost while storage unavailable: %d", n)
+	}
+
+	// 掛載恢復後執行清理：孤兒檔與待刪記錄皆應回收
+	if err := os.Rename(marker+".bak", marker); err != nil {
+		t.Fatal(err)
+	}
+	e.cleanup()
+	if n := e.count(`SELECT count(*) FROM blob_deletions WHERE user_id = $1 AND hash = $2`, uid, okKey.Hash); n != 0 {
+		t.Fatalf("blob_deletions not drained after mount restored: %d", n)
+	}
+	orphanPath := filepath.Join(e.dir, uid, okKey.Hash[:2], okKey.Hash)
+	if _, err := os.Stat(orphanPath); !os.IsNotExist(err) {
+		t.Fatalf("orphan file still on disk after cleanup: %v", err)
+	}
 }
