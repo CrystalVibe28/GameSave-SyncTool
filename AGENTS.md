@@ -71,3 +71,4 @@
 - `t3/rust-version-export-api`：實作 Rust 共用核心的版本管理 API 模型與安全 ZIP 串流匯出及回歸測試。
 - `t3/android-diagnostics-export`：Android 由使用者預覽並自選位置匯出診斷檔，只含白名單內的去識別狀態與錯誤代碼。
 - `t3/nas-operator-guide`：撰寫 NAS 管理員操作指南（`docs/nas-operator-guide.md`）、補齊文件索引，並修正計劃與清單文件中已合入功能仍寫成未做的舊描述。
+- `t3/websocket-realtime-reconnect`：實作 Rust 共用核心的 WebSocket 即時通知接收、去重背壓、安全連線與重連機制，串接 Windows 自動同步，並提供 Linux daemon 可用的介面。

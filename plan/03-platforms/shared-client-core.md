@@ -40,6 +40,7 @@ backup_restore  暫存、備份、替換、當機回復
 api
 store           本機 SQLite
 engine          單次同步流程
+events          WebSocket 提示的連線、合併與重連（ADR-019）
 ```
 
 ## Scanner
@@ -84,6 +85,36 @@ size / mtime 未變可用 cache；任一變更必須重新 hash。替換或回�
 - no-op。
 - conflict。
 - 首次連結（需使用者選擇）。
+
+## 即時通知 API
+
+規則見[WebSocket 提示](../02-communication/realtime-and-jobs.md#websocket-提示)。`events` 只回報該重讀什麼，不讀寫存檔或 SQLite。Windows 已串接（`client-desktop/src-tauri/src/auto_sync.rs`）；Linux daemon 與 `savehub watch` 可直接使用：
+
+```rust
+let (subscriber, receiver) = EventSubscriber::start_for_engine(engine.clone(), EventConfig::default())?;
+loop {
+    match receiver.recv_timeout(until_next_poll) {
+        Ok(EventNotice::Reload(plan)) => { /* 立即輪詢一次；plan 指出哪些遊戲的內容要重讀 */ }
+        Ok(EventNotice::StateChanged(state)) => {
+            interval = state.recommended_poll_interval(DEFAULT_NORMAL_POLL_INTERVAL, DEFAULT_CONNECTED_POLL_INTERVAL);
+            // 用新的 interval 重算下次輪詢時間，斷線時才不會等完放寬後的週期
+        }
+        Err(RecvTimeoutError::Timeout) => { /* 定期輪詢 */ }
+        Err(RecvTimeoutError::Disconnected) => { /* 連線已停止：改用一般輪詢，不可立即重建 */ }
+    }
+}
+subscriber.shutdown(); // 收到 SIGTERM 時；drop 也會關閉並等待執行緒
+```
+
+呼叫端必須遵守：
+
+- 收到提示只能觸發既有的輪詢與 `engine.sync`，不可據此直接下載或覆寫，也不可略過手動同步設定。`engine.sync` 已有每款遊戲的鎖。
+- 上次輪詢失敗時不要使用放寬的週期。
+- 連線會自行換 token、退避與重連，不需重建。只有狀態為 `Stopped` 時才需要新的 `EventSubscriber`，而且只在使用者重新登入後建立；`ReplacedByNewerConnection`（4409）與 `UnsupportedServer`（404）不可自動重建。先 drop 舊的再建立，否則名額仍被占用。
+- 同一個 `Engine` 最多一條連線。server 另以裝置為單位只留最新一條，因此 CLI 與 daemon 不可用同一個裝置登入同時連線，daemon 執行時由它獨占。
+- 連線直接連到伺服器，不使用 `HTTPS_PROXY`；必須經代理才能連外的環境會持續重試，並以輪詢同步。
+
+權杖只放在握手的 `Authorization` 標頭，`Debug` 輸出會遮罩。tungstenite 會以 trace 等級記錄整個握手請求，因此 `savehub-core` 以 `log` 的 `max_level_debug` 在編譯期移除 trace；引用 core 的程式都會受影響，不可移除。
 
 ## Backup / Restore
 

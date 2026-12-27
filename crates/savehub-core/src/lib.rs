@@ -5,6 +5,7 @@ pub mod confirmation;
 pub mod detection;
 pub mod engine;
 mod error;
+pub mod events;
 pub mod hashing;
 pub mod manifest;
 pub mod scanner;
