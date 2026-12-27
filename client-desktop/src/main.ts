@@ -167,22 +167,60 @@ function statusPanel(g: Game, s: Status | null): (Node | string)[] {
 
 function diffView(targets: Diffs): Node {
   const labels = { added: "新增", changed: "改變", removed: "移除" } as const;
-  const items: Node[] = [];
-  let total = 0;
+  const grouped = { added: [] as string[], changed: [] as string[], removed: [] as string[] };
   for (const [key, diff] of Object.entries(targets)) {
     for (const kind of ["added", "changed", "removed"] as const) {
       for (const file of diff[kind]) {
-        total++;
-        // 上萬個檔案全部列出會讓視窗停頓
-        if (items.length < 200) {
-          items.push(h("li", { class: kind }, h("span", {}, labels[kind]), file.path === "." ? key : `${key}/${file.path}`));
-        }
+        grouped[kind].push(file.path === "." ? key : `${key}/${file.path}`);
       }
     }
   }
+  const total = grouped.added.length + grouped.changed.length + grouped.removed.length;
   if (!total) return h("p", {}, "檔案內容完全相同。");
-  if (total > items.length) items.push(h("li", {}, `另外還有 ${total - items.length} 個檔案`));
-  return h("ul", { class: "diff", tabindex: 0, "aria-label": "檔案差異" }, ...items);
+
+  const list = h("ul", { class: "diff", tabindex: 0, "aria-label": "檔案差異" });
+  const initialLimit = 200;
+  // 移除項目單獨成組並排在最前，避免被大量新增或改變擠出截斷範圍
+  for (const kind of ["removed", "changed", "added"] as const) {
+    const paths = grouped[kind];
+    if (!paths.length) continue;
+    list.append(h("li", { class: "diff-heading" }, h("strong", {}, `${labels[kind]}（${paths.length} 個）`)));
+    const entry = (p: string) => h("li", { class: kind }, h("span", {}, labels[kind]), p);
+    for (const p of paths.slice(0, initialLimit)) list.append(entry(p));
+    if (paths.length > initialLimit) {
+      const rest = paths.slice(initialLimit);
+      const moreItem = h(
+        "li",
+        { class: "diff-more" },
+        h(
+          "button",
+          {
+            type: "button",
+            click: () => {
+              const fragment = document.createDocumentFragment();
+              for (const p of rest) fragment.append(entry(p));
+              moreItem.before(fragment);
+              moreItem.remove();
+            },
+          },
+          `展開全部 ${paths.length} 個「${labels[kind]}」項目`,
+        ),
+      );
+      list.append(moreItem);
+    }
+  }
+
+  const children: (Node | false)[] = [
+    h("p", { class: "quiet" }, `變動統計：新增 ${grouped.added.length}、改變 ${grouped.changed.length}、移除 ${grouped.removed.length}`),
+    list,
+    grouped.removed.length > 0 &&
+      h(
+        "p",
+        { class: "hint" },
+        "「移除」是這台電腦（或比較基準）有、但目標版本沒有的檔案；若曾調整排除規則，其中可能有過去被排除、並非真正刪除的檔案，請點上方按鈕展開完整移除清單確認。符合目前排除規則的本機檔案不會被移除，還原前的本機存檔也會先備份。",
+      ),
+  ];
+  return h("div", { class: "diff-block" }, ...children);
 }
 
 async function restore(g: Game, source: Source, when: string) {
@@ -241,6 +279,8 @@ function slot(summary: Summary, title: string, latest: boolean, ...extra: Node[]
       h("dd", {}, time(summary.completedAt ?? summary.createdAt)),
       h("dt", {}, "檔案"),
       h("dd", {}, `${summary.fileCount} 個，共 ${size(summary.totalBytes)}`),
+      h("dt", {}, "裝置 ID"),
+      h("dd", { class: "quiet" }, summary.deviceId),
     ),
     ...extra,
   );
@@ -266,7 +306,7 @@ async function chooseSide(g: Game, keys: string[]) {
 }
 
 /** 列出未解決的衝突供使用者挑選（例如來自其他裝置的衝突）。 */
-async function pickConflict(candidates: Conflict[]): Promise<string> {
+async function pickConflict(candidates: Conflict[], localConflictId: string | null): Promise<string> {
   const rows = candidates.map((c) => {
     const open = (event: Event) => {
       const dialog = (event.currentTarget as HTMLElement).closest("dialog");
@@ -275,16 +315,25 @@ async function pickConflict(candidates: Conflict[]): Promise<string> {
         dialog.close();
       }
     };
+    const isLocal = c.id === localConflictId || c.local.deviceId === state.deviceId;
     return h(
       "li",
       { class: "slot" },
       h("strong", {}, `${c.local.deviceName}${c.local.deviceId === state.deviceId ? "（這台電腦）" : ""}`),
-      h("span", { class: "quiet" }, `最後存檔 ${time(c.local.latestFileModifiedAt)}`),
-      h("span", { class: "quiet" }, `上傳於 ${time(c.local.completedAt ?? c.local.createdAt)}`),
+      h("span", { class: isLocal ? "tag" : "quiet" }, isLocal ? "本機衝突" : "其他裝置的衝突"),
+      h("span", { class: "quiet" }, `最後存檔 ${time(c.local.latestFileModifiedAt)}，上傳於 ${time(c.local.completedAt ?? c.local.createdAt)}`),
+      h("span", { class: "quiet" }, `衝突 ID：${c.id}`),
       h("span", { class: "actions" }, h("button", { type: "button", click: open }, "比較並選擇")),
     );
   });
-  return ask("選擇要處理的衝突", [h("p", {}, "這款遊戲有多個或來自其他裝置的未解決衝突，請選擇要比較的版本："), h("ul", { class: "slots" }, ...rows)], []);
+  return ask(
+    "選擇要處理的衝突",
+    [
+      h("p", {}, `這台電腦：${state.deviceName}（裝置 ID：${state.deviceId}）。以下是有未解決衝突的裝置版本，請選擇要比較的一筆：`),
+      h("ul", { class: "slots" }, ...rows),
+    ],
+    [],
+  );
 }
 
 async function showConflicts(g: Game, conflictId?: string) {
@@ -298,16 +347,22 @@ async function showConflicts(g: Game, conflictId?: string) {
   let conflict = conflicts.find((c) => c.id === preferred);
   if (!conflict) {
     // 本機衝突未由 conflictId 命中時（通常為其他裝置的衝突），提供選擇清單
-    const picked = await pickConflict(conflicts);
+    const picked = await pickConflict(conflicts, localConflictId);
     if (!picked) return;
     conflict = conflicts.find((c) => c.id === picked);
     if (!conflict) return;
   }
   const { local, latest } = conflict;
+  const isLocalConflict = local.deviceId === state.deviceId || conflict.id === localConflictId;
   const localLabel = local.deviceId === state.deviceId ? "使用這台電腦的版本" : `使用 ${local.deviceName} 的版本`;
   const answer = await ask(
     "要繼續使用哪個版本？",
     [
+      h(
+        "p",
+        { class: "quiet" },
+        `本機身分：${state.deviceName}（裝置 ID：${state.deviceId}）。此筆${isLocalConflict ? "為本機衝突" : `為 ${local.deviceName} 的衝突`}，衝突 ID：${conflict.id}`,
+      ),
       h(
         "div",
         { class: "versus" },

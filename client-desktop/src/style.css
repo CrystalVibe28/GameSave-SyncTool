@@ -412,3 +412,19 @@ dialog h1 {
 .diff .removed span {
   color: var(--red);
 }
+
+.diff-heading {
+  position: sticky;
+  top: -8px;
+  background: var(--panel);
+  padding: 4px 0;
+}
+
+.diff-more {
+  padding: 4px 0;
+}
+
+.diff-block {
+  display: grid;
+  gap: 8px;
+}

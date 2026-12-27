@@ -4,6 +4,7 @@ export type Kind = "file" | "directory";
 
 export interface Summary {
   id: string;
+  deviceId: string;
   deviceName: string;
   /** completed、conflicted 等伺服器端版本狀態。 */
   status: string;
