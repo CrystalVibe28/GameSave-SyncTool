@@ -277,6 +277,7 @@ private fun Login(model: SaveHubModel) {
         enabled = server.length > 8 && username.isNotBlank() && password.isNotEmpty() && device.isNotBlank(),
         modifier = Modifier.fillMaxWidth()
       ) { Text("登入") }
+      DiagnosticsExport(model)
     }
   }
 }
@@ -310,6 +311,7 @@ private fun Games(model: SaveHubModel, state: Screen, pickRoot: () -> Unit) {
       }
     }
     item { Panel { BackgroundSyncSettings(model.background, model::setBackground) } }
+    item { Panel { DiagnosticsExport(model) } }
     item {
       Row(verticalAlignment = Alignment.CenterVertically) {
         Heading("我的遊戲 · ${state.games.size}")
@@ -848,6 +850,7 @@ private fun Recovery(model: SaveHubModel, job: RestoreJob, authorize: () -> Unit
       }
       Button(onClick = model::recover, enabled = confirmed, modifier = Modifier.fillMaxWidth()) { Text("復原中斷的操作") }
       OutlinedButton(onClick = authorize, modifier = Modifier.fillMaxWidth()) { Text("重新授權原遊戲庫") }
+      DiagnosticsExport(model)
     }
   }
 }

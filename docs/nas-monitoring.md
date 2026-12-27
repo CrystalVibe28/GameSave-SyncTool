@@ -36,7 +36,12 @@
    - 只有確認檔案不存在，或大小、SHA-256 不符時，才會標記 `missing = true`；下次仍持有該檔案的 client 同步時會依既有流程自動補傳。
    - 其他讀取錯誤（例如暫時的 `EIO`、NFS 逾時）代表狀態未知：不變更原有標記，計入 `unreadable` 並繼續檢查下一筆，整輪結果記為 `error`（若同時發現損壞則為 `damaged`），留待下次巡檢判定。
    - 若先前標記 `missing = true` 的 blob 經完整 SHA-256 驗證恢復正常，會自動清除 `missing` 標記。
-   - 手動一次性檢查仍可使用既有 CLI 指令：`savehub-api verify [--checksum]`。它遵守相同的標記規則；有 blob 讀取失敗時，檢查完其餘項目後以非零狀態結束。
+   - 手動一次性檢查使用 `docker compose -f deploy/compose.yaml run --rm savehub-api savehub-api verify [--checksum]`（第一個 `savehub-api` 是 compose 服務，第二個是執行檔）。它遵守相同的標記規則；有 blob 損壞或讀取失敗時，檢查完其餘項目後以非零狀態結束。
+5. **手動 `verify` 與線上服務分屬不同程序**：
+   - 上述 `TryLock` 只在 API 程序內有效，擋不住另一個程序。因此 `verify` 逐筆讀取 `blobs` 資料列與其版本（PostgreSQL `xmin`），讀檔後只在版本未變時才寫入標記；讀檔期間若有補傳、巡檢或清理寫入該列，舊判定作廢並重新檢查，即使 `missing` 最後回到相同的值也一樣。
+   - 資料列已被清理移除時直接略過，不計入檢查數。
+   - 讀檔期間不持有資料庫連線、交易或鎖，因此可在服務運行時執行，不會阻塞上傳與清理。
+   - 這只涵蓋 `verify`；仍僅支援單一 API 實例，不可讓多個 API 程序共用同一個 `BLOB_DIR`。
 
 ---
 
@@ -94,6 +99,10 @@
 | `user_created` | `savehub-api user create` | `user_id` |
 | `password_reset` | `savehub-api user reset-password` | `user_id` |
 | `password_changed` | `POST /api/v1/auth/password` | `user_id`, `device_id` |
+| `user_quota_updated`／`user_quota_cleared` | `savehub-api user set-quota`、`user clear-quota` | `user_id`, `quota_bytes`（僅 `updated`） |
+| `game_catalog_submitted` | `POST /api/v1/game-catalog/submissions` | `user_id`, `device_id`, `submission_id` |
+| `game_catalog_approved`／`game_catalog_rejected` | `savehub-api catalog approve`、`reject` | `submission_id`；`approved` 另有 `entry_id`, `outcome` |
+| `game_catalog_imported` | `savehub-api catalog import` | `on_conflict`, `upstream_revision`, `inserted`, `updated`, `skipped` |
 | `device_registered` | 新裝置首次登入建立裝置紀錄 | `user_id`, `device_id`, `platform` |
 | `login` | `POST /api/v1/auth/login` | `user_id`, `device_id` |
 | `device_revoked` | `DELETE /api/v1/devices/{deviceId}` | `user_id`, `device_id` |

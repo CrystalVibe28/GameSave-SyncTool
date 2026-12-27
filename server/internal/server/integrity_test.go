@@ -298,3 +298,97 @@ func TestIntegrityCheckNonOverlappingAndMutuallyExclusive(t *testing.T) {
 		t.Fatalf("concurrently cleaned blob should be skipped, got %+v", report)
 	}
 }
+
+// 手動 verify 是另一個程序，不共用 API 的 TryLock；讀檔後才發生的補傳、巡檢與清理必須讓舊判定作廢。
+func TestVerifyDiscardsStaleVerdictFromAnotherProcess(t *testing.T) {
+	const content = "content"
+	hash := sum(content)
+	for name, tc := range map[string]struct {
+		damaged, missing      bool // verify 讀檔時的狀態
+		between               func(t *testing.T, e *env, c *client, path string)
+		checked, bad, flagged int
+	}{
+		"補傳已標記的 blob": {
+			damaged: true, missing: true,
+			between: func(_ *testing.T, _ *env, c *client, _ string) { c.put(content).want(204) },
+			checked: 1,
+		},
+		"標記後補傳回到相同狀態": {
+			damaged: true,
+			between: func(t *testing.T, e *env, c *client, _ string) {
+				if report, err := e.RunIntegrityCheck(context.Background()); err != nil || report.NewlyMarked != 1 {
+					t.Fatalf("patrol: %+v %v", report, err)
+				}
+				c.put(content).want(204)
+			},
+			checked: 1,
+		},
+		"完好判定不可清除之後的標記": {
+			missing: true,
+			between: func(t *testing.T, e *env, c *client, path string) {
+				if report, err := e.RunIntegrityCheck(context.Background()); err != nil || report.Recovered != 1 {
+					t.Fatalf("patrol: %+v %v", report, err)
+				}
+				if err := os.Remove(path); err != nil {
+					t.Fatal(err)
+				}
+				c.do("GET", "/blobs/"+hash, nil).want(404)
+			},
+			checked: 1, bad: 1, flagged: 1,
+		},
+		"清理已移除": {
+			damaged: true,
+			between: func(t *testing.T, e *env, _ *client, _ string) {
+				e.exec(`UPDATE blobs SET unreferenced_since = now() - interval '30 days'`)
+				e.cleanup()
+				if n := e.count(`SELECT count(*) FROM blobs`); n != 0 {
+					t.Fatalf("cleanup kept %d blobs", n)
+				}
+			},
+		},
+		"無關的寫入不可遺漏損壞": {
+			damaged: true,
+			between: func(_ *testing.T, e *env, _ *client, _ string) {
+				e.exec(`UPDATE blobs SET unreferenced_since = now()`)
+			},
+			checked: 1, bad: 1, flagged: 1,
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			e := newEnv(t)
+			e.user("alice")
+			c := e.login("alice", "pc")
+			c.put(content).want(204)
+			path := filepath.Join(e.dir, e.userID("alice"), hash[:2], hash)
+			if tc.damaged {
+				if err := os.WriteFile(path, []byte("CONTENT"), 0o600); err != nil {
+					t.Fatal(err)
+				}
+			}
+			e.exec(`UPDATE blobs SET missing = $1`, tc.missing)
+
+			blobs := blobstore.New(e.dir, 0)
+			if err := AttachStorage(context.Background(), e.db, blobs); err != nil {
+				t.Fatal(err)
+			}
+			cli := New(Config{}, e.db, blobs)
+			calls := 0
+			cli.onVerifyBeforeMark = func(blobstore.Key) {
+				if calls++; calls > 1 {
+					return
+				}
+				if n := e.db.Stat().AcquiredConns(); n != 0 {
+					t.Errorf("verify held %d connections while reading the file", n)
+				}
+				tc.between(t, e, c, path)
+			}
+			checked, bad, err := cli.Verify(context.Background(), true)
+			if err != nil || checked != tc.checked || bad != tc.bad {
+				t.Fatalf("checked=%d bad=%d err=%v, want %d %d", checked, bad, err, tc.checked, tc.bad)
+			}
+			if got := e.count(`SELECT count(*) FROM blobs WHERE missing`); got != tc.flagged {
+				t.Fatalf("missing = %d, want %d", got, tc.flagged)
+			}
+		})
+	}
+}
