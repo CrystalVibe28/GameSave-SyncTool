@@ -102,7 +102,7 @@ savehub watch ["Hollow Knight"...] [--interval 5] [--debounce 10] [--poll 60] [-
 - 一般指令輸出一份 JSON。失敗時至少有 `error` 與 `exitCode`；在確認提示選擇取消時有 `cancelled: true`，退出碼為 `0`。非互動環境沒有加 `--yes` 時不會提示，直接以退出碼 `3` 結束。
 - `sync`、`upload`、`pull` 的 `results` 逐款列出狀態；頂層的 `error` 與 `exitCode` 是其中最嚴重的一項，全部成功時為 `null` 與 `0`。
 - `restore` 的 `restored` 為 `null` 表示無法確定本機是否已還原（例如途中斷線），請再執行 `savehub status` 或 `--dry-run` 檢查。整版還原的 JSON 另有 `uncoveredTargetKeys`；預覽沒有可套用目標時以錯誤結束，不會回報 `restored: true`。
-- `publish`、`conflict resolve` 與 `restore --publish` 的 `published`／`resolved`：`true` 表示伺服器上的操作已生效（即使後續同步失敗），`null` 表示無法確定（例如送出後斷線），`false` 表示確定沒有執行（取消、或伺服器明確拒絕）。`publish` 會先確認 snapshot 屬於指定遊戲。本機已還原但發布結果不明時，會是 `restored: true`、`published: null`。
+- `publish`、`conflict resolve` 與 `restore --publish` 的 `published`／`resolved`：`true` 表示伺服器上的操作已生效，且後續狀態不是 Offline 或 Error；後續同步若變成 Offline 或 Error，無法區分是操作前失敗還是操作已生效後同步失敗，因此為 `null`；送出後斷線也為 `null`；`false` 表示確定沒有執行（取消、或伺服器明確拒絕）。`publish` 會先確認 snapshot 屬於指定遊戲。本機已還原但發布結果不明時，會是 `restored: true`、`published: null`。
 - `watch` 每行輸出一個事件，最後一行一定是 `finished`，包含 `exitCode`、`error`、`cancelled`（收到結束訊號）與 `checkedGames`。`watch --once` 被中斷而沒有做完時，若取消前已有衝突、離線或登入失效等錯誤，會保留該錯誤與退出碼；否則退出碼為 `1`。同步途中登入失效時退出碼為 `5`。
 - 開始監看前就失敗（例如參數錯誤或資料目錄被占用）時，只有一行 `error` 與 `exitCode`，沒有 `event`。
 
