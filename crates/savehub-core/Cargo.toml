@@ -20,4 +20,4 @@ thiserror = "2"
 tungstenite = { version = "0.30", features = ["rustls-tls-webpki-roots"] }
 ureq = { version = "3.6", features = ["json", "platform-verifier"] }
 uuid = { version = "1", features = ["v4"] }
-zip = { version = "9.10.1", default-features = false, features = ["deflate-flate2", "flate2/rust_backend"] }
+zip = { version = "9.10.1", default-features = false, features = ["deflate-flate2-zlib-rs"] }
