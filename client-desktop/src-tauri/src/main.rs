@@ -77,6 +77,7 @@ struct AppView {
     device_id: String,
     device_name: String,
     offline: Option<String>,
+    watcher_error: Option<String>,
     games: Vec<GameView>,
 }
 
@@ -106,6 +107,7 @@ fn state(app: State<'_, App>) -> Reply<AppView> {
         device_id: setting("device_id"),
         device_name,
         offline: remote.error.clone(),
+        watcher_error: remote.watcher_error.clone(),
         games,
     })
 }
@@ -321,10 +323,16 @@ async fn upload_held(app: State<'_, App>, game_id: String) -> Reply<Status> {
 
 #[tauri::command]
 async fn set_options(app: State<'_, App>, game_id: String, auto_sync: bool, backup_keep: u32) -> Reply<()> {
+    let id = game_id.clone();
     blocking(&app, move |e| {
-        e.store.set_options(&game_id, auto_sync, backup_keep.clamp(1, 100))
+        e.store.set_options(&id, auto_sync, backup_keep.clamp(1, 100))
     })
-    .await
+    .await?;
+    if auto_sync {
+        // 重新開啟自動同步時立即排入同步，不等下一次輪詢或退避結束
+        let _ = app.wake.send(Message::Due(game_id));
+    }
+    Ok(())
 }
 
 #[tauri::command]

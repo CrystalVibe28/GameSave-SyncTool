@@ -90,7 +90,7 @@ function statusText(g: Game): string {
     case "noTargets":
       return "尚未設定";
     case "synced":
-      return "已同步";
+      return state.offline ? "離線" : "已同步";
     case "syncing":
       return s.total ? `同步中 ${s.done}/${s.total}` : "同步中";
     case "offline":
@@ -154,6 +154,9 @@ function statusPanel(g: Game, s: Status | null): (Node | string)[] {
     case "error":
       return line("同步失敗", s.message, button("再試一次", () => api.sync(g.id), { class: "primary" }));
     default: {
+      if (state.offline) {
+        return line("連不上伺服器", "目前無法與伺服器確認同步狀態，畫面保留的是最後一次已知結果。恢復連線後會自動繼續。", syncNow);
+      }
       const saved = g.latest?.latestFileModifiedAt;
       return line(statusText(g), saved ? `最新存檔：${time(saved)}，來自 ${g.latest!.deviceName}` : "還沒有上傳過存檔。", syncNow);
     }
@@ -904,6 +907,9 @@ function render() {
   const panel = statusPanel(g, g.status);
   statusBox.dataset.state = g.status?.state ?? "";
   statusBox.replaceChildren(...panel);
+  if (state.watcherError) {
+    statusBox.append(h("p", { class: "hint" }, `檔案即時監看提示：${state.watcherError}（自動同步與定期掃描仍會運作）`));
+  }
   if (
     g.openConflictCount > 0 &&
     g.status?.state !== "conflict" &&

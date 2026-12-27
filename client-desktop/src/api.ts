@@ -63,6 +63,7 @@ export interface AppState {
   deviceId: string;
   deviceName: string;
   offline: string | null;
+  watcherError: string | null;
   games: Game[];
 }
 
