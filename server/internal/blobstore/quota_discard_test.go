@@ -99,4 +99,24 @@ func TestPartSizesAndEvictIdlePartials(t *testing.T) {
 	if s.Offset(k3) != 3 {
 		t.Fatalf("Discard removed file while storage unavailable, offset = %d", s.Offset(k3))
 	}
+
+	// EvictIdlePartialHashes 僅清除指定清單內的閒置部分檔，保留未列入者與鎖定者
+	d4 := bytes.Repeat([]byte("e"), 20)
+	k4 := keyOf(d4)
+	if off, done, err := s.Append(k4, 0, 6, 20, false, bytes.NewReader(d4[:6])); err != nil || done || off != 6 {
+		t.Fatalf("k4 append: off=%d done=%v err=%v", off, done, err)
+	}
+	freed, err = s.EvictIdlePartialHashes(user, []string{k4.Hash})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if freed != 6 {
+		t.Fatalf("EvictIdlePartialHashes freed = %d, want 6", freed)
+	}
+	if s.Offset(k4) != 0 {
+		t.Fatalf("k4 not evicted, offset = %d", s.Offset(k4))
+	}
+	if s.Offset(k3) != 3 {
+		t.Fatalf("unlisted k3 unexpectedly evicted, offset = %d", s.Offset(k3))
+	}
 }

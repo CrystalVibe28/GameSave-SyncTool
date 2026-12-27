@@ -85,6 +85,20 @@ func TestQuotaDeltaAndExceeds(t *testing.T) {
 	if got := stOverflow.pendingOtherLocked("x", map[string]int64{"b": 100}); got != math.MaxInt64 {
 		t.Fatalf("pendingOtherLocked overflow = %d, want MaxInt64", got)
 	}
+
+	// excessPartSizes：已在 blobs 登記的 hash 只計 max(0, part - 已登記大小)，並排除自身 hash
+	excess := excessPartSizes("self", map[string]int64{
+		"self":    40, // 自身 -> 排除
+		"repair":  40, // 已登記 50 -> 0（排除）
+		"oversz":  65, // 已登記 50 -> 15
+		"newpart": 25, // 未登記 -> 25
+	}, map[string]int64{
+		"repair": 50,
+		"oversz": 50,
+	})
+	if len(excess) != 2 || excess["oversz"] != 15 || excess["newpart"] != 25 {
+		t.Fatalf("excessPartSizes = %v, want oversz:15 and newpart:25", excess)
+	}
 }
 
 func wantStorageQuota(t *testing.T, r reply, wantQuota *int64, wantQuotaUsed, wantUsed int64) {
@@ -867,4 +881,180 @@ func TestQuotaCommitIntegratesBlobDeletionsUnreferencedAndPending(t *testing.T) 
 	if _, err := os.Stat(orphanPath); !os.IsNotExist(err) {
 		t.Fatalf("orphan file still on disk after cleanup: %v", err)
 	}
+}
+
+func waitPartSizeAtLeast(t *testing.T, e *env, uid, hash string, want int64) {
+	t.Helper()
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		parts, err := e.blobs.PartSizes(uid)
+		if err == nil && parts[hash] >= want {
+			return
+		}
+		time.Sleep(2 * time.Millisecond)
+	}
+	parts, _ := e.blobs.PartSizes(uid)
+	t.Fatalf("PartSizes(%s)[%s] = %d, want >= %d", uid, hash, parts[hash], want)
+}
+
+// 修復中（分段或串流中）的 missing blob 其 .part 已含在 blobs 的原大小中，不可重複計費誤拒其他裝置上傳，
+// 且清理無關閒置部分檔時不可誤刪修復進度。
+func TestQuotaRepairingPartialNotDoubleCountedWithConcurrentUpload(t *testing.T) {
+	e := newEnv(t)
+	ctx := context.Background()
+	e.user("alice")
+	if _, err := e.SetUserQuota(ctx, "alice", 100); err != nil {
+		t.Fatal(err)
+	}
+	dev1 := e.login("alice", "pc")
+	dev2 := e.login("alice", "laptop")
+	uid := e.userID("alice")
+
+	// 既有 30 bytes 健康 blob + 50 bytes 將遺失的 blob = 已用 80 bytes（配額 100 bytes）
+	healthy := strings.Repeat("h", 30)
+	repaired := strings.Repeat("r", 50)
+	repairedHash := sum(repaired)
+	dev1.put(healthy).want(204)
+	dev1.put(repaired).want(204)
+	wantStorageQuota(t, dev1.do("GET", "/storage", nil).want(200), int64Ptr(100), 80, 80)
+
+	// 模擬 50 bytes 檔案遺失並標記 missing = true
+	repairedPath := filepath.Join(e.dir, uid, repairedHash[:2], repairedHash)
+	if err := os.Remove(repairedPath); err != nil {
+		t.Fatal(err)
+	}
+	if _, bad, err := e.Verify(ctx, true); bad != 1 || err != nil {
+		t.Fatalf("Verify bad=%d err=%v", bad, err)
+	}
+
+	// 1. 分段修復已傳 40 bytes（.part = 40）；同時另一裝置上傳 10 bytes 新檔：
+	// 正確應計 80 + 10 = 90 <= 100（不可重複把 40 算成 130 而回 403），且不可清除修復中的 .part
+	repairURL := "/api/v1/blobs/" + repairedHash
+	dev1.send("PUT", repairURL, strings.NewReader(repaired[:40]), "Content-Range", "bytes 0-39/50").want(202)
+
+	// 另外製造一個無關的 15 bytes 閒置部分檔：80 + 15 + 10 = 105 > 100，應只回收該閒置檔而保留修復進度
+	idleBlob := strings.Repeat("i", 20)
+	idleURL := "/api/v1/blobs/" + sum(idleBlob)
+	dev2.send("PUT", idleURL, strings.NewReader(idleBlob[:15]), "Content-Range", "bytes 0-14/20").want(202)
+
+	dev2.put(strings.Repeat("n", 10)).want(204)
+	if off := dev2.send("HEAD", idleURL, nil).want(404).header.Get("Upload-Offset"); off != "0" {
+		t.Fatalf("unrelated idle partial not evicted, Upload-Offset = %q", off)
+	}
+	if off := dev1.send("HEAD", repairURL, nil).want(404).header.Get("Upload-Offset"); off != "40" {
+		t.Fatalf("repair partial unexpectedly evicted, Upload-Offset = %q", off)
+	}
+	wantStorageQuota(t, dev1.do("GET", "/storage", nil).want(200), int64Ptr(100), 90, 40)
+
+	// 真實超額（90 + 20 = 110 > 100）仍必須被拒
+	dev2.put(strings.Repeat("o", 20)).want(403, "quota_exceeded")
+
+	// 完成修復最後一段
+	dev1.send("PUT", repairURL, strings.NewReader(repaired[40:]), "Content-Range", "bytes 40-49/50").want(204)
+	wantStorageQuota(t, dev1.do("GET", "/storage", nil).want(200), int64Ptr(100), 90, 90)
+
+	// 2. 再次標記遺失，測試「修復正在串流寫入 .part」同時另一裝置上傳 10 bytes（90 + 10 = 100）
+	if err := os.Remove(repairedPath); err != nil {
+		t.Fatal(err)
+	}
+	if _, bad, err := e.Verify(ctx, true); bad != 1 || err != nil {
+		t.Fatalf("Verify bad=%d err=%v", bad, err)
+	}
+
+	pr := &pausedReader{data: []byte(repaired), pauseAt: 40, proceed: make(chan struct{})}
+	req, err := http.NewRequest("PUT", e.url+repairURL, pr)
+	if err != nil {
+		t.Fatal(err)
+	}
+	req.ContentLength = int64(len(repaired))
+	req.Header.Set("Authorization", "Bearer "+dev1.token)
+
+	var repairStatus int
+	var repairErr error
+	var wg sync.WaitGroup
+	wg.Go(func() {
+		res, err := http.DefaultClient.Do(req)
+		if err != nil {
+			repairErr = err
+			return
+		}
+		defer res.Body.Close()
+		repairStatus = res.StatusCode
+		_, _ = io.ReadAll(res.Body)
+	})
+
+	waitPartSizeAtLeast(t, e, uid, repairedHash, 40)
+	dev2.put(strings.Repeat("m", 10)).want(204)
+	close(pr.proceed)
+	wg.Wait()
+
+	if repairErr != nil || repairStatus != 204 {
+		t.Fatalf("concurrent repair failed: status=%d err=%v", repairStatus, repairErr)
+	}
+	wantStorageQuota(t, dev1.do("GET", "/storage", nil).want(200), int64Ptr(100), 100, 100)
+	if _, bad, err := e.Verify(ctx, true); bad != 0 || err != nil {
+		t.Fatalf("after concurrent repair Verify bad=%d err=%v", bad, err)
+	}
+}
+
+// snapshot 預檢只看交易內已入庫用量，不加計過期的 inFlight，避免並發上傳完成時重複扣算誤回 403；
+// 並發實際超額仍由 PUT 的預留與提交複驗嚴格把關。
+func TestQuotaSnapshotPrecheckDoesNotDoubleCountInFlight(t *testing.T) {
+	e := newEnv(t)
+	ctx := context.Background()
+	e.user("alice")
+	if _, err := e.SetUserQuota(ctx, "alice", 100); err != nil {
+		t.Fatal(err)
+	}
+	dev1 := e.login("alice", "pc")
+	dev2 := e.login("alice", "laptop")
+	uid := e.userID("alice")
+
+	g1 := dev1.game("G1")
+	dev1.bind(dev1.target(g1, "save", "directory"))
+	g2 := dev2.game("G2")
+	dev2.bind(dev2.target(g2, "save", "directory"))
+
+	// dev1 正在上傳 60 bytes（inFlight = 60）
+	inFlightData := bytes.Repeat([]byte("a"), 60)
+	pr := &pausedReader{data: inFlightData, pauseAt: 10, proceed: make(chan struct{})}
+	req, err := http.NewRequest("PUT", e.url+"/api/v1/blobs/"+sum(string(inFlightData)), pr)
+	if err != nil {
+		t.Fatal(err)
+	}
+	req.ContentLength = int64(len(inFlightData))
+	req.Header.Set("Authorization", "Bearer "+dev1.token)
+
+	var putStatus int
+	var putErr error
+	var wg sync.WaitGroup
+	wg.Go(func() {
+		res, err := http.DefaultClient.Do(req)
+		if err != nil {
+			putErr = err
+			return
+		}
+		defer res.Body.Close()
+		putStatus = res.StatusCode
+		_, _ = io.ReadAll(res.Body)
+	})
+	waitInFlight(t, e, uid, 60)
+
+	// 1. 預檢不加計 inFlight：dev2 建立 50 bytes 的 snapshot 仍回 201，但 PUT 階段必須被配額預留擋下（60 + 50 > 100）
+	overContent := strings.Repeat("c", 50)
+	dev2.do("POST", "/games/"+g2+"/snapshots", dev2.snapshotBody(g2, map[string]files{"save": {"f": overContent}})).want(201)
+	dev2.put(overContent).want(403, "quota_exceeded")
+
+	// 2. dev2 建立剛好可容納的 40 bytes snapshot（60 + 40 = 100），即使 dev1 正同時完成也不會重複計費誤回 403
+	fitContent := strings.Repeat("b", 40)
+	created := dev2.do("POST", "/games/"+g2+"/snapshots", dev2.snapshotBody(g2, map[string]files{"save": {"f": fitContent}})).want(201)
+	close(pr.proceed)
+	wg.Wait()
+	if putErr != nil || putStatus != 204 {
+		t.Fatalf("dev1 upload failed: status=%d err=%v", putStatus, putErr)
+	}
+
+	dev2.put(fitContent).want(204)
+	dev2.do("POST", "/snapshots/"+created.str("snapshotId")+"/complete", nil).want(200)
+	wantStorageQuota(t, dev2.do("GET", "/storage", nil).want(200), int64Ptr(100), 100, 100)
 }
