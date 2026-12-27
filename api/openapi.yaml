@@ -582,6 +582,8 @@ paths:
         更新 glob 規則，未提供的欄位不變。遞增遊戲的 `configVersion`。
 
         新增排除規則只會停止同步符合的檔案；client 不得因此刪除本機檔案。
+
+        規則須符合 `GlobPattern`。例外：該欄位原本就有的舊規則可以原樣送回，讓使用者能逐步替換。
       parameters:
         - $ref: "#/components/parameters/TargetId"
       requestBody:
@@ -1792,6 +1794,21 @@ components:
       description: |
         同步目標的邏輯名稱，例如 `save`、`config`。同一遊戲內唯一，建立後不可變更。
 
+    GlobPattern:
+      type: string
+      minLength: 1
+      maxLength: 256
+      pattern: '^(?!/|.*//|.*/$)(\*\*/)?[^*?\[\]{}\\/]*\*?[^*?\[\]{}\\/]*(/[^*?\[\]{}\\/]*\*?[^*?\[\]{}\\/]*)*(/\*\*)?$'
+      description: |
+        各平台解讀一致的 glob 子集，對相對於同步目標根目錄的路徑比對，不分大小寫：
+
+        - 一般名稱與 `/`；開頭不可為 `/`，也不可有空片段。
+        - 每段最多一個 `*`，不跨越 `/`。
+        - `**` 只可用於開頭的 `**/`（任意層目錄，含零層）與結尾的 `/**`（目錄內的所有內容），兩者之間不可為空。
+
+        不支援 `?`、`[]`、`{}` 與反斜線；例如 `*.{sav,dat}` 請拆成 `*.sav` 與 `*.dat` 兩筆。
+        不符時回 400 `validation_error`。
+
     SyncTarget:
       type: object
       required:
@@ -1821,14 +1838,18 @@ components:
             - directory
         includePatterns:
           type: array
-          description: Glob 包含規則，由 client 套用
+          description: |
+            Glob 包含規則，由 client 套用。語法見 `GlobPattern`；舊版 server 存入的規則可能超出該範圍，
+            無法一致解讀的 client 必須停止掃描，不可略過該規則。
           items:
             type: string
             minLength: 1
             maxLength: 256
         excludePatterns:
           type: array
-          description: Glob 排除規則，由 client 套用
+          description: |
+            Glob 排除規則，由 client 套用。語法見 `GlobPattern`；舊版 server 存入的規則可能超出該範圍，
+            無法一致解讀的 client 必須停止掃描，不可略過該規則。
           items:
             type: string
             minLength: 1
@@ -2319,18 +2340,14 @@ components:
           default:
             - "**/*"
           items:
-            type: string
-            minLength: 1
-            maxLength: 256
+            $ref: "#/components/schemas/GlobPattern"
         excludePatterns:
           type: array
           maxItems: 100
           default:
             - ".savehub/**"
           items:
-            type: string
-            minLength: 1
-            maxLength: 256
+            $ref: "#/components/schemas/GlobPattern"
 
     UpdateSyncTargetRequest:
       type: object
@@ -2339,16 +2356,12 @@ components:
           type: array
           maxItems: 100
           items:
-            type: string
-            minLength: 1
-            maxLength: 256
+            $ref: "#/components/schemas/GlobPattern"
         excludePatterns:
           type: array
           maxItems: 100
           items:
-            type: string
-            minLength: 1
-            maxLength: 256
+            $ref: "#/components/schemas/GlobPattern"
 
     BindSyncTargetRequest:
       type: object

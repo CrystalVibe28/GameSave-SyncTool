@@ -71,6 +71,36 @@ func TestCheckEntries(t *testing.T) {
 	}
 }
 
+func TestPortableGlob(t *testing.T) {
+	for _, p := range []string{"**/*", ".savehub/**", "*.sav", "**/*.tmp", "Save*.rvdata2", "www/save/*", "**/cache/**", "a*/b*", "存檔 01.dat"} {
+		if !portableGlob(p) {
+			t.Errorf("%q rejected", p)
+		}
+	}
+	for _, p := range []string{"", "**", "/**", "**/", "**/**", "a/**/b", "a**", "*a*", "a?", "[ab]", "*.{a,b}", `a\b`, "/a", "a/", "a//b"} {
+		if portableGlob(p) {
+			t.Errorf("%q accepted", p)
+		}
+	}
+}
+
+// 既有的進階規則不強制移除，但不可新增，也不可搬到另一個欄位。
+func TestStoredPatternsAreKept(t *testing.T) {
+	e := newEnv(t)
+	a, _, game, target := pair(e)
+	a.do("POST", "/games/"+game+"/sync-targets", obj{"key": "bad", "kind": "directory", "includePatterns": []string{"*.{a,b}"}}).want(400, "validation_error")
+	url := "/sync-targets/" + target
+	a.do("PUT", url, obj{"excludePatterns": []string{"a?"}}).want(400, "validation_error")
+	e.exec(`UPDATE sync_targets SET include_patterns = '{"*.[ab]"}' WHERE id = $1`, target)
+	r := a.do("PUT", url, obj{"includePatterns": []string{"*.[ab]"}, "excludePatterns": []string{"*.log"}}).want(200)
+	if got := r.get("includePatterns").([]any); len(got) != 1 || got[0] != "*.[ab]" {
+		t.Fatalf("%s", r.raw)
+	}
+	a.do("PUT", url, obj{"excludePatterns": []string{"*.[ab]"}}).want(400, "validation_error")
+	a.do("PUT", url, obj{"includePatterns": []string{"*.a", "*.b"}}).want(200)
+	a.do("PUT", url, obj{"includePatterns": []string{"*.[ab]"}}).want(400, "validation_error")
+}
+
 func TestAuthLifecycle(t *testing.T) {
 	e := newEnv(t)
 	anon := &client{e: e}
