@@ -193,20 +193,16 @@ impl WatchEventSink for TerminalSink {
                         keys.join("、")
                     );
                 }
+                Status::MissingBlobs { message } => {
+                    eprintln!(
+                        "[{game_name}] {}：{message}（請於保有完整檔案的裝置執行 `savehub sync {game_id}` 補傳）",
+                        ui::warn_badge("伺服器缺少部分存檔（遠端缺檔待補）")
+                    );
+                }
                 Status::Error { message } => {
                     eprintln!("[{game_name}] {}：{message}", ui::warn_badge("同步失敗"));
                 }
                 Status::Syncing { .. } => {}
-                // TODO(fix/missing-blob-repair): 合入 2bb26eecea970f64d9e40ed8f7ac534bd698304c 後可改為直接比對 `Status::MissingBlobs { message }`
-                #[allow(unreachable_patterns)]
-                other => {
-                    if let Some(message) = ui::missing_blobs_message(other) {
-                        eprintln!(
-                            "[{game_name}] {}：{message}（請於保有完整檔案的裝置執行 `savehub sync {game_id}` 補傳）",
-                            ui::warn_badge("伺服器缺少部分存檔（遠端缺檔待補）")
-                        );
-                    }
-                }
             },
             WatchEvent::SyncError { game_name, message, .. } => {
                 eprintln!("[{game_name}] {}：{message}", ui::warn_badge("同步錯誤"));
@@ -311,8 +307,7 @@ fn remote_marker(game: &Game) -> RemoteMarker {
         game.latest.as_ref().map(|s| s.id.clone()),
         game.config_version,
         game.open_conflict_count,
-        // TODO(fix/missing-blob-repair): 合入 2bb26eecea970f64d9e40ed8f7ac534bd698304c 後可直接改讀 `game.has_missing_blobs`
-        ui::game_has_missing_blobs(game),
+        game.has_missing_blobs,
     )
 }
 
@@ -331,8 +326,10 @@ fn alert_signature(status: &Status) -> Option<String> {
             Some(format!("interrupted:{}", backup_id.as_deref().unwrap_or("")))
         }
         Status::Held => Some("held".into()),
-        // TODO(fix/missing-blob-repair): 合入 2bb26eecea970f64d9e40ed8f7ac534bd698304c 後可直接比對 `Status::MissingBlobs { message }`
-        other => ui::missing_blobs_message(other).map(|m| format!("missing_blobs:{m}")),
+        Status::MissingBlobs { message } => Some(format!("missing_blobs:{message}")),
+        Status::NoTargets | Status::Synced | Status::Syncing { .. } | Status::Offline { .. } | Status::Error { .. } => {
+            None
+        }
     }
 }
 
@@ -463,8 +460,7 @@ fn run_with_sink(ctx: &AppContext, config: WatchConfig, sink: &mut dyn WatchEven
                         fingerprints.insert(game.id.clone(), fingerprint_game(targets));
                     }
 
-                    let failed = matches!(status, Status::Error { .. } | Status::Offline { .. })
-                        || ui::missing_blobs_message(&status).is_some();
+                    let failed = matches!(status, Status::Error { .. } | Status::Offline { .. });
                     let paused_sig = alert_signature(&status);
                     let should_emit = match &paused_sig {
                         Some(sig) => last_alerts.get(&game.id) != Some(sig),
@@ -682,5 +678,24 @@ mod tests {
             backup_id: Some("b1".into()),
         })
         .is_some());
+        assert!(alert_signature(&Status::MissingBlobs {
+            message: "missing".into(),
+        })
+        .is_some());
+    }
+
+    #[test]
+    fn missing_blob_flag_change_updates_remote_marker() {
+        let make = |has_missing_blobs: bool| Game {
+            id: "g1".into(),
+            name: "game".into(),
+            config_version: 1,
+            latest: None,
+            open_conflict_count: 0,
+            has_missing_blobs,
+            deleted_at: None,
+        };
+        assert_ne!(remote_marker(&make(false)), remote_marker(&make(true)));
+        assert_eq!(remote_marker(&make(true)), remote_marker(&make(true)));
     }
 }

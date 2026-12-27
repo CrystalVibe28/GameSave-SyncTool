@@ -451,7 +451,7 @@ fn cmd_status(ctx: &AppContext, game_query: Option<&str>) -> Result<(), CliError
                     "configVersion": g.config_version,
                     "latest": g.latest,
                     "openConflictCount": g.open_conflict_count,
-                    "hasMissingBlobs": ui::game_has_missing_blobs(&g),
+                    "hasMissingBlobs": g.has_missing_blobs,
                     "boundTargets": local_by_game.get(&g.id).copied().unwrap_or(0),
                     "autoSync": row.auto_sync,
                     "backupKeep": row.backup_keep,
@@ -511,7 +511,7 @@ fn cmd_status(ctx: &AppContext, game_query: Option<&str>) -> Result<(), CliError
                 if g.open_conflict_count > 0 || row.conflict_id.is_some() {
                     flags.push(ui::warn_badge(&format!("衝突({})", g.open_conflict_count.max(1))));
                 }
-                if ui::game_has_missing_blobs(&g) {
+                if g.has_missing_blobs {
                     flags.push(ui::warn_badge("遠端缺檔待補"));
                 }
                 if row.held.is_some() {
@@ -1231,6 +1231,7 @@ fn handle_sync_status(
             handle_confirm_empty(ctx, game, keys, token, allow_recover, was_confirm_empty_attempt)
         }
         Status::Conflict { conflict_id } => report_conflict_status(ctx, game, conflict_id),
+        Status::MissingBlobs { message } => report_missing_blobs_status(ctx, game, message),
         Status::Error { message } => Ok(SyncOutcome::with_err(
             Status::Error {
                 message: message.clone(),
@@ -1238,31 +1239,30 @@ fn handle_sync_status(
             CliError::general(format!("遊戲「{}」同步失敗：{message}", game.name)),
         )),
         Status::Syncing { done, total } => Ok(SyncOutcome::ok(Status::Syncing { done, total }, None)),
-        // TODO(fix/missing-blob-repair): 合入 2bb26eecea970f64d9e40ed8f7ac534bd698304c 後可改為直接比對 `Status::MissingBlobs { message }`
-        #[allow(unreachable_patterns)]
-        other => handle_other_sync_status(ctx, game, other),
     }
 }
 
-fn handle_other_sync_status(ctx: &AppContext, game: &Game, status: Status) -> Result<SyncOutcome, CliError> {
-    if let Some(message) = ui::missing_blobs_message(&status) {
-        if !ctx.global.json {
-            println!(
-                "[{}] {}：{message}",
-                game.name,
-                ui::warn_badge("伺服器缺少部分存檔（遠端缺檔待補）")
-            );
-            println!("提示：請於保有完整存檔的裝置執行 `savehub sync {}` 以自動補傳遺失的檔案。", game.id);
-        }
-        return Ok(SyncOutcome::with_err(
-            status,
-            CliError::general(format!("遊戲「{}」伺服器缺少部分存檔：{message}", game.name)),
-        ));
-    }
+fn report_missing_blobs_status(
+    ctx: &AppContext,
+    game: &Game,
+    message: String,
+) -> Result<SyncOutcome, CliError> {
     if !ctx.global.json {
-        println!("[{}] 同步狀態：{status:?}", game.name);
+        println!(
+            "[{}] {}：{message}",
+            game.name,
+            ui::warn_badge("伺服器缺少部分存檔（遠端缺檔待補）")
+        );
+        println!(
+            "提示：請於保有完整存檔且已綁定路徑的裝置執行 `savehub sync {}` 以自動補傳遺失的檔案。",
+            game.id
+        );
     }
-    Ok(SyncOutcome::ok(status, None))
+    let err_msg = format!("遊戲「{}」伺服器缺少部分存檔：{message}", game.name);
+    Ok(SyncOutcome::with_err(
+        Status::MissingBlobs { message },
+        CliError::action_required(err_msg),
+    ))
 }
 
 fn report_conflict_status(
@@ -1479,31 +1479,41 @@ fn finish_followup_status(
                 format!("遊戲「{}」目前離線。", game.name)
             }),
         )),
+        Status::NoTargets => {
+            if !ctx.global.json {
+                println!("[{}] {note}（尚未設定本機同步目標）", game.name);
+            }
+            Ok(SyncOutcome::ok(Status::NoTargets, Some(note.into())))
+        }
+        Status::Syncing { done, total } => {
+            if !ctx.global.json {
+                println!("[{}] {note}（同步中 {done}/{total}）", game.name);
+            }
+            Ok(SyncOutcome::ok(Status::Syncing { done, total }, Some(note.into())))
+        }
+        Status::Choose { keys } => {
+            let joined = keys.join("、");
+            if !ctx.global.json {
+                println!(
+                    "[{}] {note}，但目標「{joined}」仍需選擇要以本機或遠端版本為準。請執行 `savehub sync {}`。",
+                    game.name, game.id
+                );
+            }
+            Ok(SyncOutcome::with_err(
+                Status::Choose { keys },
+                CliError::action_required(format!(
+                    "遊戲「{}」的目標「{joined}」需要選擇版本，請執行 `savehub sync {} --choose local|remote`",
+                    game.name, game.id
+                )),
+            ))
+        }
+        Status::MissingBlobs { message } => report_missing_blobs_status(ctx, game, message),
         Status::Error { message } => Ok(SyncOutcome::with_err(
             Status::Error {
                 message: message.clone(),
             },
             CliError::general(format!("遊戲「{}」同步失敗：{message}", game.name)),
         )),
-        other => {
-            if let Some(message) = ui::missing_blobs_message(&other) {
-                if !ctx.global.json {
-                    println!(
-                        "[{}] {}：{message}",
-                        game.name,
-                        ui::warn_badge("伺服器缺少部分存檔（遠端缺檔待補）")
-                    );
-                }
-                return Ok(SyncOutcome::with_err(
-                    other,
-                    CliError::general(format!("遊戲「{}」伺服器缺少部分存檔：{message}", game.name)),
-                ));
-            }
-            if !ctx.global.json {
-                println!("[{}] {note}（狀態：{other:?}）", game.name);
-            }
-            Ok(SyncOutcome::ok(other, Some(note.into())))
-        }
     }
 }
 
@@ -2271,16 +2281,15 @@ mod tests {
     use super::*;
 
     fn fake_game(id: &str, name: &str) -> Game {
-        // 以 JSON 反序列化建構，確保合入 `Game.has_missing_blobs`（#[serde(default)]）前後皆可編譯。
-        serde_json::from_value(json!({
-            "id": id,
-            "name": name,
-            "configVersion": 1,
-            "latest": null,
-            "openConflictCount": 0,
-            "deletedAt": null,
-        }))
-        .unwrap()
+        Game {
+            id: id.into(),
+            name: name.into(),
+            config_version: 1,
+            latest: None,
+            open_conflict_count: 0,
+            has_missing_blobs: false,
+            deleted_at: None,
+        }
     }
 
     fn fake_target(id: &str, key: &str) -> SyncTarget {
