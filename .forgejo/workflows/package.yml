@@ -50,6 +50,7 @@ jobs:
       - run: node .forgejo/scripts/check-version.mjs
 
   server:
+    needs: version-check
     runs-on: docker
     container:
       image: node:24-bookworm
@@ -71,6 +72,7 @@ jobs:
           if-no-files-found: error
 
   cli:
+    needs: version-check
     runs-on: docker
     container:
       image: node:24-bookworm
@@ -86,6 +88,7 @@ jobs:
           if-no-files-found: error
 
   android:
+    needs: version-check
     runs-on: docker
     container:
       image: node:24-bookworm
@@ -128,6 +131,7 @@ jobs:
           if-no-files-found: error
 
   windows-nsis:
+    needs: version-check
     runs-on: windows
     defaults:
       run:
@@ -137,7 +141,6 @@ jobs:
       SAVEHUB_UPDATER_ENDPOINT: ${{ inputs.windows_updater_endpoint }}
       SAVEHUB_UPDATER_DOWNLOAD_BASE_URL: ${{ inputs.windows_updater_download_base_url }}
       SAVEHUB_UPDATER_NOTES: ${{ inputs.windows_updater_notes }}
-      UPDATER_CONFIG_PATH: ${{ runner.temp }}/savehub-tauri-updater.conf.json
     steps:
       - uses: https://data.forgejo.org/actions/checkout@v7
       - uses: https://data.forgejo.org/actions/setup-node@v4
@@ -169,6 +172,7 @@ jobs:
         shell: bash
         run: |
           set -eu
+          UPDATER_CONFIG_PATH="$RUNNER_TEMP/savehub-tauri-updater.conf.json"
           trap 'rm -f "$UPDATER_CONFIG_PATH"' EXIT
           node ../.forgejo/scripts/windows-updater.mjs prepare-config "$UPDATER_CONFIG_PATH"
           npm run tauri build -- --config "$UPDATER_CONFIG_PATH"

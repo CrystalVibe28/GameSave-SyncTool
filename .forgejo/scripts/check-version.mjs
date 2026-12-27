@@ -24,6 +24,14 @@ function readCargoPackageVersion(relPath) {
   return null;
 }
 
+/** 只看本倉庫的套件；鎖檔未隨版本更新時 `--locked` 會失敗，未鎖定的建置則會悄悄改寫鎖檔。 */
+function readCargoLockVersion(relPath, name) {
+  const block = readText(relPath)
+    .split("[[package]]")
+    .find((text) => text.includes(`\nname = "${name}"`));
+  return block?.match(/\nversion = "([^"]+)"/)?.[1] ?? null;
+}
+
 function readOpenApiVersion(relPath) {
   const lines = readText(relPath).split(/\r?\n/);
   let inInfo = false;
@@ -78,10 +86,14 @@ const targets = [
   ["server/internal/server/server.go (Version)", readGoServerVersion("server/internal/server/server.go")],
   ["crates/savehub-core/Cargo.toml (package.version)", readCargoPackageVersion("crates/savehub-core/Cargo.toml")],
   ["client-cli/Cargo.toml (package.version)", readCargoPackageVersion("client-cli/Cargo.toml")],
+  ["Cargo.lock (savehub-core)", readCargoLockVersion("Cargo.lock", "savehub-core")],
+  ["Cargo.lock (savehub-cli)", readCargoLockVersion("Cargo.lock", "savehub-cli")],
   ["client-desktop/package.json (version)", desktopPkg.version ?? null],
   ["client-desktop/package-lock.json (version)", desktopLock.version ?? null],
   ["client-desktop/package-lock.json (packages[''].version)", desktopLock.packages?.[""]?.version ?? null],
   ["client-desktop/src-tauri/Cargo.toml (package.version)", readCargoPackageVersion("client-desktop/src-tauri/Cargo.toml")],
+  ["client-desktop/src-tauri/Cargo.lock (savehub-desktop)", readCargoLockVersion("client-desktop/src-tauri/Cargo.lock", "savehub-desktop")],
+  ["client-desktop/src-tauri/Cargo.lock (savehub-core)", readCargoLockVersion("client-desktop/src-tauri/Cargo.lock", "savehub-core")],
   ["client-desktop/src-tauri/tauri.conf.json (version)", tauriConf.version ?? null],
   ["client-android/app/build.gradle.kts (versionName)", android.versionName],
 ];

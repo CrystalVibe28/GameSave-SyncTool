@@ -22,16 +22,6 @@ const DISALLOWED_SUFFIXES = [
   ".test",
 ];
 
-const FORBIDDEN_PUBKEY_TOKENS = [
-  "YOUR_",
-  "REPLACE",
-  "TODO",
-  "EXAMPLE",
-  "DUMMY",
-  "FAKE",
-  "PLACEHOLDER",
-];
-
 function fail(message) {
   console.error(message);
   process.exit(1);
@@ -61,17 +51,13 @@ function validateHttpsUrl(raw, label) {
   return value;
 }
 
+/** 與執行期相同：Base64 內是 minisign 的 .pub 檔，第二行解碼後為 2 位元組演算法、8 位元組 key ID 與 32 位元組公鑰。 */
 function validatePubkey(raw) {
   const key = (raw ?? "").trim();
-  if (!key || /[\s\u0000-\u001f\u007f]/.test(key)) {
-    fail("SAVEHUB_UPDATER_PUBKEY 不可為空或包含空白或控制字元");
-  }
-  if (key.length < 32 || key.length % 4 !== 0 || !/^[A-Za-z0-9+/]+={0,2}$/.test(key)) {
-    fail("SAVEHUB_UPDATER_PUBKEY 不是有效的標準 Base64 公鑰格式");
-  }
-  const upper = key.toUpperCase();
-  if (FORBIDDEN_PUBKEY_TOKENS.some((token) => upper.includes(token))) {
-    fail("SAVEHUB_UPDATER_PUBKEY 不可使用佔位字串");
+  const line = Buffer.from(key, "base64").toString("utf8").split(/\r?\n/)[1] ?? "";
+  const bytes = Buffer.from(line, "base64");
+  if (!/^[A-Za-z0-9+/]+={0,2}$/.test(key) || bytes.length !== 42 || !/^E[dD]$/.test(bytes.toString("latin1", 0, 2))) {
+    fail("SAVEHUB_UPDATER_PUBKEY 不是有效的 minisign 公鑰（tauri signer generate 產生的 .pub 內容）");
   }
   return key;
 }
@@ -93,6 +79,7 @@ function prepareConfig(outPath) {
       updater: {
         pubkey,
         endpoints: [endpoint],
+        requireSignedVersion: true,
         windows: {
           installMode: "passive",
         },
@@ -128,6 +115,9 @@ function writeManifest(nsisDir, distDir) {
   }
 
   const exeName = exes[0];
+  if (!exeName.includes(`_${version}_`)) {
+    fail(`安裝檔 ${exeName} 的版本與 VERSION (${version}) 不一致`);
+  }
   const sigName = `${exeName}.sig`;
   const sigPath = path.join(srcDir, sigName);
   if (!fs.existsSync(sigPath)) {
