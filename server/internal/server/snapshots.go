@@ -44,6 +44,8 @@ type summary struct {
 	CompletedAt          *time.Time `json:"completedAt"`
 	PurgeAt              *time.Time `json:"purgeAt"`
 	TargetKeys           []string   `json:"-"`
+	Note                 string     `json:"note"`
+	Archived             bool       `json:"-"`
 }
 
 type fileEntry struct {
@@ -76,10 +78,14 @@ func (s *Server) summaries(ctx context.Context, q querier, tail string, args ...
 		SELECT s.id, s.game_id, s.device_id, d.name, s.base_snapshot_id, s.source_snapshot_id,
 			CASE WHEN `+rescued+` THEN 'completed' ELSE s.status END, s.pinned,
 			f.n, f.bytes, f.modified, s.created_at, s.completed_at, s.deleted_at, s.target_keys
+			, s.note, EXISTS (SELECT 1 FROM games g WHERE g.id = s.game_id AND g.archived_at IS NOT NULL)
 		FROM snapshots s JOIN devices d ON d.id = s.device_id
 		CROSS JOIN LATERAL (SELECT count(*)::int n, coalesce(sum(size), 0)::bigint bytes, max(modified_at) modified
 			FROM snapshot_files WHERE snapshot_id = s.id) f `+tail, args...)
 	for i := range list {
+		if list[i].Archived {
+			list[i].PurgeAt = nil // 封存期間不清除
+		}
 		if list[i].PurgeAt != nil {
 			t := list[i].PurgeAt.AddDate(0, 0, s.cfg.GraceDays)
 			list[i].PurgeAt = &t

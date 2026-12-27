@@ -12,6 +12,7 @@ class Restore(private val library: Library, private val api: Api, private val do
   }
 
   fun preview(game: Game, source: Source, id: String? = null, review: Review? = null): RestorePlan {
+    if (source == Source.LATEST && review == null) library.reconcilePendingUpload(game.id)
     val current = if (source == Source.BACKUP) game else library.refreshGame(game.id)
     val local = scan(current)
     val data = when (source) {
