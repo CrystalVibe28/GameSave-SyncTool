@@ -1,0 +1,23 @@
+name: image
+
+# 目前沒有 runner，只保留手動觸發。
+# 此 workflow 只在 runner 本機建置 server/Dockerfile，不登入映像庫、不推送、不建立 Release。
+# 不使用 job container，因為映像建置需要 runner 上的 Docker；若 runner 沒有 Docker，此 job 會失敗。
+on:
+  workflow_dispatch:
+
+jobs:
+  server-image:
+    runs-on: docker
+    steps:
+      - uses: https://data.forgejo.org/actions/checkout@v7
+      - name: 確認 Docker 可用
+        run: |
+          set -eu
+          docker version
+      - name: 建置且不推送 server 映像
+        run: |
+          set -eu
+          docker build -t savehub-api:ci-check ./server
+          docker image inspect savehub-api:ci-check >/dev/null
+          echo "已在 runner 本機建置 savehub-api:ci-check，未推送"
