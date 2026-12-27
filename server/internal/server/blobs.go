@@ -289,11 +289,14 @@ func (r *slowReader) Read(b []byte) (int, error) {
 	return n, err
 }
 
+// extendPendingSnapshots 延長所有等待此 blob 的 pending snapshot。依 id 順序鎖定，理由見 Cleanup。
 func (s *Server) extendPendingSnapshots(ctx context.Context, k blobstore.Key) error {
-	_, err := s.db.Exec(ctx, `UPDATE snapshots s
-		SET expires_at = GREATEST(coalesce(s.expires_at, now()), now() + $3::interval)
-		WHERE s.user_id = $1 AND s.status = 'pending'
-			AND EXISTS (SELECT 1 FROM snapshot_files f WHERE f.snapshot_id = s.id AND f.hash = $2)`,
+	_, err := s.db.Exec(ctx, `WITH waiting AS MATERIALIZED (
+			SELECT s.id FROM snapshots s WHERE s.user_id = $1 AND s.status = 'pending'
+				AND EXISTS (SELECT 1 FROM snapshot_files f WHERE f.snapshot_id = s.id AND f.hash = $2)
+			ORDER BY s.id FOR NO KEY UPDATE)
+		UPDATE snapshots s SET expires_at = GREATEST(coalesce(s.expires_at, now()), now() + $3::interval)
+		FROM waiting w WHERE s.id = w.id`,
 		k.User, k.Hash, pendingTTL)
 	return err
 }

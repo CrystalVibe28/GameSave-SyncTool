@@ -100,7 +100,10 @@ func (s *Server) RunCleanup(ctx context.Context) {
 }
 
 func (s *Server) Cleanup(ctx context.Context) error {
-	tag, err := s.db.Exec(ctx, `UPDATE snapshots SET status = 'failed' WHERE status = 'pending' AND expires_at < now()`)
+	// 一次鎖定多列 pending 時一律依 id 順序，才不會與 extendPendingSnapshots 互相死結；等到鎖之後會重查條件，剛延長的不受影響
+	tag, err := s.db.Exec(ctx, `WITH expired AS MATERIALIZED (
+			SELECT id FROM snapshots WHERE status = 'pending' AND expires_at < now() ORDER BY id FOR NO KEY UPDATE)
+		UPDATE snapshots s SET status = 'failed' FROM expired e WHERE s.id = e.id`)
 	if err != nil {
 		return err
 	}
