@@ -178,7 +178,8 @@ export const api = {
     invoke<Status>("choose", { gameId, keys, useRemote, snapshotId, token }),
   publish: (gameId: string, snapshotId: string, expectedLatest: string) =>
     invoke<Status>("publish", { gameId, snapshotId, expectedLatest }),
-  setArchived: (gameId: string, archived: boolean) => invoke<Status>("set_archived", { gameId, archived }),
+  /** 關閉自動同步的遊戲只解除封存、不同步，回傳 null。 */
+  setArchived: (gameId: string, archived: boolean) => invoke<Status | null>("set_archived", { gameId, archived }),
   setNote: (snapshotId: string, note: string) => invoke<void>("set_note", { snapshotId, note }),
   /** 回傳匯出內容涵蓋的目標；取消選擇位置時為 null。 */
   exportSnapshot: (snapshotId: string, fileName: string) =>

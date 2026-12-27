@@ -443,7 +443,7 @@ fn supported<T>(result: savehub_core::Result<T>) -> savehub_core::Result<T> {
 }
 
 #[tauri::command]
-async fn set_archived(app: State<'_, App>, game_id: String, archived: bool) -> Reply<Status> {
+async fn set_archived(app: State<'_, App>, game_id: String, archived: bool) -> Reply<Option<Status>> {
     blocking(&app, move |e| supported(e.set_archived(&game_id, archived))).await
 }
 

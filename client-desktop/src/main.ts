@@ -138,7 +138,8 @@ function statusPanel(g: Game, s: Status | null): (Node | string)[] {
         "同步已暫停，伺服器保留所有版本。仍可還原到這台電腦或匯出。",
         g.held
           ? "這台電腦目前是還原的版本，解除封存後仍會等你決定是否上傳。"
-          : pending && "這台電腦有還沒同步的存檔，會留在原處，解除封存後重新掃描再同步。",
+          : pending && `這台電腦有還沒同步的存檔，會留在原處${g.autoSync ? "，解除封存後重新掃描再同步" : ""}。`,
+        !g.autoSync && "這款遊戲已關閉自動同步，解除封存後要按「立即同步」才會同步。",
         g.hasMissingBlobs && "伺服器缺少部分存檔，要先解除封存才能補傳。",
       ]
         .filter(Boolean)

@@ -1176,7 +1176,7 @@ fn archived_game_pauses_sync_but_can_be_restored_locally() {
     assert_eq!(one.sync(), Status::Synced);
     let latest = one.latest();
     let archived = |pending| Status::Archived { pending };
-    assert_eq!(one.engine.set_archived(&one.game, true).unwrap(), archived(false));
+    assert_eq!(one.engine.set_archived(&one.game, true).unwrap(), Some(archived(false)));
 
     // 不下載、不上傳，本機變更留在原處
     assert_eq!((two.sync(), two.read("a").as_str()), (archived(false), "2"));
@@ -1198,10 +1198,31 @@ fn archived_game_pauses_sync_but_can_be_restored_locally() {
     let refused = two.engine.choose(&two.game, &keys, true, &latest, &token).unwrap_err();
     assert_eq!((refused.code(), two.read("a").as_str()), ("game_archived", "1"));
 
-    assert_eq!(one.engine.set_archived(&one.game, false).unwrap(), Status::Synced);
+    assert_eq!(one.engine.set_archived(&one.game, false).unwrap(), Some(Status::Synced));
     assert_eq!(one.remote_paths(), ["a", "b"]);
     assert_eq!((two.sync(), two.read("a").as_str()), (Status::Held, "1"));
     assert_eq!(one.versions(), 4);
+}
+
+#[test]
+fn unarchiving_with_auto_sync_off_does_not_sync() {
+    let Some((one, two)) = pair() else { return };
+    one.engine.store.set_options(&one.game, false, 10).unwrap();
+    one.write("a", "local");
+    let archived = Some(Status::Archived { pending: true });
+    assert_eq!(one.engine.set_archived(&one.game, true).unwrap(), archived);
+    assert_eq!(one.engine.set_archived(&one.game, false).unwrap(), None);
+    assert_eq!((one.engine.status(&one.game), one.versions()), (None, 1));
+
+    // 由其他裝置解封時，輪詢得知後只清除封存狀態
+    one.engine.set_archived(&one.game, true).unwrap();
+    two.engine.set_archived(&two.game, false).unwrap();
+    assert_eq!(one.engine.status(&one.game), archived);
+    one.engine.clear_archived_status(&one.game);
+    assert_eq!((one.engine.status(&one.game), one.versions()), (None, 1));
+    assert_eq!((one.sync(), one.versions()), (Status::Synced, 2));
+    one.engine.clear_archived_status(&one.game);
+    assert_eq!(one.engine.status(&one.game), Some(Status::Synced));
 }
 
 #[test]
@@ -1273,7 +1294,7 @@ fn restore_while_archived_is_not_uploaded_by_an_earlier_lost_upload() {
     let status = one.engine.restore(&one.game, &source, &token).unwrap();
     assert!(matches!(status, Status::Archived { .. }));
     assert!(one.pending().is_some());
-    assert_eq!(one.engine.set_archived(&one.game, false).unwrap(), Status::Held);
+    assert_eq!(one.engine.set_archived(&one.game, false).unwrap(), Some(Status::Held));
     assert_eq!((one.pending(), one.versions(), one.read("a").as_str()), (None, 2, "1"));
 }
 
@@ -1333,7 +1354,7 @@ fn unanswered_operations_survive_restart() {
     let engine = offline(dir.path());
     assert!(matches!(engine.sync("game").unwrap(), Status::Offline { .. }));
     // 沒有執行的操作必須回報失敗，不可看起來像已封存或已選擇上傳
-    for skipped in [engine.set_archived("game", true), engine.upload_held("game")] {
+    for skipped in [engine.set_archived("game", true), engine.upload_held("game").map(Some)] {
         assert!(matches!(skipped, Err(Error::Network(_))));
     }
     assert!(matches!(engine.status("game"), Some(Status::Offline { .. })));

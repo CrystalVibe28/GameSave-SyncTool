@@ -269,15 +269,36 @@ impl Engine {
     }
 
     /// 封存或解除封存。等進行中的同步結束才送出，封存前也先確認上次結果不明的上傳；解封後接著重新掃描同步。
-    pub fn set_archived(&self, game_id: &str, archived: bool) -> Result<Status> {
-        self.act(game_id, || {
+    /// 關閉自動同步的遊戲只解封，不代替使用者同步，此時回傳 None。
+    pub fn set_archived(&self, game_id: &str, archived: bool) -> Result<Option<Status>> {
+        if !archived && !self.store.game(game_id)?.auto_sync {
+            let game_lock = self.game_lock(game_id);
+            let _guard = lock(&game_lock);
+            self.api.unarchive_game(game_id)?;
+            self.clear_archived_status(game_id);
+            return Ok(None);
+        }
+        let status = self.act(game_id, || {
             let game = if archived {
                 self.api.archive_game(game_id)
             } else {
                 self.api.unarchive_game(game_id)
             };
             game.map(|_| ())
-        })
+        })?;
+        Ok(Some(status))
+    }
+
+    /// 得知遊戲已解封但還沒重新同步時，清除過期的封存狀態；其他狀態不受影響。
+    pub fn clear_archived_status(&self, game_id: &str) {
+        let cleared = {
+            let mut statuses = lock(&self.statuses);
+            let archived = matches!(statuses.get(game_id), Some(Status::Archived { .. }));
+            archived && statuses.remove(game_id).is_some()
+        };
+        if cleared {
+            (self.changed)();
+        }
     }
 
     fn archived_status(&self, game_id: &str) -> Status {
