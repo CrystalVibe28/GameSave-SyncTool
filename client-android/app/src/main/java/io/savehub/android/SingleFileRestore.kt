@@ -15,7 +15,8 @@ data class SnapshotFile(
 
 data class HistoryFileList(
   val version: Version,
-  val files: List<SnapshotFile>
+  val files: List<SnapshotFile>,
+  val scan: Scan
 )
 
 internal fun parseSnapshotFiles(data: JSONObject, gameId: String): Pair<Version, List<SnapshotFile>> {

@@ -43,6 +43,29 @@ class Restore(private val library: Library, private val api: Api, private val do
     return plan
   }
 
+  fun listHistoryFiles(game: Game, id: String): HistoryFileList {
+    val current = library.refreshGame(game.id)
+    val local = scan(current)
+    val data = api.json("GET", "/snapshots/$id")
+    val (version, files) = parseSnapshotFiles(data, current.id)
+    check(version.id == id) { "版本已變更，請重新比對" }
+    return HistoryFileList(version, files, local)
+  }
+
+  fun previewFile(game: Game, pick: FilePick): RestorePlan {
+    val current = library.refreshGame(game.id)
+    val local = scan(current)
+    val data = api.json("GET", "/snapshots/${pick.snapshotId}")
+    val (version, files) = parseSnapshotFiles(data, current.id)
+    check(version.id == pick.snapshotId) { "版本已變更，請重新比對" }
+    val plan = planSingleFileRestore(local, version, data.getString("gameId"), pick, files)
+    if (plan.changes.isNotEmpty()) {
+      documents.verifyWrite()
+      plan.changes.forEach(documents::preflight)
+    }
+    return plan
+  }
+
   private fun verify(plan: RestorePlan) {
     val game = plan.scan.game
     if (plan.source != Source.BACKUP) {
@@ -52,7 +75,17 @@ class Restore(private val library: Library, private val api: Api, private val do
         check(current.latestId == plan.version.id) { "已有新的遠端版本，請重新比對" }
       }
     }
-    check(scan(game).targets == plan.scan.targets) { "本機內容或綁定已變更，請重新比對" }
+    val local = scan(game)
+    check(local.targets == plan.scan.targets) { "本機內容或綁定已變更，請重新比對" }
+    val pick = plan.filePick
+    if (pick != null) {
+      val data = api.json("GET", "/snapshots/${pick.snapshotId}")
+      val (version, files) = parseSnapshotFiles(data, game.id)
+      val again = planSingleFileRestore(local, version, data.getString("gameId"), pick, files)
+      check(again.changes == plan.changes && again.version.id == plan.version.id) {
+        "本機內容、綁定或所選檔案已變更，請重新比對"
+      }
+    }
     if (plan.changes.isNotEmpty()) documents.verifyWrite()
   }
 
@@ -69,7 +102,23 @@ class Restore(private val library: Library, private val api: Api, private val do
       else api.download(blob, File(backups.stage, blob.hash))
     }
     val latest = plan.version.id.takeIf { plan.advanceBase }
-    backups.apply(plan, latest) { verify(plan) }
+    try {
+      backups.apply(plan, latest) { verify(plan) }
+    } catch (e: Exception) {
+      val root = plan.filePick != null && plan.changes.any { it.location.path == "." }
+      if (root) {
+        val kept = if (dao.pending() == null) "已保留原檔。" else "套用中斷，請先復原。"
+        throw IllegalStateException(
+          "無法寫入單檔目標「${plan.filePick!!.targetKey}」，$kept${e.message ?: "請檢查寫入權限或改用內部儲存空間。"}",
+          e
+        )
+      }
+      throw e
+    }
+    if (plan.filePick != null) {
+      return if (plan.changes.isEmpty()) "本機內容已相同，無需還原"
+      else "已還原「${plan.filePick.path.takeIf { it != "." } ?: plan.filePick.targetKey}」。其他檔案、遠端版本和同步基準維持不變"
+    }
     if (plan.source != Source.LATEST) return "本機已還原，遠端版本和同步基準維持不變"
     try {
       library.link(plan.selected)
