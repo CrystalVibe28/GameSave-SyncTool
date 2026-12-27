@@ -130,19 +130,26 @@ func (s *Store) tmp(k Key, ext string) string {
 
 func (s *Store) Open(k Key) (*os.File, error) { return os.Open(s.path(k)) }
 
+// Remove 刪除檔案並同步上層目錄；回傳 nil 才代表刪除已落盤，呼叫端可以忘記這個 blob。
 func (s *Store) Remove(k Key) error {
 	if err := s.Check(); err != nil {
 		return err
 	}
 	err := os.Remove(s.path(k))
-	if err != nil && !errors.Is(err, fs.ErrNotExist) {
-		if cerr := s.Check(); cerr != nil {
-			return cerr
+	if err == nil || errors.Is(err, fs.ErrNotExist) {
+		// 檔案不存在時也要同步：上次可能已刪除但同步失敗。目錄本身不存在時改同步最近的上層
+		d := filepath.Dir(s.path(k))
+		err = syncDir(d)
+		for errors.Is(err, fs.ErrNotExist) && d != filepath.Clean(s.dir) {
+			d = filepath.Dir(d)
+			err = syncDir(d)
 		}
-		return err
 	}
-	// 刪除或遇到 ErrNotExist 後再次確認儲存區標記存在，避免在卸載瞬間把空目錄當成已刪除
-	return s.Check()
+	// 再次確認儲存區標記存在，避免在卸載瞬間把空目錄當成已刪除
+	if cerr := s.Check(); cerr != nil {
+		return cerr
+	}
+	return err
 }
 
 // partial 是上傳進度。保存雜湊的中間狀態，最後一段才不必重讀整個檔案。

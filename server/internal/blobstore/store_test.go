@@ -352,3 +352,41 @@ func TestRemoveAndCleanTempRejectMissingMountMarker(t *testing.T) {
 		t.Fatalf("blob still exists: %v", err)
 	}
 }
+
+func TestRemoveReportsDirectorySyncFailureUntilRetried(t *testing.T) {
+	s := newStore(t)
+	// 上層目錄從未建立時，沒有東西要刪也視為成功
+	if err := s.Remove(keyOf([]byte("never-stored"))); err != nil {
+		t.Fatal(err)
+	}
+	if os.Geteuid() == 0 {
+		t.Skip("root 不受目錄權限限制，無法模擬同步失敗")
+	}
+	data := []byte("delete-me")
+	k, total := keyOf(data), int64(len(data))
+	if _, done, err := s.Append(k, 0, total, total, true, bytes.NewReader(data)); !done || err != nil {
+		t.Fatalf("append: done=%v err=%v", done, err)
+	}
+
+	// 只有寫入與進入權限的目錄可以刪檔，但無法開啟來 fsync
+	dir := filepath.Dir(s.path(k))
+	if err := os.Chmod(dir, 0o300); err != nil {
+		t.Fatal(err)
+	}
+	defer os.Chmod(dir, 0o700)
+	if err := s.Remove(k); err == nil {
+		t.Fatal("Remove hid a directory sync failure")
+	}
+	if _, err := os.Stat(s.path(k)); !os.IsNotExist(err) {
+		t.Fatalf("file still exists: %v", err)
+	}
+	if err := s.Remove(k); err == nil {
+		t.Fatal("retry on a missing file skipped the directory sync")
+	}
+	if err := os.Chmod(dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Remove(k); err != nil {
+		t.Fatalf("retry: %v", err)
+	}
+}
