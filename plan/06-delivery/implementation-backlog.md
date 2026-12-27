@@ -72,6 +72,7 @@
 - login。
 - Kotlin 實作相同 API / manifest / sync 規則。
 - SAF root picker。
+- Winlator / mtool 選路引導。
 - target picker。
 - manual upload / download。
 - Room jobs。

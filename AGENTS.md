@@ -47,3 +47,4 @@
 - `fix/core-save-safety`：修正 Rust core 的清空確認、中斷復原、hash 快取與放寬篩選造成的存檔資料風險。
 - `fix/server-snapshot-integrity`：修正 server 的 snapshot 連結與重送、路徑與 glob 防護、衝突版本救回，以及遺失 blob 的回報。
 - `t3/ci-platform-delivery`：補齊 Windows、Android、Go 與 Linux CLI 的 Forgejo 手動 workflow、封裝設定與發行維護文件；並依審查修正 JDK 17、Rust E2E、映像檢查、站內 artifact 與 Windows NSIS job。
+- `t3/android-save-path-guide`：在 Android 遊戲庫接上可展開的 Winlator / mtool 選路引導，並修正計劃文件中路徑教學的歸屬。
