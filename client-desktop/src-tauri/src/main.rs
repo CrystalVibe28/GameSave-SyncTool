@@ -77,6 +77,7 @@ struct AppView {
     device_id: String,
     device_name: String,
     offline: Option<String>,
+    watcher_error: Option<String>,
     games: Vec<GameView>,
 }
 
@@ -106,6 +107,7 @@ fn state(app: State<'_, App>) -> Reply<AppView> {
         device_id: setting("device_id"),
         device_name,
         offline: remote.error.clone(),
+        watcher_error: remote.watcher_error.clone(),
         games,
     })
 }
@@ -323,10 +325,16 @@ async fn upload_held(app: State<'_, App>, game_id: String) -> Reply<Status> {
 
 #[tauri::command]
 async fn set_options(app: State<'_, App>, game_id: String, auto_sync: bool, backup_keep: u32) -> Reply<()> {
+    let id = game_id.clone();
     blocking(&app, move |e| {
-        e.store.set_options(&game_id, auto_sync, backup_keep.clamp(1, 100))
+        e.store.set_options(&id, auto_sync, backup_keep.clamp(1, 100))
     })
-    .await
+    .await?;
+    if auto_sync {
+        // 重新開啟自動同步時立即排入同步，不等下一次輪詢或退避結束
+        let _ = app.wake.send(Message::Due(game_id));
+    }
+    Ok(())
 }
 
 #[tauri::command]
@@ -341,9 +349,14 @@ async fn set_retention(app: State<'_, App>, game_id: String, value: Retention) -
 }
 
 #[tauri::command]
-async fn history(app: State<'_, App>, game_id: String, page: u32) -> Reply<Value> {
+async fn history(app: State<'_, App>, game_id: String, page: u32, status: Option<String>) -> Reply<Value> {
     let engine = app.engine.clone();
-    read(move || engine.api.snapshots(&game_id, page)).await
+    read(move || {
+        engine
+            .api
+            .snapshots_with_status(&game_id, status.as_deref().unwrap_or("completed"), page)
+    })
+    .await
 }
 
 #[tauri::command]
@@ -397,17 +410,41 @@ async fn publish(app: State<'_, App>, game_id: String, snapshot_id: String, expe
     blocking(&app, move |e| e.publish(&game_id, &snapshot_id, &expected_latest)).await
 }
 
-/// 遊戲所有未解決的衝突，包含其他裝置的。
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct ConflictsView {
+    /// 本裝置應優先處理的 conflictId。
+    local_conflict_id: Option<String>,
+    conflicts: Vec<ConflictView>,
+}
+
+/// 遊戲所有未解決的衝突，包含其他裝置的；另外指出本裝置的衝突 ID 供優先顯示。
 #[tauri::command]
-async fn conflicts(app: State<'_, App>, game_id: String) -> Reply<Vec<ConflictView>> {
+async fn conflicts(app: State<'_, App>, game_id: String) -> Reply<ConflictsView> {
     let engine = app.engine.clone();
     read(move || {
-        engine
-            .api
-            .open_conflicts(&game_id)?
+        let open = engine.api.open_conflicts(&game_id)?;
+        let local_conflict_id = {
+            let stored = engine.store.game(&game_id)?.conflict_id;
+            let in_status = match engine.status(&game_id) {
+                Some(Status::Conflict { conflict_id }) => Some(conflict_id),
+                _ => None,
+            };
+            let device_id = engine.store.setting("device_id")?.unwrap_or_default();
+            in_status
+                .into_iter()
+                .chain(stored)
+                .find(|id| open.iter().any(|c| &c.id == id))
+                .or_else(|| open.iter().find(|c| c.device_id == device_id).map(|c| c.id.clone()))
+        };
+        let conflicts = open
             .iter()
             .map(|c| engine.conflict(&c.id))
-            .collect()
+            .collect::<savehub_core::Result<Vec<_>>>()?;
+        Ok(ConflictsView {
+            local_conflict_id,
+            conflicts,
+        })
     })
     .await
 }
