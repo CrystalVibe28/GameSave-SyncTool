@@ -303,15 +303,17 @@ async fn delete_target(app: State<'_, App>, game_id: String, target_id: String) 
 }
 
 #[tauri::command]
-async fn sync(app: State<'_, App>, game_id: String, confirm_empty: bool) -> Reply<Status> {
-    blocking(&app, move |e| {
-        if confirm_empty {
-            e.sync_confirm_empty(&game_id)
-        } else {
-            e.sync(&game_id)
-        }
+async fn sync(app: State<'_, App>, game_id: String, confirm_empty: Option<String>) -> Reply<Status> {
+    blocking(&app, move |e| match confirm_empty {
+        Some(seen) => e.sync_confirm_empty(&game_id, &seen),
+        None => e.sync(&game_id),
     })
     .await
+}
+
+#[tauri::command]
+async fn keep_interrupted(app: State<'_, App>, game_id: String, token: String) -> Reply<Status> {
+    blocking(&app, move |e| e.keep_interrupted(&game_id, &token)).await
 }
 
 #[tauri::command]
@@ -362,6 +364,12 @@ async fn pin(app: State<'_, App>, source: Source, pinned: bool) -> Reply<()> {
 async fn preview(app: State<'_, App>, game_id: String, source: Source) -> Reply<Preview> {
     let engine = app.engine.clone();
     read(move || engine.preview(&game_id, &source)).await
+}
+
+#[tauri::command]
+async fn preview_current(app: State<'_, App>, game_id: String) -> Reply<Preview> {
+    let engine = app.engine.clone();
+    read(move || engine.preview_current(&game_id)).await
 }
 
 #[tauri::command]
@@ -530,6 +538,7 @@ fn main() {
             update_target,
             delete_target,
             sync,
+            keep_interrupted,
             upload_held,
             set_options,
             retention,
@@ -538,6 +547,7 @@ fn main() {
             backups,
             pin,
             preview,
+            preview_current,
             restore,
             choose,
             publish,
