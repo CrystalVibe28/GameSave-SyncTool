@@ -286,9 +286,7 @@ func (s *Server) commitBlobWithQuota(ctx context.Context, k blobstore.Key, total
 	return err
 }
 
-// checkSnapshotQuota 在建立 pending snapshot 前預檢所有去重新增 blob 是否會超過配額。
-// 已存在於 blobs 的 hash（含 missing = true 待修復）不重複扣算；新增為 0 時直接放行。
-func (s *Server) checkSnapshotQuota(ctx context.Context, tx pgx.Tx, userID string, targets []snapshotTarget) error {
+func collectSnapshotBlobSizes(targets []snapshotTarget) ([]string, map[string]int64) {
 	hashes := make([]string, 0)
 	sizes := make(map[string]int64)
 	for _, t := range targets {
@@ -301,6 +299,13 @@ func (s *Server) checkSnapshotQuota(ctx context.Context, tx pgx.Tx, userID strin
 			}
 		}
 	}
+	return hashes, sizes
+}
+
+// checkSnapshotQuota 在建立 pending snapshot 前預檢所有去重新增 blob 是否會超過配額。
+// 已存在於 blobs 的 hash（含 missing = true 待修復）不重複扣算；新增為 0 時直接放行。
+// inFlight 必須在進入 DB transaction 之前先計算，避免已佔用 DB 連線時再等待 per-user 配額鎖造成連線池互等。
+func (s *Server) checkSnapshotQuota(ctx context.Context, tx pgx.Tx, userID string, hashes []string, sizes map[string]int64, inFlight int64) error {
 	if len(hashes) == 0 {
 		return nil
 	}
@@ -352,7 +357,6 @@ func (s *Server) checkSnapshotQuota(ctx context.Context, tx pgx.Tx, userID strin
 	if needed == 0 {
 		return nil
 	}
-	inFlight := s.quota.inFlightExcluding(userID, sizes)
 	if exceedsQuota(quotaBytes, usedBytes, inFlight, needed) {
 		return errQuotaExceeded
 	}
