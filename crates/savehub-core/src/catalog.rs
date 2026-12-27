@@ -552,4 +552,19 @@ mod tests {
         assert!(relative_targets_overlap("Save", "save/sub"));
         assert!(!relative_targets_overlap("Players", "Worlds"));
     }
+
+    #[test]
+    fn patterns_match_server_portable_glob_subset() {
+        let ok = |p: &str| validate_patterns(&[p.to_string()], &[]).is_ok();
+        assert!(ok("**/*"));
+        assert!(ok("*.sav"));
+        assert!(ok("Save*.rvdata2"));
+        assert!(ok("**/foo/**"));
+        assert!(!ok("a*b*c"));
+        assert!(!ok("foo/**/bar"));
+        assert!(!ok("*.{sav,dat}"));
+        assert!(!ok("a?b"));
+        assert!(!ok("**"));
+        assert!(!ok("../save/*"));
+    }
 }
