@@ -87,7 +87,8 @@ savehub watch ["Hollow Knight"...] [--interval 5] [--debounce 10] [--poll 60] [-
 ## 版本管理
 
 - **儲存配額**：`storage` 顯示配額上限與計入配額的用量。配額由 NAS 管理員設定；達上限時上傳會失敗（`quota_exceeded`），要刪除舊資料並等寬限期結束，或請管理員調高。`watch` 遇到超額後不會自動重試，也不會因重新連線或定期完整掃描而再試；要等本機存檔再變動、遠端版本標記改變，或使用者手動同步。
-- **封存**：`game archive` 需要確認。封存的遊戲不上傳也不下載：未指定遊戲的 `sync`／`upload`／`pull` 會略過它，明確指定時以退出碼 `3` 結束；`watch` 只提示一次並暫停，解封後立即重新掃描。歷史、匯出與只還原到本機照常。CLI 不會自動解封。
+- **封存**：`game archive` 需要確認。封存的遊戲不上傳也不下載：未指定遊戲的 `sync`／`upload`／`pull` 會略過它，明確指定時以退出碼 `3` 結束；`watch` 只提示一次並暫停，解封後立即重新掃描。取得遊戲清單後才被封存也一樣處理。歷史、匯出與只還原到本機照常；封存期間還原成功的狀態是 `archived`。CLI 不會自動解封。
+  - `game archive` 會先確認上次結果不明的上傳；`game unarchive` 接著重新比對並同步，已關閉自動同步的遊戲則只解封。兩者都重新讀取伺服器狀態後才回報成功，離線或錯誤時以非零退出碼結束。解封後的同步需要選擇、離線或失敗時，解封仍然有效。
 - **備註**：`note` 會取代既有備註，最多 500 字；清除必須明確使用 `--clear`。
 - **匯出**：下載到目的地旁的暫存檔，由核心逐項驗證後才產生檔案，絕不覆寫既有檔案，也拒絕寫進同步中的存檔位置。以 Ctrl-C 強制中斷時，可能在該資料夾留下 `.tmp` 開頭的暫存檔，可直接刪除。
 - **整版還原**：只套用本機已綁定、且來源版本有涵蓋的目標。預覽沒有任何可套用目標時（尚未綁定，或版本不含這些目標），即使加上 `--dry-run` 或 `--yes` 也會拒絕，不會寫入磁碟，也不會進入 Held。版本只涵蓋部分目標時，會列出未涵蓋的目標；這些位置維持原樣。
@@ -101,8 +102,10 @@ savehub watch ["Hollow Knight"...] [--interval 5] [--debounce 10] [--poll 60] [-
 
 - 一般指令輸出一份 JSON。失敗時至少有 `error` 與 `exitCode`；在確認提示選擇取消時有 `cancelled: true`，退出碼為 `0`。非互動環境沒有加 `--yes` 時不會提示，直接以退出碼 `3` 結束。
 - `sync`、`upload`、`pull` 的 `results` 逐款列出狀態；頂層的 `error` 與 `exitCode` 是其中最嚴重的一項，全部成功時為 `null` 與 `0`。
-- `restore` 的 `restored` 為 `null` 表示無法確定本機是否已還原（例如途中斷線），請再執行 `savehub status` 或 `--dry-run` 檢查。整版還原的 JSON 另有 `uncoveredTargetKeys`；預覽沒有可套用目標時以錯誤結束，不會回報 `restored: true`。
-- `publish`、`conflict resolve` 與 `restore --publish` 的 `published`／`resolved`：`true` 表示伺服器上的操作已生效，且後續狀態不是 Offline 或 Error；後續同步若變成 Offline 或 Error，無法區分是操作前失敗還是操作已生效後同步失敗，因此為 `null`；送出後斷線也為 `null`；`false` 表示確定沒有執行（取消、或伺服器明確拒絕）。`publish` 會先確認 snapshot 屬於指定遊戲。本機已還原但發布結果不明時，會是 `restored: true`、`published: null`。
+- `sync`、`upload`、`pull` 未指定遊戲時，封存的遊戲以 `archived: true` 與 `exitCode: 0` 列出；明確指定時為錯誤與退出碼 `3`。
+- `game archive`／`game unarchive` 輸出遊戲欄位，另有 `status`：接著同步的結果，沒有同步時為 `null`。解封已生效但後續同步需要處理時，同時有 `error` 與 `exitCode`，並以 `archivedAt: null` 表示已解封。
+- `restore` 的 `restored: true` 表示本機已換掉。若同時有 `error`，代表還原後的同步離線、失敗或需要處理。沒有執行還原時只有 `error` 與 `exitCode`。整版還原的 JSON 另有 `uncoveredTargetKeys`；預覽沒有可套用目標時以錯誤結束，不會回報 `restored: true`。
+- `publish`、`conflict resolve` 與 `restore --publish` 的 `published`／`resolved`：`true` 表示伺服器上的操作已生效，後續同步的問題另見 `status`、`error` 與 `exitCode`；`null` 表示結果不明，例如送出後斷線，或先前一次發布結果不明、封存期間再次發布被拒；`false` 表示確定沒有執行（取消、或伺服器明確拒絕）。`publish` 會先確認 snapshot 屬於指定遊戲。本機已還原但發布結果不明時，會是 `restored: true`、`published: null`。
 - `watch` 每行輸出一個事件，最後一行一定是 `finished`，包含 `exitCode`、`error`、`cancelled`（收到結束訊號）與 `checkedGames`。`watch --once` 被中斷而沒有做完時，若取消前已有衝突、離線或登入失效等錯誤，會保留該錯誤與退出碼；否則退出碼為 `1`。同步途中登入失效時退出碼為 `5`。
 - 開始監看前就失敗（例如參數錯誤或資料目錄被占用）時，只有一行 `error` 與 `exitCode`，沒有 `event`。
 
@@ -118,4 +121,4 @@ savehub watch ["Hollow Knight"...] [--interval 5] [--debounce 10] [--poll 60] [-
 - `watch::WatchConfig`、`watch::WatchEvent` 與 `watch::WatchEventSink`：排程參數、重試退避與結構化事件已與終端輸出解耦，後期 daemon 可改以 `inotify` + 定期全掃描驅動相同同步流程，並透過 IPC 將狀態與衝突通知轉交 CLI 或桌面通知。
 - `watch::run` 負責安裝訊號處理並輸出最後的 `finished` 事件；排程迴圈 `run_with_sink` 目前是私有函式，daemon 要重用時再公開，並自行處理啟動與結束。
 - 每個指令（包含唯讀的 `status`、`history`）都會取得 `savehub.lock`，因此 daemon 執行期間 CLI 會被擋下，必須先完成 IPC 或讓 daemon 只在同步時持有鎖，否則使用者無法處理衝突。
-- 封存：迴圈以輪詢得到的 `archivedAt` 暫停遊戲；日後的 WebSocket 提示只能讓輪詢提早，不可取代它。
+- 封存：迴圈以輪詢得到的 `archivedAt` 暫停遊戲，同步途中得到 `Status::Archived` 時也以同一個 `gameArchived` 事件提示並立即重新輪詢；日後的 WebSocket 提示只能讓輪詢提早，不可取代它。
