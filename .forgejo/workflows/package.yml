@@ -36,12 +36,36 @@ jobs:
   android:
     runs-on: docker
     container:
-      image: ghcr.io/cirruslabs/android-sdk:35
+      image: node:24-bookworm
+    env:
+      ANDROID_HOME: /opt/android-sdk
+      ANDROID_SDK_ROOT: /opt/android-sdk
     defaults:
       run:
         working-directory: client-android
     steps:
       - uses: https://data.forgejo.org/actions/checkout@v7
+      - name: 安裝並確認 JDK 17
+        working-directory: .
+        run: |
+          set -eu
+          apt-get update
+          apt-get install -y --no-install-recommends openjdk-17-jdk-headless wget unzip
+          arch="$(dpkg --print-architecture)"
+          export JAVA_HOME="/usr/lib/jvm/java-17-openjdk-${arch}"
+          test -x "${JAVA_HOME}/bin/java"
+          "${JAVA_HOME}/bin/java" -version 2>&1 | grep -E 'version "17[\."]'
+          echo "JAVA_HOME=${JAVA_HOME}" >> "$GITHUB_ENV"
+      - name: 安裝 Android SDK 35
+        working-directory: .
+        run: |
+          set -eu
+          mkdir -p "${ANDROID_HOME}/cmdline-tools"
+          wget -q https://dl.google.com/android/repository/commandlinetools-linux-11076708_latest.zip -O /tmp/android-cmdtools.zip
+          unzip -q /tmp/android-cmdtools.zip -d "${ANDROID_HOME}/cmdline-tools"
+          mv "${ANDROID_HOME}/cmdline-tools/cmdline-tools" "${ANDROID_HOME}/cmdline-tools/latest"
+          yes | "${ANDROID_HOME}/cmdline-tools/latest/bin/sdkmanager" --licenses >/dev/null
+          "${ANDROID_HOME}/cmdline-tools/latest/bin/sdkmanager" "platforms;android-35" "build-tools;35.0.0" "platform-tools"
       - run: chmod +x gradlew
       - run: ./gradlew assembleDebug --no-daemon
       - run: mkdir -p ../dist && cp app/build/outputs/apk/debug/app-debug.apk ../dist/savehub-android-debug.apk && ls -l ../dist
