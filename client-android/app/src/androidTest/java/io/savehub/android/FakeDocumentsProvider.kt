@@ -91,6 +91,8 @@ class FakeDocumentsProvider : DocumentsProvider() {
   }
 
   companion object {
+    const val AUTHORITY = "io.savehub.android.test.documents"
+    const val ROOT_ID = "root"
     val tree = FakeTree()
     private val DEFAULT_COLUMNS = arrayOf(
       Document.COLUMN_DOCUMENT_ID,

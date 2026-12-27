@@ -149,7 +149,7 @@ class RestorePlanTest {
     val data = snapshot(entries = listOf(manifestEntry("saves", "slot1.sav", newBlob)))
     val partial = Review(
       scan, emptyList(), 1, emptySet(), versionOf(data), "snap-1",
-      emptySet(), emptySet(), setOf("saves", "other"), false
+      emptySet(), setOf("saves"), setOf("saves", "extra"), false
     )
     val plan = planRestore(scan, Source.LATEST, data, partial)
     assertFalse(plan.advanceBase)
