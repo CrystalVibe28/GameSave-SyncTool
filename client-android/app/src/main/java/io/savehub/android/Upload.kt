@@ -24,6 +24,13 @@ data class Review(
   val configChanged: Boolean = false
 ) {
   val willConflict get() = remoteChanges.isNotEmpty() && !downloadOnly
+
+  // 首次選本機，或其他已連結目標的遠端內容沒變，才可採用已確認的最新版。
+  // 任一舊目標有未同步進度就保留原基準，讓伺服器保存兩個版本；原基準已是最新版時伺服器會直接接受，因此改送 null。
+  val uploadBase: String? get() {
+    val latestId = scan.game.latestId
+    return if (willConflict) previousBase.takeIf { it != latestId } else latestId
+  }
   val downloadKeys: Set<String> get() {
     val emptyFirst = first.intersect(emptied)
     return emptyFirst.ifEmpty { first.ifEmpty { remoteChanges } }
@@ -111,28 +118,12 @@ class Upload(private val library: Library, private val api: Api, private val doc
         remoteFiles(part.target, previous?.get(key).orEmpty()).mapValues { it.value.hash }
       if (previous == null || old != ours) localChanges = true
       if (previous == null || old != theirs) remoteChanges += key
-      // 設定版本未確認時，不能把未同步或不同內容當成已確認更動去覆寫遠端。
-      if (configChanged) {
-        localChanges = true
-        remoteChanges += key
-      }
+      // 設定版本未確認時，本機缺少或不同的遠端檔案可能從未同步過，不能當成已確認的更動去覆寫。
+      // 首次連結與遠端沒有的目標已在前面處理；只新增遠端沒有的檔案不會覆寫任何內容。
+      if (configChanged && theirs.any { (path, hash) -> ours[path] != hash }) remoteChanges += key
     }
-    if (configChanged) {
-      for (part in scan.targets) {
-        val ours = part.entries.associate { it.path to it.hash }
-        val theirs = remoteFiles(part.target, remote[part.target.key].orEmpty()).mapValues { it.value.hash }
-        if (ours != theirs) {
-          localChanges = true
-          remoteChanges += part.target.key
-        }
-      }
-    }
-    if (settleConfig && (!configChanged || scan.targets.all { part ->
-        part.entries.associate { it.path to it.hash } ==
-          remoteFiles(part.target, remote[part.target.key].orEmpty()).mapValues { it.value.hash }
-      })) {
-      library.confirmConfig(game.id, game.configVersion)
-    }
+    val allSame = changed == 0 && removed.isEmpty()
+    if (settleConfig && (!configChanged || allSame)) library.confirmConfig(game.id, game.configVersion)
     // 遠端缺少本機現有檔案（例如先前排除、現已重新納入同步規則的檔案）時，不強制僅下載，保留上傳選擇。
     val downloadWillRemove = remoteChanges.any { it in remoteRemoved }
     val downloadOnly = first.any { it in emptied } ||
@@ -157,11 +148,8 @@ class Upload(private val library: Library, private val api: Api, private val doc
     check(state.pendingSnapshot == null && state.pendingCreateDigest == null && state.base == review.previousBase) {
       "同步基準已變更，請重新比對"
     }
-    // 首次選本機，或其他已連結目標的遠端內容沒變，才可採用已確認的最新版。
-    // 任一舊目標有未同步進度就保留原基準，讓伺服器保存兩個版本。
-    val base = if (review.willConflict || review.configChanged) state.base else expected.game.latestId
     val body = JSONObject().put("configVersion", game.configVersion)
-      .put("baseSnapshotId", base ?: JSONObject.NULL)
+      .put("baseSnapshotId", review.uploadBase ?: JSONObject.NULL)
     val targets = JSONArray()
     val blobs = mutableMapOf<String, Entry>()
     for (part in current.targets) {
