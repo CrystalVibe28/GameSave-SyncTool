@@ -58,6 +58,7 @@
 - user can select local game library root。
 - manual upload / download works。
 - app does not require `/Android/data`。
+- restoring one historical file changes only that `(targetKey, path)`, keeps the base, and does not publish。
 
 ## Large File Scenario
 
