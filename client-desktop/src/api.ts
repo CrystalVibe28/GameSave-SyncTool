@@ -39,6 +39,8 @@ export interface Game {
   status: Status | null;
   autoSync: boolean;
   backupKeep: number;
+  /** 歷史版本或同步目標收到變更提示時遞增。 */
+  revision: number;
 }
 
 export interface DeletedGame {

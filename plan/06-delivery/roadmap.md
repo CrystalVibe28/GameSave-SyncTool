@@ -69,7 +69,7 @@
 
 - Linux daemon（`savehubd`，見 [Linux 客戶端計劃](../03-platforms/client-linux.md)）。
 - Android WorkManager。
-- WebSocket 即時通知（server 與契約見 ADR-019，各平台 client 另行串接）。
+- WebSocket 即時通知（server 與契約見 ADR-019；Rust core、Windows 與 Android 前景已串接，Linux 另行串接）。
 - Snapshot 備註、單檔還原、遊戲封存、整款匯出。
 - 定期完整性巡檢、NAS 通知。
 - quota。

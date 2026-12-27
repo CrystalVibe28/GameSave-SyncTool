@@ -26,6 +26,7 @@ savehub history
 
 - CLI 支援 `savehub watch` 作為簡單前景 watcher。
 - `savehubd` 與 `watch` 共用監看迴圈，以 inotify 喚醒並保留定期掃描，遠端以 polling 為準。
+- 常駐期間以 Rust core 的[即時通知 API](shared-client-core.md#即時通知-api)提早輪詢，輪詢仍須保留。
 - `savehubd` 與 CLI 不可同時使用同一個資料目錄；執行期間只能以 `savehub daemon status|sync|stop` 透過本機 Unix socket 控制。
 - `savehubd` 不代替使用者選擇版本；衝突、首次連結與清空確認都需停止後以 CLI 處理。
 
