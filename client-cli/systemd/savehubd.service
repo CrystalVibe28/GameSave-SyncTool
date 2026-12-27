@@ -1,0 +1,22 @@
+[Unit]
+Description=SaveHub 遊戲存檔自動同步
+StartLimitIntervalSec=0
+
+[Service]
+Type=exec
+ExecStart=%h/.local/bin/savehubd
+# 正常停止（savehub daemon stop）不重啟；離線由 savehubd 自行重試。
+# 登入時金鑰圈可能尚未解鎖，因此未登入（結束碼 5）也會重試，但逐步拉長到 30 分鐘。
+Restart=on-failure
+RestartSec=60
+# systemd 254 起支援；較舊版本會忽略並固定每 60 秒重試
+RestartSteps=5
+RestartMaxDelaySec=30min
+RestartPreventExitStatus=2
+# 等目前的同步結束；逾時被強制結束時，下次啟動會從中斷處復原。
+# 須長於換發 token 的網路逾時（合計約 205 秒），否則可能遺失新 token 而要重新登入
+TimeoutStopSec=240
+NoNewPrivileges=yes
+
+[Install]
+WantedBy=default.target
