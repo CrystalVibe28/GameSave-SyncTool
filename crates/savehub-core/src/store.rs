@@ -212,10 +212,14 @@ impl Store {
         self.set_game(id, "pending", pending.map(serde_json::to_string).transpose()?)
     }
 
-    pub fn clear_journal(&self, id: &str) -> Result<()> {
+    /// 回復完成後更新 journal；只有需要使用者處理時才留下。
+    pub fn set_journal(&self, id: &str, journal: Option<&Journal>) -> Result<()> {
         let mut db = self.db();
         let tx = db.transaction()?;
-        tx.execute("UPDATE games SET journal = NULL WHERE id = ?", [id])?;
+        tx.execute(
+            "UPDATE games SET journal = ? WHERE id = ?",
+            params![journal.map(serde_json::to_string).transpose()?, id],
+        )?;
         tx.execute(FORGET_HASHES, [id])?;
         Ok(tx.commit()?)
     }

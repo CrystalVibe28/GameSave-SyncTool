@@ -1,16 +1,19 @@
 //! 對真正的 server 執行同步流程。需設定 `SAVEHUB_TEST_URL`，且 server 開放註冊；見 README。
 
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::time::{Duration, SystemTime};
 
+use jiff::Timestamp;
 use savehub_core::Error;
 use savehub_core::api::{Api, TokenStore};
 use savehub_core::backup_restore::{self as restore, Change};
 use savehub_core::engine::{Engine, Source, Status};
+use savehub_core::hashing::hash_bytes;
+use savehub_core::manifest::FileEntry;
 use savehub_core::scanner::{Cached, HashCache, Kind, Rules, Target, scan};
-use savehub_core::store::{Pending, Store};
+use savehub_core::store::{Backup, BackupTarget, Pending, Store};
 use serde_json::json;
 use uuid::Uuid;
 
@@ -107,6 +110,56 @@ impl Device {
             .unwrap()
             .len()
     }
+}
+
+/// 使用 `dir` 內的本機資料，但連不到 server。
+fn offline(dir: &Path) -> Engine {
+    let store = Store::open(&dir.join("client.db")).unwrap();
+    let tokens = Memory(Mutex::new(Some("x".into())));
+    let api = Api::new("http://127.0.0.1:9".into(), Box::new(tokens));
+    Engine::new(store, api, Box::new(|| {}))
+}
+
+/// 模擬把 `save` 換成 `new` 之後、記錄完成之前當機。替換前的備份 ID 為 crash。
+fn crash_after_swap(store: &Store, game: &str, save: &Path, new: &[(&str, &str)]) {
+    let target = Target {
+        id: String::new(),
+        key: "save".into(),
+        kind: Kind::Directory,
+        path: save.into(),
+        rules: Rules::new(&[], &[]).unwrap(),
+    };
+    let local = scan(&target, &mut HashCache::new()).unwrap();
+    let remote = new.iter().map(|(path, text)| FileEntry {
+        path: path.to_string(),
+        hash: hash_bytes(text.as_bytes()),
+        size: text.len() as u64,
+        modified_at: Timestamp::now(),
+    });
+    let remote = remote.collect();
+    let backup = Backup {
+        id: "crash".into(),
+        created_at: Timestamp::now(),
+        reason: "download".into(),
+        pinned: false,
+        targets: vec![BackupTarget {
+            key: "save".into(),
+            kind: Kind::Directory,
+            dir: restore::backup_dir(&target, "crash"),
+            entries: local.clone(),
+        }],
+    };
+    let change = [Change { target, local, remote }];
+    let staged = restore::stage(&change, &mut |_, entry, to| {
+        let (_, text) = new.iter().find(|(path, _)| *path == entry.path).unwrap();
+        fs::write(to, text).map_err(|e| Error::Invalid(e.to_string()))
+    })
+    .unwrap();
+    restore::backup(&change, "crash").unwrap();
+    store
+        .begin_apply(game, Some(&backup), &restore::journal(&staged, "crash"))
+        .unwrap();
+    restore::swap(&staged).unwrap();
 }
 
 /// 兩台已同步的裝置，檔案 `a` 的內容為 1。
@@ -518,6 +571,85 @@ fn crash_during_swap_is_rolled_back_before_sync() {
 }
 
 #[test]
+fn changes_during_an_interrupted_swap_pause_sync() {
+    for changed in [None, Some("a"), Some("same"), Some("created")] {
+        let dir = tempfile::tempdir().unwrap();
+        let save = dir.path().join("save");
+        fs::create_dir(&save).unwrap();
+        for file in ["a", "b", "same"] {
+            fs::write(save.join(file), file).unwrap();
+        }
+        let engine = offline(dir.path());
+        let target = json!({
+            "id": "target", "key": "save", "kind": "directory", "includePatterns": [], "excludePatterns": [],
+        });
+        engine
+            .store
+            .set_path("game", "target", save.to_str().unwrap(), &target.to_string())
+            .unwrap();
+        crash_after_swap(&engine.store, "game", &save, &[("a", "new"), ("c", "new"), ("same", "same")]);
+        let Some(changed) = changed else {
+            assert!(matches!(engine.sync("game").unwrap(), Status::Offline { .. }));
+            assert_eq!(fs::read_to_string(save.join("a")).unwrap(), "a");
+            assert!(save.join("b").exists() && !save.join("c").exists());
+            continue;
+        };
+        fs::write(save.join(changed), "played").unwrap();
+        let paused = Status::Interrupted {
+            backup_id: Some("crash".into()),
+        };
+        assert_eq!(engine.sync("game").unwrap(), paused, "{changed}");
+        assert_eq!(fs::read_to_string(save.join(changed)).unwrap(), "played");
+        // 重新啟動、檔案再變動都不會解除，也不再更動檔案
+        fs::remove_file(save.join("b")).unwrap();
+        fs::write(save.join("a"), "played on").unwrap();
+        assert_eq!(offline(dir.path()).sync("game").unwrap(), paused, "{changed}");
+        assert!(!save.join("b").exists());
+    }
+}
+
+#[test]
+fn interrupted_content_is_uploaded_only_after_the_user_decides() {
+    for keep in [true, false] {
+        let Some((one, two)) = pair() else { return };
+        one.write("a", "2");
+        one.write("b", "2");
+        assert_eq!(one.sync(), Status::Synced);
+        crash_after_swap(&two.engine.store, &two.game, &two.path(""), &[("a", "2"), ("b", "2")]);
+        two.write("a", "played");
+        let paused = Status::Interrupted {
+            backup_id: Some("crash".into()),
+        };
+        assert_eq!((two.sync(), one.versions()), (paused.clone(), 2));
+        let source = Source::Backup { id: "crash".into() };
+        let token = two.engine.preview(&two.game, &source).unwrap().token;
+        let latest = two.latest();
+        assert!(
+            two.engine
+                .choose(&two.game, &["save".into()], false, &latest, &token)
+                .is_err()
+        );
+        if keep {
+            two.write("a", "played on");
+            assert!(matches!(
+                two.engine.keep_interrupted(&two.game, &token),
+                Err(Error::LocalChanged)
+            ));
+            assert_eq!(two.sync(), paused);
+            let token = two.engine.preview(&two.game, &source).unwrap().token;
+            let status = two.engine.keep_interrupted(&two.game, &token).unwrap();
+            assert!(matches!(status, Status::Conflict { .. }));
+            assert_eq!(two.read("a"), "played on");
+        } else {
+            // 改回中斷前的內容等於 base，接著就能正常下載
+            assert_eq!(two.engine.restore(&two.game, &source, &token).unwrap(), Status::Synced);
+            assert_eq!((two.read("a").as_str(), two.read("b").as_str()), ("2", "2"));
+            assert_eq!(one.versions(), 2);
+        }
+    }
+}
+
+#[test]
 fn replacing_and_recovering_forget_cached_hashes() {
     let dir = tempfile::tempdir().unwrap();
     let store = Store::open(&dir.path().join("client.db")).unwrap();
@@ -535,7 +667,7 @@ fn replacing_and_recovering_forget_cached_hashes() {
     store.begin_apply("game", None, &restore::journal(&[], "id")).unwrap();
     assert!(store.cache("mine").unwrap().is_empty());
     store.set_cache("mine", &cache).unwrap();
-    store.clear_journal("game").unwrap();
+    store.set_journal("game", None).unwrap();
     assert!(store.cache("mine").unwrap().is_empty());
     assert_eq!(store.cache("theirs").unwrap(), cache);
 }
@@ -575,14 +707,7 @@ fn offline_changes_wait_and_backups_are_pruned() {
     assert_eq!(backups.len(), 2);
     assert_eq!(fs::read_dir(two.path(".savehub/backups")).unwrap().count(), 2);
 
-    // 同一份本機資料，換成連不到的 server
-    let store = Store::open(&two.dir.path().join("client.db")).unwrap();
-    let tokens = Memory(Mutex::new(Some("x".into())));
-    let offline = Engine::new(
-        store,
-        Api::new("http://127.0.0.1:9".into(), Box::new(tokens)),
-        Box::new(|| {}),
-    );
+    let offline = offline(two.dir.path());
     assert_eq!(offline.sync(&two.game).unwrap(), Status::Offline { pending: false });
     two.write("a", "offline");
     assert_eq!(offline.sync(&two.game).unwrap(), Status::Offline { pending: true });

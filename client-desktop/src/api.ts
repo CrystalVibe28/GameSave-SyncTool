@@ -20,6 +20,7 @@ export type Status =
   | { state: "conflict"; conflictId: string }
   | { state: "choose"; keys: string[] }
   | { state: "confirmEmpty"; keys: string[]; token: string }
+  | { state: "interrupted"; backupId: string | null }
   | { state: "error"; message: string };
 
 export interface Game {
@@ -133,6 +134,7 @@ export const api = {
   deleteTarget: (gameId: string, targetId: string) => invoke<void>("delete_target", { gameId, targetId }),
   /** `confirmEmpty` 是畫面上 `confirmEmpty` 狀態的 token。 */
   sync: (gameId: string, confirmEmpty?: string) => invoke<Status>("sync", { gameId, confirmEmpty }),
+  keepInterrupted: (gameId: string, token: string) => invoke<Status>("keep_interrupted", { gameId, token }),
   uploadHeld: (gameId: string) => invoke<Status>("upload_held", { gameId }),
   setOptions: (gameId: string, autoSync: boolean, backupKeep: number) =>
     invoke<void>("set_options", { gameId, autoSync, backupKeep }),

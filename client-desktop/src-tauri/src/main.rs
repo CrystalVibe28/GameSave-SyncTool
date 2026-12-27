@@ -312,6 +312,11 @@ async fn sync(app: State<'_, App>, game_id: String, confirm_empty: Option<String
 }
 
 #[tauri::command]
+async fn keep_interrupted(app: State<'_, App>, game_id: String, token: String) -> Reply<Status> {
+    blocking(&app, move |e| e.keep_interrupted(&game_id, &token)).await
+}
+
+#[tauri::command]
 async fn upload_held(app: State<'_, App>, game_id: String) -> Reply<Status> {
     blocking(&app, move |e| e.upload_held(&game_id)).await
 }
@@ -527,6 +532,7 @@ fn main() {
             update_target,
             delete_target,
             sync,
+            keep_interrupted,
             upload_held,
             set_options,
             retention,

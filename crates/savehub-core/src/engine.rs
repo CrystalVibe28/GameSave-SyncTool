@@ -14,7 +14,7 @@ use crate::api::{Api, Game, Summary, SyncTarget, normalize_server};
 use crate::backup_restore::{self as restore, Change};
 use crate::hashing::hash_bytes;
 use crate::manifest::{Diff, FileEntry, Files, diff, same, token};
-use crate::scanner::{Kind, Rules, Target, scan};
+use crate::scanner::{HashCache, Kind, Rules, Target, scan};
 use crate::store::{Backup, BackupTarget, PathRow, Pending, Store};
 use crate::sync_planner::{Plan, State, plan};
 use crate::{Error, Result};
@@ -36,6 +36,12 @@ pub enum Status {
     },
     /// 目前是只還原到本機的內容。
     Held,
+    /// 替換存檔中斷，回復後仍有中斷期間的變更，內容可能新舊混合。使用者選擇前不同步。
+    /// `backup_id` 是替換前的備份；當時沒有檔案時為 None。
+    #[serde(rename_all = "camelCase")]
+    Interrupted {
+        backup_id: Option<String>,
+    },
     #[serde(rename_all = "camelCase")]
     Conflict {
         conflict_id: String,
@@ -152,8 +158,9 @@ impl Engine {
             Err(e) => Err(e),
             Ok(()) => {
                 if let Err(e) = action() {
-                    // 操作本身失敗時由呼叫端顯示錯誤，同步狀態不變
-                    self.set_status(game_id, before.unwrap_or(Status::Error { message: e.to_string() }));
+                    // 操作本身失敗時由呼叫端顯示錯誤，同步狀態不變；除非替換到一半而需要使用者處理
+                    let status = self.interrupted(game_id).ok().flatten().or(before);
+                    self.set_status(game_id, status.unwrap_or(Status::Error { message: e.to_string() }));
                     return Err(e);
                 }
                 self.sync_locked(game_id, confirm_empty)
@@ -184,12 +191,48 @@ impl Engine {
     }
 
     /// 上次替換存檔中斷時先回復，否則半新半舊的內容會被當成本機變更上傳。
+    /// 回復會保留中斷期間的其他變更，此時內容仍可能新舊混合，因此暫停到使用者選擇為止。
     fn recover(&self, game_id: &str) -> Result<()> {
-        if let Some(journal) = self.store.game(game_id)?.journal {
-            restore::recover(&journal)?;
-            self.store.clear_journal(game_id)?;
+        let journal = self.store.game(game_id)?.journal;
+        let Some(mut journal) = journal.filter(|j| !j.targets.is_empty()) else {
+            return Ok(());
+        };
+        restore::recover(&journal)?;
+        let rows = self.store.paths(game_id)?;
+        let mut mixed = false;
+        for t in std::mem::take(&mut journal.targets) {
+            let Some(row) = rows.iter().find(|r| r.path == t.root) else {
+                continue;
+            };
+            let target = local_target(row, &serde_json::from_str(&row.target)?)?;
+            // 快取可能是替換途中的內容，不可使用
+            let now = scan(&target, &mut HashCache::new())?;
+            mixed |= !same(&now, &target.covered(&t.before));
         }
-        Ok(())
+        if mixed && journal.paused.is_none() {
+            journal.paused = Some(journal.backup_id.clone());
+        }
+        self.store
+            .set_journal(game_id, journal.paused.is_some().then_some(&journal))
+    }
+
+    /// 中斷後的內容仍在等待使用者選擇時的狀態。
+    fn interrupted(&self, game_id: &str) -> Result<Option<Status>> {
+        let Some(id) = self.store.game(game_id)?.journal.and_then(|j| j.paused) else {
+            return Ok(None);
+        };
+        let saved = self.store.backups(game_id)?.iter().any(|b| b.id == id);
+        Ok(Some(Status::Interrupted {
+            backup_id: saved.then_some(id),
+        }))
+    }
+
+    /// 使用者確認以中斷後的目前內容繼續同步。要改用其他內容時使用 `restore`。
+    pub fn keep_interrupted(&self, game_id: &str, seen: &str) -> Result<Status> {
+        self.run(game_id, None, || {
+            self.confirmed(game_id, seen)?;
+            self.store.set_journal(game_id, None)
+        })
     }
 
     /// 登入並記住帳號。換成另一個帳號時清除先前的綁定，備份檔案保留。
@@ -344,6 +387,11 @@ impl Engine {
 
     /// 執行一個動作。回傳 None 表示需要重新判斷。
     fn step(&self, game_id: &str, confirm_empty: Option<&str>) -> Result<Option<Status>> {
+        // 上一輪可能替換到一半才失敗，不可拿途中的內容來判斷
+        self.recover(game_id)?;
+        if let Some(status) = self.interrupted(game_id)? {
+            return Ok(Some(status));
+        }
         let game = self.api.game(game_id)?;
         let bound = self.bound(game_id)?;
         if bound.is_empty() {
@@ -584,11 +632,11 @@ impl Engine {
             return Err(e);
         }
         let has_files = changes.iter().any(|c| !c.local.is_empty());
-        self.store.begin_apply(
-            game_id,
-            has_files.then_some(&backup),
-            &restore::journal(&staged, &backup.id),
-        )?;
+        let mut journal = restore::journal(&staged, &backup.id);
+        // 這次若也失敗，回復後仍是使用者還沒處理的內容
+        journal.paused = self.store.game(game_id)?.journal.and_then(|j| j.paused);
+        self.store
+            .begin_apply(game_id, has_files.then_some(&backup), &journal)?;
         if let Err(e) = restore::swap(&staged) {
             self.recover(game_id)?;
             // 完全回復時這份備份沒有用處；反覆重試不應擠掉較早的備份
@@ -733,6 +781,9 @@ impl Engine {
         seen: &str,
     ) -> Result<Status> {
         self.run(game_id, None, || {
+            if self.interrupted(game_id)?.is_some() {
+                return Err(Error::Invalid("請先選擇中斷後要使用的存檔".into()));
+            }
             let (bound, local) = self.confirmed(game_id, seen)?;
             let snapshot = self.api.snapshot(snapshot_id)?;
             let local = use_remote.then_some(&local);
@@ -756,6 +807,15 @@ impl Engine {
                     })
                 })
                 .collect();
+            // 沒有換掉的目標可能仍是新舊混合的內容，不能就此恢復同步
+            if let Some(paused) = self.store.game(game_id)?.journal.and_then(|j| j.paused)
+                && changes.len() < bound.len()
+                && backup.as_ref().is_none_or(|b| b.id != paused)
+            {
+                return Err(Error::Invalid(
+                    "這個版本沒有包含所有存檔位置，無法取代中斷後的存檔".into(),
+                ));
+            }
             let after: Vec<_> = changes
                 .iter()
                 .map(|c| (c.target.key.clone(), c.remote.clone()))
@@ -861,7 +921,8 @@ impl Engine {
             Err(e) if e.code() == "game_not_found" => true,
             Err(e) => return Err(e),
         };
-        Ok(gone && self.store.game(game_id)?.journal.is_none())
+        let journal = self.store.game(game_id)?.journal;
+        Ok(gone && journal.is_none_or(|j| j.targets.is_empty()))
     }
 
     pub fn bind(&self, game_id: &str, target: &SyncTarget, path: &str) -> Result<()> {
