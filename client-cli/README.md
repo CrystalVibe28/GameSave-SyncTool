@@ -103,8 +103,8 @@ savehub watch ["Hollow Knight"...] [--interval 5] [--debounce 10] [--poll 60] [-
 - `sync`、`upload`、`pull` 的 `results` 逐款列出狀態；頂層的 `error` 與 `exitCode` 是其中最嚴重的一項，全部成功時為 `null` 與 `0`。
 - `restore` 的 `restored` 為 `null` 表示無法確定本機是否已還原（例如途中斷線），請再執行 `savehub status` 或 `--dry-run` 檢查。整版還原的 JSON 另有 `uncoveredTargetKeys`；預覽沒有可套用目標時以錯誤結束，不會回報 `restored: true`。
 - `publish`、`conflict resolve` 與 `restore --publish` 的 `published`／`resolved`：`true` 表示伺服器上的操作已生效，且後續狀態不是 Offline 或 Error；後續同步若變成 Offline 或 Error，無法區分是操作前失敗還是操作已生效後同步失敗，因此為 `null`；送出後斷線也為 `null`；`false` 表示確定沒有執行（取消、或伺服器明確拒絕）。`publish` 會先確認 snapshot 屬於指定遊戲。本機已還原但發布結果不明時，會是 `restored: true`、`published: null`。
-- `watch` 每行輸出一個事件，最後一行一定是 `finished`，包含 `exitCode`、`error`、`cancelled`（收到結束訊號）與 `checkedGames`。`watch --once` 被中斷而沒有做完時，若取消前已有衝突、離線或登入失效等錯誤，會保留該錯誤與退出碼；否則退出碼為 `1`。同步途中登入失效時退出碼為 `5`。
-- 開始監看前就失敗（例如參數錯誤或資料目錄被占用）時，只有一行 `error` 與 `exitCode`，沒有 `event`。
+- `watch` 與 `savehubd` 每行輸出一個事件，最後一行一定是 `finished`，包含 `exitCode`、`error`、`cancelled`（收到結束訊號或 `savehub daemon stop`）與 `checkedGames`。`watch --once` 被中斷而沒有做完時，若取消前已有衝突、離線或登入失效等錯誤，會保留該錯誤與退出碼；否則退出碼為 `1`。同步途中登入失效時退出碼為 `5`。
+- 開始監看前就失敗（例如參數錯誤、資料目錄被占用，或 `savehubd` 啟動時尚未登入）時，只有一行 `error` 與 `exitCode`，沒有 `event`。
 
 ```json
 {"event":"finished","exitCode":0,"error":null,"cancelled":false,"checkedGames":2}
@@ -146,6 +146,7 @@ savehub daemon stop                      # 等目前的同步結束後停止
   systemctl --user start savehubd
   ```
 
+- 停止時會等進行中的同步與 token 換發結束，最多 240 秒。逾時後 `systemctl stop` 會強制結束，下次啟動從中斷處復原；`savehub daemon stop` 則只回報尚未停止，不會強制結束。
 - 登入失效時 `savehubd` 以結束碼 5 結束，由 systemd 逐步拉長間隔重試。重新登入後以 `systemctl --user restart savehubd` 立即恢復。
 
 ### 變更偵測
@@ -153,7 +154,7 @@ savehub daemon stop                      # 等目前的同步結束後停止
 - 以 inotify 監看已綁定的目錄，收到事件後重新比對檔案大小與修改時間，靜止 `--debounce` 秒後才同步。
 - inotify 事件只用來喚醒掃描。即使沒有事件，仍每 30 秒掃描一次，涵蓋網路磁碟、mmap 寫入與以符號連結綁定的檔案。
 - 無法監看任一目錄時（例如超過 `fs.inotify.max_user_watches`，或磁碟尚未掛載），改為每 `--interval` 秒掃描，`savehub daemon status` 會顯示「定期掃描」。
-- 伺服器端變更以 `--poll` 秒輪詢（ADR-016）。前景 `watch`（不含 `--once`）與 `savehubd` 會另開一條 WebSocket；`Reload` 只提早輪詢，連線正常且上次輪詢成功時才把間隔放寬到 5 分鐘。斷線或輪詢失敗時恢復原本週期。輪詢仍是必要的 fallback。`--once` 不建立這條連線。
+- 伺服器端變更以 `--poll` 秒輪詢（ADR-016）。前景 `watch`（不含 `--once`）與 `savehubd` 會另開一條 WebSocket；`Reload` 只提早輪詢，連線正常且上次輪詢成功時才把間隔放寬到 5 分鐘，`--poll` 設得更長時維持原值。斷線或輪詢失敗時恢復原本週期。輪詢仍是必要的 fallback。`--once` 不建立這條連線。
 
 ### 安全性
 
@@ -167,6 +168,6 @@ savehub daemon stop                      # 等目前的同步結束後停止
 前景 `watch` 與 `savehubd` 以 `Arc<Engine>` 呼叫 `EventSubscriber::start_for_engine`，由獨立執行緒讀取通知：
 
 - `Reload`：只呼叫 `WatchControl::request_poll()`。遊戲清單的版本標記已涵蓋最新版、設定、衝突與缺檔，不依事件類型直接同步。
-- `StateChanged`：只在上次輪詢成功且狀態為已連線時，依 `recommended_poll_interval()` 放寬輪詢。
+- `StateChanged`：只在上次輪詢成功且狀態為已連線時，依 `recommended_poll_interval()` 放寬輪詢。發現登入失效時立即輪詢一次，由監看迴圈確認後結束。
 - 結束前呼叫 `shutdown()`。`--once` 不連線。
 - 封存：迴圈以輪詢得到的 `archivedAt` 暫停遊戲；WebSocket 提示只能讓輪詢提早，不可取代它。具名 `savehub daemon sync` 遇到封存遊戲會拒絕，不會排入同步。
