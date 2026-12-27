@@ -134,6 +134,12 @@ pub enum InterruptedAction {
 pub enum RestoreSource {
     Snapshot(String),
     Backup(String),
+    /// 只還原 snapshot 中的一個檔案；`target` 省略時由該版本的內容判斷，檔案目標的 `path` 是 `.`。
+    File {
+        snapshot: String,
+        target: Option<String>,
+        path: String,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -1243,6 +1249,8 @@ fn parse_restore(args: &[String]) -> Result<Command, CliError> {
     let mut game = None;
     let mut snapshot = None;
     let mut backup = None;
+    let mut target = None;
+    let mut path = None;
     let mut dry_run = false;
     let mut publish = false;
     let mut i = 0;
@@ -1251,6 +1259,8 @@ fn parse_restore(args: &[String]) -> Result<Command, CliError> {
         match flag {
             "--snapshot" => snapshot = Some(take_val(args, &mut i, "--snapshot", inline)?.to_string()),
             "--backup" => backup = Some(take_val(args, &mut i, "--backup", inline)?.to_string()),
+            "--path" => path = Some(take_val(args, &mut i, "--path", inline)?.to_string()),
+            "--target" => target = Some(take_val(args, &mut i, "--target", inline)?.to_string()),
             "--dry-run" | "--preview" => dry_run = true,
             "--publish" => publish = true,
             other if other.starts_with('-') => {
@@ -1272,10 +1282,26 @@ fn parse_restore(args: &[String]) -> Result<Command, CliError> {
     }
     let game = game.ok_or_else(|| {
         CliError::usage(
-            "用法：savehub restore <遊戲> (--snapshot <ID> | --backup <ID> | <Snapshot ID>) [--dry-run] [--publish] [--yes]",
+            "用法：savehub restore <遊戲> (--snapshot <ID> | --backup <ID> | <Snapshot ID>) [--path <檔案> [--target <key>]] [--dry-run] [--publish] [--yes]",
         )
     })?;
+    if target.is_some() && path.is_none() {
+        return Err(CliError::usage("--target 只能搭配 --path 使用"));
+    }
+    if path.is_some() && backup.is_some() {
+        return Err(CliError::usage("--path 只支援伺服器 snapshot，不支援本機備份"));
+    }
+    if path.is_some() && publish {
+        return Err(CliError::usage(
+            "單檔還原不可搭配 --publish（會發布整個舊版本）；請先還原到本機，再以 `savehub upload <遊戲> --from-held` 上傳",
+        ));
+    }
     let source = match (snapshot, backup) {
+        (Some(snapshot), None) if path.is_some() => RestoreSource::File {
+            snapshot,
+            target,
+            path: path.unwrap_or_default(),
+        },
         (Some(id), None) => RestoreSource::Snapshot(id),
         (None, Some(id)) => {
             if publish {
@@ -1847,10 +1873,16 @@ const HELP_RESTORE: &str = "\
 用法：
   savehub restore <遊戲> (--snapshot <ID> | --backup <ID> | <Snapshot ID>)
                   [--dry-run] [--publish] [--yes]
+  savehub restore <遊戲> --snapshot <ID> --path <檔案> [--target <key>]
+                  [--dry-run] [--yes]
 
 說明：
   先預覽檔案差異並確認本機內容未變，備份目前本機存檔後再套用目標版本。
   - 預設只還原到本機（不改動伺服器最新版與其他裝置）。
+  - --path 只還原該版本中的一個檔案，其他檔案不變；路徑相對於同步目標，區分大小寫，
+    單檔類型的目標請用 `.`。多個目標都有這個檔案時，以 --target 指定目標 key。
+  - 還原後進入保留狀態（Held），不會自動上傳，也不會被遠端新版覆蓋；
+    確認後以 `savehub upload <遊戲> --from-held` 上傳。
   - --dry-run 僅顯示差異不寫入磁碟。
   - --publish（僅限 snapshot）將指定版本同時發布為新的伺服器最新版，其他裝置會跟進。";
 
@@ -2085,6 +2117,23 @@ mod tests {
         assert!(validate_target_key("slot_1-a").is_ok());
         for bad in ["", "Save", "-save", "_save", "a/b", "a.b", &"a".repeat(65)] {
             assert!(validate_target_key(bad).is_err(), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn single_file_restore_needs_a_snapshot_and_never_publishes() {
+        assert!(matches!(
+            parse(&["restore", "g1", "s1", "--path", "sub/a.sav", "--target=save"]).unwrap().command,
+            Command::Restore { source: RestoreSource::File { target: Some(ref t), ref path, .. }, .. }
+                if t == "save" && path == "sub/a.sav"
+        ));
+        for bad in [
+            vec!["restore", "g1", "s1", "--path", "a", "--publish"],
+            vec!["restore", "g1", "--backup", "b1", "--path", "a"],
+            vec!["restore", "g1", "s1", "--target", "save"],
+            vec!["restore", "g1", "--path", "a"],
+        ] {
+            assert_eq!(parse(&bad).unwrap_err().code, exit_code::USAGE, "{bad:?}");
         }
     }
 

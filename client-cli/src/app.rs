@@ -4,8 +4,9 @@ use std::collections::{BTreeMap, HashSet};
 use std::path::{Path, PathBuf};
 
 use savehub_core::Error as CoreError;
-use savehub_core::api::{Api, Conflict, Game, Retention, Summary, SyncTarget, normalize_server};
-use savehub_core::engine::{ConflictView, Engine, Source, Status};
+use savehub_core::api::{Api, Conflict, Game, Retention, Snapshot, Summary, SyncTarget, normalize_server};
+use savehub_core::engine::{ConflictView, Engine, FileSource, Source, Status};
+use savehub_core::manifest::Files;
 use savehub_core::scanner::Kind;
 use savehub_core::store::Store;
 use serde::{Deserialize, Serialize};
@@ -2012,16 +2013,37 @@ fn cmd_restore(
     if publish && game.is_archived() {
         return Err(archived_error(&game));
     }
+    let mut file = None;
     let (source, label, snapshot_id_for_publish) = match source_arg {
-        RestoreSource::Snapshot(id) => (
-            Source::Snapshot { id: id.clone() },
-            format!("伺服器 snapshot {id}"),
-            Some(id),
-        ),
+        RestoreSource::File { snapshot, target, path } => {
+            let target_key = match target {
+                Some(key) => key,
+                None => find_file_target(&game_snapshot(ctx, &game, &snapshot)?.files(), &path)?,
+            };
+            let label = format!("伺服器 snapshot {snapshot} 的單一檔案「{path}」（目標 {target_key}）");
+            file = Some(FileSource {
+                snapshot_id: snapshot.clone(),
+                target_key,
+                path,
+            });
+            (Source::Snapshot { id: snapshot }, label, None)
+        }
+        RestoreSource::Snapshot(id) => {
+            game_snapshot(ctx, &game, &id)?;
+            (
+                Source::Snapshot { id: id.clone() },
+                format!("伺服器 snapshot {id}"),
+                Some(id),
+            )
+        }
         RestoreSource::Backup(id) => (Source::Backup { id: id.clone() }, format!("本機備份 {id}"), None),
     };
 
-    let preview = ctx.engine.preview(&game.id, &source)?;
+    // 兩種預覽的 token 互不通用，必須與下方的還原方式成對
+    let preview = match &file {
+        Some(file) => ctx.engine.preview_file(&game.id, file)?,
+        None => ctx.engine.preview(&game.id, &source)?,
+    };
     if dry_run {
         if ctx.global.json {
             return ui::print_json(&json!({
@@ -2032,6 +2054,20 @@ fn cmd_restore(
         }
         println!("預覽還原 {label} 到遊戲「{}」（--dry-run，不會寫入磁碟）：", game.name);
         ui::print_diff(&preview.targets);
+        return Ok(());
+    }
+
+    // 單檔已相同時核心只會接著執行一般同步，可能上傳其他變更，與使用者要求的還原無關
+    if file.is_some()
+        && preview
+            .targets
+            .values()
+            .all(|d| d.added.is_empty() && d.changed.is_empty() && d.removed.is_empty())
+    {
+        if ctx.global.json {
+            return ui::print_json(&json!({ "gameId": game.id, "restored": false, "unchanged": true }));
+        }
+        println!("本機檔案已與 {label} 相同，不需要還原。");
         return Ok(());
     }
 
@@ -2049,7 +2085,10 @@ fn cmd_restore(
         return Ok(());
     }
 
-    let status = ctx.engine.restore(&game.id, &source, &preview.token)?;
+    let status = match &file {
+        Some(file) => ctx.engine.restore_file(&game.id, file, &preview.token)?,
+        None => ctx.engine.restore(&game.id, &source, &preview.token)?,
+    };
     let restored = restore_applied(&status);
     let restore_outcome = finish_followup_status(ctx, &game, status, "本機還原完成")?;
     if let Some(err) = restore_outcome.err {
@@ -2116,6 +2155,34 @@ fn cmd_restore(
             );
         }
         Ok(())
+    }
+}
+
+/// 取得版本並確認屬於這款遊戲；整版還原時核心不檢查，貼錯 ID 會換成別款遊戲的存檔。
+fn game_snapshot(ctx: &AppContext, game: &Game, id: &str) -> Result<Snapshot, CliError> {
+    let snapshot = ctx.engine.api.snapshot(id)?;
+    if snapshot.game_id != game.id {
+        return Err(CliError::usage(format!("snapshot {id} 不屬於遊戲「{}」", game.name)));
+    }
+    Ok(snapshot)
+}
+
+/// 找出版本中唯一含有這個檔案的目標；有多個時由使用者指定，不可猜測。
+fn find_file_target(files: &Files, path: &str) -> Result<String, CliError> {
+    let keys: Vec<&str> = files
+        .iter()
+        .filter(|(_, entries)| entries.iter().any(|e| e.path == path))
+        .map(|(key, _)| key.as_str())
+        .collect();
+    match keys[..] {
+        [key] => Ok(key.to_string()),
+        [] => Err(CliError::general(format!(
+            "這個版本沒有檔案「{path}」；路徑相對於同步目標且區分大小寫"
+        ))),
+        _ => Err(CliError::usage(format!(
+            "多個同步目標都有檔案「{path}」，請以 --target 指定：{}",
+            keys.join("、")
+        ))),
     }
 }
 
@@ -2282,11 +2349,7 @@ fn cmd_export(
         (None, Some(latest)) => latest.id.clone(),
         (None, None) => return Err(CliError::general("此遊戲尚無任何版本可匯出")),
     };
-    let snapshot = ctx.engine.api.snapshot(&id)?;
-    if snapshot.game_id != game.id {
-        return Err(CliError::usage(format!("snapshot {id} 不屬於遊戲「{}」", game.name)));
-    }
-    let covered = snapshot.files();
+    let covered = game_snapshot(ctx, &game, &id)?.files();
     let missing: Vec<String> = ctx
         .engine
         .api
@@ -2672,6 +2735,26 @@ mod tests {
             exclude_patterns: vec![],
             bindings: vec![],
         }
+    }
+
+    #[test]
+    fn single_file_target_is_inferred_only_when_unambiguous() {
+        let entry = |path: &str| -> savehub_core::manifest::FileEntry {
+            serde_json::from_value(json!({
+                "path": path, "hash": "0".repeat(64), "size": 1, "modifiedAt": "2026-01-01T00:00:00Z"
+            }))
+            .unwrap()
+        };
+        let files = Files::from([
+            ("save".to_string(), vec![entry("a"), entry("sub/b")]),
+            ("extra".to_string(), vec![entry("a")]),
+            ("config".to_string(), vec![entry(".")]),
+        ]);
+        assert_eq!(find_file_target(&files, "sub/b").unwrap(), "save");
+        assert_eq!(find_file_target(&files, ".").unwrap(), "config");
+        let ambiguous = find_file_target(&files, "a").unwrap_err();
+        assert!(ambiguous.message.contains("extra、save"));
+        assert!(find_file_target(&files, "SUB/B").is_err());
     }
 
     #[test]
