@@ -71,14 +71,24 @@ func TestCheckEntries(t *testing.T) {
 	}
 }
 
+// 契約的 pattern 必須與實作接受相同的規則。
 func TestPortableGlob(t *testing.T) {
+	b, err := os.ReadFile("../../../api/openapi.yaml")
+	if err != nil {
+		t.Fatal(err)
+	}
+	m := regexp.MustCompile(`    GlobPattern:\n(?:      .*\n)*?      pattern: '(.*)'\n`).FindSubmatch(b)
+	if m == nil {
+		t.Fatal("GlobPattern not found")
+	}
+	spec := regexp.MustCompile(string(m[1]))
 	for _, p := range []string{"**/*", ".savehub/**", "*.sav", "**/*.tmp", "Save*.rvdata2", "www/save/*", "**/cache/**", "a*/b*", "存檔 01.dat"} {
-		if !portableGlob(p) {
+		if !portableGlob(p) || !spec.MatchString(p) {
 			t.Errorf("%q rejected", p)
 		}
 	}
-	for _, p := range []string{"", "**", "/**", "**/", "**/**", "a/**/b", "a**", "*a*", "a?", "[ab]", "*.{a,b}", `a\b`, "/a", "a/", "a//b"} {
-		if portableGlob(p) {
+	for _, p := range []string{"", "**", "/**", "**/", "**/**", "a/**/b", "a**", "*a*", "a?", "[ab]", "*.{a,b}", `a\b`, "/a", "a/", "a//b", "a\n//b", "a\n/"} {
+		if portableGlob(p) || spec.MatchString(p) {
 			t.Errorf("%q accepted", p)
 		}
 	}

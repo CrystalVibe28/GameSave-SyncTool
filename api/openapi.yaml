@@ -1820,7 +1820,7 @@ components:
       type: string
       minLength: 1
       maxLength: 256
-      pattern: '^(?!/|.*//|.*/$)(\*\*/)?[^*?\[\]{}\\/]*\*?[^*?\[\]{}\\/]*(/[^*?\[\]{}\\/]*\*?[^*?\[\]{}\\/]*)*(/\*\*)?$'
+      pattern: '^(\*\*/)?([^*/?\[\]{}\\]+\*?[^*/?\[\]{}\\]*|\*[^*/?\[\]{}\\]*)(/([^*/?\[\]{}\\]+\*?[^*/?\[\]{}\\]*|\*[^*/?\[\]{}\\]*))*(/\*\*)?$'
       description: |
         各平台解讀一致的 glob 子集，對相對於同步目標根目錄的路徑比對，不分大小寫：
 
@@ -2378,13 +2378,19 @@ components:
         includePatterns:
           type: array
           maxItems: 100
+          description: 每筆須符合 `GlobPattern`，或是此欄位原本就有的舊規則；其餘回 400 `validation_error`
           items:
-            $ref: "#/components/schemas/GlobPattern"
+            type: string
+            minLength: 1
+            maxLength: 256
         excludePatterns:
           type: array
           maxItems: 100
+          description: 每筆須符合 `GlobPattern`，或是此欄位原本就有的舊規則；其餘回 400 `validation_error`
           items:
-            $ref: "#/components/schemas/GlobPattern"
+            type: string
+            minLength: 1
+            maxLength: 256
 
     BindSyncTargetRequest:
       type: object
