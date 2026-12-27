@@ -44,6 +44,7 @@ type Server struct {
 	blobs   *blobstore.Store
 	uploads chan struct{}
 	limiter limiter
+	hub     hub
 
 	readyMu   sync.Mutex
 	readyAt   time.Time
@@ -56,6 +57,7 @@ func New(cfg Config, db *pgxpool.Pool, blobs *blobstore.Store) *Server {
 		// 同時上傳數 × MaxUploadBytes 應小於 MIN_FREE_BYTES，剩餘空間檢查才擋得住並發上傳
 		uploads: make(chan struct{}, 8),
 		limiter: limiter{limit: cfg.LoginPerMinute, hits: map[string]int{}},
+		hub:     hub{subs: map[*subscriber]bool{}},
 	}
 }
 
@@ -109,6 +111,7 @@ func (s *Server) routes() []route {
 		{"GET /api/v1/conflicts", false, s.listConflicts},
 		{"GET /api/v1/conflicts/{conflictId}", false, s.getConflict},
 		{"POST /api/v1/conflicts/{conflictId}/resolve", false, s.resolveConflict},
+		{"GET /api/v1/events", false, s.events},
 		{"GET /api/v1/health", true, s.health},
 		{"GET /api/v1/health/ready", true, s.ready},
 	}

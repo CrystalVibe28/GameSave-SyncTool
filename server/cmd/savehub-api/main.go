@@ -113,6 +113,11 @@ func serve(ctx context.Context, srv *server.Server) error {
 		// 讀寫期限由 handler 依進度延長；全域逾時會中斷大檔傳輸
 	}
 	go srv.RunCleanup(ctx)
+	eventsDone := make(chan struct{})
+	go func() {
+		defer close(eventsDone)
+		srv.RunEvents(ctx)
+	}()
 	failed := make(chan error, 1)
 	go func() { failed <- hs.ListenAndServe() }()
 	slog.Info("listening", "addr", hs.Addr, "version", server.Version)
@@ -124,7 +129,12 @@ func serve(ctx context.Context, srv *server.Server) error {
 	slog.Info("shutting down")
 	shutdown, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
-	return hs.Shutdown(shutdown)
+	err := hs.Shutdown(shutdown)
+	select {
+	case <-eventsDone: // Shutdown 不等待 WebSocket 連線
+	case <-shutdown.Done():
+	}
+	return err
 }
 
 func waitForDB(ctx context.Context, db *pgxpool.Pool) error {
