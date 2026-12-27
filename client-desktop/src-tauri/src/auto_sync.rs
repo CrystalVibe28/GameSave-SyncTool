@@ -10,6 +10,10 @@ use notify::event::{EventKind, ModifyKind};
 use notify::{RecommendedWatcher, RecursiveMode, Watcher};
 use savehub_core::api::Game;
 use savehub_core::engine::{Engine, Status};
+use savehub_core::events::{
+    ConnectionState, DEFAULT_CONNECTED_POLL_INTERVAL, DEFAULT_MAX_PENDING_EVENTS, EventConfig, EventNotice,
+    EventReceiver, EventSubscriber, ReloadPlan,
+};
 use savehub_core::manifest::fold;
 use savehub_core::scanner::Kind;
 use savehub_core::{APP_DIR, Error};
@@ -40,6 +44,8 @@ pub enum Message {
     Due(String),
     /// 使用者改了設定或登入狀態，立即重新輪詢。
     Refresh,
+    /// 登入成功；先前停止的即時通知可以重新連線一次。
+    LoggedIn,
 }
 
 /// 最近一次輪詢的結果與檔案監看狀態。
@@ -48,6 +54,62 @@ pub struct Remote {
     pub games: Vec<Game>,
     pub error: Option<String>,
     pub watcher_error: Option<String>,
+    /// 各遊戲的歷史版本或同步目標收到變更提示的次數，畫面據此重讀正在顯示的內容。
+    pub revisions: HashMap<String, u64>,
+}
+
+/// 即時通知（ADR-019）只用來提早輪詢；重連、退避與換 token 由 core 的背景執行緒處理。
+#[derive(Default)]
+struct Realtime {
+    connection: Option<(EventSubscriber, EventReceiver)>,
+}
+
+impl Realtime {
+    fn state(&self) -> Option<ConnectionState> {
+        self.connection.as_ref().map(|(subscriber, _)| subscriber.state())
+    }
+
+    /// `allowed` 在程式啟動與每次登入時各給一次連線機會，用掉後清除。
+    fn connect(&mut self, engine: &Arc<Engine>, allowed: &mut bool) {
+        if !*allowed {
+            return;
+        }
+        let state = self.state();
+        if can_start(state.as_ref()) {
+            // 先等舊連線的執行緒結束並釋放每裝置唯一的名額
+            self.connection = None;
+            self.connection = EventSubscriber::start_for_engine(engine.clone(), EventConfig::default()).ok();
+            *allowed = false;
+        } else if state.is_some_and(|s| s.is_connected()) {
+            *allowed = false;
+        }
+    }
+
+    /// 取出已過合併窗口的提示；沒有時為空。
+    fn hints(&self) -> ReloadPlan {
+        let mut hints = ReloadPlan::default();
+        if let Some((_, receiver)) = &self.connection {
+            while let Some(notice) = receiver.try_recv() {
+                if let EventNotice::Reload(plan) = notice {
+                    hints.merge(plan, DEFAULT_MAX_PENDING_EVENTS);
+                }
+            }
+        }
+        hints
+    }
+}
+
+/// 進行中的連線會自行跟上新的 token，不需重建；登出、被取代（4409）或舊版 server 才會停止。
+fn can_start(state: Option<&ConnectionState>) -> bool {
+    state.is_none_or(ConnectionState::is_stopped)
+}
+
+/// 只有即時通知與上次輪詢都正常時才放寬輪詢。
+fn poll_interval(realtime: Option<&ConnectionState>, online: bool) -> Duration {
+    match realtime {
+        Some(state) if online => state.recommended_poll_interval(POLL, DEFAULT_CONNECTED_POLL_INTERVAL),
+        _ => POLL,
+    }
 }
 
 /// 缺檔旗標也放進標記：最新版 id 不變但開始或停止缺檔時都要重新觸發檢查。
@@ -155,6 +217,10 @@ pub fn run(
     // 同一個衝突只通知一次，未解決前每次完整掃描都會再遇到它
     let mut notified: HashSet<String> = HashSet::new();
     let mut next_poll = Instant::now();
+    // 監看的重掛與重建不隨輪詢放寬，外接碟接回後仍能在一分鐘內恢復
+    let mut next_watch = Instant::now();
+    let mut realtime = Realtime::default();
+    let mut connect_allowed = true;
     let mut rebuild_requested = false;
     let mut next_rebuild = Instant::now();
     loop {
@@ -187,12 +253,25 @@ pub fn run(
                     next_poll = Instant::now();
                 }
                 Ok(Message::Refresh) => next_poll = Instant::now(),
+                Ok(Message::LoggedIn) => {
+                    connect_allowed = true;
+                    next_poll = Instant::now();
+                }
                 Err(RecvTimeoutError::Timeout) => break,
                 Err(RecvTimeoutError::Disconnected) => return,
             }
             message = messages.recv_timeout(Duration::ZERO);
         }
+        realtime.connect(&engine, &mut connect_allowed);
+        let hints = realtime.hints();
+        let connection = realtime.state();
         let now = Instant::now();
+        if !hints.is_empty() {
+            next_poll = now;
+        } else if !connection.as_ref().is_some_and(ConnectionState::is_connected) {
+            // 斷線時不等放寬後的輪詢
+            next_poll = next_poll.min(now + POLL);
+        }
         let mut roots_reconcile = false;
         if !removed_or_renamed.is_empty() {
             // 目錄在兩次輪詢間被刪除又重建時，root.exists() 會恢復 true；收到根目錄本身的移除或改名事件必須先卸載舊監看
@@ -210,7 +289,8 @@ pub fn run(
         }
         let do_poll = now >= next_poll;
         let do_rebuild = should_rebuild(rebuild_requested, watcher.is_some(), now, next_rebuild);
-        if do_poll || do_rebuild || roots_reconcile {
+        if do_poll || do_rebuild || roots_reconcile || now >= next_watch {
+            next_watch = now + POLL;
             let wanted = engine.watch_paths().unwrap_or_default();
             if do_rebuild {
                 watcher = create_watcher(&sender).ok();
@@ -238,10 +318,14 @@ pub fn run(
             watched = wanted;
 
             if do_poll {
-                next_poll = now + POLL;
                 let was_online = remote.lock().unwrap_or_else(|e| e.into_inner()).error.is_none();
                 poll(&engine, &remote);
-                let online = remote.lock().unwrap_or_else(|e| e.into_inner()).error.is_none();
+                let online = {
+                    let mut r = remote.lock().unwrap_or_else(|e| e.into_inner());
+                    note_hints(&mut r, &hints);
+                    r.error.is_none()
+                };
+                next_poll = now + poll_interval(connection.as_ref(), online);
                 if !was_online && online {
                     // 重連成功：清掉失敗退避（包含一小時的退避），下一輪立即重試
                     last.retain(|_, l| l.failures == 0 && !l.writing);
@@ -309,6 +393,15 @@ pub fn run(
                     next_retry: at + retry_delay(failures, outcome.writing),
                 },
             );
+        }
+    }
+}
+
+/// 只記下畫面該重讀哪些遊戲；是否同步仍由輪詢結果與各遊戲的自動同步設定決定。
+fn note_hints(remote: &mut Remote, hints: &ReloadPlan) {
+    for game in &remote.games {
+        if hints.needs_targets_reload(&game.id) || hints.needs_snapshots_reload(&game.id) {
+            *remote.revisions.entry(game.id.clone()).or_default() += 1;
         }
     }
 }
@@ -679,10 +772,9 @@ mod tests {
         ));
     }
 
-    #[test]
-    fn missing_blob_flag_change_updates_marker() {
-        let game = |missing: bool| Game {
-            id: "g1".into(),
+    fn game(id: &str, missing: bool) -> Game {
+        Game {
+            id: id.into(),
             name: "game".into(),
             config_version: 1,
             latest: None,
@@ -690,8 +782,67 @@ mod tests {
             has_missing_blobs: missing,
             deleted_at: None,
             archived_at: None,
-        };
+        }
+    }
+
+    #[test]
+    fn missing_blob_flag_change_updates_marker() {
+        let game = |missing| game("g1", missing);
         assert_ne!(marker(&game(false)), marker(&game(true)));
         assert_eq!(marker(&game(true)), marker(&game(true)));
+    }
+
+    #[test]
+    fn polling_relaxes_only_while_realtime_and_rest_both_work() {
+        use savehub_core::events::{DisconnectReason, StopReason};
+        let connected = ConnectionState::Connected;
+        let dropped = ConnectionState::Reconnecting {
+            reason: DisconnectReason::Network,
+            retry_after: Duration::from_secs(1),
+            attempt: 0,
+        };
+        let replaced = ConnectionState::Stopped(StopReason::ReplacedByNewerConnection);
+        assert_eq!(poll_interval(Some(&connected), true), DEFAULT_CONNECTED_POLL_INTERVAL);
+        assert_eq!(poll_interval(Some(&connected), false), POLL);
+        assert_eq!(poll_interval(Some(&dropped), true), POLL);
+        assert_eq!(poll_interval(Some(&replaced), true), POLL);
+        assert_eq!(poll_interval(None, true), POLL);
+
+        // 進行中的連線不重建；停止後要等使用者再次登入
+        assert!(can_start(None));
+        assert!(can_start(Some(&replaced)));
+        assert!(!can_start(Some(&connected)));
+        assert!(!can_start(Some(&dropped)));
+    }
+
+    #[test]
+    fn hints_only_refresh_views_and_never_make_a_game_due() {
+        use savehub_core::events::ChangeEvent;
+        let mut remote = Remote {
+            games: vec![game("g1", false), game("g2", false)],
+            ..Remote::default()
+        };
+        let mut hints = ReloadPlan::default();
+        hints.push(ChangeEvent::SnapshotChanged { game_id: "g1".into() }, 8);
+        note_hints(&mut remote, &hints);
+        assert_eq!(remote.revisions.get("g1"), Some(&1));
+        assert_eq!(remote.revisions.get("g2"), None);
+
+        hints.push(ChangeEvent::Resync, 8);
+        note_hints(&mut remote, &hints);
+        assert_eq!(remote.revisions.get("g1"), Some(&2));
+        assert_eq!(remote.revisions.get("g2"), Some(&1));
+
+        // 標記沒變就不同步：提示本身不能觸發下載或上傳
+        let now = Instant::now();
+        let current = marker(&remote.games[0]);
+        let last = Last {
+            marker: current.clone(),
+            at: now,
+            failures: 0,
+            writing: false,
+            next_retry: now,
+        };
+        assert!(!due_game(None, Some(&last), true, &current, now));
     }
 }

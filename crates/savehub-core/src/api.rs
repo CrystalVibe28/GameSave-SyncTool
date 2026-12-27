@@ -2,7 +2,8 @@ use std::collections::HashSet;
 use std::fs::{self, File};
 use std::io::{Read, Seek, SeekFrom};
 use std::path::Path;
-use std::sync::{Mutex, MutexGuard};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, Weak};
 use std::time::{Duration, Instant};
 
 use jiff::Timestamp;
@@ -181,11 +182,26 @@ struct Session {
     access: Option<(String, Instant)>,
 }
 
+type AuthListener = Weak<dyn Fn() + Send + Sync>;
+
+/// 確保同一個 `Api` 實例（每台裝置）同時至多只有一條進行中的即時通知連線。
+pub(crate) struct EventSlotGuard(Arc<AtomicBool>);
+
+impl Drop for EventSlotGuard {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::Release);
+    }
+}
+
 pub struct Api {
     agent: Agent,
     tokens: Box<dyn TokenStore>,
     /// refresh 會同時換掉兩個 token，持有此鎖才能送出，避免同時換發而被登出。
     session: Mutex<Session>,
+    /// 每次登入、換新或登出遞增，供即時通知連線偵測認證狀態改變。
+    auth_generation: AtomicU64,
+    auth_listeners: Mutex<Vec<AuthListener>>,
+    event_slot: Arc<AtomicBool>,
 }
 
 const JSON_LIMIT: u64 = 64 << 20;
@@ -238,6 +254,9 @@ impl Api {
             agent,
             tokens,
             session: Mutex::new(Session { server, access: None }),
+            auth_generation: AtomicU64::new(0),
+            auth_listeners: Mutex::new(Vec::new()),
+            event_slot: Arc::new(AtomicBool::new(false)),
         }
     }
 
@@ -257,6 +276,51 @@ impl Api {
     #[cfg(test)]
     pub(crate) fn set_test_access_token(&self, token: &str) {
         self.session().access = Some((token.into(), Instant::now() + Duration::from_secs(300)));
+    }
+
+    /// 每次登入、refresh 換新或登出後遞增；不含任何機密內容，可供即時通知偵測 token 異動。
+    pub fn auth_generation(&self) -> u64 {
+        self.auth_generation.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn event_access(&self, rejected: Option<&str>) -> Result<(String, String, u64)> {
+        self.access_with_generation(rejected)
+    }
+
+    pub(crate) fn acquire_event_slot(&self) -> Result<EventSlotGuard> {
+        self.event_slot
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .map_err(|_| Error::Invalid("此裝置已存在進行中的即時通知連線".into()))?;
+        Ok(EventSlotGuard(Arc::clone(&self.event_slot)))
+    }
+
+    pub(crate) fn subscribe_auth_changes(&self, listener: AuthListener) {
+        let mut listeners = self.auth_listeners.lock().unwrap_or_else(|e| e.into_inner());
+        listeners.retain(|weak| weak.strong_count() > 0);
+        listeners.push(listener);
+    }
+
+    fn bump_auth_generation(&self) -> u64 {
+        self.auth_generation.fetch_add(1, Ordering::AcqRel) + 1
+    }
+
+    fn notify_auth_changed(&self) {
+        let callbacks: Vec<Arc<dyn Fn() + Send + Sync>> = {
+            let mut listeners = self.auth_listeners.lock().unwrap_or_else(|e| e.into_inner());
+            let mut live = Vec::with_capacity(listeners.len());
+            listeners.retain(|weak| {
+                if let Some(cb) = weak.upgrade() {
+                    live.push(cb);
+                    true
+                } else {
+                    false
+                }
+            });
+            live
+        };
+        for cb in callbacks {
+            cb();
+        }
     }
 
     fn keep(&self, session: &mut Session, t: Tokens) -> Result<()> {
@@ -282,58 +346,95 @@ impl Api {
             "username": username, "password": password, "installationId": installation_id,
             "deviceName": device_name, "platform": platform,
         });
-        let mut session = self.session();
-        let response = self.send(&server, Method::POST, "/auth/login", None, Some(&body))?;
-        let login: LoginResponse = read(response)?;
-        session.server = server;
-        self.keep(&mut session, login.tokens)?;
-        Ok(login.device.id)
+        let device_id = {
+            let mut session = self.session();
+            let response = self.send(&server, Method::POST, "/auth/login", None, Some(&body))?;
+            let login: LoginResponse = read(response)?;
+            session.server = server;
+            self.keep(&mut session, login.tokens)?;
+            self.bump_auth_generation();
+            login.device.id
+        };
+        self.notify_auth_changed();
+        Ok(device_id)
     }
 
     pub fn logout(&self) -> Result<()> {
-        let mut session = self.session();
-        if let Some(token) = self.tokens.load() {
-            // 離線時仍可登出；伺服器上的 session 會自行過期或由其他裝置撤銷
-            let _ = self.send(
-                &session.server,
-                Method::POST,
-                "/auth/logout",
-                None,
-                Some(&json!({ "refreshToken": token })),
-            );
-        }
-        session.access = None;
-        self.tokens.save(None).map_err(Error::Invalid)
+        let result = {
+            let mut session = self.session();
+            if let Some(token) = self.tokens.load() {
+                // 離線時仍可登出；伺服器上的 session 會自行過期或由其他裝置撤銷
+                let _ = self.send(
+                    &session.server,
+                    Method::POST,
+                    "/auth/logout",
+                    None,
+                    Some(&json!({ "refreshToken": token })),
+                );
+            }
+            session.access = None;
+            let saved = self.tokens.save(None).map_err(Error::Invalid);
+            self.bump_auth_generation();
+            saved
+        };
+        self.notify_auth_changed();
+        result
     }
 
     /// 取得可用的 access token；`rejected` 是剛被 server 拒絕的那個。
     fn access(&self, rejected: Option<&str>) -> Result<(String, String)> {
-        let mut session = self.session();
-        if let Some((token, expires)) = &session.access
-            && *expires > Instant::now()
-            && rejected != Some(token)
-        {
-            return Ok((session.server.clone(), token.clone()));
-        }
-        let refresh = self.tokens.load().ok_or(Error::LoggedOut)?;
-        let response = self.send(
-            &session.server,
-            Method::POST,
-            "/auth/refresh",
-            None,
-            Some(&json!({ "refreshToken": refresh })),
-        )?;
-        match read::<Tokens>(response) {
-            Ok(tokens) => self.keep(&mut session, tokens)?,
-            Err(Error::Api { status: 401, .. }) => {
-                session.access = None;
-                self.tokens.save(None).map_err(Error::Invalid)?;
-                return Err(Error::LoggedOut);
+        let (server, token, _) = self.access_with_generation(rejected)?;
+        Ok((server, token))
+    }
+
+    /// 取得可用的 access token 與目前的 session 世代；`rejected` 是剛被 server 拒絕的那個。
+    fn access_with_generation(&self, rejected: Option<&str>) -> Result<(String, String, u64)> {
+        let mut notify = false;
+        let result = {
+            let mut session = self.session();
+            if session.server.trim().is_empty() {
+                Err(Error::LoggedOut)
+            } else if let Some((token, expires)) = &session.access
+                && *expires > Instant::now()
+                && rejected != Some(token)
+            {
+                Ok((
+                    session.server.clone(),
+                    token.clone(),
+                    self.auth_generation.load(Ordering::Acquire),
+                ))
+            } else {
+                let refresh = self.tokens.load().ok_or(Error::LoggedOut)?;
+                let response = self.send(
+                    &session.server,
+                    Method::POST,
+                    "/auth/refresh",
+                    None,
+                    Some(&json!({ "refreshToken": refresh })),
+                )?;
+                match read::<Tokens>(response) {
+                    Ok(tokens) => {
+                        self.keep(&mut session, tokens)?;
+                        let generation = self.bump_auth_generation();
+                        notify = true;
+                        let token = session.access.as_ref().map(|a| a.0.clone()).ok_or(Error::LoggedOut)?;
+                        Ok((session.server.clone(), token, generation))
+                    }
+                    Err(Error::Api { status: 401, .. }) => {
+                        session.access = None;
+                        self.tokens.save(None).map_err(Error::Invalid)?;
+                        self.bump_auth_generation();
+                        notify = true;
+                        Err(Error::LoggedOut)
+                    }
+                    Err(e) => Err(e),
+                }
             }
-            Err(e) => return Err(e),
+        };
+        if notify {
+            self.notify_auth_changed();
         }
-        let token = session.access.as_ref().map(|a| a.0.clone()).ok_or(Error::LoggedOut)?;
-        Ok((session.server.clone(), token))
+        result
     }
 
     fn send(
@@ -1364,6 +1465,49 @@ mod tests {
         let err = api_for(url).download(&entry, &corrupt).unwrap_err();
         assert!(matches!(err, Error::Network(_)));
         assert!(!corrupt.exists());
+        handle.join().unwrap();
+    }
+
+    #[test]
+    fn event_slot_allows_only_one_active_connection_per_api() {
+        let api = api_for("http://127.0.0.1:9".into());
+        let first = api.acquire_event_slot().unwrap();
+        assert!(api.acquire_event_slot().is_err());
+        drop(first);
+        let second = api.acquire_event_slot().unwrap();
+        drop(second);
+    }
+
+    #[test]
+    fn auth_generation_and_listeners_notify_on_refresh_and_logout() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let (url, handle) = spawn_mock(vec![
+            http_reply(
+                "200 OK",
+                &[("Content-Type", "application/json")],
+                br#"{"accessToken":"new-access","refreshToken":"new-refresh","expiresIn":900}"#,
+            ),
+            http_reply("204 No Content", &[], b""),
+        ]);
+        let api = api_for(url);
+        let hits = Arc::new(AtomicUsize::new(0));
+        let hits_cb = Arc::clone(&hits);
+        let listener: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
+            hits_cb.fetch_add(1, Ordering::SeqCst);
+        });
+        api.subscribe_auth_changes(Arc::downgrade(&listener));
+
+        let g0 = api.auth_generation();
+        let (_, token, g1) = api.event_access(Some("test-token")).unwrap();
+        assert_eq!(token, "new-access");
+        assert!(g1 > g0);
+        assert_eq!(hits.load(Ordering::SeqCst), 1);
+
+        api.logout().unwrap();
+        assert!(api.auth_generation() > g1);
+        assert_eq!(hits.load(Ordering::SeqCst), 2);
         handle.join().unwrap();
     }
 }
