@@ -9,16 +9,48 @@ SaveHub 的 Forgejo Actions 定義放在 [`.forgejo/workflows/`](../.forgejo/wor
 | 檔案 | 用途 | 觸發 |
 | --- | --- | --- |
 | [`ci.yml`](../.forgejo/workflows/ci.yml) | OpenAPI lint、Go server 測試、Rust workspace 測試 | 僅手動 |
+| [`e2e.yml`](../.forgejo/workflows/e2e.yml) | 自備 PostgreSQL 與測試 server 的 Rust 同步 E2E | 僅手動 |
 | [`desktop.yml`](../.forgejo/workflows/desktop.yml) | Windows/Tauri 前端建置與桌面端測試 | 僅手動 |
-| [`android.yml`](../.forgejo/workflows/android.yml) | Android debug APK 組裝 | 僅手動 |
+| [`android.yml`](../.forgejo/workflows/android.yml) | 明確使用 JDK 17 與 Android SDK 35 組裝 debug APK | 僅手動 |
 | [`cli.yml`](../.forgejo/workflows/cli.yml) | Linux CLI 測試與 release 建置 | 僅手動 |
-| [`package.yml`](../.forgejo/workflows/package.yml) | 在 runner 工作區產生 server 執行檔、Linux CLI 壓縮檔與 Android debug APK | 僅手動 |
+| [`image.yml`](../.forgejo/workflows/image.yml) | 依 `server/Dockerfile` 本機建置映像且不推送 | 僅手動 |
+| [`package.yml`](../.forgejo/workflows/package.yml) | 產生 server 執行檔、Linux CLI 壓縮檔、Android debug APK，以及 Windows NSIS | 僅手動 |
 
-`package.yml` 不上傳套件庫、不建立 Forgejo Release、不推送容器映像。Windows NSIS 安裝檔不在 Linux container job 內建置，見 [發行與封裝](release.md)。
+各 job 的工作區彼此獨立。手動流程若有產物，會上傳成 **Forgejo 站內 artifact**，只供該次執行在站內取回。這不是公開 Release，也不會推到套件庫或映像庫。
+
+沒有 runner、runner 不能跑對應標籤，或站內 artifact 儲存不可用時，無法取回產物。這些限制目前都成立。
+
+## Rust 一般測試與 E2E
+
+`crates/savehub-core/tests/sync.rs` 在未設定 `SAVEHUB_TEST_URL` 時會印出略過訊息並直接返回。`ci.yml` 的 `rust` job 與本機未設該變數的 `cargo test --workspace` 都屬這類一般測試：job 成功**只代表未做 E2E 的測試通過**，同步測試被靜默略過，不可算 E2E 成功。
+
+要跑同步 E2E，必須手動觸發 [`e2e.yml`](../.forgejo/workflows/e2e.yml)。該 job 會：
+
+1. 啟動獨立 PostgreSQL 18 服務。
+2. 以 `ALLOW_REGISTRATION=true`、`LOGIN_PER_MINUTE=100000`、`MAX_UPLOAD_BYTES=1048576` 啟動測試 server。
+3. 設定必要的 `SAVEHUB_TEST_URL`。
+4. 執行 `cargo test -p savehub-core`。
+5. 若輸出仍出現「未設定 SAVEHUB_TEST_URL，略過」，job 失敗。
+
+無條件略過或缺少 `SAVEHUB_TEST_URL` 都不可視為成功。
+
+## Android job 環境
+
+`client-android/app/build.gradle.kts` 使用 `jvmToolchain(17)`。Android SDK 35 映像未必含 JDK 17，也未必含 checkout 所需的 Node。因此 `android.yml` 與 `package.yml` 的 Android job 改用 `node:24-bookworm`，再明確安裝並檢查 JDK 17，以及 Android SDK 35。
+
+這些安裝步驟尚未在 runner 上驗證。
+
+## 映像檢查
+
+[`image.yml`](../.forgejo/workflows/image.yml) 在 runner 本機執行 `docker build -t savehub-api:ci-check ./server`，接著 `docker image inspect`。不登入、不推送。此 job 不使用 Linux 服務容器，因為建置需要 runner 上的 Docker；沒有 Docker 時會失敗。
+
+## Windows NSIS
+
+[`package.yml`](../.forgejo/workflows/package.yml) 的 `windows-nsis` job 使用 `runs-on: windows`，執行 `npm run tauri build`，再把 NSIS 輸出收成站內 artifact。目前沒有 Windows runner。該 job 需要 Node 24、Rust、MSVC 與 WebView2，且不做程式碼簽章。Linux container job 不能代替它。
 
 ## 手動觸發
 
-有 runner 之後，在 Forgejo 的 Actions 頁選擇對應 workflow，再選 `Run workflow`。沒有 runner 時，手動觸發只會排隊或失敗，不會產出可交付檔案。
+有 runner 之後，在 Forgejo 的 Actions 頁選擇對應 workflow，再選 `Run workflow`。完成後到該次執行頁下載站內 artifact。沒有 runner 時，手動觸發只會排隊或失敗，不會產出可交付檔案。
 
 在補上 runner 之前：
 
@@ -31,18 +63,19 @@ SaveHub 的 Forgejo Actions 定義放在 [`.forgejo/workflows/`](../.forgejo/wor
 確認已有可用 runner 後，才把需要的 workflow 加回自動觸發，並依計劃加上 path filter，避免只改文件也建置：
 
 - `ci.yml`：`api/`、`server/`、`crates/`、`client-cli/`、`Cargo.toml`、`Cargo.lock`、`.spectral.yaml`
+- `e2e.yml`：維持手動，避免在沒有測試 server 時誤判成功
 - `desktop.yml`：`client-desktop/`、`crates/`
 - `android.yml`：`client-android/`
 - `cli.yml`：`client-cli/`、`crates/`、`Cargo.toml`、`Cargo.lock`
-- `package.yml`：維持手動，避免誤產封裝檔
+- `image.yml`、`package.yml`：維持手動
 
-恢復自動觸發前，先用手動觸發確認各 job 能在實際 runner 映像上完成。未跑過的 job 不要寫成已通過。
+恢復自動觸發前，先用手動觸發確認各 job 能在實際 runner 上完成。未跑過的 job 不要寫成已通過。一般 `rust` job 通過也不要寫成 E2E 已通過。
 
 ## 維護注意事項
 
-- Job 目前使用 `runs-on: docker`。更換 runner 標籤前，先確認標籤與容器映像都存在。
+- Linux job 目前使用 `runs-on: docker`。Windows NSIS 使用 `runs-on: windows`。更換標籤前，先確認標籤與環境都存在。
 - `ci.yml` 的 server job 需要 PostgreSQL 服務與 `TEST_DATABASE_URL`。
-- Android job 使用 JDK 17 與 Android SDK 35，對應 `client-android/` 的 Gradle Wrapper。
-- Linux CLI 仍可能由其他工作補齊指令；`cli.yml` 與 `package.yml` 只假設 workspace 套件名稱為 `savehub-cli`。
+- `e2e.yml` 需要另一組獨立 PostgreSQL、可寫入的 blob 目錄，以及已啟動的測試 server。
+- Linux CLI 仍可能由其他工作補齊指令；產物檔名待後續確認，目前暫用 `savehub-cli`。
 - 不要把 secret、keystore、`.env` 或真實存檔寫進 workflow。
 - 安裝包簽章、自動更新與對外發布不在目前範圍。
