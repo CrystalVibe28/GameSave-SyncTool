@@ -81,3 +81,10 @@
 以 `client-android/` 為獨立 Gradle 專案，使用 JDK 17、Gradle Wrapper 8.11.1、Android SDK 35，最低支援 Android 8.0（API 26）。
 
 同步只在使用者操作時進行，不會在背景排程。完整範圍見 [Android 客戶端計畫](../plan/03-platforms/client-android.md)。
+
+## 測試來源
+
+- JVM 單元測試在 `app/src/test/`，涵蓋路徑規則、篩選、清單比對、還原計劃與 blob 讀寫。使用小型假資料。
+- 裝置端回歸測試在 `app/src/androidTest/`，假 SAF 供應者放在 `app/src/debug/`，與測試同屬應用程式進程。用來檢查掃描中止、授權失效、清單不完整、讀取中斷，以及還原前備份、中斷復原與保留份數。
+- Room 具體遷移測試待平行的 Android 復原分支整合後另補，目前資料庫版本仍以本分支的 master 為準。
+- 手動 CI 見 [`.forgejo/workflows/android.yml`](../.forgejo/workflows/android.yml)。裝置測試需要模擬器或實機，目前 workflow 只組裝測試 APK，不代表裝置測試已執行。
