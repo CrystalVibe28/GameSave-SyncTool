@@ -7,7 +7,7 @@
 - **預設無限制**：資料庫欄位 `users.quota_bytes` 預設為 `NULL`，既有帳號與新建帳號在未設定前均不受配額限制。
 - **使用者隔離**：每位使用者的配額上限、去重用量、並發上傳預留鎖皆互相獨立，不跨使用者去重，也不互相影響或阻塞。
 - **與實體磁碟空間分離**：配額屬帳號政策上限，超額回傳 `403 Forbidden`（錯誤碼 `quota_exceeded`，client 不應自動重試）；NAS 實體磁碟空間不足仍維持 `507 Insufficient Storage`（`storage_full`）。
-- **單一實例假設**：沿用伺服端單一 API 實例模型，以程序內 per-user 鎖與 PostgreSQL `users FOR UPDATE` 共同保證並行一致。
+- **單一實例假設**：沿用伺服端單一 API 實例模型，以程序內 per-user 鎖與 PostgreSQL `users FOR NO KEY UPDATE` 共同保證並行一致，且嚴格遵守「先取記憶體鎖、再取 DB 連線」的鎖序，避免小連線池下與資料庫互等。
 
 ## 資料庫遷移
 
@@ -34,7 +34,7 @@ SELECT coalesce(sum(size), 0)::bigint FROM blobs WHERE user_id = $1
    - **軟刪除遊戲**與**保留策略淘汰（`trashed`）snapshot** 在 `PURGE_GRACE_DAYS`（預設 7 天）寬限期內所引用的 blob。
    - 失去所有 snapshot 引用後、尚未超過 `PURGE_GRACE_DAYS` 寬限期而尚未被清理的無引用 blob（`unreferenced_since` 尚未到期）。
 3. **包含待修復的 `missing = true` 記錄**：磁碟遺失或 `verify` 偵測損壞後標記為 `missing = true` 的 blob 仍保留於 `blobs` 表中，因此持續計入 `quotaUsedBytes`，直到由裝置補傳修復，或因不再被引用並經清理刪除該資料列。
-4. **不包含未提交暫存檔**：`.tmp/` 中因斷線中斷或尚未完成的暫存檔不計入 `quotaUsedBytes`，僅於 HTTP 上傳請求執行期間由程序內預留表短暫控管，避免單次網路中斷鎖死使用者配額。
+4. **未提交部分檔受配額保護**：`GET /api/v1/storage` 的 `quotaUsedBytes` 僅統計已入庫 `blobs`（即使儲存區暫時 `unavailable` 仍可由 PostgreSQL 回報）；實際上傳預留（`reserveBlobQuota`）時會額外計入同一使用者於 `.tmp/` 下其他 hash 的 `.part` 檔案實際大小（進行中者取預留量與 `.part` 大小的較大值，不重複扣算），確保即使多次中斷或重啟後，`.tmp/` 與 `blobs` 總磁碟用量也不會突破配額。若因舊的閒置部分檔造成超額，系統會先以 `TryLock` 清除該使用者閒置的部分檔後再重算，避免殘檔鎖死正常上傳。
 
 ### `GET /api/v1/storage` 欄位對照
 
@@ -82,24 +82,30 @@ docker compose -f deploy/compose.yaml exec savehub-api savehub-api user clear-qu
 
 ### 1. Snapshot 預檢（`POST /api/v1/games/{gameId}/snapshots`）
 
-- 建立 `pending` snapshot 前，先統計本次 manifest 中所有去重後的 `hash` 並比對 `blobs` 表，計算真正新增的位元組數（已存在或 `missing = true` 待修復且大小未增加者不重複扣算）。
+- 進入 DB 交易前先讀取該使用者目前其他進行中上傳的預留量（排除本次 manifest 自身 hash），避免已佔用 DB 連線時再等待 per-user 配額鎖而造成連線池互等。
+- 交易內建立 `pending` snapshot 前，統計本次 manifest 中所有去重後的 `hash` 並比對 `blobs` 表，計算真正新增的位元組數（已存在或 `missing = true` 待修復且大小未增加者不重複扣算）。
 - 若 `quotaUsedBytes + inFlightOther + needed > quotaBytes`，立即回傳 `403 quota_exceeded`，**不建立 `pending` snapshot**，也不會提前修改既有的 `pending` 狀態或 `blobs.unreferenced_since`，避免產生殘留資料與半套已上傳檔案。
 - 若新增容量為 `0`（例如內容完全去重、發布歷史版本、解決衝突、或僅修復既有的 `missing` blob），即使已達上限或高於上限仍放行。
 
 ### 2. 並行上傳與分段上傳（`PUT /api/v1/blobs/{hash}`）
 
-- **寫前預留（`reserveBlobQuota`）**：
-  - 於持有 `s.blobs.TryLock(k)` 後，鎖定該使用者的程序內 `quotaTracker` 狀態，查詢 DB 配額與 `quotaUsedBytes`，加計同一使用者**其他進行中 hash** 的預留量，再檢查此次完整檔案大小 `total`（`Content-Range` 宣告的總大小或整檔 `Content-Length`）對應的新增需求 `delta`。
-  - 分段上傳每一段皆以同一個 `total` 評估且排除自身 `hash`，不會因多段傳輸而重複扣算；若第一段即宣告超額，在寫入任何暫存資料前即回 `403 quota_exceeded`。
-  - 若分段中途因其他檔案先提交或管理員調降配額導致後續分段超額，回傳 `403 quota_exceeded` 並立即呼叫 `s.blobs.Discard(k)` 清除 `.part` 與 `.state` 暫存，避免殘留。
+- **寫前預留與部分檔控管（`reserveBlobQuota`）**：
+  - 於持有 `s.blobs.TryLock(k)` 後，鎖定該使用者的程序內 `quotaTracker` 狀態，查詢 DB 配額與 `quotaUsedBytes`，並加計同一使用者**其他 hash** 的暫時佔用：進行中的 hash 取「預留量與磁碟 `.part` 實際大小」的較大值（避免重複扣算），其餘閒置 `.part` 計入實際大小（重啟後同樣生效）。
+  - 若因閒置 `.part` 造成超額且扣除閒置部分檔後可容納此次上傳，會先以 `EvictIdlePartials`（逐一 `TryLock`）清除該使用者閒置的部分檔再重算；正在上傳中（持有 `TryLock`）的其他 hash 不會被誤清。
+  - 分段上傳每一段皆以同一個完整 `total` 評估且排除自身 `hash`，不會因多段傳輸而重複扣算；若第一段即宣告超額，在寫入任何暫存資料前即回 `403 quota_exceeded`。
+  - 若分段中途因其他檔案先提交或管理員調降配額導致後續分段超額，回傳 `403 quota_exceeded` 並立即呼叫 `s.blobs.Discard(k)`（先驗證儲存區掛載）清除 `.part`、`.state` 與 `.state.new`，避免殘留。
+- **傳輸續期與落盤前待刪意圖**：
+  - 保留 `uploadBody`（`slowReader`）於大檔傳輸期間定期續期等待中的 `pending` snapshot。
+  - 最後一段在呼叫 `s.blobs.Append` 改名落盤前先寫入 `blob_deletions` 待刪記錄，確保崩潰或寫庫失敗時已落盤檔案仍可由清理任務安全回收。
 - **原子提交複驗（`commitBlobWithQuota`）**：
-  - 檔案通過 SHA-256 驗證並改名落盤後，在同一把 per-user 鎖內開啟交易並以 `SELECT quota_bytes FROM users WHERE id = $1 FOR UPDATE` 鎖定該使用者列，重新計算 `quotaUsedBytes` 與 `delta` 後寫入 `blobs`，並在解鎖前釋放該 hash 的進行中預留。
+  - 檔案通過 SHA-256 驗證並改名落盤後，在同一把 per-user 鎖內開啟交易並以 `SELECT quota_bytes FROM users WHERE id = $1 FOR NO KEY UPDATE` 鎖定該使用者列（避免與建立 snapshot 的外鍵鎖互擋），重新計算 `quotaUsedBytes` 與 `delta` 後，於同一交易內原子寫入 `blobs`（重設 `missing = false` 與 `unreferenced_since = NULL`）並清除 `blob_deletions`，最後在解鎖前釋放該 hash 的進行中預留。
   - 藉此消除「已入庫但未釋放預留造成重複扣算」與「已釋放預留但未入庫造成並發超額」兩種競態視窗。
-  - 若上傳途中管理員將配額調降導致提交複驗失敗，交易回滾並立即呼叫 `s.blobs.Remove(k)` 刪除新建檔案，不殘留無主檔案或損壞既有資料。
+  - 若上傳途中管理員將配額調降導致提交複驗失敗，交易回滾後確保 `blob_deletions` 已有記錄並交由 `purgeBlobDeletionLocked` 依掛載保護安全刪檔；若刪檔當下儲存區異常，待刪記錄會保留，待掛載恢復後由清理任務（`drainBlobDeletions`）自動回收，不殘留無主孤兒檔也不損壞既有資料。
 
 ### 3. 中斷與錯誤釋放
 
-- 請求結束時透過 `defer quotaRes.release()` 保證釋放進行中預留：不論客戶端中途斷線（`io.ErrUnexpectedEOF`）、`400 blob_hash_mismatch`、`409 upload_offset_mismatch` 或 `507 storage_full`，都不會造成配額預留外洩。
+- 請求結束時透過 `defer quotaRes.release()` 保證釋放記憶體進行中預留：不論客戶端中途斷線（`io.ErrUnexpectedEOF`）、`400 blob_hash_mismatch`、`409 upload_offset_mismatch`、`503 storage_unavailable` 或 `507 storage_full`，都不會造成配額預留外洩。
+- 中斷後遺留於 `.tmp/` 的 `.part` 仍受配額控管，且後續正常上傳需要空間時會自動回收閒置部分檔，不會因單次斷線鎖死配額至 24 小時清理週期。
 
 ### 4. 遺失檔案修復（`missing = true`）
 
