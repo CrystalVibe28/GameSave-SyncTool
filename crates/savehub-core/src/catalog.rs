@@ -16,7 +16,8 @@ use crate::{Error, Result};
 pub const CATALOG_SCHEMA_VERSION: u32 = 1;
 pub const MAX_CATALOG_BYTES: usize = 4 * 1024 * 1024;
 
-const BUILTIN_JSON: &str = include_str!("../data/game-catalog.json");
+/// 自架模式使用的原始內建種子 JSON；也供工具或測試匯出給伺服器匯入使用。
+pub const BUILTIN_CATALOG_JSON: &str = include_str!("../data/game-catalog.json");
 static BUILTIN: OnceLock<Catalog> = OnceLock::new();
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -179,7 +180,7 @@ impl Catalog {
         if let Some(catalog) = BUILTIN.get() {
             return Ok(catalog);
         }
-        let catalog = Catalog::from_json_str(BUILTIN_JSON)?;
+        let catalog = Catalog::from_json_str(BUILTIN_CATALOG_JSON)?;
         let _ = BUILTIN.set(catalog);
         BUILTIN
             .get()

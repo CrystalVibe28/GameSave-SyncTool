@@ -1,6 +1,8 @@
 # 公共遊戲清單、存檔路徑偵測與規則建議（Rust Core）
 
-本文說明 `savehub-core` 新增的 `catalog`、`detection`、`confirmation` 三個模組，以及後續 GUI / CLI / metadata service 代理串接時的介面與限制。
+本文說明 `savehub-core` 新增的 `catalog`、`detection`、`confirmation` 三個模組，以及後續 GUI / CLI 與自架伺服器清單代理串接時的介面與限制。
+
+依 2026-12-27 正式決策，公共遊戲清單採**「自架伺服器內建清單，可匯入更新，由 NAS 管理員審核」**模式：不使用外部公共查詢服務，種子資料隨專案內建；匯入檔先由 NAS 管理員審核，批准後才提供給一般客戶端。本 crate 的種子資料與偵測本身完全自給自足，沒有任何外部查詢或網路依賴。
 
 ## 1. 範圍與安全邊界
 
@@ -9,7 +11,8 @@
 - **不改寫遊戲檔**：整個流程不建立、改名、覆寫或刪除任何遊戲存檔；`apply` 也不會觸發上傳、下載或 `sync`。
 - **保留首次連結確認**：`apply` 建立的目標沿用 server 預設 `linked = false`，必須由使用者再走既有「首次連結方向選擇與預覽」流程後才會同步。
 - **平台範圍**：Rust core 支援 `windows` 與 `linux`（含 Linux Steam Proton prefix）。依 ADR-002、ADR-006 與 `plan/03-platforms/shared-client-core.md`，Android 以 Kotlin + SAF 獨立實作，本階段不提供 Android 原生遊戲路徑，也不導入 UniFFI。
-- **不在本次範圍**：公共 metadata 伺服器 API、使用者提交與社群審核、Android Kotlin 清單解析、GUI / CLI / Tauri command 串接。JSON 格式已版本化（`schemaVersion` + `revision`），可供後續 metadata service 直接沿用或映射。
+- **無外部查詢依賴**：`detect` / `preview_anchor` 只讀取本機檔案系統與 `DetectionContext` 給定的環境路徑；`sources[].url` 只是給 UI 顯示的出處文字，Rust core **絕不**自動請求這些 URL。
+- **不在本次範圍**：自架伺服器清單資料表、管理員匯入／審核 API、`GET /catalog` 端點與 `api.rs` client 方法、Android Kotlin 清單解析、GUI / CLI / Tauri command 串接。第 7 節列出已核對現有 server 程式碼後的 schema 對齊規格。
 
 ## 2. 版本化資料格式與驗證
 
@@ -239,7 +242,7 @@ let suggestion = detector.preview_anchor(
    - 從 state 取出 `ConfirmedPlan`（用完即清或明確要求重新產生，避免重複點擊建立多個遊戲；`apply` 對既有遊戲有 key 檢查，但對 `NewGame` 重複點擊仍會建立新遊戲，UI 需在執行期間鎖住按鈕）。
    - 以 `blocking` worker 呼叫 `plan.apply(&engine, existing_game_id)`。
    - 成功後刷新 `app.remote.games` 快取與 UI 遊戲列表，接著開啟首次連結預覽畫面。
-4. 顯示 `sources` 連結、`note`、`warnings` 與 `requires_first_link_confirmation`，並提供「清除清單快取 / 使用內建清單」選項（若未來支援外部 JSON）。
+4. 顯示 `sources` 連結（使用者點擊才開瀏覽器，背景不自動抓取）、`note`、`warnings` 與 `requires_first_link_confirmation`，並提供「重設為內建清單 / 重新拉取自架伺服器已批准清單」選項。
 
 ### Linux CLI（後續代理）
 
@@ -248,11 +251,11 @@ let suggestion = detector.preview_anchor(
 3. `catalog suggest <catalog_id> --anchor <path>`：呼叫 `preview_anchor` 印出目標與 patterns。
 4. 明確互動或加 `--confirm` 旗標才產生 `ConfirmationDraft` 並 `confirm`；真正建立與綁定需要另一個明確旗標（例如 `--apply`），不可在 `detect` 預設執行。完成後提示使用者執行既有首次連結流程。
 
-### 公共 metadata service 與提交審核（Phase 5 後續）
+### 自架伺服器清單與客戶端快取（Phase 5 後續）
 
-- 現有 JSON 可直接作為 metadata service 的版本化快照格式；建議後端在發布前以與本模組相同的規則驗證（或實作 Go 對應驗證器），並維護全服務遞增的 `revision`。
-- 後端新增 `sources`、`schemaVersion`、`revision` 不可省略；社群提交應存成待審草稿，不直接改變正式清單 `revision`。
-- Client 下載遠端清單後必須經 `Catalog::from_json_str`（或 `from_path`）驗證通過才採用，驗證失敗保留原本已驗證的內建/快取清單，絕不因壞檔案失去既有規則。
+- 伺服器維護全伺服器共用的「已批准清單」，不是每個 `user_id` 一份清單；一般登入裝置可讀取生效清單，只有 NAS 管理員可匯入、批准或拒絕。
+- `revision` 由伺服器在批准時統一核發並保持單調遞增，不信任匯入檔自帶的 `revision`（原值另存 `upstream_revision` 供稽核）。
+- 客戶端取得 `Catalog` JSON 後必須經 `Catalog::from_json_str`（或 `from_path`）驗證通過才採用；驗證失敗、網路失敗或 `schemaVersion` 不相容時，保留最後一次已驗證的本機快取或內建 `Catalog::builtin()`，絕不因清單拉取失敗阻擋手動同步。
 
 ### Android Kotlin（後續如需套用）
 
@@ -262,3 +265,107 @@ let suggestion = detector.preview_anchor(
 
 - 已撰寫單元測試原始碼（`catalog.rs`、`detection.rs`、`confirmation.rs` 的 `#[cfg(test)] mod tests`），涵蓋內建資料驗證、版本/未知欄位/危險路徑拒絕、搜尋排序、MV/MZ/VX Ace 過濾規則、VDF 次要 Steam 庫 Proton 路徑、symlink 不跟隨、重疊阻擋、計劃竄改偵測與既有 key 不覆寫。
 - 本次工作依限制**未執行編譯、`cargo test`、lint 或任何測試**；後續可執行環境的代理需先跑 `cargo test -p savehub-core`，再串接 UI。
+
+## 7. 自架伺服器清單 schema 與審核流程對齊
+
+以下已實際檢視 `server/internal/server/migrations/0001_init.sql`、`server/internal/server/server.go` 與 `server/go.mod`，供實作伺服器清單的代理直接對齊。**本次未修改任何 `server/` 檔案。**
+
+### 7.1 現有 server 狀態與必須補上的基礎
+
+1. **目前 `users` 沒有管理員欄位**：`users` 只有 `id uuid PK`、`username`、`password_hash`、`created_at`，所有資源 API 都按 `r.user_id` 隔離。
+   - 要落實「NAS 管理員審核」，需在 migration 新增 `users.is_admin boolean NOT NULL DEFAULT false`。
+   - 由既有本機指令 `savehub-api user create`（ADR-017）建立的第一個帳號預設設為 `is_admin = true`；後續管理員權限也只能由 NAS 本機 CLI（或現有管理員明確授權流程）指派，不得開放一般登入 API 自我提升。
+   - `users` migration 與 `0001_init.sql` 的一致性請依 server 既有 migration 機制處理。
+2. **清單是伺服器全域資源，不是 `user_id` 私有資源**：清單表不可加上 `user_id` 過濾；一般已登入裝置讀取同一份已批准清單。`imported_by` / `reviewed_by` 只用於稽核記錄。
+3. **種子 migration 時使用者可能尚未建立**：第一個帳號是安裝後由 NAS 本機指令建立，因此種子列的 `imported_by` 不可強制 `NOT NULL REFERENCES users(id)`；系統種子用 `imported_by = NULL` 搭配 `origin = 'seed'` 表示。
+4. **Go `//go:embed` 不能引用套件外的 `../` 路徑**：種子正本在 `crates/savehub-core/data/game-catalog.json`。伺服器代理需將種子複製到 `server` 模組內的套件目錄再 `go:embed`（例如 `server/internal/catalog/seed/game-catalog.json`），並加一致性檢查或明確同步流程；不要從伺服器檔案系統執行期相對路徑讀取，也不要依賴容器內額外掛載。
+   - Rust 端另已公開 `catalog::BUILTIN_CATALOG_JSON: &str`，與 `Catalog::builtin()` 使用完全相同的原始 JSON，方便工具或測試直接取出種子文字。
+5. **離線與安全邊界**：
+   - 匯入就是上傳一份離線 JSON，**不需要也不應在匯入或審核時存取外網**。Go 後端禁止對 `sources[].url` 發出 HTTP 請求（避免 SSRF、內網探測與外部追蹤），只把 URL 當字串驗證格式後保存。
+   - 客戶端偵測完全不依賴伺服器連線；只有「取得已批准清單」是選擇性的背景更新，失敗時 fallback 本機已驗證快取或 `Catalog::builtin()`。
+
+### 7.2 建議資料表結構
+
+```sql
+-- users 需另外加入：
+-- ALTER TABLE users ADD COLUMN is_admin boolean NOT NULL DEFAULT false;
+
+CREATE TABLE game_catalog_versions (
+    id               uuid PRIMARY KEY DEFAULT uuidv7(),
+    origin           text NOT NULL CHECK (origin IN ('seed', 'import')),
+    schema_version   integer NOT NULL CHECK (schema_version = 1),
+    revision         bigint CHECK (revision > 0),          -- 批准時才核發；pending / rejected 為 NULL
+    upstream_revision bigint NOT NULL CHECK (upstream_revision > 0), -- 匯入 JSON 原 revision（種子為 1）
+    payload          jsonb NOT NULL,                       -- 核發 revision 後的完整 Catalog JSON；審核欄位不放進這裡
+    import_sha256    text NOT NULL CHECK (import_sha256 ~ '^[0-9a-f]{64}$'), -- 原始上傳 bytes 的 SHA-256（種子為原始檔 bytes）
+    status           text NOT NULL DEFAULT 'pending_review'
+                     CHECK (status IN ('pending_review', 'approved', 'rejected')),
+    source_name      text NOT NULL,                        -- 檔名或管理員輸入標籤（1..=128 字元，勿存主機內部私密路徑）
+    imported_by      uuid REFERENCES users(id),            -- NULL = 系統內建種子
+    created_at       timestamptz NOT NULL DEFAULT now(),
+    reviewed_by      uuid REFERENCES users(id),
+    reviewed_at      timestamptz,
+    review_note      text NOT NULL DEFAULT '',
+    CHECK (
+        (status = 'pending_review' AND reviewed_at IS NULL AND reviewed_by IS NULL AND revision IS NULL)
+        OR
+        (status = 'approved' AND reviewed_at IS NOT NULL AND revision IS NOT NULL
+            AND (reviewed_by IS NOT NULL OR origin = 'seed'))
+        OR
+        (status = 'rejected' AND reviewed_at IS NOT NULL AND reviewed_by IS NOT NULL AND revision IS NULL)
+    )
+);
+CREATE UNIQUE INDEX game_catalog_versions_revision_key
+    ON game_catalog_versions (revision) WHERE revision IS NOT NULL;
+
+CREATE TABLE game_catalog_state (
+    only_row         smallint PRIMARY KEY DEFAULT 1 CHECK (only_row = 1),
+    next_revision    bigint NOT NULL DEFAULT 2 CHECK (next_revision > 0),
+    active_version_id uuid REFERENCES game_catalog_versions(id)
+);
+```
+
+- 初始 migration 將內建種子直接寫入一筆 `origin='seed'`、`status='approved'`、`revision=1`、`reviewed_by=NULL`、`reviewed_at=now()` 的列（種子沒有人工審核者，因此允許 `origin='seed'` 時 `reviewed_by` 為 NULL）。`game_catalog_state` 初始 `next_revision = 2`、`active_version_id` 指向種子列。
+- `payload` 必須是**核發 revision 後**的完整 `Catalog` JSON：例如匯入檔原本 `revision: 1`，核發伺服器 `revision = 2` 後，`payload` 內的 `"revision"` 也必須改成 `2`（且 `schemaVersion` 仍為 `1`），確保客戶端直接反序列化 `payload` 得到的 `catalog.revision` 等於版本列 `revision`。
+- 批准時在同一 transaction 內鎖定 `game_catalog_state` 單例行：取 `next_revision`、遞增它、更新版本列 `revision` / `payload` / `status='approved'` / 審核欄位，並把 `active_version_id` 指向新版本。用 `MAX(approved revision)` 或 `active_version_id` 查詢都要以同一 transaction 更新為準；建議明確使用 `active_version_id` 並規定只有批准或明確管理員回復操作會改它。被拒絕的草稿 `revision` 保持 NULL，不消耗正式 revision。
+
+### 7.3 API 契約建議（沿用現有 `/api/v1` 與 session 認證）
+
+1. **一般登入裝置（Windows / Linux / Android 使用者）**
+   - `GET /api/v1/catalog`
+     - 回傳 `200`：直接回傳 `Catalog` 原始 JSON 物件（頂層就是 `schemaVersion`、`revision`、`games`，**不要**再包一層 `{"catalog": ...}`，這樣 Rust `Catalog::from_json_str` 可直接解析）。
+     - 可加 `ETag`（例如 `"catalog-rev-<revision>"`）並支援 `If-None-Match` 回 `304 Not Modified`；這是可選最佳化。
+     - 絕不回傳 `pending_review` 或 `rejected` 的 `payload`，也**不要**在 `Catalog` JSON 裡塞入 `status`、`reviewedBy`、`reviewNote` 等額外欄位（Rust 端 `deny_unknown_fields` 會拒絕含未知頂層欄位的清單）。審核資訊只出現在管理員 DTO。
+2. **NAS 管理員專用**（session 驗證後必須查 `users.is_admin = true` 且裝置未撤銷；一般使用者回 `403`）
+   - `GET /api/v1/admin/catalog/versions`：列出各版本摘要（`id`、`origin`、`status`、`revision`、`upstream_revision`、`sourceName`、`importedBy`、`createdAt`、`reviewedBy`、`reviewedAt`、`reviewNote`）與目前 `activeVersionId`。
+   - `POST /api/v1/admin/catalog/import`
+     - Body 直接是待匯入的 `Catalog` JSON 原始物件；`http.MaxBytesReader` 上限 **4 MiB**（對齊 `MAX_CATALOG_BYTES`）。
+     - 使用 `json.NewDecoder` + `DisallowUnknownFields()`，並檢查第二次 `Decode` 必須回 `io.EOF`（避免檔案後面接第二段 JSON 被忽略）。
+     - 驗證通過後以 `origin='import'`、`status='pending_review'`、`revision=NULL`、`upstream_revision=<輸入 revision>` 寫入，**不改變** `active_version_id`。回傳 `201` 與管理員版本摘要（含版本 `id`）。
+     - 匯入內容需要管理員可讀的差異摘要時，可在管理員 GET 版本詳情或匯入回應附上 `gamesAdded` / `gamesChanged` / `gamesRemoved`（比對目前生效清單的 `id` 與規則內容）；這只是管理員 DTO，不改動 `Catalog` schema。
+   - `POST /api/v1/admin/catalog/versions/{id}/approve`：body 可含 `{ "reviewNote": "" }`（`reviewNote` 屬於管理員表單，不寫進 `Catalog` payload）。僅 `pending_review` 可批准（重複批准已 `approved` 的版本建議回 `409` 或冪等回傳現況，請在 OpenAPI 固定其中一種行為）。在 transaction 內核發 `revision` 並設為 `active_version_id`。
+   - `POST /api/v1/admin/catalog/versions/{id}/reject`：body `{ "reviewNote": "原因" }`；只允許 `pending_review -> rejected`，不改變目前生效清單。
+   - 若提供回復舊版本：不要直接把舊列改成新的 active 而讓 `revision` 倒退；應以舊列 `payload` 複製出新草稿再批准（取得更大的 `revision`），確保客戶端單調比較正確。
+3. OpenAPI 3.1 同步項目：
+   - 新增 `GameCatalog`、`CatalogGame`、`CatalogSource`、`CatalogRuleProfile`、`CatalogTargetTemplate` 等 schema，或將 `payload` 註明為 `Catalog` schema（不可只寫無結構 `type: object`）。
+   - 新增上述路徑、錯誤碼（沿用 server 現有 `error` 格式：`invalid`、`unauthorized`、`forbidden`、`catalog_version_conflict` / `not_found`）及 `sources[].kind` 與 `LocationBase` / `Runtime` 列舉值。`scanner.Kind` 在 JSON 是小寫 `"file"` / `"directory"`，其他列舉字串見第 2 節。
+
+### 7.4 Go 匯入驗證與 Rust `Catalog::validate` 對齊清單
+
+為避免待審清單批准後才被客戶端拒絕，Go 匯入時至少實作以下與 Rust 端相同的檢查：
+
+- `schemaVersion == 1`；`revision > 0`（作為 `upstream_revision` 驗證）；`games` 數量 1..=10000。
+- `id`：1..=64 bytes，開頭 `[a-z0-9]`，其餘 `[a-z0-9-]`，全清單唯一。
+- `name` 1..=128 rune（trim 後非空）且不含 Unicode control char；`aliases` <=32 筆、每筆 1..=128 rune、不含 control char，且與 `name` 及其他別名折疊小寫後不重複；`engine` 選填 1..=64 rune；`steamAppId` 若存在必須 `> 0`。
+- `sources` 1..=16 筆；`url` 必須 `https://` 開頭、長度 <=2048 且不含空白/control char（**不發網路請求**）；`title` 1..=200 rune；`verifiedAt` 必須是合法的 `YYYY-MM-DD`（10 字元、月份 01..=12、日 01..=31）。
+- `profiles` 1..=16 個、id 為合法 slug 且同遊戲內唯一；`platforms` 非空（<=2 筆，只含 `windows` / `linux`，不重複）。
+- `runtime` 與 `base` 組合限制：
+  - `runtime='proton'`：`platforms` 必須恰好只有 `linux`、`base` 必須 `proton_user`、遊戲必須有 `steamAppId`。
+  - `base='proton_user'` 時 `runtime` 必須是 `proton`。
+  - `user_profile` / `documents` / `app_data` / `local_app_data` 不可配 `linux`；`home` / `xdg_data_home` 不可配 `windows`。
+  - `installDirNames` <=8 筆、單一資料夾名（無 `/`、安全片段）且 `base` 必須為 `game_root`。
+- `anchorPath`（可空）、`relativePath`（僅 `directory` 可空）、`markers`（<=16 筆且不可空）必須符合安全相對路徑：不含反斜線、開頭/結尾 `/`、空片段、`.`、`..`、control char、`< > : " | ? *`、`.savehub` 片段、以空白或 `.` 結尾的片段，單片段 <=255 bytes，總長 <=1024 bytes。
+- `targets` 1..=32 個；`key` 符合 `^[a-z0-9][a-z0-9_-]{0,63}$` 且同 profile 唯一；同 profile 內不同 target 的相對路徑片段不得互為前綴（空 `relativePath` 代表整個 anchor，會與任何其他 target 重疊）。
+- patterns：include **不可為空**（全涵蓋請用 `["**/*"]`）、include / exclude 各 <=100 筆、每筆 1..=256 rune 且 trim 非空、無 control char；禁止反斜線、開頭 `/`、開頭 `./`、空片段與 `..` 片段。
+  - **glob 語法注意**：Go 標準庫 `path.Match` 不支援 `**` 與 `{}` 群組語法，語意不同於 Rust `globset`，不要直接用 `path.Match` 驗證而誤拒 `**/*` 等合法 pattern。若不為 server 新增 globset 相容套件，server 做上述結構與片段檢查，client 端 `Catalog::from_json_str` 仍會用 `Rules::new` 做完整 `globset` 語法把關；未通過 client 驗證的伺服器清單不會被採用（保留舊快取／種子）。若希望匯入當下 100% 擋下語法錯誤，server 需另外選用並審查相容 `globset` 語法的套件（本次未為此新增任何依賴）。
+- `note` 選填 1..=512 rune 且不含 control char。
