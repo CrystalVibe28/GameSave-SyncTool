@@ -13,7 +13,7 @@ use std::sync::{Arc, Mutex};
 
 use savehub_core::Error;
 use savehub_core::api::{Api, Game, Retention, SyncTarget};
-use savehub_core::engine::{ConflictView, Engine, FileSource, Preview, Source, Status};
+use savehub_core::engine::{ConflictView, Engine, FileSource, FirstSync, Preview, Source, Status};
 use savehub_core::manifest::Files;
 use savehub_core::scanner::Kind;
 use savehub_core::store::{Backup, Store};
@@ -404,6 +404,19 @@ async fn restore(app: State<'_, App>, game_id: String, source: Source, token: St
     blocking(&app, move |e| e.restore(&game_id, &source, &token)).await
 }
 
+/// 只列出開始首次同步會發生的事，不代表同意開始。
+#[tauri::command]
+async fn first_sync(app: State<'_, App>, game_id: String) -> Reply<FirstSync> {
+    let engine = app.engine.clone();
+    read(move || engine.first_sync(&game_id)).await
+}
+
+/// 使用者看過 `first_sync` 後明確按下開始。`token` 過期時拒絕。
+#[tauri::command]
+async fn start_first_sync(app: State<'_, App>, game_id: String, token: String) -> Reply<Status> {
+    blocking(&app, move |e| e.start_first_sync(&game_id, &token)).await
+}
+
 #[tauri::command]
 async fn choose(
     app: State<'_, App>,
@@ -679,6 +692,8 @@ fn main() {
             preview,
             preview_current,
             restore,
+            first_sync,
+            start_first_sync,
             choose,
             publish,
             set_archived,
