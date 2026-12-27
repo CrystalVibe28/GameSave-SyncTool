@@ -223,7 +223,8 @@ private fun TransferProgress(transfer: Transfer, waiting: Boolean) {
   }
   LinearProgressIndicator(progress = { progress.done.toFloat() / progress.total }, modifier = Modifier.fillMaxWidth())
   Hint("${Formatter.formatFileSize(context, progress.done)} / ${Formatter.formatFileSize(context, progress.total)}")
-  Hint("取消後會保留已傳輸的部分。已開始寫入本機時會先完成，避免存檔不完整。")
+  Hint(if (transfer.resumable) "取消後會保留已傳輸的部分。已開始寫入本機時會先完成，避免存檔不完整。"
+    else "進度為估計值。取消後會清除未完成的匯出檔，不影響遊戲存檔。")
 }
 
 @Composable
@@ -604,7 +605,8 @@ private fun Versions(model: SaveHubModel, list: VersionList, game: Game) {
   val local = list.source == Source.BACKUP
   val trashed = !local && list.filter == HistoryFilter.TRASHED
   var publishing by remember(list, game.latestId) { mutableStateOf<Version?>(null) }
-  var editingNote by remember(list) { mutableStateOf<Version?>(null) }
+  // 不以 list 為 key，否則被動重讀會關掉編輯視窗並丟失輸入中的備註。
+  var editingNote by remember { mutableStateOf<Version?>(null) }
   LazyColumn(contentPadding = insets, verticalArrangement = spacing) {
     item {
       Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {

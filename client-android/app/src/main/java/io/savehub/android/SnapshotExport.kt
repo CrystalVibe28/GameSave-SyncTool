@@ -32,12 +32,13 @@ internal interface StreamHandler {
   fun receive(connection: HttpsURLConnection, status: Int)
 }
 
+// 只用來擋住異常的伺服器回應；與 Rust core 的上限一致，不可低於伺服器允許的單檔大小（預設 10 GiB）。
 data class ExportLimits(
-  val maxArchiveBytes: Long = 2L * 1024L * 1024L * 1024L,
+  val maxArchiveBytes: Long = 1L shl 40,
   val maxEntries: Int = 20_000,
   val maxManifestBytes: Long = 32L * 1024L * 1024L,
-  val maxEntryBytes: Long = 2L * 1024L * 1024L * 1024L,
-  val maxTotalUncompressedBytes: Long = 4L * 1024L * 1024L * 1024L
+  val maxEntryBytes: Long = 4L shl 40,
+  val maxTotalUncompressedBytes: Long = 4L shl 40
 )
 
 data class VerifiedExportFile(
@@ -88,14 +89,6 @@ class ExistingDestinationException(message: String) : IllegalStateException(mess
 
 private val EXPORT_TARGET_KEY_REGEX = Regex("^[a-z0-9][a-z0-9_-]{0,63}$")
 private val EXPORT_WINDOWS_RESERVED_STEM = Regex("(?i)^(con|prn|aux|nul|com[0-9¹²³]|lpt[0-9¹²³])$")
-
-internal fun parseExportContentEncodings(headers: Map<String?, List<String>?>): List<String> =
-  headers.entries
-    .filter { it.key.equals("Content-Encoding", ignoreCase = true) }
-    .flatMap { it.value.orEmpty() }
-    .flatMap { it.split(',') }
-    .map { it.trim().lowercase() }
-    .filter { it.isNotEmpty() && it != "identity" }
 
 internal fun explainExportApiError(error: ApiError): String = when {
   isUnsupportedVersionEndpoint(error) ->
@@ -297,7 +290,8 @@ fun verifyExportZip(
   file: File,
   expectedGameId: String,
   expectedSnapshotId: String,
-  limits: ExportLimits = ExportLimits()
+  limits: ExportLimits = ExportLimits(),
+  verified: (Int) -> Unit = {}
 ): VerifiedExportManifest {
   if (!file.isFile || file.length() <= 0L) {
     throw VersionActionException("匯出暫存檔不存在或為空，已中止匯出")
@@ -524,6 +518,7 @@ fun verifyExportZip(
             }
             actualSize += chunk
             digest.update(buffer, 0, read)
+            verified(read)
           }
         }
         if (actualSize != declared.size) {
@@ -561,7 +556,8 @@ fun verifyExportZip(
 
 private class ExportStreamHandler(
   private val destination: File,
-  private val limits: ExportLimits
+  private val limits: ExportLimits,
+  private val transfer: Transfer?
 ) : StreamHandler {
   var archiveBlob: Blob? = null
     private set
@@ -577,7 +573,7 @@ private class ExportStreamHandler(
     check(contentType.isEmpty() || contentType == "application/zip" || contentType == "application/octet-stream") {
       "伺服器回傳非 ZIP 內容類型（$contentType），已中止匯出"
     }
-    val encodings = parseExportContentEncodings(connection.headerFields)
+    val encodings = parseContentEncodings(connection.headerFields)
     check(encodings.isEmpty() || encodings == listOf("gzip")) {
       "伺服器回傳不支援的內容編碼（${encodings.joinToString(", ")}），已中止匯出"
     }
@@ -604,6 +600,7 @@ private class ExportStreamHandler(
               output.write(buffer, 0, read)
               digest.update(buffer, 0, read)
               written += chunk
+              transfer?.advance(chunk)
             }
             output.flush()
             output.fd.sync()
@@ -645,17 +642,21 @@ class SnapshotExporter(
     check(stagingDir.isDirectory || stagingDir.mkdirs()) { "無法建立私有匯出暫存目錄" }
     cleanupAll()
     val tempFile = File(stagingDir, "export-${UUID.randomUUID()}.zip.tmp")
+    val transfer = api.transfer.value
     try {
-      val handler = ExportStreamHandler(tempFile, limits)
+      // ZIP 大小事先未知，以未壓縮大小估算；下載與驗證共用同一段進度。
+      transfer?.begin(version.totalBytes)
+      val handler = ExportStreamHandler(tempFile, limits, transfer)
       try {
         api.getStream("/snapshots/${version.id}/export", handler)
       } catch (e: ApiError) {
+        if (isSessionExpiredError(e)) throw e
         throw VersionActionException(explainExportApiError(e), e)
       } catch (e: IOException) {
-        throw VersionActionException("匯出下載中斷或連線失敗，已清除暫存檔；請檢查網路後重試", e)
+        throw VersionActionException("匯出下載中斷，已清除暫存檔；請檢查網路與手機剩餘空間後重試", e)
       }
       val archiveBlob = checkNotNull(handler.archiveBlob) { "匯出傳輸未完成，已中止匯出" }
-      val manifest = verifyExportZip(tempFile, game.id, version.id, limits)
+      val manifest = verifyExportZip(tempFile, game.id, version.id, limits) { transfer?.advance(it.toLong()) }
       val scope = buildExportScopeSummary(manifest, knownTargets.map { it.key })
       return StagedExport(
         tempFile = tempFile,
@@ -666,6 +667,7 @@ class SnapshotExporter(
       )
     } catch (e: Exception) {
       runCatching { tempFile.delete() }
+      if (e is TransferCancelled) throw VersionActionException("已取消匯出，暫存檔已清除", e)
       throw e
     }
   }
@@ -684,29 +686,40 @@ class SnapshotExporter(
     }.getOrDefault(null to null)
   }
 
+  // 無法讀取時視為不是空檔：寧可拒絕，也不覆寫或刪除內容不明的檔案。
+  private fun isEmpty(resolver: ContentResolver, uri: Uri, size: Long?): Boolean =
+    (size ?: 0L) <= 0L && runCatching {
+      resolver.openInputStream(uri)?.use { it.read() == -1 }
+    }.getOrNull() == true
+
+  fun deleteIfEmpty(resolver: ContentResolver, uri: Uri): Boolean =
+    isEmpty(resolver, uri, querySafMeta(resolver, uri).second) &&
+      runCatching { DocumentsContract.deleteDocument(resolver, uri) }.getOrDefault(false)
+
   // 寫入 SAF 新建檔案並讀回比對長度與 SHA-256；不動既有非空檔案，失敗時嘗試刪除新建檔並明確回報供應者限制。
   fun writeToSaf(resolver: ContentResolver, uri: Uri, staged: StagedExport): ExportWriteResult {
-    check(staged.archiveBlob.matches(staged.tempFile)) {
-      "暫存的已驗證匯出檔已遺失或遭系統清除，請重新匯出"
+    if (!staged.archiveBlob.matches(staged.tempFile)) {
+      val cleaned = deleteIfEmpty(resolver, uri)
+      throw VersionActionException("暫存的已驗證匯出檔已遺失或遭系統清除，請重新匯出。" +
+        if (cleaned) "" else "所選位置若留有空的 ZIP，請手動刪除。")
     }
     val (queriedName, queriedSize) = querySafMeta(resolver, uri)
     val displayName = queriedName?.takeIf { it.isNotBlank() } ?: staged.suggestedFileName
-    val hasExistingBytes = (queriedSize != null && queriedSize > 0L) || runCatching {
-      resolver.openInputStream(uri)?.use { it.read() != -1 } ?: false
-    }.getOrDefault(false)
-    if (hasExistingBytes) {
+    if (!isEmpty(resolver, uri, queriedSize)) {
       throw ExistingDestinationException(
-        "「$displayName」已有既有內容，為避免覆寫既有檔案或存檔已取消匯出；請改輸入新檔名建立新檔案"
+        "「$displayName」已有內容或無法確認是否為空，為避免覆寫已停止寫入；請改用新檔名或其他位置"
       )
     }
 
     try {
+      val transfer = api.transfer.value
+      transfer?.begin(staged.archiveBlob.size)
       staged.tempFile.inputStream().use { input ->
         val output = checkNotNull(resolver.openOutputStream(uri, "wt")) {
           "檔案供應者無法開啟「$displayName」進行寫入"
         }
         output.use { out ->
-          input.copyExactly(out, staged.archiveBlob.size)
+          input.copyExactly(out, staged.archiveBlob.size) { transfer?.advance(it.toLong()) }
           out.flush()
           if (out is FileOutputStream) {
             try {
@@ -731,6 +744,7 @@ class SnapshotExporter(
         "此檔案供應者不支援自動清除或刪除失敗，請至所選位置手動刪除未完成的「$displayName」；原本的遊戲存檔未受影響。"
       }
       val reason = when (e) {
+        is TransferCancelled -> "已取消"
         is SecurityException -> "寫入或讀取權限不足"
         is IOException -> e.message?.takeIf { it.isNotBlank() }
           ?: "寫入裝置儲存空間失敗（請檢查剩餘空間與檔案供應者限制）"

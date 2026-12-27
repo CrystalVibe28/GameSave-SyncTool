@@ -13,7 +13,8 @@ data class Version(
   val status: String = "completed",
   val pinned: Boolean = false,
   val purgeAt: String? = null,
-  val note: String = ""
+  val note: String = "",
+  val totalBytes: Long = 0
 )
 
 fun versionOf(data: JSONObject) = Version(
@@ -25,7 +26,8 @@ fun versionOf(data: JSONObject) = Version(
   status = data.optString("status", "completed"),
   pinned = data.optBoolean("pinned", false),
   purgeAt = if (data.isNull("purgeAt")) null else data.getString("purgeAt"),
-  note = parseSnapshotNote(data)
+  note = parseSnapshotNote(data),
+  totalBytes = data.optLong("totalBytes")
 )
 
 data class Location(val rootPath: String, val rootId: String, val path: String, val originalMime: String? = null) {

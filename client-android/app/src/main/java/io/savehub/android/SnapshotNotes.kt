@@ -120,6 +120,7 @@ class SnapshotNotes(private val api: Api) {
     val result = try {
       api.json("PUT", "/snapshots/$snapshotId/note", body)
     } catch (e: ApiError) {
+      if (isSessionExpiredError(e)) throw e
       throw VersionActionException(explainNoteApiError(e), e)
     }
     return parseUpdatedNoteSnapshot(result, gameId, snapshotId, normalized)

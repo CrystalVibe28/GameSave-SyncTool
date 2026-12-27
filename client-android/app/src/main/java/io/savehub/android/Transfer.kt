@@ -24,6 +24,8 @@ class TransferCancelled : IllegalStateException("已取消。已傳輸的部分�
 class Transfer(
   val label: String,
   private val stopped: () -> Boolean = { false },
+  // 匯出不支援續傳，取消後會清除已傳輸的內容。
+  val resumable: Boolean = true,
   private val onBegin: (Transfer) -> Unit = {}
 ) {
   data class Progress(val done: Long = 0, val total: Long = 0)
