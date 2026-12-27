@@ -29,7 +29,7 @@ import {
   type SubmissionStatus,
   type TargetTemplate,
 } from "./catalog_api";
-import { h, size, time } from "./dom";
+import { h, replaceKeepingFocus, size, time } from "./dom";
 
 export interface CatalogControllerHooks {
   getGames: () => Game[];
@@ -76,6 +76,10 @@ const APPLY_STAGE_LABELS: Record<ApplyStage, string> = {
   update_rules: "寫入 include / exclude 規則",
   bind_target: "綁定本機存檔路徑",
 };
+
+/** 首次同步走既有流程（engine 的 plan），這裡必須如實說明會不會自動上傳。 */
+const AFTER_APPLY_HINT =
+  "之後依這款遊戲的自動同步設定進行首次同步：伺服器上還沒有這些位置的存檔時會上傳本機內容；只有伺服器有存檔時會下載；兩邊都有且內容不同時，會先請你選擇要保留哪一邊。";
 
 const SUBMISSION_STATUS_LABELS: Record<SubmissionStatus, string> = {
   pending: "待審核",
@@ -209,8 +213,11 @@ function openApplyDialog(
   let existingGameId: string | null = null;
   let inspection: DraftInspectionView | null = null;
   let inspectError = "";
-  let inspecting = false;
   let inspectSeq = 0;
+  /** 保留輸入中的原文；檢查完成重建畫面時，尚未打完的空行不會消失。 */
+  const patternText = new Map(
+    draft.targets.map((t) => [t.key, { include: t.includePatterns.join("\n"), exclude: t.excludePatterns.join("\n") }]),
+  );
 
   let confirmedPlan: ConfirmedPlanView | null = null;
   let applyReport: ApplyReport | null = null;
@@ -218,45 +225,41 @@ function openApplyDialog(
   let actionError = "";
   let busy = false;
 
-  const closeDialog = () => {
-    if (confirmedPlan) {
-      const token = confirmedPlan.token;
-      confirmedPlan = null;
-      void catalogApi.discardPlan(token).catch(() => {});
-    }
-    dialog.close();
-  };
+  const closeDialog = () => dialog.close();
 
   dialog.addEventListener("cancel", (event) => {
-    event.preventDefault();
-    if (!busy) closeDialog();
+    if (busy) event.preventDefault();
   });
   dialog.addEventListener("close", () => {
+    // 不論由按鈕或 Esc 關閉，未套用的確認計劃都要作廢
+    if (confirmedPlan) void catalogApi.discardPlan(confirmedPlan.token).catch(() => {});
     dialog.remove();
   });
 
   const suggestionByKey = new Map(suggestion.targets.map((t) => [t.key, t]));
 
+  // 開始時不重建畫面，否則編輯後直接按按鈕會點不到；確認時後端會重新檢查草稿
   const runInspect = async () => {
     const seq = ++inspectSeq;
-    inspecting = true;
-    inspectError = "";
-    renderStage();
     try {
-      const targetGameId = mode === "existing" ? existingGameId : null;
-      const res = await catalogApi.inspectDraft(draft, targetGameId);
+      const res = await catalogApi.inspectDraft(draft, mode === "existing" ? existingGameId : null);
       if (seq !== inspectSeq) return;
       inspection = res;
+      inspectError = "";
     } catch (e) {
       if (seq !== inspectSeq) return;
       inspection = null;
       inspectError = String(e);
-    } finally {
-      if (seq === inspectSeq) {
-        inspecting = false;
-        renderStage();
-      }
     }
+    if (!busy) renderStage();
+  };
+
+  /** 換了套用對象，先前的檢查結果不再適用。 */
+  const changeDestination = () => {
+    inspection = null;
+    actionError = "";
+    renderStage();
+    void runInspect();
   };
 
   const renderDraftStage = () => {
@@ -280,8 +283,7 @@ function openApplyDialog(
           change: () => {
             mode = "new";
             existingGameId = null;
-            actionError = "";
-            void runInspect();
+            changeDestination();
           },
         }),
         "建立新遊戲",
@@ -298,8 +300,7 @@ function openApplyDialog(
             mode = "existing";
             existingGameId = games[0]?.id ?? null;
             if (games[0]) draft.gameName = games[0].name;
-            actionError = "";
-            void runInspect();
+            changeDestination();
           },
         }),
         games.length > 0 ? "加入既有遊戲（不覆寫既有目標）" : "加入既有遊戲（目前尚無既有遊戲）",
@@ -330,10 +331,13 @@ function openApplyDialog(
             existingGameId = val || null;
             const found = games.find((g) => g.id === val);
             if (found) draft.gameName = found.name;
-            actionError = "";
-            void runInspect();
+            changeDestination();
           },
         },
+        // 剛建立的遊戲可能還沒出現在清單，仍要顯示正確的套用對象
+        existingGameId !== null &&
+          !games.some((g) => g.id === existingGameId) &&
+          h("option", { value: existingGameId }, draft.gameName),
         ...games.map((g) => h("option", { value: g.id }, g.name)),
       );
       select.value = existingGameId ?? "";
@@ -348,14 +352,18 @@ function openApplyDialog(
     const targetCards = draft.targets.map((target: DraftTarget) => {
       const info = inspectMap.get(target.key);
       const orig = suggestionByKey.get(target.key);
+      const text = patternText.get(target.key)!;
       const hasMessages = (info?.messages.length ?? 0) > 0;
 
       const pathInput = h("input", {
         type: "text",
         value: target.localPath,
         spellcheck: "false",
-        change: (e) => {
-          target.localPath = (e.target as HTMLInputElement).value.trim();
+        input: (e) => {
+          target.localPath = (e.target as HTMLInputElement).value;
+        },
+        change: () => {
+          target.localPath = target.localPath.trim();
           void runInspect();
         },
       });
@@ -364,12 +372,16 @@ function openApplyDialog(
         {
           type: "button",
           click: async () => {
-            const picked = await api.pickPath(target.kind);
-            if (picked) {
+            try {
+              const picked = await api.pickPath(target.kind);
+              if (!picked) return;
               target.localPath = picked;
-              pathInput.value = picked;
-              void runInspect();
+              actionError = "";
+            } catch (e) {
+              actionError = String(e);
             }
+            renderStage();
+            void runInspect();
           },
         },
         "瀏覽…",
@@ -380,24 +392,26 @@ function openApplyDialog(
         {
           rows: 3,
           spellcheck: "false",
-          change: (e) => {
-            target.includePatterns = splitLines((e.target as HTMLTextAreaElement).value);
-            void runInspect();
+          input: (e) => {
+            text.include = (e.target as HTMLTextAreaElement).value;
+            target.includePatterns = splitLines(text.include);
           },
+          change: () => void runInspect(),
         },
-        target.includePatterns.join("\n"),
+        text.include,
       );
       const excludeArea = h(
         "textarea",
         {
           rows: 2,
           spellcheck: "false",
-          change: (e) => {
-            target.excludePatterns = splitLines((e.target as HTMLTextAreaElement).value);
-            void runInspect();
+          input: (e) => {
+            text.exclude = (e.target as HTMLTextAreaElement).value;
+            target.excludePatterns = splitLines(text.exclude);
           },
+          change: () => void runInspect(),
         },
-        target.excludePatterns.join("\n"),
+        text.exclude,
       );
 
       return h(
@@ -445,7 +459,7 @@ function openApplyDialog(
       {
         type: "button",
         class: "primary",
-        disabled: busy || inspecting || !inspection?.canConfirm,
+        disabled: busy || !inspection?.canConfirm,
         click: async () => {
           busy = true;
           actionError = "";
@@ -466,7 +480,8 @@ function openApplyDialog(
       busy ? "鎖定確認中…" : "下一步：檢視最終確認",
     );
 
-    body.replaceChildren(
+    replaceKeepingFocus(
+      body,
       h("h1", { id: "catalog-apply-title" }, `預覽與調整規則：${suggestion.catalogName}`),
       h(
         "div",
@@ -504,7 +519,7 @@ function openApplyDialog(
         "div",
         { class: "actions" },
         h("button", { type: "button", disabled: busy, click: closeDialog }, "取消"),
-        h("button", { type: "button", disabled: busy || inspecting, click: () => void runInspect() }, inspecting ? "檢查中…" : "重新檢查"),
+        h("button", { type: "button", disabled: busy, click: () => void runInspect() }, "重新檢查"),
         proceedBtn,
       ),
     );
@@ -567,7 +582,8 @@ function openApplyDialog(
       busy ? "正在套用…" : "確認並套用規則",
     );
 
-    body.replaceChildren(
+    replaceKeepingFocus(
+      body,
       h("h1", { id: "catalog-apply-title" }, "最終確認：套用遊戲存檔規則"),
       h(
         "div",
@@ -576,9 +592,9 @@ function openApplyDialog(
         h(
           "p",
           {},
-          "按下「確認並套用規則」只會建立同步目標、寫入 include / exclude 規則並以 linked = false 綁定本機路徑；不會立即上傳、下載或改寫任何遊戲存檔。",
+          "套用只會建立同步目標、寫入規則並記錄本機路徑，不會改寫存檔。",
         ),
-        h("p", { class: "quiet" }, `已鎖定確認憑證：${plan.token.slice(0, 16)}…（套用後即失效）`),
+        h("p", {}, AFTER_APPLY_HINT),
       ),
       h(
         "ul",
@@ -600,7 +616,8 @@ function openApplyDialog(
   };
 
   const renderSuccessStage = (report: ApplyReport) => {
-    body.replaceChildren(
+    replaceKeepingFocus(
+      body,
       h("h1", { id: "catalog-apply-title" }, "已套用遊戲規則"),
       h(
         "div",
@@ -612,11 +629,7 @@ function openApplyDialog(
             ? `已建立新遊戲並綁定 ${report.applied.length} 個同步目標。`
             : `已將 ${report.applied.length} 個新同步目標加入既有遊戲，原本的目標與規則保持不變。`,
         ),
-        h(
-          "p",
-          { class: "quiet" },
-          "所有新目標皆保持未連結（linked = false），尚未改寫任何存檔；請前往該遊戲檢視狀態並依提示完成首次連結確認。",
-        ),
+        h("p", {}, AFTER_APPLY_HINT),
       ),
       h(
         "ul",
@@ -711,8 +724,9 @@ function openApplyDialog(
       }
     }
 
-    body.replaceChildren(
-      h("h1", { id: "catalog-apply-title" }, failure.partial ? "部分套用失敗（已安全保留現場）" : "套用失敗（尚未變更任何資料）"),
+    replaceKeepingFocus(
+      body,
+      h("h1", { id: "catalog-apply-title" }, failure.partial ? "只套用了一部分" : "套用失敗"),
       h(
         "div",
         { class: "catalog-banner warn" },
@@ -724,7 +738,9 @@ function openApplyDialog(
               {},
               "系統不會自動刪除已建立的遊戲或目標，也不會覆寫任何存檔。請檢視下方已完成與未完成項目，前往該遊戲補齊或僅針對未建立的目標重新確認。",
             )
-          : h("p", {}, "前置檢查階段即已中止，伺服器與本機綁定皆未建立任何資料。"),
+          : failure.stage === "create_game"
+            ? h("p", {}, "本機沒有任何變更。若是連線中斷，伺服器可能已建立同名的空遊戲；重試前請先看左側清單，有的話改選「加入既有遊戲」。")
+            : h("p", {}, "檢查階段就已停止，伺服器與本機都沒有變更。"),
         failure.autoSyncPaused &&
           h("p", {}, "為避免背景同步只上傳部分目標，已先暫停這個新遊戲的自動同步；補齊後可在遊戲設定重新開啟。"),
       ),
@@ -747,7 +763,7 @@ function openApplyDialog(
                 { class: "quiet" },
                 `此目標已在伺服器建立（ID：${failure.failedTarget.remoteTargetId}），但後續規則寫入或本機綁定失敗；請前往該遊戲的「存檔位置」手動設定位置與規則，勿重複建立同名 key。`,
               )
-            : h("p", { class: "quiet" }, "此目標尚未在伺服器建立。"),
+            : h("p", { class: "quiet" }, "沒有收到伺服器建立此目標的確認。重試時若提示已有同名 key，代表它其實已建立，請到該遊戲的「存檔位置」設定。"),
         ),
       failure.pending.length > 0 &&
         h("p", { class: "quiet" }, `尚未完成的目標 key：${failure.pending.join("、")}`),
@@ -775,6 +791,8 @@ function openApplyDialog(
 export function createCatalogController(hooks: CatalogControllerHooks): CatalogController {
   const root = h("div", { class: "catalog-view" });
   let initialized = false;
+  /** 每次登出遞增，用來辨認先前帳號的回應。 */
+  let account = 0;
   let activeTab: "browse" | "submit" = "browse";
 
   // 清單與搜尋狀態
@@ -784,7 +802,6 @@ export function createCatalogController(hooks: CatalogControllerHooks): CatalogC
 
   let searchQuery = "";
   let onlyCurrentPlatform = true;
-  let searchPage = 1;
   let searchResult: CatalogSearchView | null = null;
   let searching = false;
   let searchError = "";
@@ -804,86 +821,113 @@ export function createCatalogController(hooks: CatalogControllerHooks): CatalogC
   let subSubmitSuccess = "";
   let subBusy = false;
 
+  let previewPanel: HTMLElement | null = null;
+
   let mySubFilter: SubmissionStatus | null = null;
-  let mySubPage = 1;
   let mySubs: CatalogSubmissionPage | null = null;
   let mySubsLoading = false;
   let mySubsError = "";
 
+  /** 表單一改，先前的預覽就不可送出；直接移除以免重建表單而打斷輸入。 */
   const invalidateSubPreview = () => {
     subPreview = null;
     subPreviewError = "";
     subSubmitError = "";
+    previewPanel?.remove();
+  };
+
+  /** 執行載入並更新畫面；登出後，先前帳號的回應不可寫回。 */
+  const load = async <T>(work: () => Promise<T>, done: (value: T) => void, failed: (message: string) => void) => {
+    const from = account;
+    renderView();
+    let update: () => void;
+    try {
+      const value = await work();
+      update = () => done(value);
+    } catch (e) {
+      update = () => failed(String(e));
+    }
+    if (from !== account) return;
+    update();
+    renderView();
   };
 
   const doSync = async (force = false) => {
     syncing = true;
     syncError = "";
-    renderView();
-    try {
-      summary = await catalogApi.sync(force);
-    } catch (e) {
-      syncError = String(e);
-    } finally {
-      syncing = false;
-      renderView();
-    }
+    await load(
+      () => catalogApi.sync(force),
+      (value) => {
+        syncing = false;
+        summary = value;
+      },
+      (message) => {
+        syncing = false;
+        syncError = message;
+      },
+    );
   };
 
   const doSearch = async (page = 1) => {
-    searchPage = page;
+    if (searching) return;
     searching = true;
     searchError = "";
-    renderView();
-    try {
-      searchResult = await catalogApi.search(searchQuery, onlyCurrentPlatform, searchPage, 20);
-    } catch (e) {
-      searchError = String(e);
-    } finally {
-      searching = false;
-      renderView();
-    }
+    await load(
+      () => catalogApi.search(searchQuery, onlyCurrentPlatform, page, 20),
+      (value) => {
+        searching = false;
+        searchResult = value;
+        // 搜尋時發現伺服器清單已更新，上方顯示的來源與修訂版也要跟上
+        if (value.mode === "server" && summary && value.revision !== summary.revision && !syncing) void doSync();
+      },
+      (message) => {
+        searching = false;
+        searchError = message;
+      },
+    );
   };
 
   const doDetect = async () => {
     detecting = true;
     detectError = "";
-    renderView();
-    try {
-      detectResult = await catalogApi.detect(gameRoots, libraryRoots);
-    } catch (e) {
-      detectError = String(e);
-    } finally {
-      detecting = false;
-      renderView();
-    }
+    await load(
+      () => catalogApi.detect(gameRoots, libraryRoots),
+      (value) => {
+        detecting = false;
+        detectResult = value;
+      },
+      (message) => {
+        detecting = false;
+        detectError = message;
+      },
+    );
   };
 
   const doLoadMySubmissions = async (page = 1) => {
-    mySubPage = page;
     mySubsLoading = true;
     mySubsError = "";
-    renderView();
-    try {
-      mySubs = await catalogApi.mySubmissions(mySubFilter, mySubPage, 20);
-    } catch (e) {
-      mySubsError = String(e);
-      mySubs = null;
-    } finally {
-      mySubsLoading = false;
-      renderView();
-    }
+    await load(
+      () => catalogApi.mySubmissions(mySubFilter, page, 20),
+      (value) => {
+        mySubsLoading = false;
+        mySubs = value;
+      },
+      (message) => {
+        mySubsLoading = false;
+        mySubs = null;
+        mySubsError = message;
+      },
+    );
   };
 
   const previewRuleProfile = async (game: CatalogGame, profile: RuleProfile, pickCustomDir: boolean) => {
     searchError = "";
-    let anchor: string | null = null;
-    if (pickCustomDir) {
-      const picked = await api.pickPath("directory");
-      if (!picked) return;
-      anchor = picked;
-    }
     try {
+      let anchor: string | null = null;
+      if (pickCustomDir) {
+        anchor = await api.pickPath("directory");
+        if (!anchor) return;
+      }
       const suggestion = await catalogApi.previewAnchor(game.id, profile.id, anchor);
       openApplyDialog(suggestion, hooks);
     } catch (e) {
@@ -940,13 +984,15 @@ export function createCatalogController(hooks: CatalogControllerHooks): CatalogC
 
   const renderDetectSection = (): HTMLElement => {
     const addRoot = async (target: "game" | "library") => {
-      const picked = await api.pickPath("directory");
-      if (!picked) return;
-      const list = target === "game" ? gameRoots : libraryRoots;
-      if (!list.includes(picked)) {
+      try {
+        const picked = await api.pickPath("directory");
+        const list = target === "game" ? gameRoots : libraryRoots;
+        if (!picked || list.includes(picked)) return;
         list.push(picked);
-        renderView();
+      } catch (e) {
+        detectError = String(e);
       }
+      renderView();
     };
 
     const renderChips = (list: string[], emptyText: string) =>
@@ -1105,6 +1151,7 @@ export function createCatalogController(hooks: CatalogControllerHooks): CatalogC
     const currentPlatform: Platform = summary?.platform ?? "windows";
     const queryInput = h("input", {
       type: "search",
+      "aria-label": "搜尋遊戲規則",
       value: searchQuery,
       maxlength: 128,
       placeholder: "搜尋遊戲名稱、別名、slug 或引擎（例如 Witcher、RPGMZ、Terraria）",
@@ -1115,6 +1162,7 @@ export function createCatalogController(hooks: CatalogControllerHooks): CatalogC
     const platformOnlyCheck = h("input", {
       type: "checkbox",
       checked: onlyCurrentPlatform,
+      disabled: searching,
       change: (e) => {
         onlyCurrentPlatform = (e.target as HTMLInputElement).checked;
         void doSearch(1);
@@ -1210,7 +1258,7 @@ export function createCatalogController(hooks: CatalogControllerHooks): CatalogC
             h("code", {}, g.id),
             h("span", { class: "catalog-badge" }, g.kind === "engine" ? "引擎通用規則" : "遊戲規則"),
             g.engine && h("span", { class: "quiet" }, `引擎：${g.engine}`),
-            g.steamAppId && h("span", { class: "quiet" }, `Steam AppID：${g.steamAppId}`),
+            g.steamAppId !== undefined && h("span", { class: "quiet" }, `Steam AppID：${g.steamAppId}`),
           ),
           item.entryVersion !== null && h("span", { class: "quiet" }, `規則版本 v${item.entryVersion}`),
         ),
@@ -1282,7 +1330,7 @@ export function createCatalogController(hooks: CatalogControllerHooks): CatalogC
 
     const prefillSelect = h(
       "select",
-      {},
+      { "aria-label": "帶入既有遊戲的規則" },
       h("option", { value: "" }, "選擇既有遊戲（僅帶入名稱與 include / exclude 規則，絕不帶入本機路徑）…"),
       ...games.map((g) => h("option", { value: g.id }, g.name)),
     );
@@ -1737,7 +1785,7 @@ export function createCatalogController(hooks: CatalogControllerHooks): CatalogC
       },
     });
 
-    const previewPanel = subPreview
+    previewPanel = subPreview
       ? h(
           "div",
           { class: "catalog-banner" },
@@ -1758,23 +1806,25 @@ export function createCatalogController(hooks: CatalogControllerHooks): CatalogC
                 type: "button",
                 class: "primary",
                 disabled: subBusy,
-                click: async () => {
+                click: () => {
                   if (!subPreview) return;
+                  const { game } = subPreview;
                   subBusy = true;
                   subSubmitError = "";
                   subSubmitSuccess = "";
-                  renderView();
-                  try {
-                    const created = await catalogApi.submitGame(subPreview.game);
-                    subSubmitSuccess = `投稿已送出（ID：${created.id}，目前狀態：待審核）。請等待 NAS 管理者透過本機 CLI 審核。`;
-                    subPreview = null;
-                    await doLoadMySubmissions(1);
-                  } catch (e) {
-                    subSubmitError = String(e);
-                  } finally {
-                    subBusy = false;
-                    renderView();
-                  }
+                  void load(
+                    () => catalogApi.submitGame(game),
+                    (created) => {
+                      subBusy = false;
+                      subPreview = null;
+                      subSubmitSuccess = `投稿已送出（ID：${created.id}，目前狀態：待審核）。請等待 NAS 管理者透過本機 CLI 審核。`;
+                      void doLoadMySubmissions(1);
+                    },
+                    (message) => {
+                      subBusy = false;
+                      subSubmitError = message;
+                    },
+                  );
                 },
               },
               subBusy ? "送出中…" : "確認送出待審投稿",
@@ -1786,6 +1836,8 @@ export function createCatalogController(hooks: CatalogControllerHooks): CatalogC
     const statusSelect = h(
       "select",
       {
+        "aria-label": "投稿狀態",
+        disabled: mySubsLoading,
         change: (e) => {
           const val = (e.target as HTMLSelectElement).value;
           mySubFilter = val ? (val as SubmissionStatus) : null;
@@ -2051,21 +2103,21 @@ export function createCatalogController(hooks: CatalogControllerHooks): CatalogC
               type: "button",
               class: "primary",
               disabled: subBusy,
-              click: async () => {
+              click: () => {
+                invalidateSubPreview();
                 subBusy = true;
-                subPreviewError = "";
-                subSubmitError = "";
                 subSubmitSuccess = "";
-                renderView();
-                try {
-                  subPreview = await catalogApi.previewSubmission(subGame);
-                } catch (e) {
-                  subPreview = null;
-                  subPreviewError = String(e);
-                } finally {
-                  subBusy = false;
-                  renderView();
-                }
+                void load(
+                  () => catalogApi.previewSubmission(subGame),
+                  (value) => {
+                    subBusy = false;
+                    subPreview = value;
+                  },
+                  (message) => {
+                    subBusy = false;
+                    subPreviewError = message;
+                  },
+                );
               },
             },
             "預覽並檢查投稿內容",
@@ -2118,13 +2170,12 @@ export function createCatalogController(hooks: CatalogControllerHooks): CatalogC
   const renderView = () => {
     const tabs = h(
       "div",
-      { class: "catalog-tabs", role: "tablist" },
+      { class: "catalog-tabs", role: "group", "aria-label": "清單功能" },
       h(
         "button",
         {
           type: "button",
-          role: "tab",
-          "aria-selected": activeTab === "browse" ? "true" : "false",
+          "aria-pressed": activeTab === "browse" ? "true" : "false",
           click: () => {
             activeTab = "browse";
             renderView();
@@ -2136,8 +2187,7 @@ export function createCatalogController(hooks: CatalogControllerHooks): CatalogC
         "button",
         {
           type: "button",
-          role: "tab",
-          "aria-selected": activeTab === "submit" ? "true" : "false",
+          "aria-pressed": activeTab === "submit" ? "true" : "false",
           click: () => {
             activeTab = "submit";
             renderView();
@@ -2148,7 +2198,8 @@ export function createCatalogController(hooks: CatalogControllerHooks): CatalogC
       ),
     );
 
-    root.replaceChildren(
+    replaceKeepingFocus(
+      root,
       h("h1", {}, "遊戲規則清單"),
       renderStatusBanner(),
       tabs,
@@ -2173,13 +2224,21 @@ export function createCatalogController(hooks: CatalogControllerHooks): CatalogC
       }
     },
     reset() {
+      account++;
       initialized = false;
+      syncing = false;
+      searching = false;
+      detecting = false;
+      mySubsLoading = false;
+      subBusy = false;
       summary = null;
       syncError = "";
+      searchQuery = "";
       searchResult = null;
       searchError = "";
       detectResult = null;
       detectError = "";
+      mySubFilter = null;
       subGame = defaultSubmissionGame();
       subPreview = null;
       subPreviewError = "";

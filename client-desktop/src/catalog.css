@@ -1,4 +1,4 @@
-/* 遊戲規則清單獨立樣式（與 style.css 視覺變數一致，不修改 style.css） */
+/* 遊戲規則清單；顏色沿用 style.css 的變數 */
 
 .catalog-view {
   display: grid;
@@ -43,7 +43,7 @@
   padding-bottom: 10px;
 }
 
-.catalog-tabs button[aria-selected="true"] {
+.catalog-tabs button[aria-pressed="true"] {
   background: var(--blue);
   border-color: var(--blue);
   color: var(--on-blue);

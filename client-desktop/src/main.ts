@@ -970,10 +970,7 @@ function renderSidebar() {
       ),
       button("登出", async () => {
         const answer = await ask("登出這台裝置？", [h("p", {}, "存檔會留在這台電腦，但不再同步，直到重新登入。")], [{ value: "yes", label: "登出", primary: true }]);
-        if (answer) {
-          catalogView.reset();
-          await api.logout();
-        }
+        if (answer) await api.logout();
       }),
     ),
   );
