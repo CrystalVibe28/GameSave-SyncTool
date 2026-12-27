@@ -1,9 +1,7 @@
 package server
 
 import (
-	"bytes"
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -20,7 +18,8 @@ import (
 const catalogAdminUsage = `用法（在 NAS 本機執行）：
   savehub-api catalog list [--status pending|approved|rejected|all] [--limit N]
   savehub-api catalog show <submissionId>
-  savehub-api catalog approve <submissionId> [--note <文字>]
+  savehub-api catalog approve <submissionId> [--note <文字>] [--on-conflict error|update]
+      清單已有相同 ID 但內容不同時，預設拒絕；加 --on-conflict update 才會覆寫
   savehub-api catalog reject <submissionId> --reason <文字>
   savehub-api catalog import [--on-conflict update|skip|error] <Catalog JSON 路徑或 ->
       匯入更新（全有或全無），預設 --on-conflict update，- 表示 stdin
@@ -157,19 +156,19 @@ func (s *Server) catalogAdminShow(ctx context.Context, args []string, out io.Wri
 		JOIN game_catalog_submissions s ON s.user_id = u.id WHERE s.id = $1`, id).Scan(&username); err != nil {
 		return err
 	}
-	var existingVersion *int
-	var v int
-	err = s.db.QueryRow(ctx, `SELECT version FROM game_catalog_entries WHERE slug = $1`, list[0].Game.ID).Scan(&v)
-	if err == nil {
-		existingVersion = &v
-	} else if !errors.Is(err, pgx.ErrNoRows) {
+	existing, err := queryCatalogEntries(ctx, s.db, `WHERE e.slug = $1`, list[0].Game.ID)
+	if err != nil {
 		return err
 	}
-	b, err := marshalCatalogIndent(struct {
-		Username             string             `json:"username"`
-		ExistingEntryVersion *int               `json:"existingEntryVersion"`
-		Submission           catalogSubmission `json:"submission"`
-	}{username, existingVersion, list[0]})
+	view := struct {
+		Username      string            `json:"username"`
+		Submission    catalogSubmission `json:"submission"`
+		ExistingEntry *catalogEntry     `json:"existingEntry"`
+	}{Username: username, Submission: list[0]}
+	if len(existing) > 0 {
+		view.ExistingEntry = &existing[0]
+	}
+	b, err := marshalCatalogIndent(view)
 	if err != nil {
 		return err
 	}
@@ -178,7 +177,7 @@ func (s *Server) catalogAdminShow(ctx context.Context, args []string, out io.Wri
 }
 
 func (s *Server) catalogAdminApprove(ctx context.Context, args []string, out io.Writer) error {
-	pos, flags, err := parseCatalogValueFlags(args, "note")
+	pos, flags, err := parseCatalogValueFlags(args, "note", "on-conflict")
 	if err != nil {
 		return err
 	}
@@ -196,6 +195,13 @@ func (s *Server) catalogAdminApprove(ctx context.Context, args []string, out io.
 		}
 	}
 
+	onConflict := "error"
+	if v, ok := flags["on-conflict"]; ok {
+		onConflict = v
+	}
+	if onConflict != "error" && onConflict != "update" {
+		return errors.New("--on-conflict 必須為 error 或 update")
+	}
 	var entryID, outcome string
 	err = s.tx(ctx, func(tx pgx.Tx) error {
 		var (
@@ -217,7 +223,7 @@ func (s *Server) catalogAdminApprove(ctx context.Context, args []string, out io.
 		if err := validateCatalogGame(&game); err != nil {
 			return fmt.Errorf("投稿內容不符合規則格式，無法核准：%w", err)
 		}
-		entryID, outcome, err = upsertCatalogEntry(ctx, tx, game, "update")
+		entryID, outcome, err = upsertCatalogEntry(ctx, tx, game, onConflict)
 		if err != nil {
 			return err
 		}
@@ -226,10 +232,7 @@ func (s *Server) catalogAdminApprove(ctx context.Context, args []string, out io.
 			return err
 		}
 		if outcome != "unchanged" {
-			_, err = tx.Exec(ctx, `UPDATE game_catalog_state SET revision = revision + 1 WHERE only_row`)
-			if err != nil {
-				return err
-			}
+			return bumpCatalogRevision(ctx, tx)
 		}
 		return nil
 	})
@@ -320,67 +323,28 @@ func (s *Server) catalogAdminImport(ctx context.Context, args []string, in io.Re
 		return fmt.Errorf("匯入內容超過 %d 位元組（4 MiB）上限", maxCatalogBundleBytes)
 	}
 
-	dec := json.NewDecoder(bytes.NewReader(data))
-	dec.DisallowUnknownFields()
-	var b catalogBundle
-	if err := dec.Decode(&b); err != nil {
-		return fmt.Errorf("匯入 JSON 格式或欄位錯誤：%w", err)
-	}
-	if _, err := dec.Token(); err != io.EOF {
-		return errors.New("匯入 JSON 之後有多餘內容")
-	}
-	if b.SchemaVersion != 1 {
-		return fmt.Errorf("不支援的 schemaVersion %d（目前支援 1）", b.SchemaVersion)
-	}
-	if b.Revision < 1 {
-		return errors.New("清單 revision 必須大於 0")
-	}
-	if len(b.Games) < 1 || len(b.Games) > maxCatalogGames {
-		return fmt.Errorf("清單 games 數量必須介於 1 到 %d", maxCatalogGames)
-	}
 	// 先全部驗證再進交易；任何一筆錯誤都不會寫入資料庫。
-	seenIDs := make(map[string]bool, len(b.Games))
-	for i := range b.Games {
-		if err := validateCatalogGame(&b.Games[i]); err != nil {
-			return fmt.Errorf("第 %d 筆規則驗證失敗：%w", i+1, err)
-		}
-		if seenIDs[b.Games[i].ID] {
-			return fmt.Errorf("匯入清單含重複的遊戲 id %q", b.Games[i].ID)
-		}
-		seenIDs[b.Games[i].ID] = true
+	b, err := parseCatalogBundle(data)
+	if err != nil {
+		return err
 	}
-
-	var inserted, updated, unchanged, skipped int
-	err = s.tx(ctx, func(tx pgx.Tx) error {
-		for _, game := range b.Games {
-			_, outcome, err := upsertCatalogEntry(ctx, tx, game, onConflict)
-			if err != nil {
-				return err
-			}
-			switch outcome {
-			case "inserted":
-				inserted++
-			case "updated":
-				updated++
-			case "skipped":
-				skipped++
-			default:
-				unchanged++
-			}
-		}
-		if inserted+updated > 0 {
-			_, err := tx.Exec(ctx, `UPDATE game_catalog_state SET revision = revision + 1 WHERE only_row`)
-			return err
-		}
-		return nil
+	var result map[string][]string
+	err = s.tx(ctx, func(tx pgx.Tx) (err error) {
+		result, err = applyCatalog(ctx, tx, b.Games, onConflict)
+		return err
 	})
 	if err != nil {
 		return fmt.Errorf("匯入失敗（已整批回滾）：%w", err)
 	}
 	slog.Info("audit", "event", "game_catalog_imported", "on_conflict", onConflict, "upstream_revision", b.Revision,
-		"inserted", inserted, "updated", updated, "unchanged", unchanged, "skipped", skipped)
+		"inserted", result["inserted"], "updated", result["updated"], "skipped", result["skipped"])
 	fmt.Fprintf(out, "匯入完成（on-conflict=%s）：新增 %d 筆、更新 %d 筆、未變更 %d 筆、略過衝突 %d 筆\n",
-		onConflict, inserted, updated, unchanged, skipped)
+		onConflict, len(result["inserted"]), len(result["updated"]), len(result["unchanged"]), len(result["skipped"]))
+	for _, outcome := range []string{"updated", "skipped"} {
+		if ids := result[outcome]; len(ids) > 0 {
+			fmt.Fprintf(out, "%s：%s\n", catalogOutcomeText(outcome), strings.Join(ids, " "))
+		}
+	}
 	return nil
 }
 

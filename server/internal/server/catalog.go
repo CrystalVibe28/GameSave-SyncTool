@@ -3,6 +3,7 @@ package server
 import (
 	"bytes"
 	"context"
+	_ "embed"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -660,17 +661,12 @@ func (s *Server) createCatalogSubmission(w http.ResponseWriter, r *request) erro
 	if recent >= maxCatalogSubmissionsPerHour {
 		return fail(429, "rate_limited", "投稿次數過多，請稍後再試")
 	}
-	var duplicate bool
-	if err := s.db.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM game_catalog_submissions
-		WHERE user_id = $1 AND slug = $2 AND status = 'pending')`, r.userID, in.ID).Scan(&duplicate); err != nil {
-		return err
-	}
-	if duplicate {
-		return fail(409, "game_catalog_duplicate_submission", "你已有相同清單 ID（slug）的待審核投稿")
-	}
 	var id string
 	err = s.db.QueryRow(ctx, `INSERT INTO game_catalog_submissions (user_id, slug, data)
 		VALUES ($1, $2, $3::jsonb) RETURNING id`, r.userID, in.ID, string(data)).Scan(&id)
+	if isUnique(err) {
+		return fail(409, "game_catalog_duplicate_submission", "你已有相同清單 ID（slug）的待審核投稿")
+	}
 	if err != nil {
 		return err
 	}
@@ -742,7 +738,7 @@ func upsertCatalogEntry(ctx context.Context, tx pgx.Tx, g catalogGame, conflictP
 	case "skip":
 		return id, "skipped", nil
 	case "error":
-		return "", "", fmt.Errorf("匯入規則 %q 與既有已核准內容衝突（on-conflict=error）", g.ID)
+		return "", "", fmt.Errorf("清單已有 %q 且內容不同；確定要覆寫請加 --on-conflict update", g.ID)
 	default:
 		return "", "", fmt.Errorf("未知的衝突策略 %q", conflictPolicy)
 	}
@@ -758,4 +754,91 @@ func catalogGamesEqual(a, b catalogGame) bool {
 	ab, err1 := json.Marshal(a)
 	bb, err2 := json.Marshal(b)
 	return err1 == nil && err2 == nil && bytes.Equal(ab, bb)
+}
+
+// applyCatalog 在交易內逐筆寫入已驗證的規則，回傳各結果的 slug；有實際變更時 revision 只遞增一次。
+func applyCatalog(ctx context.Context, tx pgx.Tx, games []catalogGame, conflictPolicy string) (map[string][]string, error) {
+	out := map[string][]string{}
+	for _, g := range games {
+		_, outcome, err := upsertCatalogEntry(ctx, tx, g, conflictPolicy)
+		if err != nil {
+			return nil, err
+		}
+		out[outcome] = append(out[outcome], g.ID)
+	}
+	if len(out["inserted"])+len(out["updated"]) > 0 {
+		return out, bumpCatalogRevision(ctx, tx)
+	}
+	return out, nil
+}
+
+// bumpCatalogRevision 遞增 revision，並確認整份清單仍在 Rust 端可載入的範圍內；超出時由呼叫端回滾。
+func bumpCatalogRevision(ctx context.Context, tx pgx.Tx) error {
+	if _, err := tx.Exec(ctx, `UPDATE game_catalog_state SET revision = revision + 1 WHERE only_row`); err != nil {
+		return err
+	}
+	data, games, err := catalogBundleJSON(ctx, tx)
+	if err != nil {
+		return err
+	}
+	if games > maxCatalogGames || len(data) > maxCatalogBundleBytes {
+		return fmt.Errorf("清單會超過 %d 筆或 4 MiB，各端將無法載入", maxCatalogGames)
+	}
+	return nil
+}
+
+// parseCatalogBundle 解析並驗證整份清單；任何一筆錯誤都整份拒絕。
+func parseCatalogBundle(data []byte) (catalogBundle, error) {
+	var b catalogBundle
+	dec := json.NewDecoder(bytes.NewReader(data))
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(&b); err != nil {
+		return b, fmt.Errorf("清單 JSON 格式或欄位錯誤：%w", err)
+	}
+	if _, err := dec.Token(); err != io.EOF {
+		return b, errors.New("清單 JSON 之後有多餘內容")
+	}
+	if b.SchemaVersion != 1 {
+		return b, fmt.Errorf("不支援的 schemaVersion %d（目前支援 1）", b.SchemaVersion)
+	}
+	if b.Revision < 1 {
+		return b, errors.New("清單 revision 必須大於 0")
+	}
+	if len(b.Games) < 1 || len(b.Games) > maxCatalogGames {
+		return b, fmt.Errorf("清單 games 數量必須介於 1 到 %d", maxCatalogGames)
+	}
+	seen := make(map[string]bool, len(b.Games))
+	for i := range b.Games {
+		g := &b.Games[i]
+		if err := validateCatalogGame(g); err != nil {
+			return b, fmt.Errorf("第 %d 筆規則驗證失敗：%w", i+1, err)
+		}
+		if seen[g.ID] {
+			return b, fmt.Errorf("清單含重複的遊戲 id %q", g.ID)
+		}
+		seen[g.ID] = true
+	}
+	return b, nil
+}
+
+// catalogSeed 必須與 crates/savehub-core/data/game-catalog.json 逐位元組相同；go:embed 無法引用 module 外的檔案。
+//
+//go:embed seed/game-catalog.json
+var catalogSeed []byte
+
+// seedCatalog 補入隨程式內建的清單。同一個種子 revision 只處理一次，且只新增、不覆寫管理員已核准的內容。
+func seedCatalog(ctx context.Context, tx pgx.Tx) error {
+	b, err := parseCatalogBundle(catalogSeed)
+	if err != nil {
+		return err
+	}
+	tag, err := tx.Exec(ctx, `UPDATE game_catalog_state SET seed_revision = $1 WHERE only_row AND seed_revision < $1`, b.Revision)
+	if err != nil || tag.RowsAffected() == 0 {
+		return err
+	}
+	result, err := applyCatalog(ctx, tx, b.Games, "skip")
+	if err == nil {
+		slog.Info("game catalog seeded", "seed_revision", b.Revision, "inserted", result["inserted"], "skipped", result["skipped"])
+	}
+	return err
 }

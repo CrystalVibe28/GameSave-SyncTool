@@ -2,9 +2,11 @@
 -- data 欄位保存完整的 CatalogGame JSON；slug、name、aliases 為搜尋與去重的冗餘欄位，由程式與 data 同步寫入。
 CREATE TABLE game_catalog_state (
     only_row boolean PRIMARY KEY DEFAULT true CHECK (only_row),
-    revision bigint NOT NULL DEFAULT 1 CHECK (revision >= 1)
+    revision bigint NOT NULL DEFAULT 1 CHECK (revision >= 1),
+    -- 已套用的內建種子 revision；程式帶有更新的種子時才會再補入一次
+    seed_revision bigint NOT NULL DEFAULT 0
 );
-INSERT INTO game_catalog_state (only_row, revision) VALUES (true, 1);
+INSERT INTO game_catalog_state DEFAULT VALUES;
 
 CREATE TABLE game_catalog_entries (
     id         uuid PRIMARY KEY DEFAULT uuidv7(),
@@ -32,3 +34,4 @@ CREATE TABLE game_catalog_submissions (
 );
 CREATE INDEX game_catalog_submissions_user ON game_catalog_submissions (user_id, created_at DESC);
 CREATE INDEX game_catalog_submissions_status ON game_catalog_submissions (status, created_at);
+CREATE UNIQUE INDEX game_catalog_submissions_pending ON game_catalog_submissions (user_id, slug) WHERE status = 'pending';
