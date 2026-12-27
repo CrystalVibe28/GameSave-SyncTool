@@ -130,7 +130,7 @@ function statusPanel(g: Game, s: Status | null): (Node | string)[] {
     case "held":
       return line(
         "目前是還原的舊版本",
-        "這份存檔只在這台電腦。繼續遊玩並存檔後，新的進度會照常上傳。",
+        "這份存檔只在這台電腦，繼續遊玩並存檔後會自動上傳。若還原後改過存檔位置或檔案規則，只新增檔案時不會自動上傳，請按「上傳為最新版」。",
         button("改回最新版", () => backToLatest(g)),
         button("上傳為最新版", () => api.uploadHeld(g.id), { class: "primary" }),
       );
