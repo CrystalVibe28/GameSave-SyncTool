@@ -78,9 +78,27 @@ const APPLY_STAGE_LABELS: Record<ApplyStage, string> = {
   bind_target: "綁定本機存檔路徑",
 };
 
+const FIRST_SYNC_RULES =
+  "伺服器上還沒有這些位置的存檔時，會直接上傳本機內容；只有伺服器有存檔時會下載到本機；兩邊都有且內容不同時，會先請你選擇要保留哪一邊。";
+
 /** 首次同步走既有流程（engine 的 plan），這裡必須如實說明會不會自動上傳。 */
-const AFTER_APPLY_HINT =
-  "之後依這款遊戲的自動同步設定進行首次同步：伺服器上還沒有這些位置的存檔時會上傳本機內容；只有伺服器有存檔時會下載；兩邊都有且內容不同時，會先請你選擇要保留哪一邊。";
+function firstSyncNotice(isNew: boolean, game: Game | undefined): HTMLElement {
+  // 新遊戲的本機設定預設開啟自動同步
+  const auto = game ? game.autoSync : isNew || undefined;
+  const [title, text] =
+    auto === true
+      ? [
+          isNew ? "新遊戲預設開啟自動同步" : "這款遊戲已開啟自動同步",
+          "套用後很快就會在背景開始首次同步，不會再次詢問。",
+        ]
+      : auto === false
+        ? [
+            "這款遊戲的自動同步目前關閉",
+            "套用後不會自動上傳或下載。到遊戲設定開啟自動同步，或按「立即同步」時，才會進行首次同步。",
+          ]
+        : ["首次同步依這款遊戲的自動同步設定進行", "若已開啟，套用後很快就會在背景開始，不會再次詢問。"];
+  return h("div", {}, h("strong", {}, title), h("p", {}, `${text}${FIRST_SYNC_RULES}`));
+}
 
 const SUBMISSION_STATUS_LABELS: Record<SubmissionStatus, string> = {
   pending: "待審核",
@@ -115,6 +133,14 @@ function folderBaseName(pathText: string): string {
   const normalized = pathText.replace(/[\\/]+$/, "");
   const parts = normalized.split(/[\\/]/).filter(Boolean);
   return parts[parts.length - 1] ?? "";
+}
+
+/** 手動選資料夾時該選哪一層；必須與 core 的 `preview_anchor` 一致。 */
+function pickHint(profile: RuleProfile): string {
+  if (profile.base === "game_root") return "手動選擇時請選遊戲安裝資料夾本身，會自動接上相對基準路徑。";
+  return profile.anchorPath
+    ? `手動選擇時請選「${folderBaseName(profile.anchorPath)}」這一層資料夾本身，不要選它的上層。`
+    : `手動選擇時請直接選對應「${LOCATION_BASE_LABELS[profile.base]}」的資料夾本身。`;
 }
 
 function matchText(info: TargetInspection): string {
@@ -625,7 +651,7 @@ function openApplyDialog(
           {},
           "套用只會建立同步目標、寫入規則並記錄本機路徑，不會改寫存檔。",
         ),
-        h("p", {}, AFTER_APPLY_HINT),
+        firstSyncNotice(!plan.existingGameId, hooks.getGames().find((g) => g.id === plan.existingGameId)),
       ),
       h(
         "ul",
@@ -663,7 +689,7 @@ function openApplyDialog(
             ? `已建立新遊戲並綁定 ${report.applied.length} 個同步目標。`
             : `已將 ${report.applied.length} 個新同步目標加入既有遊戲，原本的目標與規則保持不變。`,
         ),
-        h("p", {}, AFTER_APPLY_HINT),
+        firstSyncNotice(report.createdGame, hooks.getGames().find((g) => g.id === report.gameId)),
       ),
       h(
         "ul",
@@ -778,7 +804,7 @@ function openApplyDialog(
               ? h("p", {}, "沒有收到伺服器的明確回應，本機沒有變更，但伺服器可能已建立同名的空遊戲。重試前請先看左側清單，有的話改選「加入既有遊戲」。")
               : h("p", {}, "沒有收到伺服器的明確回應，本機沒有變更，但伺服器可能已建立下方的目標。返回草稿會重新比對；若顯示已有同名 key，請到該遊戲的「存檔位置」設定。"),
         failure.autoSyncPaused &&
-          h("p", {}, "為避免背景同步只上傳部分目標，已先暫停這個新遊戲的自動同步；補齊後可在遊戲設定重新開啟。"),
+          h("p", {}, "為避免背景同步只上傳部分目標，已先暫停這個新遊戲的自動同步。補齊後不會自動恢復，請到遊戲設定重新開啟。"),
       ),
       failure.applied.length > 0 &&
         h(
@@ -1273,12 +1299,13 @@ export function createCatalogController(hooks: CatalogControllerHooks): CatalogC
                       class: canDefaultPreview ? undefined : "primary",
                       click: () => void previewRuleProfile(g, profile, true),
                     },
-                    profile.base === "game_root" ? "選擇遊戲資料夾並預覽…" : "自訂資料夾預覽…",
+                    profile.base === "game_root" ? "選擇遊戲資料夾並預覽…" : "選擇存檔資料夾並預覽…",
                   ),
                 )
               : h("span", { class: "quiet" }, "此規則不適用於目前平台"),
           ),
           profile.anchorPath && h("p", { class: "quiet" }, `相對基準路徑：${profile.anchorPath}`),
+          usableHere && h("p", { class: "hint" }, pickHint(profile)),
           profile.markers.length > 0 && h("p", { class: "quiet" }, `識別標記：${profile.markers.join("、")}`),
           profile.note && h("p", { class: "quiet" }, `說明：${profile.note}`),
           h(
