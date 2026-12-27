@@ -470,7 +470,7 @@ async fn export_snapshot(
             return Ok(None);
         };
         let path = path.into_path().map_err(|e| e.to_string())?;
-        let manifest = supported(engine.api.export_snapshot(&snapshot_id, &path)).map_err(|e| e.to_string())?;
+        let manifest = supported(engine.export_snapshot(&snapshot_id, &path)).map_err(|e| e.to_string())?;
         Ok(Some(manifest.target_keys))
     };
     tauri::async_runtime::spawn_blocking(export)

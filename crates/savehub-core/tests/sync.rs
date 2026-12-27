@@ -1322,6 +1322,33 @@ fn publish_refused_while_archived_keeps_an_earlier_unanswered_one() {
 }
 
 #[test]
+fn exports_cannot_land_in_any_synced_location() {
+    let dir = tempfile::tempdir().unwrap();
+    let engine = offline(dir.path());
+    let (save, cfg) = (dir.path().join("save"), dir.path().join("a.cfg"));
+    fs::create_dir_all(save.join("sub")).unwrap();
+    fs::create_dir(dir.path().join("save2")).unwrap();
+    engine.store.set_path("one", "1", save.to_str().unwrap(), "{}").unwrap();
+    engine.store.set_path("two", "2", cfg.to_str().unwrap(), "{}").unwrap();
+    let refused = |to: &Path| {
+        let result = engine.export_snapshot("s", to);
+        assert!(matches!(result, Err(Error::Invalid(_))), "{}", to.display());
+    };
+    refused(&save.join("out.zip"));
+    refused(&save.join("sub/out.zip"));
+    refused(&dir.path().join("save2/../save/out.zip"));
+    refused(&cfg);
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(&save, dir.path().join("link")).unwrap();
+        refused(&dir.path().join("link/out.zip"));
+    }
+    // 名稱開頭相同的鄰近資料夾不受影響，照常連線匯出
+    let outside = engine.export_snapshot("s", &dir.path().join("save2/out.zip"));
+    assert!(matches!(outside, Err(Error::Network(_))));
+}
+
+#[test]
 fn unanswered_operations_survive_restart() {
     let dir = tempfile::tempdir().unwrap();
     let engine = offline(dir.path());

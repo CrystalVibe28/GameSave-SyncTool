@@ -17,6 +17,7 @@ use crate::manifest::{Diff, FileEntry, Files, align_dirs, diff, fold, same, toke
 use crate::scanner::{HashCache, Kind, Rules, Target, scan};
 use crate::store::{Backup, BackupTarget, PathRow, Pending, Store};
 use crate::sync_planner::{Plan, State, plan};
+use crate::versioning::ExportManifest;
 use crate::{Error, Result};
 
 #[derive(Clone, Debug, PartialEq, Serialize)]
@@ -154,6 +155,16 @@ fn archived_error() -> Error {
         message: "遊戲已封存，請先解除封存".into(),
         conflict_id: None,
     }
+}
+
+/// 解開相對路徑與連結並忽略大小寫後的位置，供判斷是否在另一個位置之內。檔案不存在時以所在目錄為準。
+fn located(path: &Path) -> PathBuf {
+    let path = std::path::absolute(path).unwrap_or_else(|_| path.into());
+    let real = fs::canonicalize(&path).ok().or_else(|| {
+        let dir = fs::canonicalize(path.parent()?).ok()?;
+        Some(dir.join(path.file_name()?))
+    });
+    PathBuf::from(fold(&real.unwrap_or(path).to_string_lossy()))
 }
 
 /// 版本 ID 由呼叫端指定，寫入本機或伺服器前必須先確認它屬於這款遊戲。
@@ -1315,6 +1326,17 @@ impl Engine {
             owned(game_id, self.api.conflict(conflict_id)?.local_snapshot)?;
             self.api.resolve(conflict_id, resolution, expected_latest)
         })
+    }
+
+    /// 匯出並驗證整個版本。拒絕寫入任何遊戲的存檔位置，否則 ZIP 會被當成存檔上傳。
+    pub fn export_snapshot(&self, snapshot_id: &str, to: &Path) -> Result<ExportManifest> {
+        let dest = located(to);
+        if self.store.all_paths()?.iter().any(|(_, row)| dest.starts_with(located(&row.path))) {
+            return Err(Error::Invalid(
+                "不能匯出到同步中的存檔位置，否則會被當成存檔上傳。請選擇其他資料夾".into(),
+            ));
+        }
+        self.api.export_snapshot(snapshot_id, to)
     }
 
     /// 變更目標或路徑，不接著同步；首次同步可能很久，由呼叫端安排。上傳結果未確認或衝突未解決時不可進行，否則會套用到錯的路徑。
