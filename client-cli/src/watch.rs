@@ -597,7 +597,13 @@ pub(crate) fn start_realtime(
     if once {
         return None;
     }
-    let (subscriber, receiver) = EventSubscriber::start_for_engine(engine, EventConfig::default()).ok()?;
+    let (subscriber, receiver) = match EventSubscriber::start_for_engine(engine, EventConfig::default()) {
+        Ok(started) => started,
+        Err(e) => {
+            eprintln!("無法啟動即時通知，只以定期輪詢同步：{e}");
+            return None;
+        }
+    };
     let handle = thread::spawn(move || {
         while !control.stopping() {
             match receiver.recv_timeout(Duration::from_millis(200)) {
