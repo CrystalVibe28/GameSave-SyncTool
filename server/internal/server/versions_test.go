@@ -181,3 +181,25 @@ func TestArchiveRacesWithComplete(t *testing.T) {
 		a.do("POST", "/games/"+game+"/unarchive", nil).want(200)
 	}
 }
+
+// 封存與救回同時發生時，回 200 就代表真的已封存。
+func TestArchiveRacesWithRestore(t *testing.T) {
+	e := newEnv(t)
+	a, b, game, _ := pair(e)
+	for range 20 {
+		a.do("DELETE", "/games/"+game, nil).want(204)
+		var archived reply
+		var wg sync.WaitGroup
+		wg.Go(func() { archived = a.do("POST", "/games/"+game+"/archive", nil) })
+		wg.Go(func() { b.do("POST", "/games/"+game+"/restore", nil) })
+		wg.Wait()
+		if archived.status != 200 {
+			archived.want(404, "game_not_found")
+			continue
+		}
+		if archived.str("archivedAt") == "" {
+			t.Fatalf("archive succeeded but the game is not archived: %s", archived.raw)
+		}
+		a.do("POST", "/games/"+game+"/unarchive", nil).want(200)
+	}
+}

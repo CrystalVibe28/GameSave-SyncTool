@@ -1,6 +1,7 @@
 package server
 
 import (
+	"errors"
 	"log/slog"
 	"net/http"
 	"strings"
@@ -49,20 +50,20 @@ func (s *Server) updateNote(w http.ResponseWriter, r *request) error {
 
 // archiveGame 讓遊戲唯讀並停止清理。上傳中的版本一併失敗，否則解封後仍能完成一份過時的上傳。
 func (s *Server) archiveGame(w http.ResponseWriter, r *request) error {
-	return s.changeArchive(w, r, "game_archived",
-		`UPDATE games SET archived_at = now() WHERE id = $1 AND user_id = $2 AND deleted_at IS NULL AND archived_at IS NULL`,
+	return s.changeArchive(w, r, true, "game_archived",
+		`UPDATE games SET archived_at = now() WHERE id = $1`,
 		`UPDATE snapshots SET status = 'failed' WHERE game_id = $1 AND status = 'pending'`)
 }
 
 // unarchiveGame 恢復同步與清理。封存期間不計寬限期，因此重新起算，才不會一解封就清除。
 func (s *Server) unarchiveGame(w http.ResponseWriter, r *request) error {
-	return s.changeArchive(w, r, "game_unarchived",
-		`UPDATE games SET archived_at = NULL WHERE id = $1 AND user_id = $2 AND deleted_at IS NULL AND archived_at IS NOT NULL`,
+	return s.changeArchive(w, r, false, "game_unarchived",
+		`UPDATE games SET archived_at = NULL WHERE id = $1`,
 		`UPDATE snapshots SET deleted_at = now() WHERE game_id = $1 AND deleted_at IS NOT NULL`)
 }
 
-// changeArchive 先更新遊戲（同時取得與 lockGame 相同的列鎖），確實改變狀態時才更新 snapshot，因此可安全重送。
-func (s *Server) changeArchive(w http.ResponseWriter, r *request, event, gameSQL, snapshotSQL string) error {
+// changeArchive 在遊戲鎖內切換封存狀態；已是目標狀態時不做任何事，因此可安全重送。
+func (s *Server) changeArchive(w http.ResponseWriter, r *request, archive bool, event, gameSQL, snapshotSQL string) error {
 	id, err := r.pathID("gameId", errGameNotFound)
 	if err != nil {
 		return err
@@ -70,11 +71,18 @@ func (s *Server) changeArchive(w http.ResponseWriter, r *request, event, gameSQL
 	ctx := r.Context()
 	changed := false
 	err = s.tx(ctx, func(tx pgx.Tx) error {
-		tag, err := tx.Exec(ctx, gameSQL, id, r.userID)
-		if err != nil || tag.RowsAffected() == 0 {
-			return err // 不存在或已是目標狀態，由 writeGame 分辨
+		_, err := lockGame(ctx, tx, r.userID, id)
+		archived := errors.Is(err, errGameArchived)
+		if err != nil && !archived {
+			return err // 不存在或已刪除；必須在此判定，提交後可能剛被救回
+		}
+		if archived == archive {
+			return nil
 		}
 		changed = true
+		if _, err := tx.Exec(ctx, gameSQL, id); err != nil {
+			return err
+		}
 		_, err = tx.Exec(ctx, snapshotSQL, id)
 		return err
 	})
