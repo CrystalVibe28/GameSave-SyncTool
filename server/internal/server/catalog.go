@@ -1,12 +1,14 @@
 package server
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"io"
 	"log/slog"
 	"net/http"
+	"net/url"
 	"regexp"
 	"slices"
 	"strings"
@@ -17,17 +19,21 @@ import (
 	"github.com/jackc/pgx/v5"
 )
 
-// 遊戲規則清單只接受 metadata：結構化名稱、別名、平台、引擎與同步目標規則，
-// 沒有腳本或指令欄位，也不接受個人絕對路徑、憑證或真實存檔內容。
+// 遊戲規則清單只存 metadata，結構對齊 t3/game-catalog-detection 的 Rust savehub-core catalog 模組
+// （catalog::Catalog / CatalogGame / RuleProfile / TargetTemplate / SourceReference）。
+// 不包含腳本或指令欄位（未知欄位一律拒絕），也不接受個人絕對路徑、憑證或真實存檔內容。
 const (
-	maxCatalogBody              = 64 << 10 // 單次投稿請求上限 64 KiB
-	maxCatalogAliases           = 32
-	maxCatalogTargets           = 32
-	maxCatalogPatterns          = 100
-	maxCatalogPatternLen        = 256
-	maxCatalogPathRunes         = 512
-	maxCatalogReviewNoteRunes   = 500
-	maxCatalogQueryRunes        = 128
+	maxCatalogBody               = 256 << 10 // 單筆 CatalogGame 投稿請求上限 256 KiB
+	maxCatalogBundleBytes        = 4 << 20   // 與 Rust MAX_CATALOG_BYTES 一致：4 MiB
+	maxCatalogGames              = 10000     // 與 Rust Catalog.validate 上限一致
+	maxCatalogAliases            = 32
+	maxCatalogSources            = 16
+	maxCatalogProfiles           = 16
+	maxCatalogTargets            = 32
+	maxCatalogPatterns           = 100
+	maxCatalogPatternRunes       = 256
+	maxCatalogReviewNoteRunes    = 500
+	maxCatalogQueryRunes         = 128
 	maxCatalogSubmissionsPerHour = 60
 )
 
@@ -42,57 +48,86 @@ var (
 		"-----begin ", "password=", "passwd=", "pwd=", "token=", "secret=",
 		"api_key=", "apikey=", "authorization:",
 	}
+	catalogSourceKinds = []string{
+		"official_support", "official_wiki", "official_forum", "official_store", "runtime_source", "community_reference",
+	}
+	catalogLocationBases = []string{
+		"user_profile", "documents", "app_data", "local_app_data", "home", "xdg_data_home", "game_root", "proton_user",
+	}
 )
 
+// catalogSource 對應 Rust SourceReference；URL 僅作公開來源引用顯示，server 從不連線擷取。
+type catalogSource struct {
+	URL        string `json:"url"`
+	Title      string `json:"title"`
+	Kind       string `json:"kind"`
+	VerifiedAt string `json:"verifiedAt"`
+}
+
+// catalogTarget 對應 Rust TargetTemplate；RelativePath 空字串代表 anchor 本身（僅 directory 允許）。
 type catalogTarget struct {
 	Key             string   `json:"key"`
 	Kind            string   `json:"kind"`
-	Path            string   `json:"path"`
+	RelativePath    string   `json:"relativePath"`
 	IncludePatterns []string `json:"includePatterns"`
 	ExcludePatterns []string `json:"excludePatterns"`
 }
 
-// catalogRuleInput 是投稿、匯入與匯出共用的純 metadata 結構。
-type catalogRuleInput struct {
-	Name     string          `json:"name"`
-	Aliases  []string        `json:"aliases"`
-	Platform string          `json:"platform"`
-	Engine   string          `json:"engine,omitempty"`
-	Targets  []catalogTarget `json:"targets"`
+// catalogProfile 對應 Rust RuleProfile。
+type catalogProfile struct {
+	ID              string          `json:"id"`
+	Platforms       []string        `json:"platforms"`
+	Runtime         string          `json:"runtime"`
+	Base            string          `json:"base"`
+	AnchorPath      string          `json:"anchorPath"`
+	Markers         []string        `json:"markers"`
+	InstallDirNames []string        `json:"installDirNames"`
+	Targets         []catalogTarget `json:"targets"`
+	Note            *string         `json:"note,omitempty"`
 }
 
-// 欄位順序須與 catalogEntrySelect 的 SELECT 欄位一致（pgx.RowToStructByPos）。
+// catalogGame 對應 Rust CatalogGame；欄位順序與 serde 結構一致。
+type catalogGame struct {
+	ID         string           `json:"id"`
+	Name       string           `json:"name"`
+	Aliases    []string         `json:"aliases"`
+	Engine     *string          `json:"engine,omitempty"`
+	Kind       string           `json:"kind"`
+	SteamAppID *int64           `json:"steamAppId,omitempty"`
+	Sources    []catalogSource  `json:"sources"`
+	Profiles   []catalogProfile `json:"profiles"`
+}
+
+// catalogBundle 對應 Rust Catalog，供本機匯入與匯出使用（可直接交給 Rust Catalog::from_json_str 載入）。
+type catalogBundle struct {
+	SchemaVersion int            `json:"schemaVersion"`
+	Revision      int64          `json:"revision"`
+	Games         []catalogGame  `json:"games"`
+}
+
+// catalogEntry 是 HTTP 回傳的已核准規則包裝：Game 為完整 CatalogGame，可直接放進 Rust Catalog.games。
 type catalogEntry struct {
-	ID        string          `json:"id"`
-	Name      string          `json:"name"`
-	Aliases   []string        `json:"aliases"`
-	Platform  string          `json:"platform"`
-	Engine    string          `json:"engine,omitempty"`
-	Targets   []catalogTarget `json:"targets"`
-	Version   int             `json:"version"`
-	CreatedAt time.Time       `json:"createdAt"`
-	UpdatedAt time.Time       `json:"updatedAt"`
+	ID        string      `json:"id"`
+	Version   int         `json:"version"`
+	Game      catalogGame `json:"game"`
+	CreatedAt time.Time   `json:"createdAt"`
+	UpdatedAt time.Time   `json:"updatedAt"`
 }
 
-const catalogEntrySelect = `SELECT e.id, e.name, e.aliases, e.platform, e.engine, e.targets, e.version, e.created_at, e.updated_at FROM game_catalog_entries e `
+const catalogEntrySelect = `SELECT e.id, e.data, e.version, e.created_at, e.updated_at FROM game_catalog_entries e `
 
-// 欄位順序須與 catalogSubmissionSelect 的 SELECT 欄位一致。
-// 不含 user_id：HTTP 只回傳投稿者本人的投稿，也不向其他使用者揭露投稿者身分。
+// catalogSubmission 是 HTTP 回傳的本人投稿狀態（不含 user_id，也不向他人揭露投稿者身分）。
 type catalogSubmission struct {
-	ID             string          `json:"id"`
-	Name           string          `json:"name"`
-	Aliases        []string        `json:"aliases"`
-	Platform       string          `json:"platform"`
-	Engine         string          `json:"engine,omitempty"`
-	Targets        []catalogTarget `json:"targets"`
-	Status         string          `json:"status"`
-	ReviewNote     string          `json:"reviewNote"`
-	CatalogEntryID *string         `json:"catalogEntryId"`
-	CreatedAt      time.Time       `json:"createdAt"`
-	ReviewedAt     *time.Time      `json:"reviewedAt"`
+	ID             string      `json:"id"`
+	Game           catalogGame `json:"game"`
+	Status         string      `json:"status"`
+	ReviewNote     string      `json:"reviewNote"`
+	CatalogEntryID *string     `json:"catalogEntryId"`
+	CreatedAt      time.Time   `json:"createdAt"`
+	ReviewedAt     *time.Time  `json:"reviewedAt"`
 }
 
-const catalogSubmissionSelect = `SELECT id, name, aliases, platform, engine, targets, status, review_note, catalog_entry_id, created_at, reviewed_at FROM game_catalog_submissions `
+const catalogSubmissionSelect = `SELECT id, data, status, review_note, catalog_entry_id, created_at, reviewed_at FROM game_catalog_submissions `
 
 func (s *Server) catalogRoutes() []route {
 	return []route{
@@ -104,15 +139,16 @@ func (s *Server) catalogRoutes() []route {
 	}
 }
 
+// validCatalogPlatform 對齊 Rust catalog::Platform（目前只有 windows 與 linux）。
 func validCatalogPlatform(p string) bool {
-	return p == "windows" || p == "linux" || p == "android"
+	return p == "windows" || p == "linux"
 }
 
 func validCatalogStatus(s string) bool {
 	return s == "pending" || s == "approved" || s == "rejected"
 }
 
-// readCatalogJSON 拒絕未知欄位（避免夾帶 script、command、url 等未定義資料）並限制 body 大小。
+// readCatalogJSON 拒絕未知欄位（避免夾帶 script、command 等未定義資料）並限制 body 大小。
 func readCatalogJSON(w http.ResponseWriter, r *request, limit int64, v any) error {
 	d := json.NewDecoder(http.MaxBytesReader(w, r.Body, limit))
 	d.DisallowUnknownFields()
@@ -129,13 +165,48 @@ func readCatalogJSON(w http.ResponseWriter, r *request, limit int64, v any) erro
 	return nil
 }
 
-// checkCatalogSafeText 檢查名稱、別名、引擎等純文字 metadata，拒絕路徑、網址、腳本片段與憑證樣式字串。
-func checkCatalogSafeText(field, v string, maxRunes int) error {
-	if err := checkText(field, v, 1, maxRunes); err != nil {
-		return err
+func marshalCatalogIndent(v any) ([]byte, error) {
+	var buf bytes.Buffer
+	enc := json.NewEncoder(&buf)
+	enc.SetEscapeHTML(false)
+	enc.SetIndent("", "  ")
+	if err := enc.Encode(v); err != nil {
+		return nil, err
 	}
-	if strings.ContainsFunc(v, unicode.IsControl) {
-		return invalid("%s 不可包含控制字元或換行", field)
+	return buf.Bytes(), nil
+}
+
+// validateCatalogSlug 與 Rust catalog::validate_slug 一致：1 到 64 bytes，小寫英數字開頭，其餘為小寫英數字或連字號。
+func validateCatalogSlug(v, field string) error {
+	b := []byte(v)
+	ok := len(b) >= 1 && len(b) <= 64 && (b[0] >= 'a' && b[0] <= 'z' || b[0] >= '0' && b[0] <= '9')
+	if ok {
+		for _, c := range b {
+			if !(c >= 'a' && c <= 'z' || c >= '0' && c <= '9' || c == '-') {
+				ok = false
+				break
+			}
+		}
+	}
+	if !ok {
+		return invalid("%s %q 格式錯誤（需為 1 到 64 字元的小寫英數字與連字號 slug）", field, v)
+	}
+	return nil
+}
+
+// validateCatalogText 與 Rust catalog::validate_text 一致：rune 長度上限、trim 後字數下限，且不含控制字元。
+func validateCatalogText(v string, minRunes, maxRunes int, field string) error {
+	if !utf8.ValidString(v) || utf8.RuneCountInString(v) > maxRunes ||
+		utf8.RuneCountInString(strings.TrimSpace(v)) < minRunes || strings.ContainsFunc(v, unicode.IsControl) {
+		return invalid("%s 長度或字元不符合要求（%d 到 %d 字，且不可含控制字元）", field, minRunes, maxRunes)
+	}
+	return nil
+}
+
+// checkCatalogMetadataText 在 Rust validate_text 之上加強拒絕路徑樣式、指令替換與憑證標記。
+func checkCatalogMetadataText(field, v string, maxRunes int) error {
+	if err := validateCatalogText(v, 1, maxRunes, field); err != nil {
+		return err
 	}
 	lower := strings.ToLower(v)
 	switch {
@@ -143,8 +214,6 @@ func checkCatalogSafeText(field, v string, maxRunes int) error {
 		return invalid("%s 不可為絕對路徑或含反斜線", field)
 	case catalogDriveRE.MatchString(v):
 		return invalid("%s 不可為磁碟機路徑", field)
-	case strings.Contains(v, "://") || strings.HasPrefix(lower, "file:"):
-		return invalid("%s 不可為網址或檔案 URI", field)
 	case strings.Contains(v, "`") || strings.Contains(v, "$("):
 		return invalid("%s 不可包含指令替換語法", field)
 	}
@@ -156,31 +225,66 @@ func checkCatalogSafeText(field, v string, maxRunes int) error {
 	return nil
 }
 
-// checkCatalogPath 檢查相對於遊戲基準目錄的路徑；directory 目標可用 "." 表示基準目錄本身。
-// 沿用 checkPath 的跨平台相對路徑規則，再額外限制長度、環境變數與可執行檔副檔名。
-func checkCatalogPath(p, kind string) error {
-	if kind == "directory" && p == "." {
-		return nil
+// checkCatalogURL 驗證公開來源引用網址；拒絕內嵌帳密（userinfo）與非 https 網址，且 server 永不主動連線。
+func checkCatalogURL(raw string) error {
+	if !strings.HasPrefix(raw, "https://") {
+		return invalid("sources.url 必須以 https:// 開頭")
 	}
-	if kind == "file" && p == "." {
-		return invalid("kind=file 的 path 必須是具體檔案相對路徑，不可為 .")
+	if len(raw) > 2048 || validateCatalogText(raw, 9, 2048, "sources.url") != nil {
+		return invalid("sources.url 必須是 9 到 2048 字元的 https 網址且不含控制字元")
 	}
-	if err := checkPath(p); err != nil {
-		return err
+	if strings.IndexFunc(raw, unicode.IsSpace) >= 0 {
+		return invalid("sources.url 不可含空白字元")
 	}
-	if utf8.RuneCountInString(p) > maxCatalogPathRunes {
-		return invalid("path 長度不可超過 %d 字", maxCatalogPathRunes)
+	u, err := url.Parse(raw)
+	if err != nil || u.Scheme != "https" || u.Hostname() == "" || u.User != nil {
+		return invalid("sources.url 必須是有效的 https 網址且不可包含帳號密碼")
 	}
-	if strings.HasPrefix(p, "~") || strings.ContainsAny(p, "%$`") {
-		return invalid("路徑 %q 不可使用家目錄、環境變數或指令替換", p)
+	return nil
+}
+
+// validCatalogDate 與 Rust catalog.rs 的 valid_date 完全一致（格式檢查，YYYY-MM-DD，月份 1..12、日 1..31）。
+func validCatalogDate(v string) bool {
+	b := []byte(v)
+	if len(b) != 10 || b[4] != '-' || b[7] != '-' {
+		return false
 	}
-	if kind == "file" {
-		lower := strings.ToLower(p)
-		for _, ext := range catalogExecutableSuffixes {
-			if strings.HasSuffix(lower, ext) {
-				return invalid("路徑 %q 是腳本或可執行檔，不是存檔 metadata", p)
-			}
+	for i, c := range b {
+		if i != 4 && i != 7 && (c < '0' || c > '9') {
+			return false
 		}
+	}
+	month := int(b[5]-'0')*10 + int(b[6]-'0')
+	day := int(b[8]-'0')*10 + int(b[9]-'0')
+	return month >= 1 && month <= 12 && day >= 1 && day <= 31
+}
+
+// checkCatalogRelPath 與 Rust catalog.rs 的 validate_rel_path 對齊（空字串代表 anchor 本身，不可用 "."），
+// 並額外拒絕 ~、環境變數 $ 與 % 字元，確保不接受任何個人絕對或家目錄路徑。
+func checkCatalogRelPath(p string, allowEmpty bool) error {
+	if p == "" {
+		if allowEmpty {
+			return nil
+		}
+		return errors.New("路徑不可為空")
+	}
+	if strings.HasPrefix(p, "/") || strings.HasSuffix(p, "/") || len(p) > 1024 || strings.Contains(p, "\\") {
+		return invalid("路徑 %q 必須是正規化相對路徑", p)
+	}
+	for _, seg := range strings.Split(p, "/") {
+		switch {
+		case seg == "" || seg == "." || seg == "..":
+			return invalid("路徑 %q 含空片段、. 或 ..", p)
+		case len(seg) > 255 || strings.ContainsFunc(seg, unicode.IsControl):
+			return invalid("路徑 %q 的片段過長或含控制字元", p)
+		case strings.ContainsAny(seg, "\\<>:\"|?*"):
+			return invalid("路徑 %q 含有無法跨平台使用的字元", p)
+		case strings.ToLower(seg) == ".savehub":
+			return invalid("路徑 %q 不可指向 .savehub", p)
+		}
+	}
+	if strings.HasPrefix(p, "~") || strings.ContainsAny(p, "$%") {
+		return invalid("路徑 %q 不可使用家目錄或環境變數", p)
 	}
 	return nil
 }
@@ -201,13 +305,26 @@ func catalogPortableGlob(p string) bool {
 	return true
 }
 
-func checkCatalogPatterns(field string, list []string) error {
+// checkCatalogPatterns 取 Rust catalog::validate_patterns 與跨平台 portable glob 子集的交集：
+// 既符合 Rust Scanner 規則，也保證之後轉成 server sync target 時不會被拒絕。
+func checkCatalogPatterns(field string, list []string, allowEmpty bool) error {
+	if !allowEmpty && len(list) == 0 {
+		return invalid("%s 不可為空；若要全部涵蓋請明確填 [\"**/*\"]", field)
+	}
 	if len(list) > maxCatalogPatterns {
 		return invalid("%s 最多 %d 筆", field, maxCatalogPatterns)
 	}
 	for _, p := range list {
-		if err := checkText(field, p, 1, maxCatalogPatternLen); err != nil {
+		if err := validateCatalogText(p, 1, maxCatalogPatternRunes, field); err != nil {
 			return err
+		}
+		if strings.Contains(p, "\\") || strings.HasPrefix(p, "/") || strings.HasPrefix(p, "./") {
+			return invalid("%s 的規則 %q 必須是使用 / 的相對 glob", field, p)
+		}
+		for _, part := range strings.Split(p, "/") {
+			if part == "" || part == ".." {
+				return invalid("%s 的規則 %q 不可含 .. 或空片段", field, p)
+			}
 		}
 		if !catalogPortableGlob(p) {
 			return invalid("%s 的規則 %q 超出跨平台 glob 子集；只支援名稱、每段最多一個 *、開頭的 **/ 與結尾的 /**", field, p)
@@ -216,80 +333,251 @@ func checkCatalogPatterns(field string, list []string) error {
 	return nil
 }
 
-// validateCatalogRule 驗證並原地正規化一筆規則；正規化後的 Targets 與 patterns 保證非 nil。
-func validateCatalogRule(in *catalogRuleInput) error {
-	in.Name = strings.TrimSpace(in.Name)
-	if err := checkCatalogSafeText("name", in.Name, 128); err != nil {
+func relativeTargetsOverlap(a, b string) bool {
+	foldSegs := func(s string) []string {
+		out := []string{}
+		for _, seg := range strings.Split(s, "/") {
+			if seg != "" {
+				out = append(out, strings.ToLower(seg))
+			}
+		}
+		return out
+	}
+	left, right := foldSegs(a), foldSegs(b)
+	common := min(len(left), len(right))
+	return slices.Equal(left[:common], right[:common])
+}
+
+func hasPlatform(platforms []string, p string) bool {
+	return slices.Contains(platforms, p)
+}
+
+// validateCatalogGame 驗證並原地正規化一筆 CatalogGame；所有通過的值保證能被 Rust Catalog::validate 接受。
+func validateCatalogGame(g *catalogGame) error {
+	if err := validateCatalogSlug(g.ID, "id"); err != nil {
 		return err
 	}
-	if !validCatalogPlatform(in.Platform) {
-		return invalid("platform 必須為 windows、linux 或 android")
+	g.Name = strings.TrimSpace(g.Name)
+	if err := checkCatalogMetadataText("name", g.Name, 128); err != nil {
+		return err
 	}
-	in.Engine = strings.TrimSpace(in.Engine)
-	if in.Engine != "" {
-		if err := checkCatalogSafeText("engine", in.Engine, 64); err != nil {
-			return err
-		}
+	if g.Kind != "game" && g.Kind != "engine" {
+		return invalid("kind 必須為 game 或 engine")
 	}
-
-	if len(in.Aliases) > maxCatalogAliases {
+	if len(g.Aliases) > maxCatalogAliases {
 		return invalid("aliases 最多 %d 筆", maxCatalogAliases)
 	}
-	aliases := make([]string, 0, len(in.Aliases))
-	seenAlias := map[string]bool{}
-	for _, a := range in.Aliases {
+	aliases := make([]string, 0, len(g.Aliases))
+	seenName := map[string]bool{strings.ToLower(g.Name): true}
+	for _, a := range g.Aliases {
 		a = strings.TrimSpace(a)
-		if err := checkCatalogSafeText("aliases", a, 128); err != nil {
+		if err := checkCatalogMetadataText("aliases", a, 128); err != nil {
 			return err
 		}
 		folded := strings.ToLower(a)
-		if seenAlias[folded] {
-			return invalid("aliases 含有重複別名 %q（不分大小寫）", a)
+		if seenName[folded] {
+			return invalid("aliases 含有與遊戲名稱或其他別名重複的項目 %q（不分大小寫）", a)
 		}
-		seenAlias[folded] = true
+		seenName[folded] = true
 		aliases = append(aliases, a)
 	}
-	in.Aliases = aliases
-
-	if len(in.Targets) < 1 || len(in.Targets) > maxCatalogTargets {
-		return invalid("targets 必須為 1 到 %d 筆", maxCatalogTargets)
+	g.Aliases = aliases
+	if g.Engine != nil {
+		e := strings.TrimSpace(*g.Engine)
+		if err := checkCatalogMetadataText("engine", e, 64); err != nil {
+			return err
+		}
+		g.Engine = &e
 	}
-	seenKey := make(map[string]bool, len(in.Targets))
-	for i := range in.Targets {
-		t := &in.Targets[i]
-		t.Path = strings.TrimSpace(t.Path)
-		if !targetKeyRE.MatchString(t.Key) {
-			return invalid("targets.key %q 格式錯誤", t.Key)
-		}
-		if seenKey[t.Key] {
-			return invalid("targets.key %q 在同一規則內重複", t.Key)
-		}
-		seenKey[t.Key] = true
-		if t.Kind != "file" && t.Kind != "directory" {
-			return invalid("targets.kind 必須為 file 或 directory")
-		}
-		if err := checkCatalogPath(t.Path, t.Kind); err != nil {
+	if g.SteamAppID != nil && (*g.SteamAppID < 1 || *g.SteamAppID > 4294967295) {
+		return invalid("steamAppId 必須是 1 到 4294967295 的整數")
+	}
+
+	if len(g.Sources) < 1 || len(g.Sources) > maxCatalogSources {
+		return invalid("sources 必須有 1 到 %d 筆公開來源", maxCatalogSources)
+	}
+	for i := range g.Sources {
+		s := &g.Sources[i]
+		if err := checkCatalogURL(s.URL); err != nil {
 			return err
 		}
-		if t.IncludePatterns == nil {
-			t.IncludePatterns = []string{"**/*"}
-		}
-		if t.ExcludePatterns == nil {
-			t.ExcludePatterns = []string{".savehub/**"}
-		}
-		if err := checkCatalogPatterns("targets.includePatterns", t.IncludePatterns); err != nil {
+		if err := checkCatalogMetadataText("sources.title", s.Title, 200); err != nil {
 			return err
 		}
-		if err := checkCatalogPatterns("targets.excludePatterns", t.ExcludePatterns); err != nil {
+		if !slices.Contains(catalogSourceKinds, s.Kind) {
+			return invalid("sources.kind %q 不支援", s.Kind)
+		}
+		if !validCatalogDate(s.VerifiedAt) {
+			return invalid("sources.verifiedAt 必須為 YYYY-MM-DD 格式：%q", s.VerifiedAt)
+		}
+	}
+
+	if len(g.Profiles) < 1 || len(g.Profiles) > maxCatalogProfiles {
+		return invalid("profiles 必須有 1 到 %d 個 profile", maxCatalogProfiles)
+	}
+	seenProfile := map[string]bool{}
+	for i := range g.Profiles {
+		p := &g.Profiles[i]
+		if err := validateCatalogSlug(p.ID, "profiles.id"); err != nil {
 			return err
+		}
+		if seenProfile[p.ID] {
+			return invalid("profiles.id %q 在同一遊戲內重複", p.ID)
+		}
+		seenProfile[p.ID] = true
+		if len(p.Platforms) < 1 || len(p.Platforms) > 2 {
+			return invalid("profiles.platforms 不可為空且最多 2 個平台")
+		}
+		for _, pf := range p.Platforms {
+			if !validCatalogPlatform(pf) {
+				return invalid("profiles.platforms 只支援 windows 或 linux")
+			}
+		}
+		if len(p.Platforms) == 2 && p.Platforms[0] == p.Platforms[1] {
+			return invalid("profiles.platforms 不可重複")
+		}
+		if p.Runtime == "" {
+			p.Runtime = "native"
+		}
+		if p.Runtime != "native" && p.Runtime != "proton" {
+			return invalid("profiles.runtime 必須為 native 或 proton")
+		}
+		if !slices.Contains(catalogLocationBases, p.Base) {
+			return invalid("profiles.base %q 不支援", p.Base)
+		}
+		if p.Runtime == "proton" {
+			if p.Base != "proton_user" || len(p.Platforms) != 1 || p.Platforms[0] != "linux" || g.SteamAppID == nil {
+				return invalid("Proton profile 必須只用於 Linux proton_user 基底，且遊戲須有 steamAppId")
+			}
+		} else if p.Base == "proton_user" {
+			return invalid("native profile 不可使用 proton_user 基底")
+		}
+		switch p.Base {
+		case "user_profile", "documents", "app_data", "local_app_data":
+			if hasPlatform(p.Platforms, "linux") {
+				return invalid("Windows 基底目錄 %q 不可配對 Linux", p.Base)
+			}
+		case "home", "xdg_data_home":
+			if hasPlatform(p.Platforms, "windows") {
+				return invalid("Linux 基底目錄 %q 不可配對 Windows", p.Base)
+			}
+		}
+		if err := checkCatalogRelPath(p.AnchorPath, true); err != nil {
+			return invalid("anchorPath：%v", err)
+		}
+		if p.Markers == nil {
+			p.Markers = []string{}
+		}
+		if len(p.Markers) > 16 {
+			return invalid("markers 最多 16 筆")
+		}
+		for _, m := range p.Markers {
+			if err := checkCatalogRelPath(m, false); err != nil {
+				return invalid("marker %q 不合法", m)
+			}
+		}
+		if p.InstallDirNames == nil {
+			p.InstallDirNames = []string{}
+		}
+		if len(p.InstallDirNames) > 8 {
+			return invalid("installDirNames 最多 8 筆")
+		}
+		for _, n := range p.InstallDirNames {
+			if err := checkCatalogRelPath(n, false); err != nil || strings.Contains(n, "/") || p.Base != "game_root" {
+				return invalid("installDirNames 只能是單一資料夾名稱，且 base 必須為 game_root（%q）", n)
+			}
+		}
+		if p.Note != nil {
+			note := strings.TrimSpace(*p.Note)
+			if err := checkCatalogMetadataText("profiles.note", note, 512); err != nil {
+				return err
+			}
+			p.Note = &note
+		}
+
+		if len(p.Targets) < 1 || len(p.Targets) > maxCatalogTargets {
+			return invalid("targets 必須介於 1 到 %d 筆", maxCatalogTargets)
+		}
+		seenKey := map[string]bool{}
+		for j := range p.Targets {
+			t := &p.Targets[j]
+			if !targetKeyRE.MatchString(t.Key) {
+				return invalid("同步目標 key %q 格式錯誤", t.Key)
+			}
+			if seenKey[t.Key] {
+				return invalid("targets 有重複 key %q", t.Key)
+			}
+			seenKey[t.Key] = true
+			if t.Kind != "file" && t.Kind != "directory" {
+				return invalid("targets.kind 必須為 file 或 directory")
+			}
+			if err := checkCatalogRelPath(t.RelativePath, t.Kind == "directory"); err != nil {
+				return invalid("relativePath %q 不合法", t.RelativePath)
+			}
+			if t.Kind == "file" {
+				lower := strings.ToLower(t.RelativePath)
+				for _, ext := range catalogExecutableSuffixes {
+					if strings.HasSuffix(lower, ext) {
+						return invalid("relativePath %q 是腳本或可執行檔，不是存檔 metadata", t.RelativePath)
+					}
+				}
+			}
+			if t.IncludePatterns == nil {
+				t.IncludePatterns = []string{"**/*"}
+			}
+			if t.ExcludePatterns == nil {
+				t.ExcludePatterns = []string{}
+			}
+			if err := checkCatalogPatterns("includePatterns", t.IncludePatterns, false); err != nil {
+				return err
+			}
+			if err := checkCatalogPatterns("excludePatterns", t.ExcludePatterns, true); err != nil {
+				return err
+			}
+		}
+		for a := range p.Targets {
+			for b := a + 1; b < len(p.Targets); b++ {
+				if relativeTargetsOverlap(p.Targets[a].RelativePath, p.Targets[b].RelativePath) {
+					return invalid("目標 %s 與 %s 的 relativePath 重疊", p.Targets[a].Key, p.Targets[b].Key)
+				}
+			}
 		}
 	}
 	return nil
 }
 
-func (in catalogRuleInput) targetsJSON() (string, error) {
-	b, err := json.Marshal(in.Targets)
-	return string(b), err
+func queryCatalogEntries(ctx context.Context, q querier, where string, args ...any) ([]catalogEntry, error) {
+	rows, err := q.Query(ctx, catalogEntrySelect+where, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := []catalogEntry{}
+	for rows.Next() {
+		var e catalogEntry
+		if err := rows.Scan(&e.ID, &e.Game, &e.Version, &e.CreatedAt, &e.UpdatedAt); err != nil {
+			return nil, err
+		}
+		out = append(out, e)
+	}
+	return out, rows.Err()
+}
+
+func queryCatalogSubmissions(ctx context.Context, q querier, where string, args ...any) ([]catalogSubmission, error) {
+	rows, err := q.Query(ctx, catalogSubmissionSelect+where, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := []catalogSubmission{}
+	for rows.Next() {
+		var s catalogSubmission
+		if err := rows.Scan(&s.ID, &s.Game, &s.Status, &s.ReviewNote, &s.CatalogEntryID, &s.CreatedAt, &s.ReviewedAt); err != nil {
+			return nil, err
+		}
+		out = append(out, s)
+	}
+	return out, rows.Err()
 }
 
 func (s *Server) listCatalogEntries(w http.ResponseWriter, r *request) error {
@@ -299,24 +587,30 @@ func (s *Server) listCatalogEntries(w http.ResponseWriter, r *request) error {
 	}
 	platform := r.URL.Query().Get("platform")
 	if platform != "" && !validCatalogPlatform(platform) {
-		return invalid("platform 必須為 windows、linux 或 android")
+		return invalid("platform 必須為 windows 或 linux")
 	}
 	q := strings.TrimSpace(r.URL.Query().Get("q"))
-	if utf8.RuneCountInString(q) > maxCatalogQueryRunes || !utf8.ValidString(q) || strings.ContainsRune(q, 0) {
+	if utf8.RuneCountInString(q) > maxCatalogQueryRunes || !utf8.ValidString(q) || strings.ContainsFunc(q, unicode.IsControl) {
 		return invalid("q 最多 %d 字且不可包含無效字元", maxCatalogQueryRunes)
 	}
-	where := `WHERE ($1 = '' OR e.platform = $1) AND ($2 = '' OR strpos(lower(e.name), lower($2)) > 0
-		OR EXISTS (SELECT 1 FROM unnest(e.aliases) a WHERE strpos(lower(a), lower($2)) > 0))`
+	where := `WHERE ($1 = '' OR EXISTS (
+			SELECT 1 FROM jsonb_array_elements(e.data->'profiles') p, jsonb_array_elements_text(p->'platforms') pf WHERE pf = $1))
+		AND ($2 = '' OR strpos(lower(e.name), lower($2)) > 0 OR strpos(lower(e.slug), lower($2)) > 0
+			OR strpos(lower(coalesce(e.data->>'engine', '')), lower($2)) > 0
+			OR EXISTS (SELECT 1 FROM unnest(e.aliases) a WHERE strpos(lower(a), lower($2)) > 0))`
 	var total int
 	if err := s.db.QueryRow(r.Context(), `SELECT count(*) FROM game_catalog_entries e `+where, platform, q).Scan(&total); err != nil {
 		return err
 	}
-	list, err := collect[catalogEntry](r.Context(), s.db,
-		catalogEntrySelect+where+` ORDER BY lower(e.name), e.id LIMIT $3 OFFSET $4`, platform, q, p.PerPage, p.offset())
+	list, err := queryCatalogEntries(r.Context(), s.db, where+` ORDER BY lower(e.name), e.slug LIMIT $3 OFFSET $4`, platform, q, p.PerPage, p.offset())
 	if err != nil {
 		return err
 	}
-	return writeJSON(w, 200, map[string]any{"entries": list, "meta": p.withTotal(total)})
+	var revision int64
+	if err := s.db.QueryRow(r.Context(), `SELECT revision FROM game_catalog_state WHERE only_row`).Scan(&revision); err != nil {
+		return err
+	}
+	return writeJSON(w, 200, map[string]any{"entries": list, "revision": revision, "meta": p.withTotal(total)})
 }
 
 func (s *Server) getCatalogEntry(w http.ResponseWriter, r *request) error {
@@ -324,7 +618,7 @@ func (s *Server) getCatalogEntry(w http.ResponseWriter, r *request) error {
 	if err != nil {
 		return err
 	}
-	list, err := collect[catalogEntry](r.Context(), s.db, catalogEntrySelect+`WHERE e.id = $1`, id)
+	list, err := queryCatalogEntries(r.Context(), s.db, `WHERE e.id = $1`, id)
 	if err != nil {
 		return err
 	}
@@ -335,8 +629,7 @@ func (s *Server) getCatalogEntry(w http.ResponseWriter, r *request) error {
 }
 
 func (s *Server) writeCatalogSubmission(w http.ResponseWriter, r *request, status int, id string) error {
-	list, err := collect[catalogSubmission](r.Context(), s.db,
-		catalogSubmissionSelect+`WHERE id = $1 AND user_id = $2`, id, r.userID)
+	list, err := queryCatalogSubmissions(r.Context(), s.db, `WHERE id = $1 AND user_id = $2`, id, r.userID)
 	if err != nil {
 		return err
 	}
@@ -347,14 +640,14 @@ func (s *Server) writeCatalogSubmission(w http.ResponseWriter, r *request, statu
 }
 
 func (s *Server) createCatalogSubmission(w http.ResponseWriter, r *request) error {
-	var in catalogRuleInput
+	var in catalogGame
 	if err := readCatalogJSON(w, r, maxCatalogBody, &in); err != nil {
 		return err
 	}
-	if err := validateCatalogRule(&in); err != nil {
+	if err := validateCatalogGame(&in); err != nil {
 		return err
 	}
-	targetsJSON, err := in.targetsJSON()
+	data, err := json.Marshal(in)
 	if err != nil {
 		return err
 	}
@@ -369,17 +662,15 @@ func (s *Server) createCatalogSubmission(w http.ResponseWriter, r *request) erro
 	}
 	var duplicate bool
 	if err := s.db.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM game_catalog_submissions
-		WHERE user_id = $1 AND platform = $2 AND lower(name) = lower($3) AND status = 'pending')`,
-		r.userID, in.Platform, in.Name).Scan(&duplicate); err != nil {
+		WHERE user_id = $1 AND slug = $2 AND status = 'pending')`, r.userID, in.ID).Scan(&duplicate); err != nil {
 		return err
 	}
 	if duplicate {
-		return fail(409, "game_catalog_duplicate_submission", "你已有相同名稱與平台的待審核投稿")
+		return fail(409, "game_catalog_duplicate_submission", "你已有相同清單 ID（slug）的待審核投稿")
 	}
 	var id string
-	err = s.db.QueryRow(ctx, `INSERT INTO game_catalog_submissions (user_id, name, aliases, platform, engine, targets)
-		VALUES ($1, $2, $3, $4, $5, $6::jsonb) RETURNING id`,
-		r.userID, in.Name, in.Aliases, in.Platform, in.Engine, targetsJSON).Scan(&id)
+	err = s.db.QueryRow(ctx, `INSERT INTO game_catalog_submissions (user_id, slug, data)
+		VALUES ($1, $2, $3::jsonb) RETURNING id`, r.userID, in.ID, string(data)).Scan(&id)
 	if err != nil {
 		return err
 	}
@@ -401,8 +692,8 @@ func (s *Server) listMyCatalogSubmissions(w http.ResponseWriter, r *request) err
 	if err := s.db.QueryRow(r.Context(), `SELECT count(*) FROM game_catalog_submissions `+where, r.userID, status).Scan(&total); err != nil {
 		return err
 	}
-	list, err := collect[catalogSubmission](r.Context(), s.db,
-		catalogSubmissionSelect+where+` ORDER BY created_at DESC, id DESC LIMIT $3 OFFSET $4`, r.userID, status, p.PerPage, p.offset())
+	list, err := queryCatalogSubmissions(r.Context(), s.db, where+` ORDER BY created_at DESC, id DESC LIMIT $3 OFFSET $4`,
+		r.userID, status, p.PerPage, p.offset())
 	if err != nil {
 		return err
 	}
@@ -414,8 +705,7 @@ func (s *Server) getMyCatalogSubmission(w http.ResponseWriter, r *request) error
 	if err != nil {
 		return err
 	}
-	list, err := collect[catalogSubmission](r.Context(), s.db,
-		catalogSubmissionSelect+`WHERE id = $1 AND user_id = $2`, id, r.userID)
+	list, err := queryCatalogSubmissions(r.Context(), s.db, `WHERE id = $1 AND user_id = $2`, id, r.userID)
 	if err != nil {
 		return err
 	}
@@ -425,44 +715,37 @@ func (s *Server) getMyCatalogSubmission(w http.ResponseWriter, r *request) error
 	return writeJSON(w, 200, list[0])
 }
 
-// upsertCatalogEntry 在交易內以 (platform, lower(name)) 為準更新已核准規則。
+// upsertCatalogEntry 在交易內以 slug（即 CatalogGame.id）為準更新已核准規則。
 // 回傳 entry ID 與結果類型（inserted、updated、unchanged）；內容未變時不遞增 version。
-func upsertCatalogEntry(ctx context.Context, tx pgx.Tx, in catalogRuleInput) (id, outcome string, err error) {
-	targetsJSON, err := in.targetsJSON()
+func upsertCatalogEntry(ctx context.Context, tx pgx.Tx, g catalogGame) (id, outcome string, err error) {
+	data, err := json.Marshal(g)
 	if err != nil {
 		return "", "", err
 	}
-	var (
-		existingAliases  []string
-		existingTargets  []catalogTarget
-		existingEngine   string
-	)
-	err = tx.QueryRow(ctx, `SELECT id, aliases, engine, targets FROM game_catalog_entries
-		WHERE platform = $1 AND lower(name) = lower($2) FOR UPDATE`, in.Platform, in.Name).
-		Scan(&id, &existingAliases, &existingEngine, &existingTargets)
+	var existingData catalogGame
+	err = tx.QueryRow(ctx, `SELECT id, data FROM game_catalog_entries WHERE slug = $1 FOR UPDATE`, g.ID).
+		Scan(&id, &existingData)
 	if errors.Is(err, pgx.ErrNoRows) {
-		err = tx.QueryRow(ctx, `INSERT INTO game_catalog_entries (name, aliases, platform, engine, targets)
-			VALUES ($1, $2, $3, $4, $5::jsonb) RETURNING id`,
-			in.Name, in.Aliases, in.Platform, in.Engine, targetsJSON).Scan(&id)
+		err = tx.QueryRow(ctx, `INSERT INTO game_catalog_entries (slug, name, aliases, data)
+			VALUES ($1, $2, $3, $4::jsonb) RETURNING id`, g.ID, g.Name, g.Aliases, string(data)).Scan(&id)
 		return id, "inserted", err
 	}
 	if err != nil {
 		return "", "", err
 	}
-	if slices.Equal(existingAliases, in.Aliases) && existingEngine == in.Engine && slicesEqualCatalogTargets(existingTargets, in.Targets) {
+	if catalogGamesEqual(existingData, g) {
 		return id, "unchanged", nil
 	}
-	_, err = tx.Exec(ctx, `UPDATE game_catalog_entries SET name = $2, aliases = $3, engine = $4, targets = $5::jsonb,
-		version = version + 1, updated_at = now() WHERE id = $1`,
-		id, in.Name, in.Aliases, in.Engine, targetsJSON)
+	_, err = tx.Exec(ctx, `UPDATE game_catalog_entries SET name = $2, aliases = $3, data = $4::jsonb,
+		version = version + 1, updated_at = now() WHERE id = $1`, id, g.Name, g.Aliases, string(data))
 	if err != nil {
 		return "", "", err
 	}
 	return id, "updated", nil
 }
 
-func slicesEqualCatalogTargets(a, b []catalogTarget) bool {
+func catalogGamesEqual(a, b catalogGame) bool {
 	ab, err1 := json.Marshal(a)
 	bb, err2 := json.Marshal(b)
-	return err1 == nil && err2 == nil && string(ab) == string(bb)
+	return err1 == nil && err2 == nil && bytes.Equal(ab, bb)
 }

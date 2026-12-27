@@ -17,25 +17,13 @@ import (
 	"github.com/jackc/pgx/v5"
 )
 
-// 本機管理指令的額外限制：匯入檔案上限 2 MiB、單次最多 1000 筆規則。
-const (
-	maxCatalogImportBytes   = 2 << 20
-	maxCatalogImportEntries = 1000
-)
-
 const catalogAdminUsage = `用法（在 NAS 本機執行）：
   savehub-api catalog list [--status pending|approved|rejected|all] [--limit N]
   savehub-api catalog show <submissionId>
   savehub-api catalog approve <submissionId> [--note <文字>]
   savehub-api catalog reject <submissionId> --reason <文字>
-  savehub-api catalog import <JSON 路徑或 ->     匯入更新（全有或全無），- 表示 stdin
-  savehub-api catalog export [JSON 路徑或 -]     匯出已核准清單（預設 stdout）`
-
-// catalogBundle 是匯入與匯出共用的可攜式 JSON 格式；不含本機 DB UUID 或使用者身分，可跨 NAS 匯入。
-type catalogBundle struct {
-	SchemaVersion int                `json:"schemaVersion"`
-	Entries       []catalogRuleInput `json:"entries"`
-}
+  savehub-api catalog import <Catalog JSON 路徑或 ->  匯入更新（全有或全無），- 表示 stdin
+  savehub-api catalog export [Catalog JSON 路徑或 -]  匯出 Rust Catalog JSON（預設 stdout）`
 
 // RunCatalogAdmin 執行 savehub-api catalog 本機管理子指令；in 供 import - 讀取，out 供結果輸出。
 // 此方法只操作資料庫，不讀寫 blob 目錄，也不需要任何外網連線。
@@ -116,7 +104,7 @@ func (s *Server) catalogAdminList(ctx context.Context, args []string, out io.Wri
 			return errors.New("--limit 必須為 1 到 200 的整數")
 		}
 	}
-	rows, err := s.db.Query(ctx, `SELECT s.id, s.status, s.platform, s.name, u.username, s.created_at
+	rows, err := s.db.Query(ctx, `SELECT s.id, s.status, s.slug, s.data->>'name', u.username, s.created_at
 		FROM game_catalog_submissions s JOIN users u ON u.id = s.user_id
 		WHERE ($1 = 'all' OR s.status = $1) ORDER BY s.created_at DESC LIMIT $2`, status, limit)
 	if err != nil {
@@ -124,15 +112,15 @@ func (s *Server) catalogAdminList(ctx context.Context, args []string, out io.Wri
 	}
 	defer rows.Close()
 
-	fmt.Fprintln(out, "ID\tSTATUS\tPLATFORM\tNAME\tUSER\tCREATED_AT")
+	fmt.Fprintln(out, "ID\tSTATUS\tSLUG\tNAME\tUSER\tCREATED_AT")
 	count := 0
 	for rows.Next() {
-		var id, st, platform, name, username string
+		var id, st, slug, name, username string
 		var createdAt time.Time
-		if err := rows.Scan(&id, &st, &platform, &name, &username, &createdAt); err != nil {
+		if err := rows.Scan(&id, &st, &slug, &name, &username, &createdAt); err != nil {
 			return err
 		}
-		fmt.Fprintf(out, "%s\t%s\t%s\t%s\t%s\t%s\n", id, st, platform, name, username, createdAt.Format(time.RFC3339))
+		fmt.Fprintf(out, "%s\t%s\t%s\t%s\t%s\t%s\n", id, st, slug, name, username, createdAt.Format(time.RFC3339))
 		count++
 	}
 	if err := rows.Err(); err != nil {
@@ -156,7 +144,7 @@ func (s *Server) catalogAdminShow(ctx context.Context, args []string, out io.Wri
 	if err != nil {
 		return err
 	}
-	list, err := collect[catalogSubmission](ctx, s.db, catalogSubmissionSelect+`WHERE id = $1`, id)
+	list, err := queryCatalogSubmissions(ctx, s.db, `WHERE id = $1`, id)
 	if err != nil {
 		return err
 	}
@@ -168,14 +156,14 @@ func (s *Server) catalogAdminShow(ctx context.Context, args []string, out io.Wri
 		JOIN game_catalog_submissions s ON s.user_id = u.id WHERE s.id = $1`, id).Scan(&username); err != nil {
 		return err
 	}
-	b, err := json.MarshalIndent(struct {
+	b, err := marshalCatalogIndent(struct {
 		Username   string             `json:"username"`
 		Submission catalogSubmission `json:"submission"`
-	}{username, list[0]}, "", "  ")
+	}{username, list[0]})
 	if err != nil {
 		return err
 	}
-	_, err = fmt.Fprintln(out, string(b))
+	_, err = out.Write(b)
 	return err
 }
 
@@ -202,11 +190,10 @@ func (s *Server) catalogAdminApprove(ctx context.Context, args []string, out io.
 	err = s.tx(ctx, func(tx pgx.Tx) error {
 		var (
 			status string
-			rule   catalogRuleInput
+			game   catalogGame
 		)
-		err := tx.QueryRow(ctx, `SELECT status, name, aliases, platform, engine, targets
-			FROM game_catalog_submissions WHERE id = $1 FOR UPDATE`, id).
-			Scan(&status, &rule.Name, &rule.Aliases, &rule.Platform, &rule.Engine, &rule.Targets)
+		err := tx.QueryRow(ctx, `SELECT status, data FROM game_catalog_submissions WHERE id = $1 FOR UPDATE`, id).
+			Scan(&status, &game)
 		if errors.Is(err, pgx.ErrNoRows) {
 			return fmt.Errorf("找不到投稿 %s", id)
 		}
@@ -216,17 +203,25 @@ func (s *Server) catalogAdminApprove(ctx context.Context, args []string, out io.
 		if status != "pending" {
 			return fmt.Errorf("投稿 %s 目前狀態為 %s，只有 pending 可以核准", id, status)
 		}
-		// 投稿在寫入前已驗證；匯入或舊資料仍再檢查一次，確保只核准符合 metadata 限制的規則。
-		if err := validateCatalogRule(&rule); err != nil {
+		// 投稿在寫入前已驗證；仍再檢查一次，確保只核准符合 CatalogGame 與 metadata 限制的規則。
+		if err := validateCatalogGame(&game); err != nil {
 			return fmt.Errorf("投稿內容不符合規則格式，無法核准：%w", err)
 		}
-		entryID, outcome, err = upsertCatalogEntry(ctx, tx, rule)
+		entryID, outcome, err = upsertCatalogEntry(ctx, tx, game)
 		if err != nil {
 			return err
 		}
-		_, err = tx.Exec(ctx, `UPDATE game_catalog_submissions SET status = 'approved', review_note = $2,
-			catalog_entry_id = $3, reviewed_at = now() WHERE id = $1`, id, note, entryID)
-		return err
+		if _, err := tx.Exec(ctx, `UPDATE game_catalog_submissions SET status = 'approved', review_note = $2,
+			catalog_entry_id = $3, reviewed_at = now() WHERE id = $1`, id, note, entryID); err != nil {
+			return err
+		}
+		if outcome != "unchanged" {
+			_, err = tx.Exec(ctx, `UPDATE game_catalog_state SET revision = revision + 1 WHERE only_row`)
+			if err != nil {
+				return err
+			}
+		}
+		return nil
 	})
 	if err != nil {
 		return err
@@ -287,25 +282,25 @@ func (s *Server) catalogAdminImport(ctx context.Context, args []string, in io.Re
 		return err
 	}
 	if len(pos) != 1 {
-		return errors.New("catalog import 需要一個 JSON 檔案路徑（或 - 表示 stdin）")
+		return errors.New("catalog import 需要一個 Catalog JSON 檔案路徑（或 - 表示 stdin）")
 	}
 	var data []byte
 	if pos[0] == "-" {
-		data, err = io.ReadAll(io.LimitReader(in, maxCatalogImportBytes+1))
+		data, err = io.ReadAll(io.LimitReader(in, maxCatalogBundleBytes+1))
 	} else {
 		var f *os.File
 		f, err = os.Open(pos[0])
 		if err != nil {
 			return err
 		}
-		data, err = io.ReadAll(io.LimitReader(f, maxCatalogImportBytes+1))
+		data, err = io.ReadAll(io.LimitReader(f, maxCatalogBundleBytes+1))
 		f.Close()
 	}
 	if err != nil {
 		return err
 	}
-	if len(data) > maxCatalogImportBytes {
-		return fmt.Errorf("匯入內容超過 %d 位元組上限", maxCatalogImportBytes)
+	if len(data) > maxCatalogBundleBytes {
+		return fmt.Errorf("匯入內容超過 %d 位元組（4 MiB）上限", maxCatalogBundleBytes)
 	}
 
 	dec := json.NewDecoder(bytes.NewReader(data))
@@ -320,20 +315,28 @@ func (s *Server) catalogAdminImport(ctx context.Context, args []string, in io.Re
 	if b.SchemaVersion != 1 {
 		return fmt.Errorf("不支援的 schemaVersion %d（目前支援 1）", b.SchemaVersion)
 	}
-	if len(b.Entries) > maxCatalogImportEntries {
-		return fmt.Errorf("單次匯入最多 %d 筆規則", maxCatalogImportEntries)
+	if b.Revision < 1 {
+		return errors.New("清單 revision 必須大於 0")
+	}
+	if len(b.Games) < 1 || len(b.Games) > maxCatalogGames {
+		return fmt.Errorf("清單 games 數量必須介於 1 到 %d", maxCatalogGames)
 	}
 	// 先全部驗證再進交易；任何一筆錯誤都不會寫入資料庫。
-	for i := range b.Entries {
-		if err := validateCatalogRule(&b.Entries[i]); err != nil {
+	seenIDs := make(map[string]bool, len(b.Games))
+	for i := range b.Games {
+		if err := validateCatalogGame(&b.Games[i]); err != nil {
 			return fmt.Errorf("第 %d 筆規則驗證失敗：%w", i+1, err)
 		}
+		if seenIDs[b.Games[i].ID] {
+			return fmt.Errorf("匯入清單含重複的遊戲 id %q", b.Games[i].ID)
+		}
+		seenIDs[b.Games[i].ID] = true
 	}
 
 	var inserted, updated, unchanged int
 	err = s.tx(ctx, func(tx pgx.Tx) error {
-		for _, rule := range b.Entries {
-			_, outcome, err := upsertCatalogEntry(ctx, tx, rule)
+		for _, game := range b.Games {
+			_, outcome, err := upsertCatalogEntry(ctx, tx, game)
 			if err != nil {
 				return err
 			}
@@ -345,6 +348,10 @@ func (s *Server) catalogAdminImport(ctx context.Context, args []string, in io.Re
 			default:
 				unchanged++
 			}
+		}
+		if inserted+updated > 0 {
+			_, err := tx.Exec(ctx, `UPDATE game_catalog_state SET revision = revision + 1 WHERE only_row`)
+			return err
 		}
 		return nil
 	})
@@ -368,24 +375,31 @@ func (s *Server) catalogAdminExport(ctx context.Context, args []string, out io.W
 	if len(pos) == 1 {
 		path = pos[0]
 	}
-	list, err := collect[catalogEntry](ctx, s.db, catalogEntrySelect+`ORDER BY e.platform, lower(e.name), e.id`)
-	if err != nil {
-		return err
-	}
-	entries := make([]catalogRuleInput, 0, len(list))
-	for _, e := range list {
-		if e.Aliases == nil {
-			e.Aliases = []string{}
+	var data []byte
+	var count int
+	err = s.tx(ctx, func(tx pgx.Tx) error {
+		list, err := queryCatalogEntries(ctx, tx, `ORDER BY e.slug`)
+		if err != nil {
+			return err
 		}
-		entries = append(entries, catalogRuleInput{
-			Name: e.Name, Aliases: e.Aliases, Platform: e.Platform, Engine: e.Engine, Targets: e.Targets,
-		})
-	}
-	data, err := json.MarshalIndent(catalogBundle{SchemaVersion: 1, Entries: entries}, "", "  ")
+		if len(list) == 0 {
+			return errors.New("目前沒有已核准規則可匯出（Rust Catalog 要求至少 1 筆遊戲）")
+		}
+		var revision int64
+		if err := tx.QueryRow(ctx, `SELECT revision FROM game_catalog_state WHERE only_row`).Scan(&revision); err != nil {
+			return err
+		}
+		games := make([]catalogGame, 0, len(list))
+		for _, e := range list {
+			games = append(games, e.Game)
+		}
+		count = len(games)
+		data, err = marshalCatalogIndent(catalogBundle{SchemaVersion: 1, Revision: revision, Games: games})
+		return err
+	})
 	if err != nil {
 		return err
 	}
-	data = append(data, '\n')
 	if path == "-" {
 		_, err = out.Write(data)
 		return err
@@ -393,7 +407,7 @@ func (s *Server) catalogAdminExport(ctx context.Context, args []string, out io.W
 	if err := writeCatalogFileAtomic(path, data); err != nil {
 		return err
 	}
-	fmt.Fprintf(out, "已匯出 %d 筆已核准規則到 %s\n", len(entries), path)
+	fmt.Fprintf(out, "已匯出 %d 筆已核准規則到 %s\n", count, path)
 	return nil
 }
 
