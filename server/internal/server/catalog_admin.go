@@ -22,7 +22,8 @@ const catalogAdminUsage = `用法（在 NAS 本機執行）：
   savehub-api catalog show <submissionId>
   savehub-api catalog approve <submissionId> [--note <文字>]
   savehub-api catalog reject <submissionId> --reason <文字>
-  savehub-api catalog import <Catalog JSON 路徑或 ->  匯入更新（全有或全無），- 表示 stdin
+  savehub-api catalog import [--on-conflict update|skip|error] <Catalog JSON 路徑或 ->
+      匯入更新（全有或全無），預設 --on-conflict update，- 表示 stdin
   savehub-api catalog export [Catalog JSON 路徑或 -]  匯出 Rust Catalog JSON（預設 stdout）`
 
 // RunCatalogAdmin 執行 savehub-api catalog 本機管理子指令；in 供 import - 讀取，out 供結果輸出。

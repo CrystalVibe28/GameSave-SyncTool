@@ -715,9 +715,10 @@ func (s *Server) getMyCatalogSubmission(w http.ResponseWriter, r *request) error
 	return writeJSON(w, 200, list[0])
 }
 
-// upsertCatalogEntry 在交易內以 slug（即 CatalogGame.id）為準更新已核准規則。
-// 回傳 entry ID 與結果類型（inserted、updated、unchanged）；內容未變時不遞增 version。
-func upsertCatalogEntry(ctx context.Context, tx pgx.Tx, g catalogGame) (id, outcome string, err error) {
+// upsertCatalogEntry 在交易內以 slug（即 CatalogGame.id）為準識別已核准規則。
+// 衝突策略 conflictPolicy：update（覆寫不同內容）、skip（保留既有已核准內容，回報 skipped）、error（遇到不同內容即回錯並整批回滾）。
+// 回傳 entry ID 與結果類型（inserted、updated、skipped、unchanged）；內容未變或被 skip 時不遞增 version。
+func upsertCatalogEntry(ctx context.Context, tx pgx.Tx, g catalogGame, conflictPolicy string) (id, outcome string, err error) {
 	data, err := json.Marshal(g)
 	if err != nil {
 		return "", "", err
@@ -735,6 +736,15 @@ func upsertCatalogEntry(ctx context.Context, tx pgx.Tx, g catalogGame) (id, outc
 	}
 	if catalogGamesEqual(existingData, g) {
 		return id, "unchanged", nil
+	}
+	switch conflictPolicy {
+	case "update":
+	case "skip":
+		return id, "skipped", nil
+	case "error":
+		return "", "", fmt.Errorf("匯入規則 %q 與既有已核准內容衝突（on-conflict=error）", g.ID)
+	default:
+		return "", "", fmt.Errorf("未知的衝突策略 %q", conflictPolicy)
 	}
 	_, err = tx.Exec(ctx, `UPDATE game_catalog_entries SET name = $2, aliases = $3, data = $4::jsonb,
 		version = version + 1, updated_at = now() WHERE id = $1`, id, g.Name, g.Aliases, string(data))
