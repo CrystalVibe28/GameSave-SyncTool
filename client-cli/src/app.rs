@@ -303,6 +303,11 @@ pub fn execute(inv: Invocation) -> Result<(), CliError> {
             );
             crate::watch::run(&ctx, config)
         }
+        // 不開啟 AppContext：daemon 執行中時單實例鎖由它持有
+        #[cfg(target_os = "linux")]
+        Command::Daemon(sub) => crate::daemon::control(&inv.global, sub),
+        #[cfg(not(target_os = "linux"))]
+        Command::Daemon(_) => Err(CliError::general("savehubd 僅支援 Linux")),
     }
 }
 

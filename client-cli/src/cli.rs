@@ -5,10 +5,11 @@ use std::path::PathBuf;
 
 use savehub_core::Error as CoreError;
 use savehub_core::scanner::Kind;
+use serde::{Deserialize, Serialize};
 
 use crate::credentials::TokenStorePreference;
 
-/// CLI 標準化退出碼，便於腳本與後期 daemon 判斷狀態。
+/// CLI 標準化退出碼，便於腳本與 systemd 判斷狀態。
 pub mod exit_code {
     pub const OK: u8 = 0;
     pub const GENERAL: u8 = 1;
@@ -210,6 +211,16 @@ pub enum Command {
         once: bool,
         include_disabled: bool,
     },
+    Daemon(DaemonCommand),
+}
+
+/// `savehub daemon` 子命令，同時是控制 socket 的要求格式。
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(tag = "command", rename_all = "camelCase")]
+pub enum DaemonCommand {
+    Status,
+    Sync { games: Vec<String> },
+    Stop,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -407,6 +418,7 @@ where
         "pin" => parse_pin(sub)?,
         "conflict" | "conflicts" => Command::Conflict(parse_conflict(sub)?),
         "watch" => parse_watch(sub)?,
+        "daemon" => Command::Daemon(parse_daemon(sub)?),
         other => {
             return Err(CliError::usage(format!(
                 "未知的命令「{other}」。請執行 `savehub --help` 查看可用命令。"
@@ -415,6 +427,31 @@ where
     };
 
     Ok(Invocation { global, command })
+}
+
+/// 解析 `savehubd` 的參數（不含 argv[0]）；排程選項與 `savehub watch` 相同。
+pub fn parse_daemon_args(iter: impl IntoIterator<Item = String>) -> Result<Invocation, CliError> {
+    let raw: Vec<String> = iter.into_iter().collect();
+    if matches!(raw.as_slice(), [arg] if arg == "-V" || arg == "--version") {
+        return parse_args(raw);
+    }
+    let mut inv = parse_args(std::iter::once("watch".to_string()).chain(raw))?;
+    match &inv.command {
+        Command::Watch {
+            games,
+            once: false,
+            include_disabled: false,
+            ..
+        } if games.is_empty() => {}
+        Command::Help(_) => inv.command = Command::Help(Some("savehubd".into())),
+        _ => {
+            return Err(CliError::usage(
+                "savehubd 只接受 --interval、--debounce、--poll、--data-dir 與 --json；\
+                 要同步的遊戲由 `savehub game options <遊戲> --auto-sync true|false` 決定",
+            ));
+        }
+    }
+    Ok(inv)
 }
 
 fn is_forbidden_password_flag(arg: &str) -> bool {
@@ -1459,6 +1496,19 @@ fn parse_watch(args: &[String]) -> Result<Command, CliError> {
     })
 }
 
+fn parse_daemon(args: &[String]) -> Result<DaemonCommand, CliError> {
+    match args.split_first().map(|(sub, rest)| (sub.as_str(), rest)) {
+        None | Some(("status", [])) => Ok(DaemonCommand::Status),
+        Some(("stop", [])) => Ok(DaemonCommand::Stop),
+        Some(("sync", games)) if !games.iter().any(|g| g.starts_with('-')) => Ok(DaemonCommand::Sync {
+            games: games.to_vec(),
+        }),
+        _ => Err(CliError::usage(
+            "`savehub daemon` 只接受 status、sync [<遊戲>...] 或 stop；啟動請用 `systemctl --user start savehubd`",
+        )),
+    }
+}
+
 fn parse_kind(raw: &str) -> Result<Kind, CliError> {
     match raw.trim().to_ascii_lowercase().as_str() {
         "file" | "f" => Ok(Kind::File),
@@ -1539,6 +1589,8 @@ pub fn help_text(topic: Option<&str>) -> &'static str {
         | Some("conflict show")
         | Some("conflict resolve") => HELP_CONFLICT,
         Some("watch") => HELP_WATCH,
+        Some("daemon") => HELP_DAEMON,
+        Some("savehubd") => HELP_SAVEHUBD,
         _ => MAIN_HELP,
     }
 }
@@ -1581,7 +1633,9 @@ SaveHub Linux CLI — 個人自架遊戲存檔同步管理工具
   pin <Snapshot ID>     釘選或取消釘選伺服器 snapshot
   conflict list|show|resolve
                         檢視並解決跨裝置衝突（顯示雙方時間與裝置，高亮伺服器最新版）
-  watch [<遊戲>...]     前景監看本機變更並定時輪詢伺服器自動同步（不含 daemon）
+  watch [<遊戲>...]     前景監看本機變更並定時輪詢伺服器自動同步
+  daemon status|sync|stop
+                        查詢或控制常駐同步 savehubd（執行期間其他命令須先停止它）
 
 退出碼：
   0 成功 | 1 一般錯誤 | 2 參數錯誤 | 3 需使用者選擇或確認 | 4 離線/網路失敗 | 5 未登入或憑證失效
@@ -1772,7 +1826,34 @@ const HELP_WATCH: &str = "\
 說明：
   於前景監看本機已綁定存檔路徑並定時輪詢伺服器，遇到衝突、首次連結或空目標保護時會暫停該遊戲並提示。
   按 Ctrl-C 或送出 SIGTERM 會等待目前同步動作安全結束後退出。
-  常駐 daemon（savehubd）與 systemd user service 將於後期實作。";
+  需要常駐同步時請改用 savehubd，見 `savehub daemon --help`。";
+
+const HELP_DAEMON: &str = "\
+用法：
+  savehub daemon [status]
+  savehub daemon sync [<遊戲>...]
+  savehub daemon stop
+
+說明：
+  透過只有目前使用者可存取的本機 socket 控制執行中的 savehubd。
+  sync 不指定遊戲時，同步所有開啟自動同步的遊戲；指定的遊戲即使關閉自動同步也會同步一次。
+  sync 只送出要求，結果以 status 檢視；遇到衝突、首次連結或空目標時同樣暫停，不會代為選擇。
+  stop 會等目前的同步安全結束。登入、還原、解決衝突等其他命令須在停止後執行。
+  啟動請用 `systemctl --user start savehubd`。";
+
+const HELP_SAVEHUBD: &str = "\
+用法：
+  savehubd [--data-dir <目錄>] [--interval <秒>] [--debounce <秒>] [--poll <秒>] [--json]
+
+選項：
+  --interval <秒>      inotify 無法涵蓋所有目錄時的掃描間隔（預設 5 秒；可用時每 30 秒備援掃描）
+  --debounce <秒>      偵測到存檔變動後的靜止等待時間（預設 10 秒）
+  --poll <秒>          遠端伺服器輪詢間隔（預設 60 秒，最少 5 秒）
+  --json               以每行一個 JSON 物件輸出事件
+
+說明：
+  常駐同步所有開啟自動同步且已綁定本機路徑的遊戲，一般由 systemd --user 啟動。
+  須先以 `savehub login` 登入。控制 socket 路徑可用 SAVEHUB_DAEMON_SOCKET 指定。";
 
 #[cfg(test)]
 mod tests {
@@ -1874,6 +1955,34 @@ mod tests {
             parse(&["watch", "g1", "--interval", "2", "--debounce", "4", "--poll", "30", "--once"]).unwrap().command,
             Command::Watch { interval_secs: 2, debounce_secs: 4, poll_secs: 30, once: true, .. }
         ));
+    }
+
+    #[test]
+    fn parses_daemon_control_and_savehubd_options() {
+        let daemon = |args: &[&str]| parse(args).map(|inv| inv.command);
+        assert_eq!(daemon(&["daemon"]).unwrap(), Command::Daemon(DaemonCommand::Status));
+        assert_eq!(daemon(&["daemon", "stop"]).unwrap(), Command::Daemon(DaemonCommand::Stop));
+        assert_eq!(
+            daemon(&["daemon", "sync", "g1", "g2"]).unwrap(),
+            Command::Daemon(DaemonCommand::Sync {
+                games: vec!["g1".into(), "g2".into()]
+            })
+        );
+        // 不可藉由 daemon 代為選擇版本
+        assert!(daemon(&["daemon", "sync", "g1", "--choose=local"]).is_err());
+        assert!(daemon(&["daemon", "start"]).is_err());
+        assert_eq!(daemon(&["daemon", "sync", "--help"]).unwrap(), Command::Help(Some("daemon".into())));
+
+        let savehubd = |args: &[&str]| parse_daemon_args(args.iter().map(|a| a.to_string()));
+        assert!(matches!(
+            savehubd(&["--poll", "30", "--debounce=4"]).unwrap().command,
+            Command::Watch { poll_secs: 30, debounce_secs: 4, .. }
+        ));
+        assert_eq!(savehubd(&["--version"]).unwrap().command, Command::Version);
+        assert_eq!(savehubd(&["--help"]).unwrap().command, Command::Help(Some("savehubd".into())));
+        for bad in [&["g1"][..], &["--once"], &["--include-disabled"], &["--password=x"]] {
+            assert!(savehubd(bad).is_err(), "{bad:?}");
+        }
     }
 
     #[test]

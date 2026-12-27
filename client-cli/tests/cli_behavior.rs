@@ -38,6 +38,8 @@ fn covers_all_planned_cli_commands_and_help_topics() {
         Some("pin"),
         Some("conflict"),
         Some("watch"),
+        Some("daemon"),
+        Some("savehubd"),
     ];
     for topic in topics {
         let text = help_text(topic);

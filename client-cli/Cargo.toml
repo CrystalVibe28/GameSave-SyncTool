@@ -11,6 +11,10 @@ path = "src/lib.rs"
 name = "savehub"
 path = "src/main.rs"
 
+[[bin]]
+name = "savehubd"
+path = "src/bin/savehubd.rs"
+
 [dependencies]
 savehub-core = { path = "../crates/savehub-core" }
 serde = { version = "1", features = ["derive"] }
