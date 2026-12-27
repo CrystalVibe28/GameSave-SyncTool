@@ -35,6 +35,7 @@ savehub-api user create <名稱>            建立帳號，印出隨機密碼
 savehub-api user reset-password <名稱>    重設密碼並登出所有裝置
 savehub-api migrate                       只套用 migration
 savehub-api verify [--checksum]           比對資料庫與磁碟上的 blob
+savehub-api catalog <子指令>              審核、匯入與匯出遊戲規則清單
 ```
 
 ## 執行限制
