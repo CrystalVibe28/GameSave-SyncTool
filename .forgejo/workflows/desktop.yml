@@ -14,6 +14,9 @@ jobs:
         working-directory: client-desktop
     steps:
       - uses: https://data.forgejo.org/actions/checkout@v7
+      - name: 核對單一版本對齊
+        working-directory: .
+        run: node .forgejo/scripts/check-version.mjs
       - run: apt-get update && apt-get install -y --no-install-recommends build-essential libwebkit2gtk-4.1-dev libayatana-appindicator3-dev librsvg2-dev
       - run: curl -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal
       - run: npm ci && npm run build

@@ -1,6 +1,7 @@
 package io.savehub.android
 
 import android.content.Context
+import androidx.room.ColumnInfo
 import androidx.room.Dao
 import androidx.room.Database
 import androidx.room.Entity
@@ -26,7 +27,9 @@ data class Game(
   val latestId: String?,
   val latestDevice: String?,
   val latestAt: String?,
-  val fileCount: Int
+  val fileCount: Int,
+  // 舊版伺服器未回傳此欄位時維持 false，不影響原本手動同步。
+  @ColumnInfo(defaultValue = "0") val hasMissingBlobs: Boolean = false
 )
 
 @Entity
@@ -56,8 +59,18 @@ data class UploadState(
   val base: String? = null,
   val operation: String? = null,
   val digest: String? = null,
-  val linkingIds: String? = null
-)
+  val linkingIds: String? = null,
+  val pendingSnapshot: String? = null,
+  val pendingCreateDigest: String? = null,
+  val pendingPublishSource: String? = null,
+  val pendingPublishExpected: String? = null
+) {
+  // 上傳已有結果時清除作業記錄。發布是另一項操作，尚未確認的請求必須保留。
+  fun settled(base: String? = this.base, linkingIds: String? = null) = UploadState(
+    gameId, base, linkingIds = linkingIds,
+    pendingPublishSource = pendingPublishSource, pendingPublishExpected = pendingPublishExpected
+  )
+}
 
 @Entity
 data class Backup(
@@ -161,9 +174,19 @@ private val linkMigration = object : Migration(2, 3) {
   }
 }
 
+private val pendingOperationsMigration = object : Migration(3, 4) {
+  override fun migrate(db: SupportSQLiteDatabase) {
+    db.execSQL("ALTER TABLE UploadState ADD COLUMN pendingSnapshot TEXT")
+    db.execSQL("ALTER TABLE UploadState ADD COLUMN pendingCreateDigest TEXT")
+    db.execSQL("ALTER TABLE UploadState ADD COLUMN pendingPublishSource TEXT")
+    db.execSQL("ALTER TABLE UploadState ADD COLUMN pendingPublishExpected TEXT")
+    db.execSQL("ALTER TABLE Game ADD COLUMN hasMissingBlobs INTEGER NOT NULL DEFAULT 0")
+  }
+}
+
 @Database(
   entities = [Game::class, Target::class, Binding::class, UploadState::class, Backup::class, RestoreJob::class],
-  version = 3, exportSchema = false
+  version = 4, exportSchema = false
 )
 abstract class LibraryDatabase : RoomDatabase() {
   abstract fun dao(): LibraryDao
@@ -180,20 +203,49 @@ private fun parseGame(data: JSONObject): Game {
   return Game(
     data.getString("id"), data.getString("name"), data.getInt("configVersion"), data.getInt("openConflictCount"),
     latest?.getString("id"), latest?.getString("deviceName"), latest?.getString("completedAt"),
-    latest?.getInt("fileCount") ?: 0
+    latest?.getInt("fileCount") ?: 0, data.optBoolean("hasMissingBlobs", false)
   )
+}
+
+enum class HistoryFilter(val wire: String, val label: String) {
+  COMPLETED("completed", "已完成"),
+  CONFLICTED("conflicted", "衝突保留"),
+  TRASHED("trashed", "待清理")
 }
 
 data class SyncConfig(val game: Game, val unlinked: Set<String>)
 
+val Account.scope: String get() = "$server/$userId/$deviceId".sha256()
+
 class Library(context: Context, val account: Account, private val api: Api) {
-  private val scope = "${account.server}/${account.userId}/${account.deviceId}".sha256()
+  private val scope = account.scope
   private val db = Room.databaseBuilder(context, LibraryDatabase::class.java, "library-$scope.db")
-    .addMigrations(restoreMigration, linkMigration).build()
+    .addMigrations(restoreMigration, linkMigration, pendingOperationsMigration).build()
   private val storage = File(context.noBackupFilesDir, scope)
   private val settings = context.getSharedPreferences("library-$scope", Context.MODE_PRIVATE)
   val dao = db.dao()
   val root: String? get() = settings.getString("root", null)
+
+  // 確認過的設定版本放在既有 SharedPreferences，避免與 Room 快取代理搶 schema。
+  fun confirmedConfigVersion(gameId: String): Int? =
+    if (settings.contains(configKey(gameId))) settings.getInt(configKey(gameId), 0) else null
+
+  fun confirmConfig(gameId: String, version: Int) {
+    check(settings.edit().putInt(configKey(gameId), version).commit()) { "無法保存已確認的同步設定" }
+  }
+
+  private fun configKey(gameId: String) = "config:$gameId"
+
+  // 記下使用者手動提交的版本與當時的設定。版本 id 由伺服器產生，因此不會和其他提交混淆。
+  fun rememberSubmission(gameId: String, snapshotId: String, version: Int) {
+    check(settings.edit().putString("submitted:$gameId", "$version:$snapshotId").commit()) { "無法保存上傳時的同步設定" }
+  }
+
+  // 只有這個版本是手動提交時才確認設定，而且只確認提交當時的設定版本。
+  fun confirmSubmission(gameId: String, snapshotId: String) {
+    val saved = settings.getString("submitted:$gameId", null) ?: return
+    if (saved.substringAfter(':') == snapshotId) confirmConfig(gameId, saved.substringBefore(':').toInt())
+  }
 
   fun close() = db.close()
 
@@ -206,8 +258,107 @@ class Library(context: Context, val account: Account, private val api: Api) {
         check(dao.end(backup.id) == 1)
         dao.saveBackup(backup)
       }
-      if (latest != null) dao.saveUpload(UploadState(gameId, latest))
+      if (latest != null) dao.saveUpload((dao.upload(gameId) ?: UploadState(gameId)).settled(latest))
     }
+    if (latest != null) dao.games().find { it.id == gameId }?.let { confirmConfig(gameId, it.configVersion) }
+  }
+
+  private fun pendingCreateFile(gameId: String) = File(gameDirectory(gameId), "pending-create.json")
+
+  fun savePendingCreate(gameId: String, payload: String): String {
+    val dir = gameDirectory(gameId)
+    check(dir.isDirectory || dir.mkdirs()) { "無法建立暫存目錄" }
+    val temp = File(dir, "pending-create.json.tmp")
+    temp.outputStream().use {
+      it.write(payload.toByteArray())
+      it.fd.sync()
+    }
+    check(temp.renameTo(pendingCreateFile(gameId))) { "無法保存待確認上傳請求" }
+    return payload.sha256()
+  }
+
+  // 只有伺服器明確拒絕才代表請求未生效；代理或驗證錯誤時原請求可能已成功。
+  private fun isFinal(e: ApiError) = e.status == 413 ||
+    (e.status in 400..499 && e.status !in setOf(401, 408, 429) && e.code.isNotEmpty())
+
+  // 回應遺失時，在下次比對、下載或改綁前重送同一請求以取得原結果，避免和自己的版本衝突。
+  // 請求可能以舊設定建立，而快取的遊戲已是新設定，因此重送成功只更新基準，不確認設定版本。
+  fun reconcilePendingUpload(gameId: String) {
+    val state = dao.upload(gameId) ?: return
+    try {
+      when {
+        state.pendingCreateDigest != null -> {
+          val body = pendingCreateFile(gameId).takeIf { it.isFile }?.readText()
+            ?.takeIf { it.sha256() == state.pendingCreateDigest }
+          // 請求檔損毀就無法原樣重送。保留舊基準，最壞只會成為衝突，不會覆寫其他裝置的進度。
+          if (body == null) dao.saveUpload(state.settled(linkingIds = state.linkingIds))
+          else create(state, JSONObject(body))
+        }
+        state.pendingSnapshot != null -> complete(state)
+      }
+    } catch (e: ApiError) {
+      // 明確拒絕時作業記錄已清除，後續依伺服器現況重新比對。
+      // 遊戲軟刪除造成的 404 會保留 pending，必須把錯誤交回呼叫端。
+      if (!isFinal(e)) throw e
+      val leftover = dao.upload(gameId)
+      if (leftover?.pendingSnapshot != null || leftover?.pendingCreateDigest != null) throw e
+    }
+  }
+
+  // 404 時先確認遊戲仍在且未刪除，才可把 pending 當成已失效。軟刪除期間必須保留原請求。
+  private fun confirmLiveGameOrKeepPending(gameId: String, error: ApiError) {
+    if (error.status != 404) return
+    val game = try {
+      api.json("GET", "/games/$gameId")
+    } catch (lookup: ApiError) {
+      if (lookup.status == 404) throw error
+      throw lookup
+    }
+    if (!liveGameAllowsClearingPending(game, gameId)) throw error
+  }
+
+  // state 必須已記下 body 的摘要。伺服器會先依 operationId 回傳原結果，因此首次送出與重送走同一流程。
+  fun create(state: UploadState, body: JSONObject): JSONObject {
+    val gameId = state.gameId
+    val created = try {
+      api.json("POST", "/games/$gameId/snapshots", body)
+    } catch (e: ApiError) {
+      if (isFinal(e)) {
+        // 遊戲可能只是暫時刪除，還原後仍須確認原請求。
+        confirmLiveGameOrKeepPending(gameId, e)
+        dao.saveUpload(state.settled(linkingIds = state.linkingIds))
+      }
+      throw e
+    }
+    dao.saveUpload(when (created.getString("status")) {
+      "completed" -> state.settled(created.getString("snapshotId"))
+      // 保留 operationId，相同內容再次上傳時可接續缺少的檔案。
+      "pending" -> state.copy(pendingCreateDigest = null)
+      "conflicted" -> state.settled()
+      "failed" -> state.settled(linkingIds = state.linkingIds)
+      else -> error("無法辨識上傳狀態")
+    })
+    // 必須先更新資料庫再刪檔，中斷時才不會只剩摘要。
+    pendingCreateFile(gameId).delete()
+    return created
+  }
+
+  // 只能重送 complete 來確認結果：衝突落選後被釘選的版本，查詢時會回報為 completed。
+  fun complete(state: UploadState) {
+    val snapshot = checkNotNull(state.pendingSnapshot)
+    val completed = try {
+      api.json("POST", "/snapshots/$snapshot/complete")
+    } catch (e: ApiError) {
+      if (isFinal(e)) {
+        confirmLiveGameOrKeepPending(state.gameId, e)
+        dao.saveUpload(state.settled(linkingIds = state.linkingIds.takeIf { e.code != "snapshot_conflict" }))
+      }
+      throw e
+    }
+    check(completed.getString("status") == "completed" && completed.getString("id") == snapshot) {
+      "無法確認上傳結果，請重新整理"
+    }
+    dao.saveUpload(state.settled(snapshot))
   }
 
   fun link(parts: List<ScannedTarget>) {
@@ -223,27 +374,47 @@ class Library(context: Context, val account: Account, private val api: Api) {
     }
   }
 
-  fun history(gameId: String): List<Version> {
+  fun history(gameId: String, filter: HistoryFilter = HistoryFilter.COMPLETED): List<Version> {
     val versions = mutableListOf<Version>()
     var page = 1
     do {
-      val data = api.json("GET", "/games/$gameId/snapshots?page=$page&perPage=100")
+      val data = api.json("GET", "/games/$gameId/snapshots?status=${filter.wire}&page=$page&perPage=100")
       versions += data.getJSONArray("snapshots").objects().map(::versionOf)
       page++
     } while (page <= data.getJSONObject("meta").getInt("totalPages"))
     return versions.distinctBy { it.id }
   }
 
-  fun publish(game: Game, source: Version) {
-    val expected = checkNotNull(game.latestId) { "尚無可取代的最新版" }
+  fun pin(snapshotId: String, pinned: Boolean): Version {
+    val result = api.json("PUT", "/snapshots/$snapshotId/pin", JSONObject().put("pinned", pinned))
+    check(result.getString("id") == snapshotId && result.getBoolean("pinned") == pinned) {
+      "無法確認釘選狀態，請重新整理"
+    }
+    return versionOf(result)
+  }
+
+  // 回應遺失後再次發布同一版本時沿用原本的 expectedLatest：已生效就取得原結果，未生效且最新版已變則拒絕，
+  // 不會覆寫其他裝置的新進度。回傳的版本不一定仍是最新版。發布不改變本機存檔與同步基準。
+  fun publish(game: Game, source: Version): String {
+    val state = dao.upload(game.id) ?: UploadState(game.id)
+    val expected = state.pendingPublishExpected?.takeIf { state.pendingPublishSource == source.id }
+      ?: checkNotNull(game.latestId) { "尚無可取代的最新版" }
     require(source.id != expected) { "此版本已是最新版" }
+    val settled = state.copy(pendingPublishSource = null, pendingPublishExpected = null)
+    dao.saveUpload(state.copy(pendingPublishSource = source.id, pendingPublishExpected = expected))
     val body = JSONObject().put("expectedLatestSnapshotId", expected)
-    val result = api.json("POST", "/snapshots/${source.id}/publish", body)
+    val result = try {
+      api.json("POST", "/snapshots/${source.id}/publish", body)
+    } catch (e: ApiError) {
+      if (isFinal(e)) dao.saveUpload(settled)
+      throw e
+    }
     check(result.getString("status") == "completed" && result.getString("gameId") == game.id &&
       result.getString("sourceSnapshotId") == source.id && result.getString("baseSnapshotId") == expected) {
       "發布結果與所選版本不符，請重新整理"
     }
-    // 發布只改變伺服器的最新版，本機尚未套用該版本。
+    dao.saveUpload(settled)
+    return result.getString("id")
   }
 
   fun setRoot(uri: String) {
@@ -319,6 +490,8 @@ class Library(context: Context, val account: Account, private val api: Api) {
         "這個位置和其他同步目標重疊，請改選其他位置"
       }
     }
+    // 重送的舊請求會標記目前綁定為已連結，必須在改綁前完成。
+    reconcilePendingUpload(target.gameId)
     val body = JSONObject().put("localPathHint", binding.hint)
     if (binding !in bindings) body.put("linked", false)
     api.json("PUT", "/sync-targets/${target.id}/binding", body)
@@ -336,3 +509,6 @@ class Library(context: Context, val account: Account, private val api: Api) {
     }
   }
 }
+
+internal fun liveGameAllowsClearingPending(game: JSONObject, gameId: String) =
+  game.optString("id") == gameId && game.optNullableString("deletedAt") == null

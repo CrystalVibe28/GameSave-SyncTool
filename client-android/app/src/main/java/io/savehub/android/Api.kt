@@ -1,16 +1,19 @@
 package io.savehub.android
 
+import kotlinx.coroutines.flow.MutableStateFlow
 import org.json.JSONObject
 import java.io.File
+import java.io.InputStream
 import java.net.URI
 import java.net.URL
+import java.util.zip.GZIPInputStream
 import javax.net.ssl.HttpsURLConnection
 
 class ApiError(val status: Int, val code: String, message: String) : Exception(message)
 
 data class Account(val server: String, val user: String, val userId: String, val deviceId: String)
 
-private data class Reply(val status: Int, val body: String, val offset: Long?) {
+private data class Reply(val status: Int, val body: String, val offset: Long?, val contentLength: Long?) {
   fun json() = if (body.isBlank()) JSONObject() else JSONObject(body)
 
   fun checked(): Reply {
@@ -20,8 +23,10 @@ private data class Reply(val status: Int, val body: String, val offset: Long?) {
   }
 }
 
-// 所有呼叫由 ViewModel 依序在 IO 執行，避免同時使用同一枚 refresh token。
-class Api(private val store: SessionStore) {
+// 整個程序只用 SyncRuntime.api 這一個實例，且所有呼叫都要持有 SyncRuntime.operations，避免同時使用同一枚 refresh token。
+// open 只供測試替換伺服器回應。
+open class Api(private val store: SessionStore) {
+  val transfer = MutableStateFlow<Transfer?>(null)
   private var session: JSONObject? = null
   private var accessToken: String? = null
 
@@ -80,47 +85,78 @@ class Api(private val store: SessionStore) {
     }
   }
 
-  fun json(method: String, path: String, body: JSONObject? = null) =
+  open fun json(method: String, path: String, body: JSONObject? = null): JSONObject =
     request(method, path, body?.toString()?.toByteArray()).checked().json()
 
+  // 尚無有效 token 時回傳 null。換發只由 request 處理，不在這裡另開流程。
+  fun events() = session?.let { data -> accessToken?.let { eventsRequest(data.getString("server"), it) } }
+
   fun download(blob: Blob, file: File) {
-    if (blob.matches(file)) return
-    request("GET", "/blobs/${blob.hash}", download = Download(blob, file)).checked()
+    val transfer = transfer.value
+    transfer?.check()
+    if (blob.matches(file)) {
+      transfer?.advance(blob.size)
+      return
+    }
+    if (file.exists() && file.length() >= blob.size) file.delete()
+    val first = Download(blob, file, resume = true, transfer = transfer)
+    val reply = request("GET", "/blobs/${blob.hash}", download = first)
+    if (reply.status == 416 && first.offset > 0) {
+      file.delete()
+      request("GET", "/blobs/${blob.hash}", download = Download(blob, file, resume = false, transfer = transfer)).checked()
+      return
+    }
+    reply.checked()
   }
 
-  fun offset(hash: String): Long? {
+  fun offset(hash: String, expectedSize: Long? = null): Long? {
     val response = request("HEAD", "/blobs/$hash")
-    return if (response.status == 404) response.offset ?: 0L else {
+    val offset = if (response.status == 404) response.offset ?: 0L else {
       response.checked()
+      if (expectedSize != null && response.contentLength != null) {
+        check(response.contentLength == expectedSize) { "伺服器上的檔案大小與清單不符" }
+      }
       null
     }
+    transfer.value?.advance(offset ?: expectedSize ?: 0L)
+    return offset
   }
 
   fun putBlob(hash: String, chunk: ByteArray, start: Long, size: Long): Boolean {
+    transfer.value?.check()
     val end = start + chunk.size
     val range = if (start == 0L && end == size) null else "bytes $start-${end - 1}/$size"
     val response = request("PUT", "/blobs/$hash", chunk, true, range).checked()
-    if (response.status == 204) return true
-    check(response.status == 202 && response.offset == end && end < size) { "伺服器上傳進度異常" }
-    return false
+    if (response.status != 204) {
+      check(response.status == 202 && response.offset == end && end < size) { "伺服器上傳進度異常" }
+    }
+    transfer.value?.advance(chunk.size.toLong())
+    return response.status == 204
+  }
+
+  internal fun getStream(path: String, handler: StreamHandler) {
+    request("GET", path, stream = handler).checked()
   }
 
   private fun request(
     method: String, path: String, body: ByteArray? = null, blob: Boolean = false, range: String? = null,
-    download: Download? = null
+    download: Download? = null, stream: StreamHandler? = null
   ): Reply {
     val data = checkNotNull(session) { "請重新登入" }
     val server = data.getString("server")
     if (accessToken == null) refresh(data)
-    val reply = send(server, method, path, accessToken, body, blob, range, download)
-    if (reply.status != 401) return reply
+    val reply = send(server, method, path, accessToken, body, blob, range, download, stream)
+    val code = if (reply.status == 401) {
+      runCatching { reply.json().getJSONObject("error").optString("code") }.getOrNull()
+    } else null
+    if (reply.status != 401 || code == "invalid_credentials") return reply
     refresh(data)
-    return send(server, method, path, accessToken, body, blob, range, download)
+    return send(server, method, path, accessToken, body, blob, range, download, stream)
   }
 
   private fun send(
     server: String, method: String, path: String, token: String?, body: ByteArray?,
-    blob: Boolean = false, range: String? = null, download: Download? = null
+    blob: Boolean = false, range: String? = null, download: Download? = null, stream: StreamHandler? = null
   ): Reply {
     val connection = URL("$server/api/v1$path").openConnection() as HttpsURLConnection
     try {
@@ -130,6 +166,7 @@ class Api(private val store: SessionStore) {
       connection.readTimeout = 60_000
       connection.requestMethod = method
       download?.configure(connection)
+      stream?.configure(connection)
       if (token != null) connection.setRequestProperty("Authorization", "Bearer $token")
       if (range != null) connection.setRequestProperty("Content-Range", range)
       if (body != null) {
@@ -140,17 +177,40 @@ class Api(private val store: SessionStore) {
       }
       val status = connection.responseCode
       val text = when {
+        stream != null && status in 200..299 -> {
+          stream.receive(connection, status)
+          ""
+        }
         download != null && status in 200..299 -> {
           download.receive(connection, status)
           ""
         }
         method == "HEAD" || status == 204 -> ""
-        status in 200..299 -> connection.inputStream.bufferedReader().use { it.readText() }
-        else -> connection.errorStream?.bufferedReader()?.use { it.readText() }.orEmpty()
+        status in 200..299 -> readText(connection, connection.inputStream)
+        else -> readText(connection, connection.errorStream)
       }
-      return Reply(status, text, connection.getHeaderField("Upload-Offset")?.toLongOrNull())
+      return Reply(
+        status,
+        text,
+        connection.getHeaderField("Upload-Offset")?.toLongOrNull(),
+        connection.contentLengthLong.takeIf { it >= 0 }
+      )
     } finally {
       connection.disconnect()
+    }
+  }
+
+  private fun readText(connection: HttpsURLConnection, stream: InputStream?): String {
+    if (stream == null) return ""
+    return stream.use { raw ->
+      if (connection.contentLengthLong == 0L) return ""
+      val encodings = parseContentEncodings(connection.headerFields)
+      val decoded: InputStream = when {
+        encodings.isEmpty() -> raw
+        encodings == listOf("gzip") -> GZIPInputStream(raw)
+        else -> error("伺服器回傳不支援的內容編碼（${encodings.joinToString(", ")}）")
+      }
+      decoded.bufferedReader().use { it.readText() }
     }
   }
 }

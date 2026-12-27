@@ -27,27 +27,44 @@ Server 是部署在家用 NAS / Docker 上的個人自架同步服務，必須�
 - 儲存空間狀態與掛載檢查。
 - cleanup worker。
 
+## 已加入的後期功能
+
+以下不屬於 MVP，但程式碼已在 `master`：
+
+- WebSocket 即時通知（ADR-019），輪詢仍是必要的 fallback。
+- snapshot 備註、遊戲封存、整款遊戲匯出，見[版本管理](../../docs/version-management.md)。
+- 遊戲規則清單與投稿（ADR-018），見[遊戲規則清單後端](../../docs/game-catalog-server.md)。
+- 使用者儲存配額，見[使用者儲存配額](../../docs/storage-quota.md)。
+- 定期完整性巡檢、Webhook 告警、稽核事件與 Prometheus 指標，見 [NAS 監控](../../docs/nas-monitoring.md)。
+
 ## 本機管理指令
 
 ```text
 savehub-api                               啟動服務，並自動套用 migration
 savehub-api user create <名稱>            建立帳號，印出隨機密碼
 savehub-api user reset-password <名稱>    重設密碼並登出所有裝置
+savehub-api user quota <名稱>             查詢儲存配額與已用量
+savehub-api user set-quota <名稱> <大小>  設定儲存配額
+savehub-api user clear-quota <名稱>       解除儲存配額
 savehub-api migrate                       只套用 migration
 savehub-api verify [--checksum]           比對資料庫與磁碟上的 blob
+savehub-api catalog <子指令>              審核、匯入與匯出遊戲規則清單
 ```
+
+操作步驟見 [NAS 管理員操作指南](../../docs/nas-operator-guide.md)。
 
 ## 執行限制
 
 只支援單一 API 實例；blob 的上傳與清理以程序內的鎖互斥。
 
+即時通知（ADR-019）另佔一條資料庫連線接收 `NOTIFY`；資料庫連線不可經過 transaction pooling 的連線池。
+
 ## 不做
 
 - 不做 S3 / MinIO。
-- 不做 E2EE。
+- 不做 E2EE；目前只有[評估文件](../../docs/e2ee-evaluation.md)，未決定實作。
 - 不做 P2P。
 - 不自動 merge 存檔。
-- MVP 不做 WebSocket、使用者 quota、Prometheus metrics。
 
 ## 驗收
 

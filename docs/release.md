@@ -8,14 +8,39 @@
 
 ## 版本
 
+根目錄 [`VERSION`](../VERSION) 是早期單一版本號的基準來源（不含 `v` 前綴），目前為 `0.1.0`。所有元件版本都必須與 `VERSION` 一致：
+
 | 元件 | 版本來源 |
 | --- | --- |
-| Windows 桌面端 | `client-desktop/package.json`、`client-desktop/src-tauri/tauri.conf.json` |
-| Android | `client-android/app/build.gradle.kts` 的 `versionName` / `versionCode` |
-| Linux CLI | `client-cli/Cargo.toml` |
-| Go server | 與其他元件共用早期單一版本；映像由 `server/Dockerfile` 建置 |
+| 基準來源 | `VERSION` |
+| API 契約 | `api/openapi.yaml` 的 `info.version` |
+| Go server | `server/internal/server/server.go` 的 `Version`（映像由 `server/Dockerfile` 建置） |
+| 共用核心 | `crates/savehub-core/Cargo.toml` 的 `[package].version` |
+| Linux CLI | `client-cli/Cargo.toml` 的 `[package].version` |
+| Windows 桌面端 | `client-desktop/package.json`、`client-desktop/package-lock.json`（頂層與 `packages[""]`）、`client-desktop/src-tauri/Cargo.toml`、`client-desktop/src-tauri/tauri.conf.json` |
+| 鎖檔 | `Cargo.lock` 的 `savehub-core`、`savehub-cli`，以及 `client-desktop/src-tauri/Cargo.lock` 的 `savehub-desktop`、`savehub-core` |
+| Android | `client-android/app/build.gradle.kts` 的 `versionName`（`versionCode` 須為正整數，每次對外封裝遞增） |
 
-協議穩定前不拆 server / client 各自版本。
+協議穩定前不拆 server / client 各自版本。變更版本前可用下列指令靜態核對所有檔案是否對齊（此處未在無建置環境執行）：
+
+```bash
+node .forgejo/scripts/check-version.mjs
+# 選填：同時比對預計發行版本號
+EXPECTED_VERSION=0.1.0 node .forgejo/scripts/check-version.mjs
+```
+
+只跑測試的 `e2e.yml` 與只檢查設定的 `compose.yml` 不核對版本，其餘 workflow 都會執行同一份核對腳本，見 [CI 維護](ci.md)。
+
+### 鎖檔更新
+
+變更版本或 Rust 相依後，以下列指令只更新本倉庫套件與新增的相依，不升級其他套件，也不編譯：
+
+```bash
+cargo update --workspace
+cargo update --workspace --manifest-path client-desktop/src-tauri/Cargo.toml
+```
+
+兩份 `Cargo.lock` 都要提交。桌面端另有鎖檔，且相依 `savehub-core`，因此改動 `crates/savehub-core/Cargo.toml` 時也要更新。
 
 ## Go server
 
@@ -34,9 +59,9 @@ docker compose -f deploy/compose.yaml build
 
 ## Windows 桌面端
 
-預定產物是 Tauri NSIS 安裝檔。`client-desktop/src-tauri/tauri.conf.json` 已設定 `bundle.targets = ["nsis"]`。
+預定產物是 Tauri NSIS 安裝檔。`client-desktop/src-tauri/tauri.conf.json` 已設定 `bundle.targets = ["nsis"]`，但預設**不開啟** `bundle.createUpdaterArtifacts`，也**不內建** `plugins.updater` 端點或簽章公鑰。
 
-在 **Windows** 主機、已安裝 Tauri 前置需求後：
+在 **Windows** 主機、已安裝 Tauri 前置需求後，預設建置（停用簽章更新）：
 
 ```bash
 cd client-desktop
@@ -48,7 +73,66 @@ npm run tauri build
 
 有 Windows runner 時，可手動觸發 `package.yml` 的 `windows-nsis` job，從站內 artifact `savehub-windows-nsis` 取回輸出。目前沒有 Windows runner。`desktop.yml` 只做前端建置與 `cargo test`，不產生 NSIS。Linux 開發環境不能當成 Windows 安裝檔的建置機。
 
-Refresh token 使用 Windows 認證管理員；這與安裝檔簽章無關。目前沒有程式碼簽章設定。
+Refresh token 使用 Windows 認證管理員；這與安裝檔或更新器簽章無關。目前沒有 Windows Authenticode 程式碼簽章設定。
+
+### 選用簽章更新（官方 `tauri-plugin-updater`）
+
+SaveHub Windows 桌面端整合官方 Tauri v2 updater（`tauri-plugin-updater`），但採**預設停用、建置期顯式啟用**設計：
+
+- 未在建置期提供有效的 `https://` 端點與 minisign 公鑰時，執行期不註冊 updater plugin，設定頁會顯示停用狀態與原因。下列設定一律視為無效而停用：
+  - `http://`、本機位址、範例網域或含帳號密碼的端點。
+  - 無法解碼成 minisign 公鑰的 `pubkey`。
+  - 任何未設為 `false` 的 `dangerous*` 選項（`dangerousInsecureTransportProtocol`、`dangerousAcceptInvalidCerts`、`dangerousAcceptInvalidHostnames` 及其 kebab-case 寫法）與 `allowDowngrades`。
+  - 未設 `requireSignedVersion: true`。`latest.json` 本身沒有簽章，這個選項要求安裝檔簽章內的版本與公告版本相同，舊安裝檔才無法冒充新版。
+- 設定通過上述檢查、但 updater plugin 仍無法載入時（例如同一選項同時以 camelCase 與 kebab-case 寫入），只停用更新並在設定頁說明原因，SaveHub 仍可正常開啟與同步；不會改用較寬鬆的設定重試。
+- 啟用後，檢查更新須由使用者在「SaveHub 設定」主動點擊；安裝前一定跳出確認對話框，不在背景自動安裝或重啟。
+- 檢查與下載只使用 HTTPS；端點或安裝檔網址若轉址到 `http://`，該次檢查或下載會失敗，因此託管主機的每一段轉址都必須是 HTTPS。
+- 連線逾時為 15 秒，超過 30 秒沒有收到資料就中止；每個端點的檢查總共最多 60 秒。下載不設總時間上限，只要持續收到資料就不會中斷。逾時後可在設定頁重試，下載會從頭開始。
+- 正在同步、還原、匯出或變更同步設定時不能開始更新。下載完成後會先暫停同步引擎，暫停後不會有新的操作開始，直到安裝程式啟動、SaveHub 結束；下載期間若已開始同步或匯出，就取消這次安裝。因此更新不會中斷存檔寫入。
+- 安裝程式啟動失敗時會恢復同步，但通知區圖示可能已經消失，需要重新啟動 SaveHub。
+- 依官方 Tauri v2 行為，Windows 安裝程式啟動後 SaveHub 會立即結束以便覆寫執行檔，安裝完成後自動重新啟動。
+
+#### 1. 金鑰產生與保存（由維護者離線或於受控主機執行）
+
+依照官方 Tauri v2 文件，在維護者受控環境產生 minisign 金鑰對（**切勿在 CI 自動產生，切勿提交私鑰，也不可放入 `.env`**）：
+
+```bash
+npx tauri signer generate -w <私鑰儲存路徑>
+```
+
+- 私鑰內容與（可選）私鑰密碼只存放在維護者受控機器環境變數或 Forgejo runner secrets：
+  - `TAURI_SIGNING_PRIVATE_KEY`
+  - `TAURI_SIGNING_PRIVATE_KEY_PASSWORD`（私鑰有設密碼時）
+- 對應的公鑰（`.pub` 檔內容，本身已是 Base64，原樣使用）存放於 Forgejo secret `SAVEHUB_UPDATER_PUBKEY`（或本機建置期暫存覆寫檔），不進 git。
+
+#### 2. 透過手動 workflow 產出簽章更新產物
+
+在具備 Windows runner 且已配置上述 secrets 後，手動觸發 `package.yml` 並填入以下輸入：
+
+- `release_version`（選填）：須與 `VERSION` 一致，避免版本錯置。
+- `enable_windows_updater`：設為 `true`（預設為 `false`）。
+- `windows_updater_endpoint`：受信任 `https://` 更新 manifest 網址（例如由維護者自管 HTTPS 站台提供 `latest.json`）。
+- `windows_updater_download_base_url`：預計託管 NSIS 安裝檔的受信任 `https://` 基底網址，用於產生 `latest.json` 內的 `url`。
+- `windows_updater_notes`（選填）：寫入 `latest.json` 的版本摘要。
+
+workflow 會以 `.forgejo/scripts/windows-updater.mjs` 在 runner 暫存目錄產生建置期覆寫檔，執行 `npm run tauri build -- --config <暫存設定檔>`，建置完成即刪除暫存設定檔，並收集下列檔案至站內 artifact `savehub-windows-nsis`（**不會**自動發布、建立 tag 或上傳到外部主機）：
+
+- `*-setup.exe`（Windows NSIS 安裝檔）
+- `*-setup.exe.sig`（Tauri CLI 產出的 minisign 簽章檔）
+- `latest.json`（含 `version`、`notes`、`pub_date` 與 `platforms["windows-x86_64"]` / `platforms["windows-x86_64-nsis"]` 的 `signature` 與 `https://` 下載 `url`）
+
+#### 3. 本機 Windows 手動建置簽章更新
+
+若在維護者 Windows 主機手動建置，先在工作目錄外準備暫存 JSON 覆寫檔（包含 `bundle.createUpdaterArtifacts: true` 與 `plugins.updater` 的 `pubkey`、`endpoints`、`requireSignedVersion: true`、`windows.installMode: "passive"`），設定該終端機工作階段的 `TAURI_SIGNING_PRIVATE_KEY`（不可用 `.env`），再執行：
+
+```bash
+node .forgejo/scripts/check-version.mjs
+cd client-desktop
+npm ci
+npm run tauri build -- --config <暫存覆寫檔路徑>
+```
+
+取得 `*-setup.exe`、`*-setup.exe.sig` 後，再以 `.forgejo/scripts/windows-updater.mjs write-manifest` 產出 `latest.json`，並由維護者人工核對後手動放到自管 HTTPS 主機。Tauri 更新簽章驗證的是更新檔完整性，並不等於 Windows Authenticode 憑證簽章。
 
 ## Android
 
@@ -73,7 +157,7 @@ cd client-android
 
 ## Linux CLI
 
-計劃中的 Linux 第一版是 CLI，套件名稱為 `savehub-cli`。另一項工作可能仍在補齊指令；目前 `master` 上的 CLI 仍可能只是骨架。**產物檔名待後續確認。**
+Cargo 套件名稱為 `savehub-cli`，執行檔為 CLI `savehub` 與常駐同步 `savehubd`。
 
 預定建置：
 
@@ -81,16 +165,16 @@ cd client-android
 cargo build --release -p savehub-cli --locked
 ```
 
-預期執行檔目前暫寫為 `target/release/savehub-cli`。`package.yml` 暫做成 `savehub-cli-linux.tar.gz`。在 CLI 功能完成、檔名確認並實際跑過建置前，不要把它當成可交付的 Linux 發行版。
+預期執行檔為 `target/release/savehub` 與 `target/release/savehubd`。`package.yml` 會將兩者與 [`savehubd.service`](../client-cli/systemd/savehubd.service) 打包成 `savehub-cli-linux.tar.gz`。在實際跑過建置與驗證前，不要把它當成可交付的 Linux 發行版。
 
-Linux 第一版不做 daemon、systemd service 或自動更新。
+安裝與啟動步驟見 [client-cli/README.md](../client-cli/README.md) 的「常駐同步」。更新時先停止 `savehubd`，替換兩個執行檔後再啟動。Linux 不做自動更新。
 
 ## 手動封裝 workflow
 
 有 runner 之後，可手動觸發 [`package.yml`](../.forgejo/workflows/package.yml)。各 job 工作區獨立，完成後到該次 Actions 執行頁取回站內 artifact：
 
 - `savehub-api`
-- `savehub-cli-linux`（檔名待確認）
+- `savehub-cli-linux`（內含 `savehub`、`savehubd` 與 systemd user unit）
 - `savehub-android-debug`
 - `savehub-windows-nsis`（需要 Windows runner）
 
@@ -100,13 +184,14 @@ Linux 第一版不做 daemon、systemd service 或自動更新。
 
 在對外提供任何檔案之前，至少確認：
 
-1. 對應平台已在合適環境實際建置成功。
-2. 版本號與 git tag 一致。
-3. 沒有把 `.env`、keystore、token 或真實存檔打進產物。
+1. 已執行 `node .forgejo/scripts/check-version.mjs`，確認 `VERSION` 與所有元件版本號對齊，且與預計 git tag 一致。
+2. 對應平台已在合適環境實際建置成功（若更動 Rust 相依，須先更新並提交兩份 `Cargo.lock`）。
+3. 沒有把 `.env`、私鑰、keystore、token 或真實存檔打進倉庫或產物。
 4. Server 仍以 Compose 部署，並已準備備份。
-5. Android 若改為 release 簽章，簽章材料未進入倉庫。
-6. Linux CLI 產物檔名已確認。
-7. 發行說明只描述實際產出並核對過的檔案。
-8. 一般 Rust 測試通過，不能代替已設定 `SAVEHUB_TEST_URL` 的 E2E。
+5. 若啟用 Windows 簽章更新，已核對 `*-setup.exe`、`*-setup.exe.sig` 與 `latest.json` 的版本號、`https://` 下載連結與簽章內容，並確認未啟用任何 `dangerous*` 選項或 `allowDowngrades`。
+6. Android 若改為 release 簽章，簽章材料未進入倉庫。
+7. Linux CLI 產物檔名已由整合員確認。
+8. 發行說明只描述實際產出並核對過的檔案。
+9. 一般 Rust 測試通過，不能代替已設定 `SAVEHUB_TEST_URL` 的 E2E。
 
-自動更新、安裝包代管與商店上架屬於後期項目，現在不做。
+對外自動發布、商店上架、Windows Authenticode 憑證簽章與非 Windows 平台自動更新仍不在目前範圍。

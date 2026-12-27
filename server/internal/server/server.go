@@ -12,6 +12,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 	"unicode/utf8"
 	"uuid"
@@ -34,8 +35,13 @@ type Config struct {
 	AllowRegistration bool
 	MaxUploadBytes    int64 // 單次 PUT 上限，須低於 Cloudflare 的 100 MB
 	MaxBlobBytes      int64
-	GraceDays         int // 軟刪除與無引用 blob 的寬限期
-	LoginPerMinute    int // 每個來源 IP
+	GraceDays         int           // 軟刪除與無引用 blob 的寬限期
+	LoginPerMinute    int           // 每個來源 IP
+	IntegrityInterval time.Duration // 背景 checksum 巡檢週期；<= 0 表示關閉
+	AlertWebhookURL   string        // 選填 HTTPS Webhook 網址；留空表示停用告警
+	AlertWebhookToken string        // 選填 Webhook Bearer 權杖
+	AlertCooldown     time.Duration // 同類告警去重冷卻時間
+	AlertTimeout      time.Duration // 單次 Webhook 請求逾時
 }
 
 type Server struct {
@@ -44,6 +50,14 @@ type Server struct {
 	blobs   *blobstore.Store
 	uploads chan struct{}
 	limiter limiter
+	quota   quotaTracker
+	hub     hub
+	alerts  *alertNotifier
+	metrics *metricsRegistry
+
+	integrityRunning   atomic.Bool
+	onPatrolBeforeBlob func(blobstore.Key) // 僅供測試注入巡檢與 verify 中途狀態
+	onVerifyBeforeMark func(blobstore.Key) // 僅供測試在 verify 讀檔後、寫入標記前插入其他程序的操作
 
 	readyMu   sync.Mutex
 	readyAt   time.Time
@@ -51,11 +65,15 @@ type Server struct {
 }
 
 func New(cfg Config, db *pgxpool.Pool, blobs *blobstore.Store) *Server {
+	metrics := newMetricsRegistry()
 	return &Server{
 		cfg: cfg, db: db, blobs: blobs,
 		// 同時上傳數 × MaxUploadBytes 應小於 MIN_FREE_BYTES，剩餘空間檢查才擋得住並發上傳
 		uploads: make(chan struct{}, 8),
 		limiter: limiter{limit: cfg.LoginPerMinute, hits: map[string]int{}},
+		hub:     hub{subs: map[*subscriber]bool{}},
+		alerts:  newAlertNotifier(cfg.AlertWebhookURL, cfg.AlertWebhookToken, cfg.AlertCooldown, cfg.AlertTimeout, metrics.recordAlert),
+		metrics: metrics,
 	}
 }
 
@@ -72,7 +90,7 @@ type route struct {
 }
 
 func (s *Server) routes() []route {
-	return []route{
+	return append([]route{
 		{"POST /api/v1/auth/register", true, s.register},
 		{"POST /api/v1/auth/login", true, s.login},
 		{"POST /api/v1/auth/refresh", true, s.refresh},
@@ -87,6 +105,8 @@ func (s *Server) routes() []route {
 		{"PUT /api/v1/games/{gameId}", false, s.updateGame},
 		{"DELETE /api/v1/games/{gameId}", false, s.deleteGame},
 		{"POST /api/v1/games/{gameId}/restore", false, s.restoreGame},
+		{"POST /api/v1/games/{gameId}/archive", false, s.archiveGame},
+		{"POST /api/v1/games/{gameId}/unarchive", false, s.unarchiveGame},
 		{"POST /api/v1/games/{gameId}/sync-targets", false, s.createTarget},
 		{"GET /api/v1/games/{gameId}/sync-targets", false, s.listTargets},
 		{"PUT /api/v1/sync-targets/{targetId}", false, s.updateTarget},
@@ -97,9 +117,11 @@ func (s *Server) routes() []route {
 		{"GET /api/v1/games/{gameId}/snapshots", false, s.listSnapshots},
 		{"POST /api/v1/games/{gameId}/snapshots", false, s.createSnapshot},
 		{"GET /api/v1/snapshots/{snapshotId}", false, s.getSnapshot},
+		{"GET /api/v1/snapshots/{snapshotId}/export", false, s.exportSnapshot},
 		{"POST /api/v1/snapshots/{snapshotId}/complete", false, s.completeSnapshot},
 		{"POST /api/v1/snapshots/{snapshotId}/fail", false, s.failSnapshot},
 		{"PUT /api/v1/snapshots/{snapshotId}/pin", false, s.pinSnapshot},
+		{"PUT /api/v1/snapshots/{snapshotId}/note", false, s.updateNote},
 		{"POST /api/v1/snapshots/{snapshotId}/publish", false, s.publishSnapshot},
 		{"HEAD /api/v1/blobs/{hash}", false, s.headBlob},
 		{"GET /api/v1/blobs/{hash}", false, s.getBlob},
@@ -109,9 +131,10 @@ func (s *Server) routes() []route {
 		{"GET /api/v1/conflicts", false, s.listConflicts},
 		{"GET /api/v1/conflicts/{conflictId}", false, s.getConflict},
 		{"POST /api/v1/conflicts/{conflictId}/resolve", false, s.resolveConflict},
+		{"GET /api/v1/events", false, s.events},
 		{"GET /api/v1/health", true, s.health},
 		{"GET /api/v1/health/ready", true, s.ready},
-	}
+	}, s.catalogRoutes()...)
 }
 
 func (s *Server) Handler() http.Handler {
@@ -191,6 +214,7 @@ func (s *Server) wrap(rt route) http.Handler {
 		if ae != nil {
 			attrs = append(attrs, "error_code", ae.code)
 		}
+		s.metrics.observeRequest(rt.pattern, w.status)
 		slog.Info("request", attrs...)
 	})
 }
@@ -297,7 +321,10 @@ func (p pageMeta) withTotal(n int) pageMeta {
 }
 
 func (s *Server) tx(ctx context.Context, f func(pgx.Tx) error) error {
-	return pgx.BeginFunc(ctx, s.db, f)
+	start := time.Now()
+	err := pgx.BeginFunc(ctx, s.db, f)
+	s.metrics.observeDBQuery(time.Since(start))
+	return err
 }
 
 // querier 讓讀取函式可用於 pool 或 transaction。
@@ -360,6 +387,9 @@ func (s *Server) ready(w http.ResponseWriter, r *request) error {
 			if err != nil {
 				slog.Error("readiness check failed", "check", name, "error", err)
 				body.Checks[name], body.Status = "error", "degraded"
+				if name == "storage" {
+					s.reportStorageUnavailable("readiness")
+				}
 			}
 		}
 		s.readyBody, s.readyAt = body, time.Now()

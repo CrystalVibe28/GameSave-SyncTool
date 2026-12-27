@@ -22,7 +22,7 @@ flowchart LR
 - Client 負責本地掃描、hash、備份、還原。
 - Blob 由 API server 存放於 NAS 磁碟。
 - 使用者第一版自行設定同步檔案與目錄。
-- 公共遊戲清單庫屬於後期獨立服務，不阻塞 MVP。
+- 公共遊戲清單庫屬於後期功能，內建於 API server（ADR-018），不阻塞 MVP。
 
 ## MVP 組成
 
