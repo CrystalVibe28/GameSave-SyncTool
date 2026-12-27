@@ -555,6 +555,7 @@ class SaveHubModel(application: Application) : AndroidViewModel(application) {
   }
 
   fun restoreDeletedGame(deleted: DeletedGame) = action("救回已刪除的遊戲") { state ->
+    check(!deleted.deletedAt.isNullOrBlank()) { "這款遊戲目前仍在使用中，不能當成已刪除項目救回" }
     val client = serverClient()
     val restoredName = client.restoreGame(deleted.id)
     var refreshError: String? = null
