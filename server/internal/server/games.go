@@ -457,7 +457,7 @@ func (s *Server) bindTarget(w http.ResponseWriter, r *request) error {
 	id, err := s.withTarget(r, func(tx pgx.Tx, id, _ string) error {
 		// 換了路徑就是另一份本機內容，必須重新處理遠端既有檔案
 		_, err := tx.Exec(r.Context(), `
-			INSERT INTO target_bindings VALUES ($1, $2, $3, coalesce($4, false))
+			INSERT INTO target_bindings (target_id, device_id, local_path_hint, linked) VALUES ($1, $2, $3, coalesce($4, false))
 			ON CONFLICT (target_id, device_id) DO UPDATE SET local_path_hint = excluded.local_path_hint,
 				linked = coalesce($4, target_bindings.linked AND target_bindings.local_path_hint = excluded.local_path_hint),
 				revision = CASE WHEN target_bindings.local_path_hint = excluded.local_path_hint AND $4 IS DISTINCT FROM false
