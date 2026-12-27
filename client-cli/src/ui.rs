@@ -97,9 +97,19 @@ pub fn print_json<T: Serialize>(value: &T) -> Result<(), CliError> {
 
 /// 印出各目標的檔案差異清單（與桌面版一致，超過 200 筆時彙整剩餘數量）。
 pub fn print_diff(targets: &BTreeMap<String, Diff>) {
+    print_diff_keys(targets, None);
+}
+
+/// 僅印出指定 `only_keys` 目標的檔案差異（避免克隆未實作 `Clone` 的 `Diff`）。
+pub fn print_diff_keys(targets: &BTreeMap<String, Diff>, only_keys: Option<&[String]>) {
     let mut shown = 0usize;
     let mut total = 0usize;
     for (key, diff) in targets {
+        if let Some(allowed) = only_keys
+            && !allowed.iter().any(|k| k == key)
+        {
+            continue;
+        }
         for (label, list) in [
             ("新增", &diff.added),
             ("變更", &diff.changed),

@@ -107,6 +107,12 @@ pub enum ConflictChoice {
     KeepRemote,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum InterruptedAction {
+    KeepCurrent,
+    RestoreSafe,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum RestoreSource {
     Snapshot(String),
@@ -144,18 +150,23 @@ pub enum Command {
         all: bool,
         choose: Option<ChooseSide>,
         recover_remote: bool,
+        confirm_empty_token: Option<String>,
+        interrupted: Option<InterruptedAction>,
     },
     Upload {
         game: Option<String>,
         all: bool,
         from_held: bool,
         choose_local: bool,
+        confirm_empty_token: Option<String>,
+        keep_interrupted: bool,
     },
     Pull {
         game: Option<String>,
         all: bool,
         use_remote: bool,
         choose_remote: bool,
+        restore_interrupted: bool,
     },
     History {
         game: String,
@@ -904,6 +915,8 @@ fn parse_sync(args: &[String]) -> Result<Command, CliError> {
     let mut all = false;
     let mut choose = None;
     let mut recover_remote = false;
+    let mut confirm_empty_token = None;
+    let mut interrupted = None;
     let mut i = 0;
     while i < args.len() {
         let (flag, inline) = split_flag(&args[i]);
@@ -918,12 +931,26 @@ fn parse_sync(args: &[String]) -> Result<Command, CliError> {
                 });
             }
             "--recover-remote" => recover_remote = true,
+            "--confirm-empty-token" => {
+                let raw = take_val(args, &mut i, "--confirm-empty-token", inline)?.trim();
+                if raw.is_empty() {
+                    return Err(CliError::usage("--confirm-empty-token 不可為空"));
+                }
+                confirm_empty_token = Some(raw.to_string());
+            }
             "--confirm-empty" => {
-                return Err(CliError::action_required(
-                    "安全保護：目前版本禁止無條件清空確認（核心即將改為具目標清單與 token 驗證的安全確認 API）。\n\
-                     若非預期清空，請改用 `savehub pull <遊戲> --use-remote` 或 `savehub sync <遊戲> --recover-remote` 從伺服器取回存檔。",
+                return Err(CliError::usage(
+                    "禁止使用無條件布林確認 `--confirm-empty`。\n\
+                     請先執行 `savehub sync <遊戲>` 取得本次清空確認 token，再改用 `--confirm-empty-token <TOKEN>`，\n\
+                     或改用 `--recover-remote` 從伺服器安全取回存檔。",
                 ));
             }
+            "--interrupted" => {
+                let raw = take_val(args, &mut i, "--interrupted", inline)?;
+                interrupted = Some(parse_interrupted_action(raw)?);
+            }
+            "--keep-interrupted" => interrupted = Some(InterruptedAction::KeepCurrent),
+            "--restore-interrupted" => interrupted = Some(InterruptedAction::RestoreSafe),
             other if other.starts_with('-') => {
                 return Err(CliError::usage(format!("`savehub sync` 不認識參數「{other}」")));
             }
@@ -939,11 +966,23 @@ fn parse_sync(args: &[String]) -> Result<Command, CliError> {
     if game.is_some() && all {
         return Err(CliError::usage("不可同時指定遊戲名稱與 --all"));
     }
+    if confirm_empty_token.is_some() && game.is_none() {
+        return Err(CliError::usage(
+            "--confirm-empty-token 綁定單一遊戲與當時狀態，必須明確指定一款遊戲",
+        ));
+    }
+    if interrupted.is_some() && game.is_none() {
+        return Err(CliError::usage(
+            "--interrupted 處理中斷復原時，必須明確指定一款遊戲",
+        ));
+    }
     Ok(Command::Sync {
         game,
         all,
         choose,
         recover_remote,
+        confirm_empty_token,
+        interrupted,
     })
 }
 
@@ -952,6 +991,8 @@ fn parse_upload(args: &[String]) -> Result<Command, CliError> {
     let mut all = false;
     let mut from_held = false;
     let mut choose_local = false;
+    let mut confirm_empty_token = None;
+    let mut keep_interrupted = false;
     let mut i = 0;
     while i < args.len() {
         let (flag, inline) = split_flag(&args[i]);
@@ -970,12 +1011,21 @@ fn parse_upload(args: &[String]) -> Result<Command, CliError> {
                 }
             }
             "--choose-local" => choose_local = true,
+            "--confirm-empty-token" => {
+                let raw = take_val(args, &mut i, "--confirm-empty-token", inline)?.trim();
+                if raw.is_empty() {
+                    return Err(CliError::usage("--confirm-empty-token 不可為空"));
+                }
+                confirm_empty_token = Some(raw.to_string());
+            }
             "--confirm-empty" => {
-                return Err(CliError::action_required(
-                    "安全保護：目前版本禁止無條件清空確認（核心即將改為具目標清單與 token 驗證的安全確認 API）。\n\
-                     若本機誤清空，請改用 `savehub pull <遊戲> --use-remote` 從伺服器取回存檔。",
+                return Err(CliError::usage(
+                    "禁止使用無條件布林確認 `--confirm-empty`。\n\
+                     請先執行 `savehub upload <遊戲>` 取得本次清空確認 token，再改用 `--confirm-empty-token <TOKEN>`，\n\
+                     或改用 `savehub pull <遊戲> --use-remote` 從伺服器取回存檔。",
                 ));
             }
+            "--keep-interrupted" => keep_interrupted = true,
             other if other.starts_with('-') => {
                 return Err(CliError::usage(format!("`savehub upload` 不認識參數「{other}」")));
             }
@@ -991,11 +1041,21 @@ fn parse_upload(args: &[String]) -> Result<Command, CliError> {
     if game.is_some() && all {
         return Err(CliError::usage("不可同時指定遊戲名稱與 --all"));
     }
+    if confirm_empty_token.is_some() && game.is_none() {
+        return Err(CliError::usage(
+            "--confirm-empty-token 綁定單一遊戲與當時狀態，必須明確指定一款遊戲",
+        ));
+    }
+    if keep_interrupted && game.is_none() {
+        return Err(CliError::usage("--keep-interrupted 必須明確指定一款遊戲"));
+    }
     Ok(Command::Upload {
         game,
         all,
         from_held,
         choose_local,
+        confirm_empty_token,
+        keep_interrupted,
     })
 }
 
@@ -1004,6 +1064,7 @@ fn parse_pull(args: &[String]) -> Result<Command, CliError> {
     let mut all = false;
     let mut use_remote = false;
     let mut choose_remote = false;
+    let mut restore_interrupted = false;
     let mut i = 0;
     while i < args.len() {
         let (flag, inline) = split_flag(&args[i]);
@@ -1022,6 +1083,7 @@ fn parse_pull(args: &[String]) -> Result<Command, CliError> {
                 }
             }
             "--choose-remote" => choose_remote = true,
+            "--restore-interrupted" => restore_interrupted = true,
             other if other.starts_with('-') => {
                 return Err(CliError::usage(format!("`savehub pull` 不認識參數「{other}」")));
             }
@@ -1037,12 +1099,26 @@ fn parse_pull(args: &[String]) -> Result<Command, CliError> {
     if game.is_some() && all {
         return Err(CliError::usage("不可同時指定遊戲名稱與 --all"));
     }
+    if restore_interrupted && game.is_none() {
+        return Err(CliError::usage("--restore-interrupted 必須明確指定一款遊戲"));
+    }
     Ok(Command::Pull {
         game,
         all,
         use_remote,
         choose_remote,
+        restore_interrupted,
     })
+}
+
+fn parse_interrupted_action(raw: &str) -> Result<InterruptedAction, CliError> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "keep" | "keep-current" | "current" => Ok(InterruptedAction::KeepCurrent),
+        "restore" | "restore-backup" | "safe" => Ok(InterruptedAction::RestoreSafe),
+        other => Err(CliError::usage(format!(
+            "不支援的 --interrupted 選項「{other}」，請指定 keep 或 restore"
+        ))),
+    }
 }
 
 fn parse_history(args: &[String]) -> Result<Command, CliError> {
@@ -1583,31 +1659,40 @@ const HELP_TARGET: &str = "\
 
 const HELP_SYNC: &str = "\
 用法：
-  savehub sync [<遊戲> | --all] [--choose local|remote] [--recover-remote] [--yes]
+  savehub sync [<遊戲> | --all] [--choose local|remote] [--recover-remote]
+               [--confirm-empty-token <TOKEN>] [--interrupted keep|restore] [--yes]
 
 說明：
   以共用核心執行安全三方比對同步；省略遊戲時同步所有本機已綁定的遊戲。
   - 首次連結且雙方不同：顯示檔案差異並要求以 --choose local|remote（或互動確認）決定。
   - 雙方皆有變更：上傳本機版本供保留並回報衝突（退出碼 3），不覆蓋任一方。
-  - 本機目標為空而遠端仍有檔案：拒絕無條件清空，可用 --recover-remote 備份並取回遠端。";
+  - 本機目標為空而遠端仍有檔案：回傳綁定當時狀態的確認 token；可用 --recover-remote 安全取回，
+    或明確傳入 `--confirm-empty-token <TOKEN>`（若內容或遠端已變更，token 會自動失效）。
+  - 替換中斷且混入其他變更（Interrupted）：暫停同步，請檢視差異後以 `--interrupted restore`
+    改回中斷前備份／伺服器最新版，或以 `--interrupted keep` 確認沿用目前存檔繼續同步。";
 
 const HELP_UPLOAD: &str = "\
 用法：
-  savehub upload [<遊戲> | --all] [--from-held] [--choose local] [--yes]
+  savehub upload [<遊戲> | --all] [--from-held] [--choose local]
+                 [--confirm-empty-token <TOKEN>] [--keep-interrupted] [--yes]
 
 說明：
   以共用核心三方同步流程上傳本機存檔變更。
   - 若遊戲處於本機還原後的保留狀態（Held），加上 --from-held 可將目前本機存檔上傳為新版本。
-  - 若為首次連結且雙方內容不同，加上 --choose local 可明確選擇以本機內容為準。";
+  - 若為首次連結且雙方內容不同，加上 --choose local 可明確選擇以本機內容為準。
+  - 清空保護需傳入 `--confirm-empty-token <TOKEN>`（禁止無條件布林確認）。
+  - 中斷復原後若確認沿用目前存檔，可加上 `--keep-interrupted`。";
 
 const HELP_PULL: &str = "\
 用法：
-  savehub pull [<遊戲> | --all] [--use-remote] [--choose remote] [--yes]
+  savehub pull [<遊戲> | --all] [--use-remote] [--choose remote]
+               [--restore-interrupted] [--yes]
 
 說明：
   以共用核心三方同步流程拉取遠端最新存檔（寫入前自動備份本機）。
   - 加上 --use-remote 可在還原保留狀態（Held）或空目標保護時，備份本機後改回伺服器最新版。
-  - 加上 --choose remote 可在首次連結時選擇改用伺服器版本。";
+  - 加上 --choose remote 可在首次連結時選擇改用伺服器版本。
+  - 加上 --restore-interrupted 可於中斷復原暫停時改回中斷前備份或伺服器最新版。";
 
 const HELP_HISTORY: &str = "\
 用法：
@@ -1702,11 +1787,32 @@ mod tests {
     }
 
     #[test]
-    fn rejects_unconditional_confirm_empty_flag() {
+    fn rejects_unconditional_confirm_empty_flag_and_accepts_token() {
         for case in [vec!["sync", "g1", "--confirm-empty"], vec!["upload", "g1", "--confirm-empty"]] {
             let err = parse(&case).unwrap_err();
-            assert_eq!(err.code, exit_code::ACTION_REQUIRED, "{case:?}");
+            assert_eq!(err.code, exit_code::USAGE, "{case:?}");
         }
+        assert!(parse(&["sync", "--all", "--confirm-empty-token", "abc"]).is_err());
+        assert!(matches!(
+            parse(&["sync", "g1", "--confirm-empty-token", "tok123"]).unwrap().command,
+            Command::Sync { confirm_empty_token: Some(ref t), .. } if t == "tok123"
+        ));
+        assert!(matches!(
+            parse(&["sync", "g1", "--interrupted", "keep"]).unwrap().command,
+            Command::Sync { interrupted: Some(InterruptedAction::KeepCurrent), .. }
+        ));
+        assert!(matches!(
+            parse(&["sync", "g1", "--interrupted", "restore"]).unwrap().command,
+            Command::Sync { interrupted: Some(InterruptedAction::RestoreSafe), .. }
+        ));
+        assert!(matches!(
+            parse(&["upload", "g1", "--keep-interrupted"]).unwrap().command,
+            Command::Upload { keep_interrupted: true, .. }
+        ));
+        assert!(matches!(
+            parse(&["pull", "g1", "--restore-interrupted"]).unwrap().command,
+            Command::Pull { restore_interrupted: true, .. }
+        ));
     }
 
     #[test]
