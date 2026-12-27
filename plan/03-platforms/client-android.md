@@ -24,19 +24,24 @@ MVP 採使用者自選本地遊戲庫根目錄與同步目標。
 /storage/emulated/0/Games
 ```
 
+此路徑只是建議。實際位置依內部儲存、SD 卡或其他掛載點，以及 Android / Winlator / mtool 版本為準。
+
 原則：
 
 - 透過 SAF 選擇目錄。
 - 保存 persisted URI permission。
 - 不深度支援 `/Android/data`。
+- 不要求 `MANAGE_EXTERNAL_STORAGE` 或同等過廣權限。
 - 不同步一般 Android 原生遊戲資料。
 - Winlator / mtool 由使用者自行指到可被 SAF 存取的遊戲庫。
+- 遊戲庫畫面提供可展開的 Winlator / mtool 選路引導，說明共享 Games 目錄、遊戲資料夾、RPG Maker `www/save` 等適用例與 SAF 限制。
 
 ## MVP 功能
 
 - 帳密登入。
 - 裝置註冊：首次啟動產生並保存 `installationId`。
 - 選擇本地遊戲庫根目錄。
+- 遊戲庫畫面提供可展開的 Winlator / mtool 選路引導。
 - 為遊戲選擇同步檔案與目錄。
 - 手動 scan；SAF 權限失效或任何檔案讀取失敗就中止，不得提交不完整的清單。
 - 手動 upload / download。
@@ -48,7 +53,7 @@ MVP 採使用者自選本地遊戲庫根目錄與同步目標。
 
 - WorkManager 排程。
 - Foreground Service 大量同步。
-- Winlator / mtool 路徑教學。
+- 更完整的 Winlator / mtool 引導，例如依引擎自動建議路徑。
 - 公共遊戲清單庫套用。
 
 ## 驗收
