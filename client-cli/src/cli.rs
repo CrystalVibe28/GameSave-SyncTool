@@ -86,6 +86,9 @@ impl From<CoreError> for CliError {
             CoreError::Network(msg) => CliError::offline(format!("無法連線到伺服器：{msg}")),
             // 預覽後內容又變了，沒有寫入任何東西
             CoreError::LocalChanged => CliError::action_required(CoreError::LocalChanged.to_string()),
+            CoreError::Api { ref code, .. } if code == "game_archived" => CliError::action_required(
+                "遊戲已封存（唯讀），沒有做任何變更；要修改請先執行 `savehub game unarchive <遊戲>`（game_archived）",
+            ),
             CoreError::Api {
                 ref code,
                 ref message,
@@ -224,6 +227,8 @@ pub enum DeviceCommand {
 pub enum GameCommand {
     Add { name: String },
     List { deleted: bool },
+    Archive { game: String },
+    Unarchive { game: String },
     Delete { game: String },
     Restore { game_id: String },
     Options {
@@ -567,7 +572,7 @@ fn parse_device(args: &[String]) -> Result<DeviceCommand, CliError> {
 fn parse_game(args: &[String]) -> Result<GameCommand, CliError> {
     let Some((first, rest)) = args.split_first() else {
         return Err(CliError::usage(
-            "請指定 game 子命令：add、list、delete、restore、options、retention",
+            "請指定 game 子命令：add、list、archive、unarchive、delete、restore、options、retention",
         ));
     };
     match first.as_str() {
@@ -609,6 +614,17 @@ fn parse_game(args: &[String]) -> Result<GameCommand, CliError> {
                 }
             }
             Ok(GameCommand::List { deleted })
+        }
+        "archive" | "unarchive" => {
+            if rest.len() != 1 || rest[0].starts_with('-') {
+                return Err(CliError::usage(format!("用法：savehub game {first} <遊戲 ID 或名稱>")));
+            }
+            let game = rest[0].clone();
+            Ok(if first == "archive" {
+                GameCommand::Archive { game }
+            } else {
+                GameCommand::Unarchive { game }
+            })
         }
         "delete" | "rm" => {
             if rest.len() != 1 || rest[0].starts_with('-') {
@@ -727,7 +743,7 @@ fn parse_game(args: &[String]) -> Result<GameCommand, CliError> {
             })
         }
         other => Err(CliError::usage(format!(
-            "未知的 game 子命令「{other}」。可用：add、list、delete、restore、options、retention"
+            "未知的 game 子命令「{other}」。可用：add、list、archive、unarchive、delete、restore、options、retention"
         ))),
     }
 }
@@ -1517,6 +1533,8 @@ pub fn help_text(topic: Option<&str>) -> &'static str {
         Some("game")
         | Some("game add")
         | Some("game list")
+        | Some("game archive")
+        | Some("game unarchive")
         | Some("game delete")
         | Some("game restore")
         | Some("game options")
@@ -1567,7 +1585,7 @@ SaveHub Linux CLI — 個人自架遊戲存檔同步管理工具
   storage               檢視伺服器儲存空間狀態
 
 遊戲與同步目標：
-  game add|list|delete|restore|options|retention
+  game add|list|archive|unarchive|delete|restore|options|retention
                         管理遊戲、本機備份與自動同步選項、伺服器保留策略
   target add|list|bind|unbind|rules|remove
                         管理遊戲的檔案與目錄同步目標、本機綁定與過濾規則
@@ -1650,6 +1668,8 @@ const HELP_GAME: &str = "\
 用法：
   savehub game add <遊戲名稱>
   savehub game list [--deleted]
+  savehub game archive <遊戲> [--yes]
+  savehub game unarchive <遊戲>
   savehub game delete <遊戲> [--yes]
   savehub game restore <已刪除遊戲 ID>
   savehub game options <遊戲> [--auto-sync true|false] [--backup-keep 1..100]
@@ -1657,7 +1677,9 @@ const HELP_GAME: &str = "\
 
 說明：
   <遊戲> 可輸入完整 UUID、唯一 UUID 前綴或完整遊戲名稱。
-  刪除遊戲採軟刪除（預設 7 天寬限期內可用 game restore 救回），不會刪除本機存檔。";
+  刪除遊戲採軟刪除（預設 7 天寬限期內可用 game restore 救回），不會刪除本機存檔。
+  封存後遊戲變成唯讀，並停止自動清理版本：所有裝置都不能上傳、發布、釘選、加備註或刪除，
+  這台裝置也不會自動下載；歷史、匯出與還原到本機照常。解封後才恢復同步，CLI 不會自動解封。";
 
 const HELP_TARGET: &str = "\
 用法：
@@ -1878,6 +1900,26 @@ mod tests {
             parse(&["watch", "g1", "--interval", "2", "--debounce", "4", "--poll", "30", "--once"]).unwrap().command,
             Command::Watch { interval_secs: 2, debounce_secs: 4, poll_secs: 30, once: true, .. }
         ));
+    }
+
+    #[test]
+    fn parses_archive_commands_and_maps_archived_errors() {
+        assert_eq!(
+            parse(&["game", "archive", "g1"]).unwrap().command,
+            Command::Game(GameCommand::Archive { game: "g1".into() })
+        );
+        assert_eq!(
+            parse(&["game", "unarchive", "g1"]).unwrap().command,
+            Command::Game(GameCommand::Unarchive { game: "g1".into() })
+        );
+        assert!(parse(&["game", "archive"]).is_err());
+        let err = CliError::from(CoreError::Api {
+            status: 409,
+            code: "game_archived".into(),
+            message: "x".into(),
+            conflict_id: None,
+        });
+        assert_eq!(err.code, exit_code::ACTION_REQUIRED);
     }
 
     #[test]

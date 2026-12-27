@@ -483,6 +483,7 @@ fn cmd_status(ctx: &AppContext, game_query: Option<&str>) -> Result<(), CliError
                     "latest": g.latest,
                     "openConflictCount": g.open_conflict_count,
                     "hasMissingBlobs": g.has_missing_blobs,
+                    "archivedAt": g.archived_at,
                     "boundTargets": local_by_game.get(&g.id).copied().unwrap_or(0),
                     "autoSync": row.auto_sync,
                     "backupKeep": row.backup_keep,
@@ -539,6 +540,9 @@ fn cmd_status(ctx: &AppContext, game_query: Option<&str>) -> Result<(), CliError
                 let row = ctx.engine.store.game(&g.id)?;
                 let bound_count = local_by_game.get(&g.id).copied().unwrap_or(0);
                 let mut flags = Vec::new();
+                if g.is_archived() {
+                    flags.push("已封存".into());
+                }
                 if g.open_conflict_count > 0 || row.conflict_id.is_some() {
                     flags.push(ui::warn_badge(&format!("衝突({})", g.open_conflict_count.max(1))));
                 }
@@ -677,7 +681,7 @@ fn cmd_storage(ctx: &AppContext) -> Result<(), CliError> {
     };
     println!("伺服器儲存狀態：{status_label}");
     println!("  你的存檔占用：{}", ui::format_bytes(info.used_bytes));
-    println!("  你的配額：{}（含寬限期版本）", info.quota_text());
+    println!("  你的配額：{}", info.quota_text());
     if info.status != "unavailable" {
         println!("  NAS 剩餘空間：{}", ui::format_bytes(info.free_bytes));
         println!("  NAS 總空間：{}", ui::format_bytes(info.total_bytes));
@@ -747,16 +751,64 @@ fn cmd_game(ctx: &AppContext, sub: GameCommand) -> Result<(), CliError> {
                         String::new()
                     };
                     println!(
-                        "  {} | {} | 自動同步: {} | 備份保留: {} | 最新: {}{}",
+                        "  {} | {} | 自動同步: {} | 備份保留: {} | 最新: {}{}{}",
                         g.id,
                         g.name,
                         if row.auto_sync { "開" } else { "關" },
                         row.backup_keep,
                         latest,
-                        conflict
+                        conflict,
+                        if g.is_archived() { " [已封存]" } else { "" }
                     );
                 }
             }
+            Ok(())
+        }
+        GameCommand::Archive { game } => {
+            let resolved = resolve_game(ctx, &game)?;
+            let prompt = format!(
+                "確認封存遊戲「{}」({})？（所有裝置停止同步並變成唯讀，進行中的上傳會作廢；本機存檔與歷史保留，可隨時解封）",
+                resolved.name, resolved.id
+            );
+            if !ui::confirm(&prompt, ctx.global.yes)? {
+                if ctx.global.json {
+                    return ui::print_json(&json!({
+                        "gameId": resolved.id,
+                        "name": resolved.name,
+                        "cancelled": true,
+                    }));
+                }
+                println!("已取消封存。");
+                return Ok(());
+            }
+            let game = ctx
+                .engine
+                .api
+                .archive_game(&resolved.id)
+                .map_err(|e| unsupported_or(e, "封存遊戲"))?;
+            if ctx.global.json {
+                return ui::print_json(&game);
+            }
+            println!(
+                "已封存遊戲「{}」。要恢復同步請執行 `savehub game unarchive {}`。",
+                game.name, game.id
+            );
+            Ok(())
+        }
+        GameCommand::Unarchive { game } => {
+            let resolved = resolve_game(ctx, &game)?;
+            let game = ctx
+                .engine
+                .api
+                .unarchive_game(&resolved.id)
+                .map_err(|e| unsupported_or(e, "解除封存"))?;
+            if ctx.global.json {
+                return ui::print_json(&game);
+            }
+            println!(
+                "已解除封存遊戲「{}」。執行 `savehub sync {}` 重新比對並同步。",
+                game.name, game.id
+            );
             Ok(())
         }
         GameCommand::Delete { game } => {
@@ -1113,6 +1165,21 @@ fn cmd_sync_many(
     let mut worst_err: Option<CliError> = None;
 
     for game in games {
+        // 封存是使用者的決定，整批同步時略過而不算失敗；明確指定時才回報
+        if game.is_archived() && game_query.is_none() {
+            if ctx.global.json {
+                json_results.push(json!({
+                    "gameId": game.id,
+                    "name": game.name,
+                    "archived": true,
+                    "note": "已封存，略過同步",
+                    "exitCode": 0,
+                }));
+            } else {
+                println!("[{}] 已封存，略過同步。", game.name);
+            }
+            continue;
+        }
         match sync_single_game(ctx, &game, intent) {
             Ok(outcome) => {
                 if ctx.global.json {
@@ -1177,6 +1244,9 @@ fn sync_single_game(
     game: &Game,
     intent: &SyncIntent,
 ) -> Result<SyncOutcome, CliError> {
+    if game.is_archived() {
+        return Err(archived_error(game));
+    }
     let explicit_empty_token = match intent {
         SyncIntent::Sync { confirm_empty_token, .. } | SyncIntent::Upload { confirm_empty_token, .. } => {
             confirm_empty_token.as_deref()
@@ -1922,6 +1992,10 @@ fn cmd_restore(
 ) -> Result<(), CliError> {
     ctx.require_logged_in()?;
     let game = resolve_game(ctx, game_query)?;
+    // 發布一定會被拒絕，不可先換掉本機內容才失敗
+    if publish && game.is_archived() {
+        return Err(archived_error(&game));
+    }
     let (source, label, snapshot_id_for_publish) = match source_arg {
         RestoreSource::Snapshot(id) => (
             Source::Snapshot { id: id.clone() },
@@ -2017,7 +2091,9 @@ fn cmd_restore(
             "status": final_status,
         }))
     } else {
-        if !published && final_status == Status::Held {
+        if !published && final_status == Status::Held && game.is_archived() {
+            println!("提示：遊戲已封存，這份存檔只會留在本機；要上傳請先解封。");
+        } else if !published && final_status == Status::Held {
             println!(
                 "提示：這份存檔目前只在本機。繼續遊玩並存檔後會照常上傳；若要直接上傳為新版請執行 `savehub upload {} --from-held`。",
                 game.id
@@ -2323,6 +2399,24 @@ fn cmd_conflict(ctx: &AppContext, sub: ConflictCommand) -> Result<(), CliError> 
 
 // ── 遊戲、目標與衝突查找輔助 ──────────────────
 
+/// 舊版 server 沒有版本管理端點，會以路徑不存在的 `not_found` 回應；查無資料則是其他錯誤碼。
+fn unsupported_or(err: CoreError, feature: &str) -> CliError {
+    if err.code() == "not_found" {
+        CliError::general(format!("伺服器版本較舊，不支援{feature}；請先更新伺服器"))
+    } else {
+        err.into()
+    }
+}
+
+fn archived_error(game: &Game) -> CliError {
+    CliError::action_required(format!(
+        "遊戲「{}」已封存，不會上傳或下載。\n\
+         - 恢復同步：savehub game unarchive {}\n\
+         - 只還原到本機：savehub restore {} --snapshot <ID>",
+        game.name, game.id, game.id
+    ))
+}
+
 pub fn resolve_game(ctx: &AppContext, query: &str) -> Result<Game, CliError> {
     let games = ctx.engine.api.games()?;
     resolve_game_from_list(&games, query)
@@ -2465,6 +2559,18 @@ mod tests {
             exclude_patterns: vec![],
             bindings: vec![],
         }
+    }
+
+    #[test]
+    fn only_missing_endpoints_are_reported_as_unsupported() {
+        let api = |code: &str| CoreError::Api {
+            status: 404,
+            code: code.into(),
+            message: "x".into(),
+            conflict_id: None,
+        };
+        assert!(unsupported_or(api("not_found"), "備註").message.contains("不支援備註"));
+        assert!(!unsupported_or(api("snapshot_not_found"), "備註").message.contains("不支援"));
     }
 
     #[test]

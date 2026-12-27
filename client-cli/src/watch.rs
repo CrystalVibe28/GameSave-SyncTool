@@ -33,6 +33,8 @@ use crate::ui;
 
 const FULL_SCAN_INTERVAL: Duration = Duration::from_secs(600);
 const SLEEP_SLICE: Duration = Duration::from_millis(200);
+/// `last_alerts` 中代表「已提示過封存」的值，與 `alert_signature` 的內容不重疊。
+const ARCHIVED: &str = "archived";
 const RETRY_BACKOFF: [Duration; 4] = [
     Duration::from_secs(30),
     Duration::from_secs(120),
@@ -102,6 +104,12 @@ pub enum WatchEvent {
         game_id: String,
         game_name: String,
         message: String,
+    },
+    /// 已封存的遊戲只提示一次，解封後自動恢復監看。
+    #[serde(rename_all = "camelCase")]
+    GameArchived {
+        game_id: String,
+        game_name: String,
     },
     #[serde(rename_all = "camelCase")]
     RemotePollFailed {
@@ -215,6 +223,9 @@ impl WatchEventSink for TerminalSink {
             WatchEvent::SyncError { game_name, message, .. } => {
                 eprintln!("[{game_name}] {}：{message}", ui::warn_badge("同步錯誤"));
             }
+            WatchEvent::GameArchived { game_id, game_name } => {
+                println!("[{game_name}] 已封存，暫停同步；恢復請執行 `savehub game unarchive {game_id}`。");
+            }
             WatchEvent::RemotePollFailed { message } => {
                 eprintln!("遠端輪詢失敗（稍後重試）：{message}");
             }
@@ -223,7 +234,9 @@ impl WatchEventSink for TerminalSink {
             }
             // 錯誤由 main 統一輸出到 stderr
             WatchEvent::Finished { checked_games, .. } => match checked_games {
-                Some(0) => println!("沒有可監看的遊戲：需先綁定本機路徑並開啟自動同步（或加上 --include-disabled）。"),
+                Some(0) => println!(
+                    "沒有檢查任何遊戲：需先綁定本機路徑、開啟自動同步（或加上 --include-disabled），且遊戲未封存。"
+                ),
                 Some(n) => println!("監看結束，共檢查 {n} 款遊戲。"),
                 None => {}
             },
@@ -499,6 +512,19 @@ fn run_with_sink(ctx: &AppContext, config: WatchConfig, sink: &mut dyn WatchEven
             if !should_watch_game(ctx, game, &paths_by_game, config.include_disabled) {
                 continue;
             }
+            if game.is_archived() {
+                if last_alerts.insert(game.id.clone(), ARCHIVED.into()).as_deref() != Some(ARCHIVED) {
+                    sink.emit(&WatchEvent::GameArchived {
+                        game_id: game.id.clone(),
+                        game_name: game.name.clone(),
+                    });
+                }
+                // 清掉排程紀錄，解封後會當成第一次檢查而立即重新掃描
+                fingerprints.remove(&game.id);
+                dirty.remove(&game.id);
+                last.remove(&game.id);
+                continue;
+            }
             let targets = paths_by_game.get(&game.id).map(Vec::as_slice).unwrap_or(&[]);
             let current = fingerprint_game(targets);
             match fingerprints.get(&game.id) {
@@ -525,7 +551,7 @@ fn run_with_sink(ctx: &AppContext, config: WatchConfig, sink: &mut dyn WatchEven
                 sink.emit(&WatchEvent::Stopping);
                 return stopped(config.once, last.len());
             }
-            if !should_watch_game(ctx, game, &paths_by_game, config.include_disabled) {
+            if game.is_archived() || !should_watch_game(ctx, game, &paths_by_game, config.include_disabled) {
                 continue;
             }
             let marker = remote_marker(game);
