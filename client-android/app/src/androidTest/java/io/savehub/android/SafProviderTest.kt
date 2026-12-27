@@ -1,0 +1,139 @@
+package io.savehub.android
+
+import android.content.Intent
+import android.net.Uri
+import android.os.Build
+import android.provider.DocumentsContract
+import androidx.test.ext.junit.runners.AndroidJUnit4
+import androidx.test.platform.app.InstrumentationRegistry
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertTrue
+import org.junit.Assert.fail
+import org.junit.Before
+import org.junit.Test
+import org.junit.runner.RunWith
+
+@RunWith(AndroidJUnit4::class)
+class SafProviderTest {
+  private val instrumentation = InstrumentationRegistry.getInstrumentation()
+  private val app = instrumentation.targetContext
+  private val treeUri: Uri =
+    DocumentsContract.buildTreeDocumentUri(FakeDocumentsProvider.AUTHORITY, FakeDocumentsProvider.ROOT_ID)
+
+  @Before
+  fun setUp() {
+    FakeDocumentsProvider.tree.attach(instrumentation.context.cacheDir)
+    FakeDocumentsProvider.tree.seedLibrary()
+    grant(write = true)
+  }
+
+  @Test
+  fun scanReadsBoundDirectoryAndSkipsHiddenAndExcludedFiles() {
+    val documents = Documents(app.contentResolver, treeUri)
+    documents.verifyAccess()
+    val scanned = Scanner(documents).scan(listOf(directoryTarget()), listOf(directoryBinding()))
+    val paths = scanned.single().entries.map { it.path }
+    assertEquals(listOf("keep.sav", "slot1.sav"), paths)
+    assertEquals(".", Scanner(documents).scan(listOf(fileTarget()), listOf(fileBinding())).single().entries.single().path)
+  }
+
+  @Test
+  fun missingPersistedPermissionStopsAccess() {
+    app.contentResolver.releasePersistableUriPermission(
+      treeUri,
+      Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_WRITE_URI_PERMISSION
+    )
+    try {
+      Documents(app.contentResolver, treeUri).verifyAccess()
+      fail("失效授權應中止")
+    } catch (e: IllegalStateException) {
+      assertTrue(e.message!!.contains("讀取權限已失效"))
+    }
+  }
+
+  @Test
+  fun incompleteOrFailedListingStopsScan() {
+    FakeDocumentsProvider.tree.loading = true
+    assertScanStops("尚未完整")
+    FakeDocumentsProvider.tree.loading = false
+    FakeDocumentsProvider.tree.error = "provider interrupted"
+    assertScanStops("尚未完整")
+  }
+
+  @Test
+  fun queryFailureAndOpenFailureStopScan() {
+    FakeDocumentsProvider.tree.failQuery = true
+    try {
+      Scanner(Documents(app.contentResolver, treeUri)).scan(listOf(directoryTarget()), listOf(directoryBinding()))
+      fail("查詢失敗應中止掃描")
+    } catch (_: Exception) {
+    }
+    FakeDocumentsProvider.tree.failQuery = false
+    FakeDocumentsProvider.tree.failOpen = true
+    try {
+      Scanner(Documents(app.contentResolver, treeUri)).scan(listOf(directoryTarget()), listOf(directoryBinding()))
+      fail("讀取中斷應中止掃描")
+    } catch (_: Exception) {
+    }
+  }
+
+  @Test
+  fun partialFileStopsScanOnSupportedApi() {
+    if (Build.VERSION.SDK_INT < 29) return
+    FakeDocumentsProvider.tree.node("root/saves/slot1.sav")!!.partial = true
+    assertScanStops("尚未完整")
+  }
+
+  @Test
+  fun caseCollisionStopsScan() {
+    FakeDocumentsProvider.tree.add("root/saves", "Slot1.sav", false, bytes = "dup".toByteArray())
+    assertScanStops("大小寫")
+  }
+
+  @Test
+  fun providerRenameOnCreateIsRejected() {
+    FakeDocumentsProvider.tree.renameOnCreate = true
+    val documents = Documents(app.contentResolver, treeUri)
+    documents.verifyWrite()
+    val location = Location("saves", "root/saves", "fresh.sav")
+    try {
+      documents.locate(location, createMissing = true)
+      fail("供應者改名應拒絕建立")
+    } catch (e: IllegalStateException) {
+      assertTrue(e.message!!.contains("無法建立可安全復原") || e.message!!.contains("fresh.sav"))
+    }
+  }
+
+  private fun assertScanStops(fragment: String) {
+    try {
+      Scanner(Documents(app.contentResolver, treeUri)).scan(listOf(directoryTarget()), listOf(directoryBinding()))
+      fail("掃描應中止")
+    } catch (e: Exception) {
+      assertTrue(e.message.orEmpty().contains(fragment) || e.cause?.message.orEmpty().contains(fragment))
+    }
+  }
+
+  private fun grant(write: Boolean) {
+    val flags = if (write) TREE_FLAGS else {
+      Intent.FLAG_GRANT_READ_URI_PERMISSION or
+        Intent.FLAG_GRANT_PREFIX_URI_PERMISSION or
+        Intent.FLAG_GRANT_PERSISTABLE_URI_PERMISSION
+    }
+    instrumentation.context.grantUriPermission(app.packageName, treeUri, flags)
+    val persist = Intent.FLAG_GRANT_READ_URI_PERMISSION or
+      if (write) Intent.FLAG_GRANT_WRITE_URI_PERMISSION else 0
+    app.contentResolver.takePersistableUriPermission(treeUri, persist)
+  }
+
+  private fun directoryTarget() =
+    Target("t-dir", "game-1", "saves", true, """["**/*.sav"]""", """["cache/**"]""", "SAF/saves")
+
+  private fun fileTarget() =
+    Target("t-file", "game-1", "slot", false, "[]", "[]", "SAF/slot1.sav")
+
+  private fun directoryBinding() =
+    Binding("t-dir", treeUri.toString(), "saves", "root/saves", "SAF/saves")
+
+  private fun fileBinding() =
+    Binding("t-file", treeUri.toString(), "slot1.sav", "root/slot1.sav", "SAF/slot1.sav")
+}
