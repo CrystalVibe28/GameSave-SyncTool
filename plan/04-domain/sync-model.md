@@ -53,7 +53,7 @@ Snapshot 是一款遊戲在某一時間點的完整版本。
 
 Snapshot 不必重複保存所有 blob；它只引用 blob hash。內容與最新版相同時不建立新版本。
 
-唯一例外是修復：最新版引用的 blob 在 server 遺失時，`Game.hasMissingBlobs` 為 true，持有相同內容的裝置再次提交會建立一個內容相同的修復版本並補傳。
+缺檔修復不需要例外建立 snapshot：最新版引用的 blob 在 server 遺失時，`Game.hasMissingBlobs` 為 true；因為 blob 以 hash 去重共用，持有相同 hash 內容的裝置直接按 hash 重新上傳 blob，所有引用該 hash 的既有 snapshot（含最新版）立即恢復可讀，**最新版 id、manifest 與各裝置 base 都不變**。這也避免多台裝置同時補傳產生假衝突，或把本機篩選規則排除的遠端檔案排除在新清單之外。（`createSnapshot` 對「相同內容但提交目標有缺檔」仍保留回 201 修復版本的 server 相容行為，供一般上傳與舊 client 使用；本系統 client 的純缺檔補傳統一走按 hash 補傳。）
 
 ## Blob Dedup
 

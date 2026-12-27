@@ -1,6 +1,7 @@
 package io.savehub.android
 
 import android.content.Context
+import androidx.room.ColumnInfo
 import androidx.room.Dao
 import androidx.room.Database
 import androidx.room.Entity
@@ -26,7 +27,9 @@ data class Game(
   val latestId: String?,
   val latestDevice: String?,
   val latestAt: String?,
-  val fileCount: Int
+  val fileCount: Int,
+  // 舊版伺服器未回傳此欄位時維持 false，不影響原本手動同步。
+  @ColumnInfo(defaultValue = "0") val hasMissingBlobs: Boolean = false
 )
 
 @Entity
@@ -177,6 +180,7 @@ private val pendingOperationsMigration = object : Migration(3, 4) {
     db.execSQL("ALTER TABLE UploadState ADD COLUMN pendingCreateDigest TEXT")
     db.execSQL("ALTER TABLE UploadState ADD COLUMN pendingPublishSource TEXT")
     db.execSQL("ALTER TABLE UploadState ADD COLUMN pendingPublishExpected TEXT")
+    db.execSQL("ALTER TABLE Game ADD COLUMN hasMissingBlobs INTEGER NOT NULL DEFAULT 0")
   }
 }
 
@@ -199,7 +203,7 @@ private fun parseGame(data: JSONObject): Game {
   return Game(
     data.getString("id"), data.getString("name"), data.getInt("configVersion"), data.getInt("openConflictCount"),
     latest?.getString("id"), latest?.getString("deviceName"), latest?.getString("completedAt"),
-    latest?.getInt("fileCount") ?: 0
+    latest?.getInt("fileCount") ?: 0, data.optBoolean("hasMissingBlobs", false)
   )
 }
 
