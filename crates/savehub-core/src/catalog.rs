@@ -396,7 +396,7 @@ pub(crate) fn validate_target_key(key: &str) -> Result<()> {
     let ok = !bytes.is_empty()
         && bytes.len() <= 64
         && matches!(bytes[0], b'a'..=b'z' | b'0'..=b'9')
-        && bytes.iter().all(|b| matches!(b, b'a'..=b'z' | b'0'..=b'9' | b'_' | b'-'));
+        && bytes.iter().all(|b| matches!(*b, b'a'..=b'z' | b'0'..=b'9' | b'_' | b'-'));
     if !ok {
         return Err(invalid(format!("同步目標 key 格式錯誤：{key}")));
     }
