@@ -284,8 +284,11 @@ impl Engine {
     pub fn status(&self, game_id: &str) -> Option<Status> {
         let status = lock(&self.statuses).get(game_id).cloned();
         // 重新啟動後或自動同步關閉時不會先跑一輪同步，仍要讓使用者看到等待開始
-        let busy = matches!(status, Some(Status::Syncing { .. } | Status::Interrupted { .. }));
-        if !busy && self.awaiting_start(game_id).unwrap_or(false) {
+        let more_urgent = matches!(
+            status,
+            Some(Status::Syncing { .. } | Status::Interrupted { .. } | Status::Archived { .. })
+        );
+        if !more_urgent && self.awaiting_start(game_id).unwrap_or(false) {
             return Some(Status::AwaitingStart);
         }
         status
@@ -1215,6 +1218,9 @@ impl Engine {
             return Err(Error::Invalid("請先選擇中斷後要使用的存檔".into()));
         }
         let game = self.api.game(game_id)?;
+        if game.is_archived() {
+            return Err(archived_error());
+        }
         let bound = self.bound(game_id)?;
         if bound.is_empty() {
             return Err(Error::Invalid("請先設定存檔位置".into()));
@@ -1252,7 +1258,7 @@ impl Engine {
     /// 這是解除 `AwaitingStart` 的唯一方法。不改動自動同步設定：關閉時只同步這一次。
     /// 兩邊內容不同的位置仍會停在 `Choose`，由使用者選擇後才傳輸。
     pub fn start_first_sync(&self, game_id: &str, seen: &str) -> Result<Status> {
-        self.run(game_id, None, || {
+        self.act(game_id, || {
             if self.first_sync_locked(game_id)?.token != seen {
                 return Err(Error::Invalid(
                     "存檔、同步位置或伺服器版本剛有變動，請重新確認後再開始".into(),
