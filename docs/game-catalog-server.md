@@ -16,7 +16,7 @@
 
 ## 2. 與 Rust 遊戲清單格式的對齊
 
-對齊基準是 `t3/game-catalog-detection` 的 `565b1591eb44486ff31ed722f4fe1f5ec31df8c6`（`crates/savehub-core/src/catalog.rs` 與 `data/game-catalog.json`）。本分支只以 `git show` 讀取，沒有合入該分支。
+對齊基準是 `t3/game-catalog-detection` 的 `565b1591eb44486ff31ed722f4fe1f5ec31df8c6`（`crates/savehub-core/src/catalog.rs` 與 `data/game-catalog.json`）。兩者都已合入 `master`。
 
 後端資料結構與該分支 `catalog.rs` 的 serde 結構**逐欄位對齊**（camelCase、`deny_unknown_fields` 對應 Go `DisallowUnknownFields`、OpenAPI `additionalProperties: false`）：
 
@@ -35,7 +35,7 @@ Server 驗證以 Rust `Catalog.validate()` / `validate_game` / `validate_profile
 
 1. **平台值**：`profiles[].platforms` 與查詢參數 `platform` 只接受 `windows`、`linux`。
    - 原因：Rust `catalog.rs` 的 `Platform` enum 只有 `Windows`、`Linux`。若 server 接受 `android` 並匯出，Rust `Catalog::from_json_str` 會因未知 variant 而解析失敗。
-   - Android（Winlator / mtool 本地遊戲庫）若要套用清單，需待後續 Rust `Platform` 擴充或整合階段定義對應關係（見第 7 節）。
+   - Android（Winlator / mtool 本地遊戲庫）不使用 `android` 平台值，改由 Kotlin 端自行對應（見第 7 節）。
 2. **Glob**：與 Rust `validate_patterns` 相同，並直接呼叫同步目標使用的 `portableGlob`，因此規則轉成同步目標時不會被拒絕。
 3. **路徑額外拒絕**：除 Rust `validate_rel_path` 規則（空字串 `""` 代表基底本身、拒絕 `.`/`..`、開頭結尾 `/`、反斜線、控制字元、`< > : " | ? *`、任何片段大小寫為 `.savehub`、片段以空白或 `.` 結尾、全長 1024 bytes、單片段 255 bytes）外，額外拒絕開頭 `~` 與 `$`、`%`（防止家目錄或環境變數路徑），且 `kind=file` 的 `relativePath` 不可是腳本或可執行檔副檔名（`.exe` `.bat` `.cmd` `.ps1` `.sh` `.bash` `.msi` `.dll` `.com` `.scr`）。
 4. **文字欄位安全**：`name`、`aliases`、`engine`、`sources[].title`、`profiles[].note` 拒絕控制字元、反斜線、開頭 `/` 或 `~`、磁碟機路徑（如 `C:/`）、反引號 `` ` `` 或 `$(` 指令替換語法，以及疑似憑證標記（`-----BEGIN `、`password=`、`token=`、`api_key=`、`authorization:` 等，不分大小寫）。
@@ -295,27 +295,26 @@ let detector = Detector::new(&catalog)?;
 - **投稿**：把一筆 `CatalogGame` 直接 POST 到 `/game-catalog/submissions`，不要加外層。
 - **`sources` URL**：只供使用者點擊，server 與 client 都不可自動抓取。
 
-### 與 `docs/game-catalog.md` 第 7 節建議的差異
+### 與早期建議稿的差異
 
-`t3/game-catalog-detection`（`565b159`）的文件第 7 節是實作前的建議。實際的管理方式以 NAS 本機指令為準，差異如下；串接時請依本文件：
+早期建議稿的部分設計沒有採用，保留對照供日後參考：
 
-| 第 7 節建議 | 實際實作 | 原因 |
+| 早期建議 | 實際實作 | 原因 |
 | --- | --- | --- |
 | `users.is_admin` 與 `/api/v1/admin/catalog/*` | 沒有管理員欄位，也沒有任何管理端點；能在 NAS 上執行 `savehub-api` 的人就是管理員 | 與 ADR-017 建立帳號的方式一致，審核入口不暴露到外網 |
-| 匯入檔先存成 `pending_review`，再另外批准 | 匯入由管理員在本機執行，執行即代表已審核並立即生效；執行前請先檢查檔案，或先用 `--on-conflict error` 確認不會覆寫 | 匯入者與審核者是同一人，不需要兩段式流程 |
+| 匯入檔先存成 `pending_review`，再另外批准 | 匯入由管理員在本機執行，執行即代表已審核並立即生效；執行前請先檢查檔案，或用 `--on-conflict error` 在遇到衝突時整批取消（不是試跑，沒有衝突就會直接匯入） | 匯入者與審核者是同一人，不需要兩段式流程 |
 | 整份清單版本表 `game_catalog_versions` | 逐筆保存 `game_catalog_entries`，另有逐筆投稿的 `game_catalog_submissions` | 需要一般使用者逐筆投稿與審核 |
 | `GET /api/v1/catalog` | `GET /api/v1/game-catalog/bundle`，body 同樣是未包裝的 `Catalog` | 與其他清單端點放在同一個路徑下 |
 | `ETag` / `304` | 未實作，改以 `revision` 判斷 | 原本就列為選用 |
 
 ### Android
 
-`platforms` 只有 `windows` 與 `linux`，查詢 `platform=android` 會回 400。Winlator / mtool 若要使用清單，可在 Kotlin 解析同一份 JSON，只取 `base=game_root` 的 profile（例如 RPG Maker），並限於 SAF 已授權的目錄；其他 `base` 沒有對應的 Android 位置。要新增平台值必須先改 Rust `Platform`，否則所有既有 Rust client 會拒絕整份清單。
+`platforms` 只有 `windows` 與 `linux`，查詢 `platform=android` 會回 400。Android 已在 Kotlin 解析同一份 JSON，只直接對應 `base=game_root` 的 profile（例如 RPG Maker），並限於 SAF 已授權的目錄；其他 `base` 由使用者自行指定位置。詳見 [Android 自架遊戲清單介面](android-game-catalog.md)。要新增平台值必須先改 Rust `Platform`，否則所有既有 Rust client 會拒絕整份清單。
 
 ## 8. 整合注意事項
 
-1. **種子有兩份**：`server/internal/server/seed/game-catalog.json` 必須與 `crates/savehub-core/data/game-catalog.json` 逐位元組相同（Go 無法嵌入 module 外的檔案）。`TestCatalogSeedMatchesRust` 會比對兩者；本分支還沒有 Rust 那份，因此目前會略過該比對，合入 `t3/game-catalog-detection` 後自動生效。更新種子時兩份一起改，並遞增檔內 `revision`，否則既有安裝不會補入新規則。
-2. **與 `t3/game-catalog-detection` 合併**：`docs/README.md` 與 `plan/07-decisions/confirmed-decisions.md` 會有文字衝突，兩邊都保留即可；該分支寫「匯入後先待審、再由管理員批准」的句子，請依 ADR-018 改為匯入即審核。
-3. **migration 編號**：`Migrate` 依檔名套用尚未執行的檔案，因此 `0004`–`0011` 的分支比本分支晚合入也能正常套用。已套用 `0012` 的資料庫不可再用不含它的舊版程式啟動。曾以本分支較早的 commit 建立的測試資料庫需重建，因為 `0012` 在合入前仍有修改。
-4. **Client 串接狀態**：Rust core 與 Windows 桌面版見 [game-catalog-windows.md](game-catalog-windows.md)，Android 見 [android-game-catalog.md](android-game-catalog.md)；Linux CLI 尚未呼叫這些端點。
-5. **尚未執行任何驗證**：依任務限制，本分支沒有編譯、執行測試或跑 OpenAPI 驗證器。合回 `master` 前需執行 `go vet ./...` 與 `go test ./...`（須設定 `TEST_DATABASE_URL`）。
-6. **沒有刪除指令**：已核准的規則可用匯入覆寫，但無法移除。
+1. **種子有兩份**：`server/internal/server/seed/game-catalog.json` 必須與 `crates/savehub-core/data/game-catalog.json` 逐位元組相同（Go 無法嵌入 module 外的檔案）。`TestCatalogSeedMatchesRust` 會比對兩者。更新種子時兩份一起改，並遞增檔內 `revision`，否則既有安裝不會補入新規則。
+2. **migration 編號**：`Migrate` 依檔名套用尚未執行的檔案，編號較小的檔案較晚加入也能正常套用。已套用 `0012` 的資料庫不可再用不含它的舊版程式啟動。曾以 `t3/game-catalog-server` 較早的 commit 建立的測試資料庫需重建，因為 `0012` 在合入前仍有修改。
+3. **Client 串接狀態**：Rust core 與 Windows 桌面版見 [game-catalog-windows.md](game-catalog-windows.md)，Android 見 [android-game-catalog.md](android-game-catalog.md)；Linux CLI 尚未呼叫這些端點。
+4. **驗證狀態**：撰寫時沒有編譯、執行測試或跑 OpenAPI 驗證器，本文件也沒有後續的測試結果。需在可執行的環境跑 `go vet ./...` 與 `go test ./...`（須設定 `TEST_DATABASE_URL`）。
+5. **沒有刪除指令**：已核准的規則可用匯入覆寫，但無法移除。

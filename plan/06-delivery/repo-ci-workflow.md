@@ -42,9 +42,19 @@ chore(deploy): 新增 postgres 服務
 
 ## CI
 
-`.forgejo/workflows/ci.yml` 分 `api`、`server`、`rust` 三個 job，`desktop.yml` 檢查桌面端。Forgejo 尚無 runner，暫時只能手動觸發。
+`.forgejo/workflows/` 目前有以下 workflow：
 
-Android 開始實作時再拆出獨立 workflow，並使用 path filter 避免改文件也觸發建置。
+| 檔案 | 用途 |
+| --- | --- |
+| `ci.yml` | OpenAPI lint、Go server 與 Rust workspace 測試 |
+| `e2e.yml` | 自備測試 server 的 Rust 同步 E2E |
+| `desktop.yml` | 桌面端前端建置與測試 |
+| `android.yml` | Android debug APK、JVM 單元測試與裝置測試 APK 組裝 |
+| `cli.yml` | Linux CLI 測試與建置 |
+| `image.yml` | server 映像建置檢查，不推送 |
+| `package.yml` | 各平台封裝，只留在站內 artifact |
+
+Forgejo 尚無 runner，全部只能手動觸發，也**尚未在 runner 上跑過**，不能視為已驗證。path filter 等恢復自動觸發時再加。詳見 [CI 維護](../../docs/ci.md)。
 
 ## Fixtures
 
@@ -67,3 +77,5 @@ v0.2.0
 ```
 
 不分 server / client 各自版本，等 API 穩定後再拆。
+
+目前尚未建立 git tag，也沒有對外 Release。封裝方式與發行前檢查見[發行與封裝](../../docs/release.md)。
