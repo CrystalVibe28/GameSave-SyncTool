@@ -227,7 +227,8 @@ fun ExportReadyDialog(
         Text(
           "將透過系統檔案選擇器建立新檔（建議檔名：${staged.suggestedFileName}）。" +
             "不會覆寫既有非空檔案、不會解壓至遊戲存檔路徑，也不會變更同步基準。" +
-            "Android SAF 無法原子改名；寫入後會讀回比對長度與 SHA-256，若失敗會嘗試清除新建檔，但部分檔案供應者可能不支援自動刪除。" +
+            "Android SAF 無法原子改名；寫入後會讀回比對長度與 SHA-256，開始寫入後若失敗會嘗試清除未完成的檔案，但部分檔案供應者可能不支援自動刪除。" +
+            "開始寫入前就停止時不會刪除所選檔案，可能留下空檔，請自行確認處理。" +
             "寫入期間 app 若被終止，所選位置可能留下不完整的 ZIP，請刪除後重新匯出。",
           style = MaterialTheme.typography.bodySmall,
           color = MaterialTheme.colorScheme.onSurfaceVariant
