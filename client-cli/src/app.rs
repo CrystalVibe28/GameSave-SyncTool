@@ -1897,7 +1897,23 @@ fn cmd_restore(
     }
 
     let status = ctx.engine.restore(&game.id, &source, &preview.token)?;
-    let mut published_status = None;
+    let restore_outcome = finish_followup_status(ctx, &game, status, "本機還原完成")?;
+    if let Some(err) = restore_outcome.err {
+        if ctx.global.json {
+            ui::print_json(&json!({
+                "gameId": game.id,
+                "restored": false,
+                "published": false,
+                "status": restore_outcome.status,
+                "error": err.message,
+                "exitCode": err.code,
+            }))?;
+        }
+        return Err(err);
+    }
+
+    let mut published = false;
+    let mut final_status = restore_outcome.status;
     if publish {
         let snap_id = snapshot_id_for_publish
             .ok_or_else(|| CliError::usage("僅伺服器 snapshot 支援 --publish"))?;
@@ -1912,34 +1928,43 @@ fn cmd_restore(
             "確認同時將此 snapshot 發布為新的伺服器最新版？（所有裝置都會跟進）",
             ctx.global.yes,
         )? {
-            println!("已完成本機還原，但未發布至伺服器。");
+            if !ctx.global.json {
+                println!("已完成本機還原，但未發布至伺服器。");
+            }
         } else {
             let st = ctx.engine.publish(&game.id, &snap_id, &expected_latest)?;
-            published_status = Some(st);
+            let pub_outcome = finish_followup_status(ctx, &game, st, "已發布為伺服器最新版")?;
+            if let Some(err) = pub_outcome.err {
+                if ctx.global.json {
+                    ui::print_json(&json!({
+                        "gameId": game.id,
+                        "restored": true,
+                        "published": false,
+                        "status": pub_outcome.status,
+                        "error": err.message,
+                        "exitCode": err.code,
+                    }))?;
+                }
+                return Err(err);
+            }
+            published = true;
+            final_status = pub_outcome.status;
         }
     }
 
-    let published = published_status.is_some();
     if ctx.global.json {
         ui::print_json(&json!({
             "gameId": game.id,
             "restored": true,
-            "status": published_status.unwrap_or(status),
             "published": published,
+            "status": final_status,
         }))
     } else {
-        match published_status {
-            Some(st) => println!(
-                "{}（已發布為伺服器最新版，目前狀態：{:?}）",
-                ui::ok_badge("還原並發布完成"),
-                st
-            ),
-            None => {
-                println!("{}（目前狀態：{:?}）", ui::ok_badge("本機還原完成"), status);
-                if status == Status::Held {
-                    println!("提示：這份存檔目前只在本機。繼續遊玩並存檔後會照常上傳；若要直接上傳為新版請執行 `savehub upload {} --from-held`。", game.id);
-                }
-            }
+        if !published && final_status == Status::Held {
+            println!(
+                "提示：這份存檔目前只在本機。繼續遊玩並存檔後會照常上傳；若要直接上傳為新版請執行 `savehub upload {} --from-held`。",
+                game.id
+            );
         }
         Ok(())
     }
@@ -1971,18 +1996,28 @@ fn cmd_publish(
         return Ok(());
     }
     let status = ctx.engine.publish(&game.id, snapshot_id, &expected)?;
+    let outcome = finish_followup_status(ctx, &game, status, "已發布為伺服器最新版")?;
+    if let Some(err) = outcome.err {
+        if ctx.global.json {
+            ui::print_json(&json!({
+                "gameId": game.id,
+                "publishedSnapshotId": snapshot_id,
+                "published": false,
+                "status": outcome.status,
+                "error": err.message,
+                "exitCode": err.code,
+            }))?;
+        }
+        return Err(err);
+    }
     if ctx.global.json {
         ui::print_json(&json!({
             "gameId": game.id,
             "publishedSnapshotId": snapshot_id,
-            "status": status,
+            "published": true,
+            "status": outcome.status,
         }))
     } else {
-        println!(
-            "{}（目前狀態：{:?}）",
-            ui::ok_badge("已發布為伺服器最新版"),
-            status
-        );
         Ok(())
     }
 }
@@ -2138,20 +2173,33 @@ fn cmd_conflict(ctx: &AppContext, sub: ConflictCommand) -> Result<(), CliError> 
             let status = ctx
                 .engine
                 .resolve(&resolved.id, &conflict.id, keep_local, &expected)?;
+            let outcome = finish_followup_status(ctx, &resolved, status, "衝突已解決")?;
+            let resolution_str = if keep_local { "keep_local" } else { "keep_remote" };
+            if let Some(err) = outcome.err {
+                if ctx.global.json {
+                    ui::print_json(&json!({
+                        "gameId": resolved.id,
+                        "conflictId": conflict.id,
+                        "resolution": resolution_str,
+                        "expectedLatestSnapshotId": expected,
+                        "resolved": false,
+                        "status": outcome.status,
+                        "error": err.message,
+                        "exitCode": err.code,
+                    }))?;
+                }
+                return Err(err);
+            }
             if ctx.global.json {
                 ui::print_json(&json!({
                     "gameId": resolved.id,
                     "conflictId": conflict.id,
-                    "resolution": if keep_local { "keep_local" } else { "keep_remote" },
+                    "resolution": resolution_str,
                     "expectedLatestSnapshotId": expected,
-                    "status": status,
+                    "resolved": true,
+                    "status": outcome.status,
                 }))
             } else {
-                println!(
-                    "{}（目前狀態：{:?}）",
-                    ui::ok_badge("衝突已解決"),
-                    status
-                );
                 Ok(())
             }
         }
