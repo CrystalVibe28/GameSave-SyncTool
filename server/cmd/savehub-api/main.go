@@ -24,7 +24,8 @@ const usage = `用法：
   savehub-api user create <名稱>            建立帳號，印出隨機密碼
   savehub-api user reset-password <名稱>    重設密碼並登出所有裝置
   savehub-api migrate                       只套用 migration
-  savehub-api verify [--checksum]           比對資料庫與磁碟上的 blob`
+  savehub-api verify [--checksum]           比對資料庫與磁碟上的 blob
+  savehub-api catalog list|show|approve|reject|import|export   遊戲規則清單本機審核與匯入匯出（詳見 docs/game-catalog-server.md）`
 
 func main() {
 	slog.SetDefault(slog.New(slog.NewJSONHandler(os.Stderr, nil)))
