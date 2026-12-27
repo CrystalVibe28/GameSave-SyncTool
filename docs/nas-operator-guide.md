@@ -131,18 +131,19 @@ sudo deploy/backup.sh "/volume1/savehub-backups/$(date +%Y%m%d-%H%M%S)"
 完整步驟見 [Restore Drill](../plan/05-production/deployment.md#restore-drill還原演練與災難復原)，建議至少每季在隔離環境演練一次。最容易出錯的地方：
 
 - 備份中的檔名是 `env`，要還原成 `deploy/.env`，且執行 `docker compose` 的使用者必須讀得到。
+- **演練時，還原出的 `.env` 仍指向正式環境。** 執行任何 `docker compose` 指令前，先換掉 `COMPOSE_PROJECT_NAME`、`POSTGRES_VOLUME`、`BLOB_HOST_DIR`、`CADDY_SITE_ADDRESS`、`HTTP_PORT` 與 `HTTPS_PORT`，並清空 `COMPOSE_PROFILES`、`TUNNEL_TOKEN` 與 `ALERT_WEBHOOK_URL`。否則可能停掉正式服務、覆寫正式資料，或把正式流量接到演練環境。
 - `blobs/` 要連同隱藏檔 `.savehub-storage` 一起還原，它必須與資料庫的 `storage_id` 相符。不要自己新建或修改這個檔案。
 - 資料庫還原到**全新的** `POSTGRES_VOLUME`，保留舊 volume 當退路。
-- `SAVEHUB_API_IMAGE` 使用與備份相同的版本，再啟動服務：
+- `SAVEHUB_API_IMAGE` 使用與備份相同的版本。**啟動 API 之前**先用一次性容器檢查：
 
   ```bash
   dc run --rm savehub-api savehub-api migrate
   dc run --rm savehub-api savehub-api verify --checksum
   ```
 
-  要看到 `0 個有問題` 且結束代碼為 0，才開放使用者連線。
+  要看到 `0 個有問題` 且結束代碼為 0，才執行 `dc up -d` 開放使用者連線。
 
-備份或還原中斷而留下 `.backup.lock` 或 `.staging.*` 時，**先不要刪**，照[救援步驟](../plan/05-production/deployment.md#斷電強制終止後的救援步驟看到-backuplock-或-staging-時)處理。
+備份中斷而留下 `.backup.lock` 或 `.staging.*` 時，**先不要刪**，照[救援步驟](../plan/05-production/deployment.md#斷電強制終止後的救援步驟看到-backuplock-或-staging-時)處理。
 
 ## HTTPS 與可信代理
 
