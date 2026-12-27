@@ -28,11 +28,21 @@ info:
 
     Client 以 `GET /api/v1/games` 輪詢，一次取得所有遊戲的最新版、設定版本與未解決衝突數。
 
+    `GET /api/v1/events` 另以 WebSocket 提示有資料變更，讓 client 提早重讀。它只是加速，client 必須保留輪詢：
+    連線可能被拒絕或中斷，部分變更（例如 blob 遺失狀態）也不會提示。
+
     ## 重試
 
     網路錯誤、429 與 5xx 可重試，有 `Retry-After` 時依其等待；其餘 4xx 不可原樣重試。
     例外：blob 上傳收到 409 `upload_offset_mismatch` 或 `upload_in_progress` 時，client 應依 `Upload-Offset` 或 `HEAD /api/v1/blobs/{hash}` 查詢最新位置並做有限次續傳重試；blob 下載收到 416 時可捨棄本地部分檔案並改為不帶 `Range` 從頭下載。
     建立 snapshot 以 `operationId` 去重，complete、resolve 與 publish 可安全重送。
+
+    ## 封存
+
+    `archivedAt` 不為 null 的遊戲為唯讀，且不清理任何版本。瀏覽歷史、下載 blob、匯出照常；
+    裝置綁定（binding）屬於各裝置的本機設定，也照常可改，因此仍可還原到本機。
+    其他會改變此遊戲的請求一律回 409 `game_archived`，包括刪除遊戲、建立 snapshot（上傳）、釘選、備註、發布、解決衝突、同步目標與保留設定。
+    Client 收到後應暫停該遊戲的同步並保留本機變更，不可自動重試或自動解除封存。
 
 servers:
   - url: http://localhost:8080
@@ -66,8 +76,12 @@ tags:
     description: Snapshot 保留策略
   - name: conflicts
     description: 衝突偵測與解決
+  - name: events
+    description: 即時通知（WebSocket）
   - name: health
     description: 健康檢查
+  - name: game-catalog
+    description: 遊戲規則清單（部署於本機 NAS 的已核准規則查詢與投稿）
 
 # ──────────────────────────────────────────────
 # Paths
@@ -446,6 +460,12 @@ paths:
             application/json:
               schema:
                 $ref: "#/components/schemas/Error"
+        "409":
+          description: 遊戲已封存（game_archived）
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
 
     delete:
       operationId: deleteGame
@@ -466,6 +486,12 @@ paths:
                 $ref: "#/components/schemas/Error"
         "404":
           description: 遊戲不存在
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "409":
+          description: 遊戲已封存（game_archived）
           content:
             application/json:
               schema:
@@ -495,6 +521,70 @@ paths:
                 $ref: "#/components/schemas/Error"
         "404":
           description: 遊戲不存在或未被刪除
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+
+  /api/v1/games/{gameId}/archive:
+    post:
+      operationId: archiveGame
+      tags: [games]
+      summary: 封存遊戲
+      description: |
+        讓遊戲唯讀並停止清理，現存版本全部保留，包括寬限期內的版本。與刪除無關：已刪除的遊戲不能封存，封存的遊戲要先解封才能刪除。
+        所有裝置上傳中的 snapshot 會標記為 failed，並在期限過後照常刪除；未解決的衝突維持原狀，解封後再處理。
+        解封後 client 必須重新掃描並使用新的 `operationId`，不可重送封存前未完成的請求。
+
+        可安全重送：已封存時回 200，`archivedAt` 不變。
+      parameters:
+        - $ref: "#/components/parameters/GameId"
+      responses:
+        "200":
+          description: 遊戲已封存
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Game"
+        "401":
+          description: 未授權
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "404":
+          description: 遊戲不存在或已刪除
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+
+  /api/v1/games/{gameId}/unarchive:
+    post:
+      operationId: unarchiveGame
+      tags: [games]
+      summary: 解除封存
+      description: |
+        恢復同步、變更與保留策略。封存前已在寬限期內的版本重新計算完整的寬限期。
+
+        可安全重送：未封存時回 200，不改變任何內容。
+      parameters:
+        - $ref: "#/components/parameters/GameId"
+      responses:
+        "200":
+          description: 遊戲已解除封存
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Game"
+        "401":
+          description: 未授權
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "404":
+          description: 遊戲不存在或已刪除
           content:
             application/json:
               schema:
@@ -541,7 +631,7 @@ paths:
               schema:
                 $ref: "#/components/schemas/Error"
         "409":
-          description: 此遊戲已有相同 `key` 的同步目標
+          description: 此遊戲已有相同 `key` 的同步目標（duplicate_sync_target），或遊戲已封存（game_archived）
           content:
             application/json:
               schema:
@@ -618,6 +708,12 @@ paths:
             application/json:
               schema:
                 $ref: "#/components/schemas/Error"
+        "409":
+          description: 遊戲已封存（game_archived）
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
 
     delete:
       operationId: deleteSyncTarget
@@ -638,6 +734,12 @@ paths:
                 $ref: "#/components/schemas/Error"
         "404":
           description: 同步目標不存在
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "409":
+          description: 遊戲已封存（game_archived）
           content:
             application/json:
               schema:
@@ -795,7 +897,7 @@ paths:
         未綁定的目標由 server 在 complete 時從最新版補齊。
 
         - 內容與最新版相同：回 200，`status` 為 completed，`snapshotId` 為最新版，不建立新版本。
-          例外是最新版在所提交的目標中有遺失的 blob，見下方「修復遺失的 blob」。
+          例外是最新版在所提交的目標中有遺失的 blob，見下方「遺失 blob 的相容行為與建議補傳方式」。
         - 有變更：回 201，client 上傳 `missingBlobHashes` 後呼叫 complete。
 
         **重試**：相同 `operationId` 與相同內容會回傳原本的 snapshot 與目前仍缺少的 blob；內容不同則回 409。
@@ -803,11 +905,16 @@ paths:
         因此 client 必須在送出前保存 `operationId`，未收到回應時原樣重送，不可換新 ID。
         同一裝置在同一遊戲建立新的 snapshot 時，先前未完成的會標記為 failed。
 
-        **修復遺失的 blob**：內容與最新版相同，但所提交的目標在最新版中有遺失的 blob 時，仍回 201 建立修復版本，
-        `missingBlobHashes` 為需要補傳的 blob；補傳後照常呼叫 complete，它會成為內容相同的新最新版。
-        此時 server 以目前最新版取代送來的 `baseSnapshotId`，避免 base 較舊的裝置因修復而衝突；
-        補傳期間若其他裝置推進了最新版，complete 仍會判定衝突。
-        遺失的 blob 只在未提交的目標中時，視同內容相同，回 200。
+        **遺失 blob 的相容行為與建議補傳方式**：server 仍保留對舊 client 或一般上傳流程的相容支援——內容與最新版相同、
+        但所提交的目標在最新版中有遺失 blob 時回 201 建立修復版本，並以目前最新版作為其 `baseSnapshotId`，
+        補傳後 complete 成為內容相同的新最新版；遺失 blob 只在未提交目標中時則回 200。
+
+        不過本系統 client 在「只缺 blob、本機內容與遠端相同」時，**不呼叫 create / complete 修復 snapshot**，
+        而是對最新版 manifest 中本機持有相同 hash 的檔案直接按 hash `HEAD` / `PUT /blobs/{hash}` 補傳（見該端點說明）。
+        原因：blob 上傳完成即修復所有引用它的既有 snapshot 並立即清除 `hasMissingBlobs`，不需新最新版；
+        可完全避免多台裝置同時補傳時 complete 比對 base 造成的假衝突、重複推進版本與占用保留版數。
+        遊戲封存期間上述相容修復路徑同樣停用（回 409 `game_archived`），不可在封存期間建立修復版本。
+        正常使用者上傳（本機有實際變更）仍走 create → 上傳 `missingBlobHashes` → complete 的原流程，不受影響。
 
         **衝突偵測**：此步驟不判斷衝突，一律在 complete 時判斷，因此衝突的本地版本也會完整保存在 server。
       parameters:
@@ -856,6 +963,7 @@ paths:
             - `empty_target_unconfirmed`：遠端有檔案但提交空清單，需使用者確認後帶 `confirmEmpty`。
             - `conflict_open`：此裝置在此遊戲有未解決衝突（含 conflictId）。
             - `operation_id_reused`：相同 `operationId` 但內容不同。
+            - `game_archived`：遊戲已封存。重送先前的請求也回此錯誤，解封後才會回傳原本的結果。
           content:
             application/json:
               schema:
@@ -884,6 +992,74 @@ paths:
                 $ref: "#/components/schemas/Error"
         "404":
           description: Snapshot 不存在
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+
+  /api/v1/snapshots/{snapshotId}/export:
+    get:
+      operationId: exportSnapshot
+      tags: [snapshots]
+      summary: 匯出指定版本的整款遊戲
+      description: |
+        把此版本涵蓋的所有目標串流成一個 ZIP。唯讀：不改變最新版、綁定或裝置的 base，封存的遊戲也可匯出。
+        可匯出 completed 與 conflicted，涵蓋範圍一律以 `targetKeys` 為準，不可由 `status` 推斷：
+        衝突的本地版本只含該裝置提交的目標，釘選救回後 `status` 雖為 `completed`，仍只含這些目標，不一定是整款遊戲。
+
+        ZIP 內容：
+
+        - `manifest.json`：第一個項目，格式見 `ExportManifest`。
+        - `dir-<targetKey>/<path>`：`kind=directory` 目標的檔案。
+        - `file-<targetKey>`：`kind=file` 目標的檔案；server 不知道原始檔名。
+
+        **沒有 `Content-Length`，也不支援 `Range`**，失敗時需從頭下載。
+        開始傳送前能預知的問題會以下列錯誤碼回報；傳送途中才發現的損壞或讀取失敗，server 會中斷連線且不寫入 ZIP 的中央目錄。
+
+        Client 必須先寫入暫存檔，以下全部通過後才可當作成功：
+
+        1. HTTP 回應正常結束，沒有傳輸錯誤。
+        2. 能以中央目錄開啟 ZIP，且支援此 `formatVersion`。
+        3. 除了 `manifest.json`，項目名稱與 `files[].archivePath` 完全相同，沒有缺少、多餘或重複。
+        4. 每個項目解壓後的長度與 SHA-256 符合 `size` 與 `hash`。
+      parameters:
+        - $ref: "#/components/parameters/SnapshotId"
+      responses:
+        "200":
+          description: ZIP 串流
+          headers:
+            Content-Disposition:
+              schema:
+                type: string
+              description: 建議檔名 `savehub-<snapshotId>.zip`
+          content:
+            application/zip: {}
+        "400":
+          description: 引用的 blob 已遺失或損壞（snapshot_blobs_missing），或版本含有無法安全解壓縮的路徑（validation_error）
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "401":
+          description: 未授權
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "404":
+          description: Snapshot 不存在
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "409":
+          description: Snapshot 尚未完成或已失敗（snapshot_not_completed）
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "503":
+          description: 儲存區無法使用（storage_unavailable）
           content:
             application/json:
               schema:
@@ -935,7 +1111,7 @@ paths:
               schema:
                 $ref: "#/components/schemas/Error"
         "409":
-          description: 發生衝突（snapshot_conflict，含 conflictId），或 snapshot 已失敗
+          description: 發生衝突（snapshot_conflict，含 conflictId）、snapshot 已失敗，或遊戲已封存（game_archived）
           content:
             application/json:
               schema:
@@ -971,7 +1147,7 @@ paths:
               schema:
                 $ref: "#/components/schemas/Error"
         "409":
-          description: Snapshot 已完成或已衝突
+          description: Snapshot 已完成或已衝突，或遊戲已封存（game_archived）
           content:
             application/json:
               schema:
@@ -1021,7 +1197,55 @@ paths:
               schema:
                 $ref: "#/components/schemas/Error"
         "409":
-          description: Snapshot 尚未完成或已失敗（snapshot_not_completed）
+          description: Snapshot 尚未完成或已失敗（snapshot_not_completed），或遊戲已封存（game_archived）
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+
+  /api/v1/snapshots/{snapshotId}/note:
+    put:
+      operationId: updateSnapshotNote
+      tags: [snapshots]
+      summary: 設定或清空 snapshot 備註
+      description: |
+        備註只供使用者辨識版本，不影響內容、最新版或保留策略；寬限期內的版本加上備註不會救回。
+        發布歷史版本產生的新 snapshot 不沿用來源的備註。
+      parameters:
+        - $ref: "#/components/parameters/SnapshotId"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/UpdateSnapshotNoteRequest"
+      responses:
+        "200":
+          description: 備註已更新
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Snapshot"
+        "400":
+          description: 驗證失敗，包括缺少 `note` 或超過長度
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "401":
+          description: 未授權
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "404":
+          description: Snapshot 不存在
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "409":
+          description: Snapshot 尚未完成或已失敗（snapshot_not_completed），或遊戲已封存（game_archived）
           content:
             application/json:
               schema:
@@ -1073,7 +1297,7 @@ paths:
               schema:
                 $ref: "#/components/schemas/Error"
         "409":
-          description: 最新版已改變（latest_changed），或 snapshot 尚未完成（snapshot_not_completed）
+          description: 最新版已改變（latest_changed）、snapshot 尚未完成（snapshot_not_completed），或遊戲已封存（game_archived）
           content:
             application/json:
               schema:
@@ -1086,10 +1310,10 @@ paths:
       tags: [blobs]
       summary: 檢查 blob 是否已上傳
       description: |
-        供中斷後續傳使用。只反映目前使用者上傳過的 blob，並與 `GET` 一致驗證磁碟檔案存在性與大小一致。
-        若磁碟檔案遺失或大小不符（且儲存區掛載正常），會標記為遺失並回傳 404 與 `Upload-Offset`。
+        供中斷後續傳使用。只反映目前使用者上傳過且未標記遺失的 blob，並與 `GET` 一致驗證磁碟檔案存在性與大小一致。
+        若磁碟檔案遺失、大小不符（且儲存區掛載正常）或已被標記遺失，會標記為遺失並回傳 404 與 `Upload-Offset`，可由持有相同內容的 client 重新補傳。
         200 時回傳與 `GET` 一致的標頭（`Content-Length`、`ETag`、`Accept-Ranges`、`Content-Type`、`Cache-Control: no-store, no-transform`）。
-        404 時 `Upload-Offset` 為已收到的位元組數（恆小於總長度），client 從該位置繼續上傳。
+        404 時 `Upload-Offset` 為已收到的位元組數（恆小於總長度），client 從該位置繼續上傳（按 hash 補傳前先核對本機內容 hash 與遠端清單相同）。
       parameters:
         - $ref: "#/components/parameters/BlobHash"
       responses:
@@ -1113,7 +1337,7 @@ paths:
         "401":
           description: 未授權
         "404":
-          description: 目前使用者沒有此 blob，或磁碟檔案遺失等待補傳
+          description: 目前使用者沒有此 blob，或磁碟檔案遺失／已標記遺失等待補傳
           headers:
             Upload-Offset:
               $ref: "#/components/headers/UploadOffset"
@@ -1234,6 +1458,12 @@ paths:
         收到完整檔案並落盤且 SHA-256 與路徑相符即完成保存並回 204（即使最後一段傳輸尾端伴隨連線異常，只要已收滿全部位元組且雜湊相符也會完成落盤，不會殘留 `Upload-Offset == total` 的卡死狀態）；還有剩餘部分則回 202。
         連線中斷時，已收到的部分會保留，以 `HEAD` 或回應的 `Upload-Offset` 得知續傳位置；收到 409 `upload_offset_mismatch` 或 `upload_in_progress` 時，client 應依 `Upload-Offset` 或 `HEAD` 做有限次重試。
         blob 已存在且磁碟檔案完整時直接回 204；只要上傳有實際進展（含傳輸途中、分段寫入、完成落盤或既有 blob 命中），server 皆會延長等待此 blob 的 pending snapshot 到期時間。超過 24 小時沒有進展的部分上傳會被清除。
+
+        **按 hash 補傳遺失 blob**：同一使用者的 blob 以 hash 去重共用。把遺失的 blob 直接補回後，所有引用該 hash 的既有
+        snapshot（含目前最新版）立即恢復可讀，`Game.hasMissingBlobs` 在所有缺檔都補上後即變為 false；
+        **不需建立或 complete snapshot，不會推進 `latest` 或產生衝突**。純缺檔修復應先以最新版 manifest 核對本機檔案
+        hash 相同再呼叫此端點，且先 `HEAD` 略過已存在的 blob。若兩台裝置同時上傳同一 blob 而收到 409 `upload_in_progress`，
+        代表對方正在傳同一份內容，依上述有限次重試或稍後以 `HEAD` 確認結果即可，不視為同步衝突。
       parameters:
         - $ref: "#/components/parameters/BlobHash"
         - name: Content-Range
@@ -1368,6 +1598,12 @@ paths:
             application/json:
               schema:
                 $ref: "#/components/schemas/Error"
+        "409":
+          description: 遊戲已封存（game_archived）
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
 
   # ── Conflicts ───────────────────────────────
   /api/v1/conflicts:
@@ -1483,7 +1719,81 @@ paths:
               schema:
                 $ref: "#/components/schemas/Error"
         "409":
-          description: 最新版已改變（latest_changed），或已用另一種方式解決（conflict_already_resolved）
+          description: 最新版已改變（latest_changed）、已用另一種方式解決（conflict_already_resolved），或遊戲已封存（game_archived）
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+
+  # ── Events ──────────────────────────────────
+  /api/v1/events:
+    get:
+      operationId: subscribeEvents
+      tags: [events]
+      summary: 以 WebSocket 接收資料變更提示
+      description: |
+        以 WebSocket（RFC 6455）握手升級，生產環境使用 `wss://`。與其他端點相同，access token 只能放在握手請求的
+        `Authorization` 標頭；不接受 URL 參數或 subprotocol。沒有 subprotocol，也不支援壓縮。
+
+        Server 只送文字訊息，每則是一個 `ChangeEvent`。Client 不可送出任何文字或二進位訊息，否則以 1008 關閉。
+
+        ## 使用方式
+
+        1. 第一則訊息固定是 `resync`，代表訂閱已生效；收到時重讀所有資料。之後任何時候都可能再收到。
+        2. 收到其他事件時重讀對應的資料。事件只含 ID，可能重複、合併或亂序，也包含自己造成的變更，
+           不可當成資料本身或同步依據。收到不認得的 `type` 時視同 `resync`。
+        3. 短時間內的多則事件應合併成一次重讀。
+        4. 保留輪詢。連線期間可降低頻率，但不可停止。
+
+        ## 心跳
+
+        Server 至少每 30 秒送一次 ping，10 秒內沒有 pong 或寫入停滯就中斷。
+        Client 應視 75 秒內沒有收到任何 frame 為斷線；無法觀察 ping 的函式庫改由 client 定期送 ping。
+
+        ## 關閉碼
+
+        | 碼 | 意義 | Client 處理 |
+        |---|---|---|
+        | 1001 | Server 正在關閉 | 退避後重連 |
+        | 1008 | Client 送出了資料訊息 | 修正 client |
+        | 1013 | 通知來源暫時中斷 | 退避後重連 |
+        | 4401 | Access token 已過期、換新、登出或裝置被撤銷 | 若 refresh 正在進行，等它完成；否則 token 仍有效就直接重連，已失效則先 refresh，失敗需重新登入 |
+        | 4409 | 同一裝置建立了較新的連線 | 不要自動重連 |
+
+        連線與握手時的 access token 同壽命（最長 15 分鐘），refresh 後必須以新 token 重連。
+        其他斷線一律以指數退避加隨機延遲重連（建議 1 秒起、上限 60 秒）。
+
+        ## 上限
+
+        每台裝置一條連線，新連線確認可用後才取代舊連線，失敗的握手不影響舊連線。
+        每位使用者 16 條，整個 server 256 條，握手中與尚未關閉完成的連線也計入。
+      responses:
+        "101":
+          description: 已升級為 WebSocket；之後的每則文字訊息都是一個 ChangeEvent
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ChangeEvent"
+        "400":
+          description: WebSocket 握手標頭無效（純文字內容）
+        "401":
+          description: 未授權
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "403":
+          description: 帶有 `Origin` 標頭且與主機不符（純文字內容）
+        "426":
+          description: 不是 WebSocket 升級請求（純文字內容）
+        "429":
+          description: 連線數已達上限（too_many_connections），依 `Retry-After` 等待並繼續輪詢
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "503":
+          description: 通知來源暫時中斷或 server 正在關閉（events_unavailable），依 `Retry-After` 等待並繼續輪詢
           content:
             application/json:
               schema:
@@ -1525,6 +1835,231 @@ paths:
             application/json:
               schema:
                 $ref: "#/components/schemas/HealthResponse"
+
+  # ── Game Catalog ────────────────────────────
+  /api/v1/game-catalog/entries:
+    get:
+      operationId: listGameCatalogEntries
+      tags: [game-catalog]
+      summary: 搜尋已核准的遊戲規則（依名稱、別名、平台）
+      description: |
+        查詢本 NAS 已核准的遊戲規則：隨 server 內建，或由 NAS 管理者以本機指令審核通過或匯入。
+        投稿一律預設 `pending`，未經管理員審核通過的內容絕不會出現在此端點。
+
+        完全由本機資料庫回應，不外連。需要離線快取或交給 Rust `Detector` 時，請改用 `GET /api/v1/game-catalog/bundle` 取得整份清單。
+
+        規則只作提示，client 套用前必須由使用者明確確認；審核、拒絕、匯入與匯出只開放 NAS 本機指令 `savehub-api catalog`，不提供 HTTP 審核端點。
+      parameters:
+        - name: q
+          in: query
+          schema:
+            type: string
+            maxLength: 128
+          description: 搜尋字串；不分大小寫比對遊戲名稱、清單 `id`（slug）、`engine` 或任一別名的子字串，省略或空字串時不篩選
+        - name: platform
+          in: query
+          schema:
+            type: string
+            enum:
+              - windows
+              - linux
+          description: 依平台篩選（回傳含至少一個該平台 profile 的完整 `CatalogGame`；平台值與 Rust `catalog::Platform` 對齊）
+        - $ref: "#/components/parameters/Page"
+        - $ref: "#/components/parameters/PerPage"
+      responses:
+        "200":
+          description: 已核准規則清單與目前清單 revision
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/GameCatalogEntryListResponse"
+        "400":
+          description: 查詢參數錯誤（validation_error）
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "401":
+          description: Token 無效或過期
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+
+  /api/v1/game-catalog/bundle:
+    get:
+      operationId: getGameCatalogBundle
+      tags: [game-catalog]
+      summary: 下載完整的已核准清單
+      description: |
+        Body 就是 Rust `Catalog` JSON（`schemaVersion`、`revision`、`games`），沒有外層，可直接交給 `Catalog::from_json_str`
+        並存成離線快取。內容與 `savehub-api catalog export` 相同，不含待審或已駁回的投稿。
+
+        `revision` 只能與同一台 server 先前的值比較，與 client 內建清單的 `revision` 無關；不同時就整份取代快取。
+        只想知道是否有更新時，以 `GET /api/v1/game-catalog/entries?perPage=1` 讀取 `revision` 即可。
+      responses:
+        "200":
+          description: 完整的已核准清單，最大 4 MiB
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/CatalogBundle"
+        "401":
+          description: Token 無效或過期
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+
+  /api/v1/game-catalog/entries/{entryId}:
+    get:
+      operationId: getGameCatalogEntry
+      tags: [game-catalog]
+      summary: 取得單一已核准遊戲規則
+      parameters:
+        - name: entryId
+          in: path
+          required: true
+          schema:
+            type: string
+            format: uuid
+          description: Server 已核准規則 ID（回應包裝上的 `id`，非清單 slug）
+      responses:
+        "200":
+          description: 已核准規則
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/GameCatalogEntry"
+        "401":
+          description: Token 無效或過期
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "404":
+          description: 已核准規則不存在（game_catalog_entry_not_found）
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+
+  /api/v1/game-catalog/submissions:
+    post:
+      operationId: createGameCatalogSubmission
+      tags: [game-catalog]
+      summary: 投稿遊戲規則（預設待審）
+      description: |
+        提交一筆與 Rust `CatalogGame` 完全同格式的 metadata 供 NAS 管理者審核。
+
+        - 投稿狀態一律由 server 設為 `pending`；body 不接受 `status` 欄位或任何未定義欄位（`additionalProperties: false`）。
+        - 僅 NAS 管理者可在本機使用 `savehub-api catalog approve` 或 `reject` 審核；審核通過前不會進入一般搜尋。
+        - 只接受 metadata：拒絕腳本/可執行檔路徑、個人絕對路徑（`/...`、`~`、`C:\...`、反斜線、UNC）、環境變數路徑、
+          非 `https://` 或含帳密的來源網址、疑似憑證或私鑰字串，以及不符合跨平台 glob 子集的 pattern。不接受任何真實存檔內容。
+        - 單次請求 JSON 上限 256 KiB。
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/CatalogGame"
+      responses:
+        "201":
+          description: 投稿成功，狀態固定為 pending
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/GameCatalogSubmission"
+        "400":
+          description: 驗證失敗（validation_error）
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "401":
+          description: Token 無效或過期
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "409":
+          description: 同使用者已有相同清單 `id`（slug）的待審核投稿（game_catalog_duplicate_submission）
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "429":
+          description: 投稿過於頻繁（每小時最多 60 筆，rate_limited）
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+    get:
+      operationId: listMyGameCatalogSubmissions
+      tags: [game-catalog]
+      summary: 查看本人投稿狀態
+      description: 只回傳目前登入使用者自己的投稿（依建立時間新到舊排序）；不會回傳其他使用者的投稿或身分。
+      parameters:
+        - name: status
+          in: query
+          schema:
+            $ref: "#/components/schemas/GameCatalogSubmissionStatus"
+          description: 依狀態篩選；省略時回傳所有本人投稿
+        - $ref: "#/components/parameters/Page"
+        - $ref: "#/components/parameters/PerPage"
+      responses:
+        "200":
+          description: 本人投稿列表
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/GameCatalogSubmissionListResponse"
+        "400":
+          description: 查詢參數錯誤
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "401":
+          description: Token 無效或過期
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+
+  /api/v1/game-catalog/submissions/{submissionId}:
+    get:
+      operationId: getMyGameCatalogSubmission
+      tags: [game-catalog]
+      summary: 查看本人單筆投稿狀態
+      description: 只能讀取自己的投稿；存取他人投稿 ID 一律回 404。
+      parameters:
+        - name: submissionId
+          in: path
+          required: true
+          schema:
+            type: string
+            format: uuid
+          description: 投稿 ID
+      responses:
+        "200":
+          description: 投稿內容與審核狀態
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/GameCatalogSubmission"
+        "401":
+          description: Token 無效或過期
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "404":
+          description: 投稿不存在或不屬於目前使用者（game_catalog_submission_not_found）
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
 
 # ──────────────────────────────────────────────
 # Components
@@ -1666,6 +2201,7 @@ components:
         - device_not_found
         # Game
         - game_not_found
+        - game_archived
         # Sync Target
         - sync_target_not_found
         - duplicate_sync_target
@@ -1697,6 +2233,13 @@ components:
         - conflict_not_found
         - conflict_already_resolved
         - conflict_open
+        # Game Catalog
+        - game_catalog_entry_not_found
+        - game_catalog_submission_not_found
+        - game_catalog_duplicate_submission
+        # Events
+        - events_unavailable
+        - too_many_connections
         # General
         - validation_error
         - not_found
@@ -1817,6 +2360,7 @@ components:
         - createdAt
         - updatedAt
         - deletedAt
+        - archivedAt
       properties:
         id:
           type: string
@@ -1844,9 +2388,13 @@ components:
           description: |
             最新版是否引用了 server 上已遺失或沒有紀錄的 blob；尚無版本時為 false。
 
-            為 true 時，持有相同內容的 client 應重新掃描並呼叫 createSnapshot 補傳（見該端點的「修復遺失的 blob」），
-            即使本機與最新版相同。所有 blob 補齊後立即變為 false。
-            遺失的檔案也可能屬於此裝置未綁定或已從遊戲移除的目標，此時這台裝置無法修復，不可因此反覆重試。
+            為 true 時，持有相同內容的 client 應重新掃描，並對「已綁定目標、符合目前篩選規則、且路徑與 hash／size
+            都與最新版 manifest 相同」的本機檔案，直接以 `HEAD` / `PUT /blobs/{hash}` 按 hash 補傳 blob，
+            **不需建立或 complete snapshot**，也不改動本機 base 或遠端 manifest。所有最新版引用的 blob 補齊後立即變為 false。
+            遺失的檔案也可能屬於未綁定、已排除或已從遊戲移除的目標，或本機沒有相同內容；此時這台裝置無法完整修復，
+            不可因此反覆重試或建立版本，應明確提示由其他裝置補傳或從備份還原。
+            遊戲已封存時不可呼叫 createSnapshot 建立修復版本（會回 `game_archived`）：client 不可自動修復，
+            應提示使用者先解除封存，解封後再依上述按 hash 補傳流程處理。
         createdAt:
           type: string
           format: date-time
@@ -1861,6 +2409,12 @@ components:
             - "null"
           format: date-time
           description: 刪除時間；未刪除時為 null
+        archivedAt:
+          type:
+            - string
+            - "null"
+          format: date-time
+          description: 封存時間；未封存時為 null，且不會與 `deletedAt` 同時有值。較舊的 server 不提供此欄位，client 應視為未封存
 
     SyncTargetKey:
       type: string
@@ -2032,6 +2586,7 @@ components:
         - createdAt
         - completedAt
         - purgeAt
+        - note
       properties:
         id:
           type: string
@@ -2101,7 +2656,11 @@ components:
             - string
             - "null"
           format: date-time
-          description: 預定永久刪除的時間；不在 trashed 時為 null
+          description: 預定永久刪除的時間；不在 trashed 或遊戲已封存時為 null
+        note:
+          type: string
+          maxLength: 500
+          description: 使用者備註；空字串表示沒有備註。較舊的 server 不提供此欄位，client 應視為空字串
 
     Snapshot:
       allOf:
@@ -2120,6 +2679,56 @@ components:
                 $ref: "#/components/schemas/SyncTargetKey"
             manifest:
               $ref: "#/components/schemas/Manifest"
+
+    ExportManifest:
+      type: object
+      description: 匯出 ZIP 內 `manifest.json` 的內容。遇到不認得的 `formatVersion` 應拒絕，不認得的欄位應忽略
+      required:
+        - formatVersion
+        - exportedAt
+        - game
+        - snapshot
+        - targetKeys
+        - files
+      properties:
+        formatVersion:
+          type: integer
+          const: 1
+        exportedAt:
+          type: string
+          format: date-time
+        game:
+          type: object
+          required:
+            - id
+            - name
+          properties:
+            id:
+              type: string
+              format: uuid
+            name:
+              type: string
+        snapshot:
+          $ref: "#/components/schemas/SnapshotSummary"
+        targetKeys:
+          type: array
+          description: |
+            此版本涵蓋的目標，包括沒有任何檔案的目標。未列出的目標不代表已清空；
+            `snapshot.status` 為 `completed` 也可能只含部分目標（釘選救回的衝突版本）。
+          items:
+            $ref: "#/components/schemas/SyncTargetKey"
+        files:
+          type: array
+          items:
+            allOf:
+              - type: object
+                required:
+                  - archivePath
+                properties:
+                  archivePath:
+                    type: string
+                    description: 檔案在 ZIP 內的路徑，使用 `/` 分隔
+              - $ref: "#/components/schemas/ManifestEntry"
 
     Conflict:
       type: object
@@ -2571,6 +3180,16 @@ components:
         pinned:
           type: boolean
 
+    UpdateSnapshotNoteRequest:
+      type: object
+      required:
+        - note
+      properties:
+        note:
+          type: string
+          description: |
+            前後空白會先移除，剩餘最多 500 個 Unicode 碼點，可含換行。空字串表示清空；不可省略或傳入 null。
+
     PublishSnapshotRequest:
       type: object
       required:
@@ -2645,6 +3264,36 @@ components:
           format: uuid
           description: 使用者看到的最新版 ID；與目前不符時拒絕
 
+    # ── Events ────────────────────────────────
+    ChangeEvent:
+      type: object
+      description: 資料變更提示，只說明該重讀什麼。日後可能增加 `type` 與欄位，client 必須容忍。
+      required:
+        - type
+      properties:
+        type:
+          type: string
+          description: |
+            - `resync`：可能漏掉提示，重讀所有資料；唯一沒有 `gameId` 的事件
+            - `game.changed`：`GET /games` 中的資料已改變，含建立、改名、刪除、救回、最新版、設定版本與保留設定
+            - `target.changed`：同步目標或任一裝置的綁定已改變
+            - `snapshot.changed`：版本歷史已改變，含完成、發布、釘選、移入寬限期與清除
+            - `conflict.changed`：衝突已建立、解決或清除
+          examples:
+            - resync
+            - game.changed
+            - target.changed
+            - snapshot.changed
+            - conflict.changed
+        gameId:
+          type: string
+          format: uuid
+          description: 受影響的遊戲；重讀時可能已不存在（404）
+      examples:
+        - type: resync
+        - type: game.changed
+          gameId: 0197b2c4-5d6e-7f80-9a1b-2c3d4e5f6071
+
     # ── Health Response ───────────────────────
     HealthResponse:
       type: object
@@ -2673,3 +3322,363 @@ components:
               enum:
                 - ok
                 - error
+
+    # ── Game Catalog ──────────────────────────
+    # 以下 Catalog* 資料結構與 Rust savehub-core `catalog` 模組（catalog.rs）逐欄位對齊：
+    # serde camelCase、deny_unknown_fields（對應 additionalProperties: false 與 server DisallowUnknownFields）。
+    CatalogSlug:
+      type: string
+      minLength: 1
+      maxLength: 64
+      pattern: "^[a-z0-9][a-z0-9-]{0,63}$"
+      description: 清單識別 slug（小寫英數字開頭，其餘為小寫英數字或 `-`），對應 Rust `CatalogGame.id` 或 `RuleProfile.id`
+
+    CatalogSourceKind:
+      type: string
+      enum:
+        - official_support
+        - official_wiki
+        - official_forum
+        - official_store
+        - runtime_source
+        - community_reference
+      description: 公開來源類型（對應 Rust `SourceKind`）
+
+    CatalogSourceReference:
+      type: object
+      additionalProperties: false
+      required:
+        - url
+        - title
+        - kind
+        - verifiedAt
+      properties:
+        url:
+          type: string
+          minLength: 9
+          maxLength: 2048
+          pattern: "^https://"
+          description: 公開來源網址，必須為 `https://`、不可含空白或帳密 userinfo（如 `user:pass@`）。僅作引用顯示，server 永不主動連線
+        title:
+          type: string
+          minLength: 1
+          maxLength: 200
+        kind:
+          $ref: "#/components/schemas/CatalogSourceKind"
+        verifiedAt:
+          type: string
+          pattern: "^[0-9]{4}-[0-9]{2}-[0-9]{2}$"
+          description: 核實日期 `YYYY-MM-DD`（月份 1–12、日 1–31）
+
+    CatalogTarget:
+      type: object
+      additionalProperties: false
+      description: 對應 Rust `TargetTemplate`（`relativePath` 相對於 profile 的 anchor，空字串代表 anchor 本身，不可填 `.`）
+      required:
+        - key
+        - kind
+        - relativePath
+      properties:
+        key:
+          $ref: "#/components/schemas/SyncTargetKey"
+          description: 同步目標 key；同一 profile 內唯一
+        kind:
+          type: string
+          enum:
+            - file
+            - directory
+        relativePath:
+          type: string
+          maxLength: 1024
+          description: |
+            相對於 profile anchor 的 POSIX 相對路徑；`kind=directory` 時可用空字串 `""` 代表 anchor 本身。
+            拒絕：開頭或結尾 `/`、空片段、`.`、`..`、以空白或 `.` 結尾的片段、反斜線、控制字元、`< > : " | ? *`、任一層 `.savehub`，
+            以及 `~`、`$`、`%`；每段最多 255 bytes，全長最多 1024 bytes。
+            `kind=file` 時不可為空，且副檔名不可為 `.exe`、`.bat`、`.cmd`、`.ps1`、`.sh`、`.bash`、`.msi`、`.dll`、`.com`、`.scr`。
+            同一 profile 內各 target 的 `relativePath` 不可互相重疊（前綴目錄關係視為重疊，大小寫不敏感）。
+        includePatterns:
+          type: array
+          minItems: 1
+          maxItems: 100
+          default:
+            - "**/*"
+          description: 省略時預設 `["**/*"]`；不可為空陣列 `[]`，也不可以 `./` 開頭或含 `..` 片段
+          items:
+            $ref: "#/components/schemas/GlobPattern"
+        excludePatterns:
+          type: array
+          maxItems: 100
+          default: []
+          items:
+            $ref: "#/components/schemas/GlobPattern"
+
+    CatalogProfile:
+      type: object
+      additionalProperties: false
+      description: 對應 Rust `RuleProfile`；跨欄位限制與 Rust `validate_profile` 一致
+      required:
+        - id
+        - platforms
+        - base
+        - targets
+      properties:
+        id:
+          $ref: "#/components/schemas/CatalogSlug"
+          description: Profile ID；同一遊戲的 `profiles` 內唯一
+        platforms:
+          type: array
+          minItems: 1
+          maxItems: 2
+          uniqueItems: true
+          items:
+            type: string
+            enum:
+              - windows
+              - linux
+          description: 對齊 Rust `catalog::Platform`（目前僅 `windows` 與 `linux`；與平台基底交叉限制同 Rust）
+        runtime:
+          type: string
+          enum:
+            - native
+            - proton
+          default: native
+          description: `proton` 時必須 `base=proton_user`、`platforms=["linux"]` 且遊戲帶有 `steamAppId`；`native` 不可使用 `proton_user`
+        base:
+          type: string
+          enum:
+            - user_profile
+            - documents
+            - app_data
+            - local_app_data
+            - home
+            - xdg_data_home
+            - game_root
+            - proton_user
+          description: 基底目錄類型（`LocationBase`）。`user_profile`/`documents`/`app_data`/`local_app_data` 不可配 Linux；`home`/`xdg_data_home` 不可配 Windows
+        anchorPath:
+          type: string
+          maxLength: 1024
+          default: ""
+          description: 相對於 `base` 的相對路徑，空字串 `""` 代表 `base` 目錄本身（不可填 `.`）
+        markers:
+          type: array
+          maxItems: 16
+          default: []
+          description: 相對於 anchor 的識別檔或目錄相對路徑（不可為空字串）
+          items:
+            type: string
+            minLength: 1
+            maxLength: 1024
+        installDirNames:
+          type: array
+          maxItems: 8
+          default: []
+          description: 遊戲安裝目錄單層資料夾名稱（不可含 `/`），僅 `base=game_root` 時允許非空
+          items:
+            type: string
+            minLength: 1
+            maxLength: 255
+        targets:
+          type: array
+          minItems: 1
+          maxItems: 32
+          items:
+            $ref: "#/components/schemas/CatalogTarget"
+        note:
+          type: string
+          minLength: 1
+          maxLength: 512
+          description: 選填說明（1–512 字，無控制字元）；省略時 JSON 不含此欄位，不可為空字串或 null
+
+    CatalogGame:
+      type: object
+      additionalProperties: false
+      description: 對應 Rust `CatalogGame`；投稿與 `entries[].game` 共用的完整 metadata 結構
+      required:
+        - id
+        - name
+        - kind
+        - sources
+        - profiles
+      properties:
+        id:
+          $ref: "#/components/schemas/CatalogSlug"
+          description: 清單遊戲識別（如 `rpg-maker-mv`）；在一份 Catalog 內唯一，也是 server 核准與匯入更新的識別鍵
+        name:
+          type: string
+          minLength: 1
+          maxLength: 128
+          description: 遊戲或引擎名稱（不可含控制字元、絕對路徑、反斜線或疑似憑證字串）
+        aliases:
+          type: array
+          maxItems: 32
+          default: []
+          description: 別名；每筆 1–128 字，不可與 `name` 或其他別名不分大小寫重複
+          items:
+            type: string
+            minLength: 1
+            maxLength: 128
+        engine:
+          type: string
+          minLength: 1
+          maxLength: 64
+          description: 選填引擎名稱；省略時輸出 JSON 不含此欄位，不可為空字串
+        kind:
+          type: string
+          enum:
+            - game
+            - engine
+          description: 條目種類（對應 Rust `EntryKind`，JSON 欄位名為 `kind`）
+        steamAppId:
+          type: integer
+          format: int64
+          minimum: 1
+          maximum: 4294967295
+          description: 選填 Steam App ID（u32 正整數）；使用 Proton profile 時必填
+        sources:
+          type: array
+          minItems: 1
+          maxItems: 16
+          items:
+            $ref: "#/components/schemas/CatalogSourceReference"
+        profiles:
+          type: array
+          minItems: 1
+          maxItems: 16
+          items:
+            $ref: "#/components/schemas/CatalogProfile"
+
+    CatalogBundle:
+      type: object
+      additionalProperties: false
+      description: 本機匯入與匯出的檔案格式，逐欄位對應 Rust `Catalog`；匯出的 JSON 可直接由 `Catalog::from_json_str` 載入驗證
+      required:
+        - schemaVersion
+        - revision
+        - games
+      properties:
+        schemaVersion:
+          type: integer
+          const: 1
+          description: 清單結構版本，固定為 1
+        revision:
+          type: integer
+          format: int64
+          minimum: 1
+          description: |
+            匯入時必須 ≥ 1（伺服器不直接採用檔案內 revision，而是依自身已核准內容變更遞增 revision）；
+            匯出時為 NAS 伺服器目前的清單 `revision`。
+        games:
+          type: array
+          minItems: 1
+          maxItems: 10000
+          description: 至少 1 筆、最多 10000 筆，且 `id`（slug）不可重複
+          items:
+            $ref: "#/components/schemas/CatalogGame"
+
+    GameCatalogEntry:
+      type: object
+      required:
+        - id
+        - version
+        - game
+        - createdAt
+        - updatedAt
+      properties:
+        id:
+          type: string
+          format: uuid
+          description: Server 內部已核准規則 ID（用於 `GET /game-catalog/entries/{entryId}`）
+        version:
+          type: integer
+          minimum: 1
+          description: 此 slug 的已核准內容實際變更時遞增（未變更或 skip 不遞增）
+        game:
+          $ref: "#/components/schemas/CatalogGame"
+          description: 完整 `CatalogGame`；其 `id` 為清單 slug
+        createdAt:
+          type: string
+          format: date-time
+        updatedAt:
+          type: string
+          format: date-time
+
+    GameCatalogEntryListResponse:
+      type: object
+      required:
+        - entries
+        - revision
+        - meta
+      properties:
+        entries:
+          type: array
+          items:
+            $ref: "#/components/schemas/GameCatalogEntry"
+        revision:
+          type: integer
+          format: int64
+          minimum: 1
+          description: 本 NAS 已核准清單的全域 revision（供離線快取與 Rust `Catalog.revision` 使用）
+        meta:
+          $ref: "#/components/schemas/PaginationMeta"
+
+    GameCatalogSubmissionStatus:
+      type: string
+      enum:
+        - pending
+        - approved
+        - rejected
+      description: 投稿狀態；投稿建立時固定 `pending`，只有 NAS 本機管理指令能核准或駁回
+
+    GameCatalogSubmission:
+      type: object
+      required:
+        - id
+        - game
+        - status
+        - reviewNote
+        - catalogEntryId
+        - createdAt
+        - reviewedAt
+      properties:
+        id:
+          type: string
+          format: uuid
+          description: 投稿 ID
+        game:
+          $ref: "#/components/schemas/CatalogGame"
+          description: 投稿的完整 `CatalogGame` metadata
+        status:
+          $ref: "#/components/schemas/GameCatalogSubmissionStatus"
+        reviewNote:
+          type: string
+          maxLength: 500
+          description: 管理者審核備註或駁回原因（`reject` 必填）；無備註時為空字串
+        catalogEntryId:
+          description: 核准後對應的已核准規則 ID（`GameCatalogEntry.id`）；未核准時為 null
+          type:
+            - string
+            - "null"
+          format: uuid
+        createdAt:
+          type: string
+          format: date-time
+        reviewedAt:
+          description: 審核時間；pending 時為 null
+          type:
+            - string
+            - "null"
+          format: date-time
+
+    GameCatalogSubmissionListResponse:
+      type: object
+      required:
+        - submissions
+        - meta
+      properties:
+        submissions:
+          type: array
+          items:
+            $ref: "#/components/schemas/GameCatalogSubmission"
+        meta:
+          $ref: "#/components/schemas/PaginationMeta"

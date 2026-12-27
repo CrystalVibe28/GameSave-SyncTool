@@ -44,6 +44,7 @@ type Server struct {
 	blobs   *blobstore.Store
 	uploads chan struct{}
 	limiter limiter
+	hub     hub
 
 	readyMu   sync.Mutex
 	readyAt   time.Time
@@ -56,6 +57,7 @@ func New(cfg Config, db *pgxpool.Pool, blobs *blobstore.Store) *Server {
 		// 同時上傳數 × MaxUploadBytes 應小於 MIN_FREE_BYTES，剩餘空間檢查才擋得住並發上傳
 		uploads: make(chan struct{}, 8),
 		limiter: limiter{limit: cfg.LoginPerMinute, hits: map[string]int{}},
+		hub:     hub{subs: map[*subscriber]bool{}},
 	}
 }
 
@@ -72,7 +74,7 @@ type route struct {
 }
 
 func (s *Server) routes() []route {
-	return []route{
+	return append([]route{
 		{"POST /api/v1/auth/register", true, s.register},
 		{"POST /api/v1/auth/login", true, s.login},
 		{"POST /api/v1/auth/refresh", true, s.refresh},
@@ -87,6 +89,8 @@ func (s *Server) routes() []route {
 		{"PUT /api/v1/games/{gameId}", false, s.updateGame},
 		{"DELETE /api/v1/games/{gameId}", false, s.deleteGame},
 		{"POST /api/v1/games/{gameId}/restore", false, s.restoreGame},
+		{"POST /api/v1/games/{gameId}/archive", false, s.archiveGame},
+		{"POST /api/v1/games/{gameId}/unarchive", false, s.unarchiveGame},
 		{"POST /api/v1/games/{gameId}/sync-targets", false, s.createTarget},
 		{"GET /api/v1/games/{gameId}/sync-targets", false, s.listTargets},
 		{"PUT /api/v1/sync-targets/{targetId}", false, s.updateTarget},
@@ -97,9 +101,11 @@ func (s *Server) routes() []route {
 		{"GET /api/v1/games/{gameId}/snapshots", false, s.listSnapshots},
 		{"POST /api/v1/games/{gameId}/snapshots", false, s.createSnapshot},
 		{"GET /api/v1/snapshots/{snapshotId}", false, s.getSnapshot},
+		{"GET /api/v1/snapshots/{snapshotId}/export", false, s.exportSnapshot},
 		{"POST /api/v1/snapshots/{snapshotId}/complete", false, s.completeSnapshot},
 		{"POST /api/v1/snapshots/{snapshotId}/fail", false, s.failSnapshot},
 		{"PUT /api/v1/snapshots/{snapshotId}/pin", false, s.pinSnapshot},
+		{"PUT /api/v1/snapshots/{snapshotId}/note", false, s.updateNote},
 		{"POST /api/v1/snapshots/{snapshotId}/publish", false, s.publishSnapshot},
 		{"HEAD /api/v1/blobs/{hash}", false, s.headBlob},
 		{"GET /api/v1/blobs/{hash}", false, s.getBlob},
@@ -109,9 +115,10 @@ func (s *Server) routes() []route {
 		{"GET /api/v1/conflicts", false, s.listConflicts},
 		{"GET /api/v1/conflicts/{conflictId}", false, s.getConflict},
 		{"POST /api/v1/conflicts/{conflictId}/resolve", false, s.resolveConflict},
+		{"GET /api/v1/events", false, s.events},
 		{"GET /api/v1/health", true, s.health},
 		{"GET /api/v1/health/ready", true, s.ready},
-	}
+	}, s.catalogRoutes()...)
 }
 
 func (s *Server) Handler() http.Handler {
