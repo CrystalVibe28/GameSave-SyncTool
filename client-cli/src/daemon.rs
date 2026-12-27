@@ -384,6 +384,8 @@ fn describe(status: &Value) -> String {
         Some("confirmEmpty") => choose("本機目標為空，需確認"),
         Some("interrupted") => choose("上次更新存檔中斷，需選擇內容"),
         Some("missingBlobs" | "error") => ui::warn_badge(status["message"].as_str().unwrap_or("同步失敗")),
+        Some("archived") if status["pending"] == true => "已封存，暫停同步，有變更尚未上傳".into(),
+        Some("archived") => "已封存，暫停同步".into(),
         Some(other) => other.into(),
     }
 }

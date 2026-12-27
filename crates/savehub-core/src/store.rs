@@ -393,6 +393,15 @@ impl Store {
         Ok(tx.commit()?)
     }
 
+    /// 還原到本機完成：清除 journal 並記錄 `held`。封存期間可能有未確認的上傳，必須保留到解封後。
+    pub fn finish_restore(&self, game_id: &str, held: Option<&Files>) -> Result<()> {
+        self.db().execute(
+            "UPDATE games SET journal = NULL, held = ? WHERE id = ?",
+            params![held.map(serde_json::to_string).transpose()?, game_id],
+        )?;
+        Ok(())
+    }
+
     pub fn cache(&self, target_id: &str) -> Result<HashCache> {
         let db = self.db();
         let mut query = db.prepare("SELECT path, size, modified_ns, hash FROM hash_cache WHERE target_id = ?")?;

@@ -71,6 +71,7 @@
 - `t3/android-self-hosted-catalog`：實作 Android 自架遊戲清單介面，串接 NAS 已核准清單查詢與離線快取、SAF 規則預覽與確認套用（不覆寫、不自動連結）、規則投稿預覽與待審狀態查詢，並相容未支援清單 API 的舊版伺服器。
 - `feat/linux-cli`：實作 Linux CLI（共用 Rust 核心、安全憑證處理、XDG 資料目錄、前景 watch 與後期 daemon 交界）。
 - `t3/rust-version-export-api`：實作 Rust 共用核心的版本管理 API 模型與安全 ZIP 串流匯出及回歸測試。
+- `t3/rust-version-restore`：Rust engine 補上封存防護、使用量與局部還原的共用介面，並在 Windows Tauri 接上版本管理（封存、備註、匯出、單檔還原與發布不明結果提示）。
 - `t3/linux-sync-daemon`：實作 Phase 6 Linux `savehubd` 常駐同步 daemon、本機 Unix socket 控制與狀態、inotify/輪詢備援、systemd user service、CLI 管理入口與回歸測試。
 - `t3/android-diagnostics-export`：Android 由使用者預覽並自選位置匯出診斷檔，只含白名單內的去識別狀態與錯誤代碼。
 - `t3/nas-operator-guide`：撰寫 NAS 管理員操作指南（`docs/nas-operator-guide.md`）、補齊文件索引，並修正計劃與清單文件中已合入功能仍寫成未做的舊描述。

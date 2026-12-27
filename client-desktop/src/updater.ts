@@ -83,12 +83,12 @@ export async function renderUpdater(
           const current = await updaterApi.status();
           if (current.syncing) {
             show(current);
-            onError("目前正在同步或變更同步設定，請等待完成後再安裝更新。");
+            onError("目前正在同步、匯出或變更同步設定，請等待完成後再安裝更新。");
             return;
           }
           const body: (Node | string)[] = [
             h("p", {}, `目前版本為 v${available.currentVersion}，即將下載 v${available.version}，通過公鑰驗證後才會安裝。`),
-            h("p", {}, "下載完成後會暫停同步、關閉 SaveHub 並安裝，完成後自動重新啟動。若當時正在同步，就會取消安裝，不會中斷存檔寫入。"),
+            h("p", {}, "下載完成後會暫停同步、關閉 SaveHub 並安裝，完成後自動重新啟動。若當時正在同步或匯出，就會取消安裝，不會中斷存檔寫入。"),
           ];
           if (published) body.push(h("p", { class: "quiet" }, `發行時間：${published}`));
           if (available.notes) body.push(h("p", {}, `更新說明：${available.notes}`));

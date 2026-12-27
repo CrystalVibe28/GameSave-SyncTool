@@ -11,8 +11,10 @@ use std::path::PathBuf;
 use std::sync::mpsc::{Sender, channel};
 use std::sync::{Arc, Mutex};
 
+use savehub_core::Error;
 use savehub_core::api::{Api, Game, Retention, SyncTarget};
-use savehub_core::engine::{ConflictView, Engine, Preview, Source, Status};
+use savehub_core::engine::{ConflictView, Engine, FileSource, Preview, Source, Status};
+use savehub_core::manifest::Files;
 use savehub_core::scanner::Kind;
 use savehub_core::store::{Backup, Store};
 use serde::Serialize;
@@ -69,6 +71,8 @@ struct GameView {
     status: Option<Status>,
     auto_sync: bool,
     backup_keep: u32,
+    /// 目前是只還原到本機的內容；封存或離線時狀態不會顯示 `held`，因此另外提供。
+    held: bool,
     revision: u64,
 }
 
@@ -98,6 +102,7 @@ fn state(app: State<'_, App>) -> Reply<AppView> {
             game: game.clone(),
             auto_sync: row.auto_sync,
             backup_keep: row.backup_keep,
+            held: row.held.is_some(),
             revision: remote.revisions.get(&game.id).copied().unwrap_or_default(),
         });
     }
@@ -416,7 +421,84 @@ async fn choose(
 
 #[tauri::command]
 async fn publish(app: State<'_, App>, game_id: String, snapshot_id: String, expected_latest: String) -> Reply<Status> {
-    blocking(&app, move |e| e.publish(&game_id, &snapshot_id, &expected_latest)).await
+    blocking(&app, move |e| {
+        e.publish(&game_id, &snapshot_id, &expected_latest).map_err(|why| {
+            // 斷線、伺服器錯誤或封存中重試時可能已經發布，不可讓使用者以為確定失敗
+            if e.publish_unsettled(&game_id, &snapshot_id) {
+                Error::Invalid(format!(
+                    "發布結果尚未確認，不會自動重試。請等連線恢復並確認版本歷史，再決定是否重新發布（{why}）"
+                ))
+            } else {
+                why
+            }
+        })
+    })
+    .await
+}
+
+/// 較舊的 server 沒有版本管理端點，未知路徑回 `not_found`；資源不存在則是 `snapshot_not_found` 等。
+fn supported<T>(result: savehub_core::Result<T>) -> savehub_core::Result<T> {
+    result.map_err(|e| {
+        if e.code() == "not_found" {
+            Error::Invalid("伺服器版本較舊，不支援這項功能。請先更新伺服器".into())
+        } else {
+            e
+        }
+    })
+}
+
+#[tauri::command]
+async fn set_archived(app: State<'_, App>, game_id: String, archived: bool) -> Reply<Option<Status>> {
+    blocking(&app, move |e| supported(e.set_archived(&game_id, archived))).await
+}
+
+#[tauri::command]
+async fn set_note(app: State<'_, App>, snapshot_id: String, note: String) -> Reply<()> {
+    blocking(&app, move |e| {
+        supported(e.api.update_snapshot_note(&snapshot_id, &note)).map(|_| ())
+    })
+    .await
+}
+
+/// 匯出並驗證整個版本，回傳其中涵蓋的目標；使用者取消選擇位置時為 None。只讀取 server，不影響同步。
+#[tauri::command]
+async fn export_snapshot(
+    handle: AppHandle,
+    app: State<'_, App>,
+    snapshot_id: String,
+    file_name: String,
+) -> Reply<Option<Vec<String>>> {
+    let engine = app.engine.clone();
+    let export = move || -> Reply<Option<Vec<String>>> {
+        let dialog = handle.dialog().file().add_filter("ZIP", &["zip"]);
+        let Some(path) = dialog.set_file_name(file_name).blocking_save_file() else {
+            return Ok(None);
+        };
+        let path = path.into_path().map_err(|e| e.to_string())?;
+        let manifest = supported(engine.export_snapshot(&snapshot_id, &path)).map_err(|e| e.to_string())?;
+        Ok(Some(manifest.target_keys))
+    };
+    tauri::async_runtime::spawn_blocking(export)
+        .await
+        .map_err(|e| e.to_string())?
+}
+
+/// 版本中的檔案，依目標分組，供選擇要單獨還原的檔案。
+#[tauri::command]
+async fn snapshot_files(app: State<'_, App>, snapshot_id: String) -> Reply<Files> {
+    let engine = app.engine.clone();
+    read(move || Ok(engine.api.snapshot(&snapshot_id)?.files())).await
+}
+
+#[tauri::command]
+async fn preview_file(app: State<'_, App>, game_id: String, source: FileSource) -> Reply<Preview> {
+    let engine = app.engine.clone();
+    read(move || engine.preview_file(&game_id, &source)).await
+}
+
+#[tauri::command]
+async fn restore_file(app: State<'_, App>, game_id: String, source: FileSource, token: String) -> Reply<Status> {
+    blocking(&app, move |e| e.restore_file(&game_id, &source, &token)).await
 }
 
 #[derive(Serialize)]
@@ -599,6 +681,12 @@ fn main() {
             restore,
             choose,
             publish,
+            set_archived,
+            set_note,
+            export_snapshot,
+            snapshot_files,
+            preview_file,
+            restore_file,
             conflicts,
             resolve,
             catalog_ui::catalog_sync,
