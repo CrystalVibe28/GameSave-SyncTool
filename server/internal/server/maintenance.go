@@ -58,6 +58,10 @@ func Migrate(ctx context.Context, db *pgxpool.Pool) error {
 		if unknown > 0 {
 			return errors.New("資料庫由較新的版本建立，不支援降版")
 		}
+		// 清單只是輔助功能，補入失敗時以 savepoint 復原並於下次啟動重試，不可讓整個服務無法啟動
+		if err := pgx.BeginFunc(ctx, tx, func(tx pgx.Tx) error { return seedCatalog(ctx, tx) }); err != nil {
+			slog.Error("game catalog seed failed", "error", err)
+		}
 		return nil
 	})
 }
@@ -145,7 +149,17 @@ func (s *Server) collectBlobs(ctx context.Context) error {
 		return err
 	}
 	if err := s.blobs.CleanTemp(pendingTTL); err != nil {
+		if errors.Is(err, blobstore.ErrUnavailable) {
+			return errStorageUnavailable
+		}
 		return err
+	}
+	var errs []error
+	if err := s.drainBlobDeletions(ctx); err != nil {
+		if errors.Is(err, errStorageUnavailable) || errors.Is(err, blobstore.ErrUnavailable) {
+			return errStorageUnavailable
+		}
+		errs = append(errs, err)
 	}
 	// 兩階段：先標記時間，超過寬限期後鎖定並重新確認才刪除
 	for _, sql := range []string{
@@ -156,7 +170,8 @@ func (s *Server) collectBlobs(ctx context.Context) error {
 			return err
 		}
 	}
-	rows, err := s.db.Query(ctx, `SELECT user_id, hash FROM blobs WHERE unreferenced_since < now() - make_interval(days => $1)`, s.cfg.GraceDays)
+	rows, err := s.db.Query(ctx, `SELECT user_id, hash FROM blobs WHERE unreferenced_since < now() - make_interval(days => $1)
+		ORDER BY unreferenced_since, user_id, hash`, s.cfg.GraceDays)
 	if err != nil {
 		return err
 	}
@@ -166,10 +181,36 @@ func (s *Server) collectBlobs(ctx context.Context) error {
 	}
 	for _, k := range expired {
 		if err := s.removeBlob(ctx, k); err != nil {
-			return err
+			if errors.Is(err, errStorageUnavailable) || errors.Is(err, blobstore.ErrUnavailable) {
+				return errStorageUnavailable
+			}
+			slog.Error("remove expired blob failed", "user_id", k.User, "hash", k.Hash, "error", err)
+			errs = append(errs, err)
 		}
 	}
-	return nil
+	return errors.Join(errs...)
+}
+
+func (s *Server) drainBlobDeletions(ctx context.Context) error {
+	rows, err := s.db.Query(ctx, `SELECT user_id, hash FROM blob_deletions ORDER BY created_at, user_id, hash`)
+	if err != nil {
+		return err
+	}
+	pending, err := pgx.CollectRows(rows, pgx.RowToStructByPos[blobstore.Key])
+	if err != nil {
+		return err
+	}
+	var errs []error
+	for _, k := range pending {
+		if err := s.purgeBlobDeletion(ctx, k); err != nil {
+			if errors.Is(err, errStorageUnavailable) || errors.Is(err, blobstore.ErrUnavailable) {
+				return errStorageUnavailable
+			}
+			slog.Error("purge queued blob deletion failed", "user_id", k.User, "hash", k.Hash, "error", err)
+			errs = append(errs, err)
+		}
+	}
+	return errors.Join(errs...)
 }
 
 func (s *Server) removeBlob(ctx context.Context, k blobstore.Key) error {
@@ -178,22 +219,75 @@ func (s *Server) removeBlob(ctx context.Context, k blobstore.Key) error {
 		return nil // 正在上傳，下次再處理
 	}
 	defer unlock()
+	if err := s.checkStorage(); err != nil {
+		return err
+	}
 	removed := false
 	err := s.tx(ctx, func(tx pgx.Tx) error {
 		if _, err := tx.Exec(ctx, `SELECT 1 FROM blobs WHERE user_id = $1 AND hash = $2 FOR UPDATE`, k.User, k.Hash); err != nil {
 			return err
 		}
+		if err := s.checkStorage(); err != nil {
+			return err
+		}
 		// 必須是獨立的一句，才看得到等待鎖期間提交的引用
 		tag, err := tx.Exec(ctx, `DELETE FROM blobs b WHERE user_id = $1 AND hash = $2
 			AND unreferenced_since < now() - make_interval(days => $3) AND NOT `+blobReferenced, k.User, k.Hash, s.cfg.GraceDays)
-		removed = tag.RowsAffected() == 1
-		return err
+		if err != nil {
+			return err
+		}
+		if tag.RowsAffected() != 1 {
+			return nil
+		}
+		// 同一個 transaction 記下待刪檔項目，刪檔失敗或崩潰後下次清理可安全重試回收
+		if _, err := tx.Exec(ctx, `INSERT INTO blob_deletions (user_id, hash) VALUES ($1, $2) ON CONFLICT DO NOTHING`, k.User, k.Hash); err != nil {
+			return err
+		}
+		removed = true
+		return nil
 	})
 	if err != nil || !removed {
 		return err
 	}
-	// 先提交再刪檔：中途崩潰只會留下無主檔案，不會讓資料庫指向不存在的檔案
-	return s.blobs.Remove(k)
+	return s.purgeBlobDeletionLocked(ctx, k)
+}
+
+func (s *Server) purgeBlobDeletion(ctx context.Context, k blobstore.Key) error {
+	unlock, ok := s.blobs.TryLock(k)
+	if !ok {
+		return nil // 正在上傳，下次再處理
+	}
+	defer unlock()
+	return s.purgeBlobDeletionLocked(ctx, k)
+}
+
+func (s *Server) purgeBlobDeletionLocked(ctx context.Context, k blobstore.Key) error {
+	if err := s.checkStorage(); err != nil {
+		return err
+	}
+	return s.tx(ctx, func(tx pgx.Tx) error {
+		// 上傳請求逾時後，登記 blob 的 COMMIT 仍可能在進行；先鎖定待刪記錄等它結束，記錄已消失就代表登記成功
+		tag, err := tx.Exec(ctx, `SELECT 1 FROM blob_deletions WHERE user_id = $1 AND hash = $2 FOR UPDATE`, k.User, k.Hash)
+		if err != nil || tag.RowsAffected() == 0 {
+			return err
+		}
+		// 若同一個 hash 已在 blobs（含標記遺失者），絕不刪磁碟檔，只清除過時的待刪記錄。
+		// 必須是獨立的一句，才看得到等待鎖期間提交的登記
+		var exists bool
+		if err := tx.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM blobs WHERE user_id = $1 AND hash = $2)`, k.User, k.Hash).Scan(&exists); err != nil {
+			return err
+		}
+		if !exists {
+			if err := s.blobs.Remove(k); err != nil {
+				if errors.Is(err, blobstore.ErrUnavailable) {
+					return errStorageUnavailable
+				}
+				return err
+			}
+		}
+		_, err = tx.Exec(ctx, `DELETE FROM blob_deletions WHERE user_id = $1 AND hash = $2`, k.User, k.Hash)
+		return err
+	})
 }
 
 // Verify 比對資料庫與磁碟，更新每個 blob 的遺失標記，回傳檢查數與問題數。
@@ -216,11 +310,15 @@ func (s *Server) Verify(ctx context.Context, checksum bool) (checked, bad int, e
 	}
 	for _, b := range list {
 		verr := s.blobs.Verify(blobstore.Key{User: b.User, Hash: b.Hash}, b.Size, checksum)
-		checked++
 		if verr != nil {
+			// 若在檢查途中儲存區掛載消失，立刻中止，避免把完好的 blob 全數誤標為 missing
+			if cerr := s.blobs.Check(); cerr != nil {
+				return checked, bad, cerr
+			}
 			bad++
 			slog.Error("blob damaged", "user_id", b.User, "hash", b.Hash, "error", verr)
 		}
+		checked++
 		// 只做快速檢查時，不能清除先前由 checksum 發現的損壞標記
 		if missing := verr != nil; missing != b.Missing && (missing || checksum) {
 			if _, err := s.db.Exec(ctx, `UPDATE blobs SET missing = $3 WHERE user_id = $1 AND hash = $2`, b.User, b.Hash, missing); err != nil {
