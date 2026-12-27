@@ -41,11 +41,12 @@ data class Review(
 
 internal const val MAX_UPLOAD_CONFLICT_RETRIES = 5
 
-class Upload(private val library: Library, private val api: Api, private val documents: Documents) {
+// open 只供測試替換本機掃描結果。
+open class Upload(private val library: Library, private val api: Api, private val documents: Documents) {
 
   private val dao = library.dao
 
-  fun scan(game: Game) = Scan(game, Scanner(documents).scan(dao.targets(game.id), dao.bindings()))
+  open fun scan(game: Game): Scan = Scan(game, Scanner(documents).scan(dao.targets(game.id), dao.bindings()))
 
   private fun verify(scan: Scan): SyncConfig {
     val config = library.refreshConfig(scan.game.id)

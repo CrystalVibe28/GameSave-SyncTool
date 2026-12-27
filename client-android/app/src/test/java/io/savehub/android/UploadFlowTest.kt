@@ -1,0 +1,486 @@
+package io.savehub.android
+
+import android.app.Application
+import android.content.Context
+import android.provider.DocumentsContract
+import org.json.JSONArray
+import org.json.JSONObject
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertThrows
+import org.junit.Assert.assertTrue
+import org.junit.Test
+import org.junit.runner.RunWith
+import org.robolectric.RobolectricTestRunner
+import org.robolectric.RuntimeEnvironment
+import org.robolectric.annotation.Config
+import java.io.IOException
+import java.util.concurrent.Callable
+import java.util.concurrent.ExecutionException
+import java.util.concurrent.Executors
+
+private const val TIME = "2026-01-01T00:00:00Z"
+
+private fun files(vararg contents: Pair<String, String>) = mapOf(*contents).mapValues { it.value.sha256() }
+
+private class FakeTarget(var linked: Boolean, var excludes: List<String>)
+
+// 只模擬判斷基準、衝突與重送所需的伺服器行為，規則與 server/internal/server/snapshots.go 相同。
+private class FakeServer(context: Context) : Api(SessionStore(context)) {
+  var configVersion = 1
+  var latest: String? = null
+  var deleted = false
+  var lose: String? = null
+  var missing = emptyList<String>()
+  val targets = sortedMapOf<String, FakeTarget>()
+  val snapshots = mutableMapOf<String, Map<String, Map<String, String>>>()
+  val creates = mutableListOf<JSONObject>()
+  val conflicted = mutableListOf<String>()
+  val calls = mutableListOf<String>()
+  private val replies = mutableMapOf<String, JSONObject>()
+  private val pending = mutableMapOf<String, Pair<String?, Map<String, Map<String, String>>>>()
+
+  fun publish(id: String, vararg contents: Pair<String, Map<String, String>>) {
+    snapshots[id] = mapOf(*contents)
+    latest = id
+  }
+
+  override fun json(method: String, path: String, body: JSONObject?): JSONObject {
+    calls += "$method $path"
+    if (deleted) throw ApiError(404, "game_not_found", "找不到遊戲")
+    val reply = handle(method, path, body)
+    // 伺服器已處理，但手機沒收到回應。
+    if (method == "POST" && lose?.let { path.endsWith(it) } == true) {
+      lose = null
+      throw IOException("回應遺失")
+    }
+    return reply
+  }
+
+  private fun handle(method: String, path: String, body: JSONObject?): JSONObject {
+    val id = path.split('/').getOrNull(2).orEmpty()
+    return when {
+      path.startsWith("/games?") ->
+        JSONObject().put("games", JSONArray().put(game())).put("meta", JSONObject().put("totalPages", 1))
+      path == "/games/g" -> game()
+      path == "/games/g/sync-targets" -> JSONObject().put("syncTargets", targetList())
+      path == "/games/g/latest" -> snapshot(checkNotNull(latest))
+      path == "/games/g/snapshots" -> create(checkNotNull(body))
+      method == "GET" && path.startsWith("/snapshots/") -> snapshot(id)
+      path.endsWith("/complete") -> complete(id)
+      path.endsWith("/fail") -> JSONObject()
+      method == "PUT" && path.endsWith("/binding") -> {
+        targets.getValue(id.removePrefix("t-")).linked = checkNotNull(body).getBoolean("linked")
+        JSONObject()
+      }
+      else -> error("未預期的請求 $method $path")
+    }
+  }
+
+  private fun game() = JSONObject().put("id", "g").put("name", "Fake RPG").put("configVersion", configVersion)
+    .put("openConflictCount", 0).put("latest", latest?.let(::snapshot) ?: JSONObject.NULL)
+
+  private fun targetList() = JSONArray().also { list ->
+    for ((key, target) in targets) {
+      val binding = JSONObject().put("deviceId", "d1").put("localPathHint", "SAF/$key").put("linked", target.linked)
+      list.put(JSONObject().put("id", "t-$key").put("gameId", "g").put("key", key).put("kind", "directory")
+        .put("includePatterns", JSONArray().put("**/*")).put("excludePatterns", JSONArray(target.excludes))
+        .put("bindings", JSONArray().put(binding)))
+    }
+  }
+
+  fun snapshot(id: String): JSONObject {
+    val contents = snapshots[id] ?: throw ApiError(404, "snapshot_not_found", "找不到版本")
+    val entries = JSONArray()
+    for ((key, files) in contents) for ((path, hash) in files) {
+      entries.put(JSONObject().put("targetKey", key).put("path", path).put("hash", hash).put("size", 4)
+        .put("modifiedAt", TIME))
+    }
+    return JSONObject().put("id", id).put("gameId", "g").put("status", "completed").put("deviceName", "desktop")
+      .put("createdAt", TIME).put("completedAt", TIME).put("latestFileModifiedAt", TIME)
+      .put("fileCount", entries.length()).put("targetKeys", JSONArray(contents.keys.toList()))
+      .put("manifest", JSONObject().put("entries", entries))
+  }
+
+  private fun create(body: JSONObject): JSONObject {
+    creates += body
+    return replies.getOrPut(body.getString("operationId")) {
+      if (body.getInt("configVersion") != configVersion) throw ApiError(409, "config_outdated", "設定已改變")
+      val contents = body.getJSONArray("targets").objects().associate { target ->
+        target.getString("key") to
+          target.getJSONArray("entries").objects().associate { it.getString("path") to it.getString("hash") }
+      }
+      val current = latest?.let { snapshots.getValue(it) }
+      val same = current != null && contents.all { (key, files) -> current[key].orEmpty() == files }
+      val id = if (same) checkNotNull(latest) else "new-${pending.size + 1}"
+      if (!same) {
+        val base = if (body.isNull("baseSnapshotId")) null else body.getString("baseSnapshotId")
+        pending[id] = base to contents
+      }
+      JSONObject().put("snapshotId", id).put("status", if (same) "completed" else "pending")
+        .put("missingBlobHashes", JSONArray(missing)).put("maxUploadBytes", 1 shl 20)
+    }
+  }
+
+  private fun complete(id: String): JSONObject {
+    if (id !in snapshots) {
+      val (base, contents) = pending[id] ?: throw ApiError(404, "snapshot_not_found", "找不到版本")
+      if (latest != null && base != latest) {
+        conflicted += id
+        throw ApiError(409, "snapshot_conflict", "兩個版本都已保存")
+      }
+      snapshots[id] = latest?.let { snapshots.getValue(it) }.orEmpty() + contents
+      latest = id
+      targets.values.forEach { it.linked = true }
+    }
+    return snapshot(id)
+  }
+}
+
+@RunWith(RobolectricTestRunner::class)
+@Config(sdk = [35])
+class UploadFlowTest {
+  private val app: Application = RuntimeEnvironment.getApplication()
+  private val account = Account("https://save.example.com", "tester", "u1", "d1")
+  private val server = FakeServer(app)
+  private var local = emptyMap<String, Map<String, String>>()
+
+  // 沿用正式的比對與上傳流程，只把 SAF 掃描換成 local 的內容。
+  private inner class LocalUpload(private val source: Library) : Upload(
+    source, server, Documents(app.contentResolver, DocumentsContract.buildTreeDocumentUri("io.savehub.test", "root"))
+  ) {
+    override fun scan(game: Game) = Scan(game, source.dao.targets(game.id).filter { it.hint != null }.map { target ->
+      val rules = TargetRules(target)
+      val binding = Binding(target.id, "content://root", target.key, "doc-${target.key}", checkNotNull(target.hint))
+      val entries = local[target.key].orEmpty().filterKeys { rules.allows(it, false) }
+        .map { (path, hash) -> Entry(path, hash, 4, TIME, "doc-$path") }
+      ScannedTarget(target, binding, entries.sortedBy { it.path })
+    })
+  }
+
+  // Library 與正式環境一樣禁止在主執行緒存取 Room。
+  private fun withLibrary(account: Account = this.account, work: (Library) -> Unit) {
+    val executor = Executors.newSingleThreadExecutor()
+    try {
+      executor.submit(Callable {
+        val library = Library(app, account, server)
+        try {
+          work(library)
+        } finally {
+          library.close()
+        }
+      }).get()
+    } catch (e: ExecutionException) {
+      throw checkNotNull(e.cause)
+    } finally {
+      executor.shutdown()
+    }
+  }
+
+  private fun target(key: String, linked: Boolean = true, excludes: List<String> = emptyList()) {
+    server.targets[key] = FakeTarget(linked, excludes)
+  }
+
+  private fun Library.start(base: String?, confirmed: Int) {
+    dao.saveUpload(UploadState("g", base = base))
+    confirmConfig("g", confirmed)
+  }
+
+  private fun Library.compare(settleConfig: Boolean = true): Review {
+    val upload = LocalUpload(this)
+    return upload.review(upload.scan(refreshGame("g")), settleConfig)
+  }
+
+  private fun Library.send(review: Review, settleConfig: Boolean = true) =
+    LocalUpload(this).submit(review, settleConfig)
+
+  private fun needs(expected: Attention, review: Review) {
+    assertEquals(expected, assertThrows(NeedsUser::class.java) { autoStep(review) }.attention)
+  }
+
+  private fun assertBase(expected: String?) {
+    val body = server.creates.last()
+    assertEquals(expected, if (body.isNull("baseSnapshotId")) null else body.getString("baseSnapshotId"))
+  }
+
+  // cfg.sav 在 v2 被排除，遠端與本機內容不同。
+  private fun Library.startWithExcludedDifference() {
+    server.configVersion = 2
+    target("save", excludes = listOf("cfg.sav"))
+    server.publish("s1", "save" to files("a.sav" to "a1", "cfg.sav" to "remote"))
+    local = mapOf("save" to files("a.sav" to "a2", "cfg.sav" to "mine"))
+    start(base = "s1", confirmed = 2)
+  }
+
+  // 與重新開啟 app 相同：先更新遊戲清單，快取已是新設定，之後才重送舊請求。
+  private fun Library.widenThenReopen() {
+    server.configVersion = 3
+    server.targets.getValue("save").excludes = emptyList()
+    refreshGames()
+    assertEquals(3, dao.games().single().configVersion)
+    reconcilePendingUpload("g")
+  }
+
+  private fun Library.assertWidenedFileIsProtected() {
+    assertEquals(2, confirmedConfigVersion("g"))
+    needs(Attention.CONFIG, compare(settleConfig = false))
+    val review = compare()
+    assertEquals(setOf("save"), review.remoteChanges)
+    assertTrue(review.willConflict)
+    assertEquals(2, confirmedConfigVersion("g"))
+  }
+
+  @Test
+  fun lostCompleteFromOldConfigDoesNotConfirmTheWidenedOne() {
+    withLibrary { library ->
+      library.startWithExcludedDifference()
+      val review = library.compare()
+      assertFalse(review.configChanged)
+      server.lose = "/complete"
+      assertThrows(IOException::class.java) { library.send(review) }
+      assertEquals("new-1", library.dao.upload("g")?.pendingSnapshot)
+
+      library.widenThenReopen()
+      assertEquals(UploadState("g", base = "new-1"), library.dao.upload("g"))
+      assertEquals("remote".sha256(), server.snapshots.getValue("new-1").getValue("save")["cfg.sav"])
+      library.assertWidenedFileIsProtected()
+    }
+  }
+
+  @Test
+  fun lostUnchangedCreateFromOldConfigDoesNotConfirmTheWidenedOne() {
+    withLibrary { library ->
+      library.startWithExcludedDifference()
+      server.publish("s2", "save" to files("a.sav" to "a2", "cfg.sav" to "remote"))
+      server.lose = "/snapshots"
+      assertThrows(IOException::class.java) { library.send(library.compare()) }
+      assertNotNull(library.dao.upload("g")?.pendingCreateDigest)
+
+      library.widenThenReopen()
+      assertEquals(UploadState("g", base = "s2"), library.dao.upload("g"))
+      assertEquals(listOf(2, 2), server.creates.map { it.getInt("configVersion") })
+      assertEquals(1, server.creates.map { it.getString("operationId") }.toSet().size)
+      library.assertWidenedFileIsProtected()
+    }
+  }
+
+  @Test
+  fun keepingBothVersionsReallyCreatesAConflict() {
+    withLibrary { library ->
+      server.configVersion = 2
+      target("save")
+      server.publish("s1", "save" to files("a.sav" to "a1", "cfg.sav" to "remote"))
+      local = mapOf("save" to files("a.sav" to "a1", "cfg.sav" to "mine"))
+      library.start(base = "s1", confirmed = 1)
+
+      val review = library.compare()
+      assertTrue(review.configChanged && review.willConflict)
+      assertEquals(listOf("save/cfg.sav"), review.changedPaths)
+      val error = assertThrows(ApiError::class.java) { library.send(review) }
+      assertEquals("snapshot_conflict", error.code)
+      // 原基準就是最新版，照送會被伺服器直接接受。
+      assertBase(null)
+      assertEquals("s1", server.latest)
+      assertEquals(listOf("new-1"), server.conflicted)
+      assertEquals(UploadState("g", base = "s1"), library.dao.upload("g"))
+      assertEquals(1, library.confirmedConfigVersion("g"))
+    }
+  }
+
+  @Test
+  fun olderBaseIsKeptWhenBothSidesChanged() {
+    withLibrary { library ->
+      target("save")
+      server.publish("s1", "save" to files("a.sav" to "a1"))
+      server.publish("s2", "save" to files("a.sav" to "a2"))
+      local = mapOf("save" to files("a.sav" to "a3"))
+      library.start(base = "s1", confirmed = 1)
+
+      assertThrows(ApiError::class.java) { library.send(library.compare()) }
+      assertBase("s1")
+      assertEquals("s2", server.latest)
+    }
+  }
+
+  private fun addingATargetIsAPlainUpload(vararg remoteExtra: Pair<String, Map<String, String>>) {
+    withLibrary { library ->
+      server.configVersion = 2
+      target("save")
+      target("extra", linked = false)
+      server.publish("s1", "save" to files("a.sav" to "a1"), *remoteExtra)
+      local = mapOf("save" to files("a.sav" to "a1"), "extra" to files("x.sav" to "x1"))
+      library.start(base = "s1", confirmed = 1)
+
+      needs(Attention.FIRST_LINK, library.compare(settleConfig = false))
+      val review = library.compare()
+      assertTrue(review.configChanged)
+      assertEquals(emptySet<String>(), review.remoteChanges + review.first + review.downloadKeys)
+      library.send(review)
+      assertBase("s1")
+      assertEquals(local, server.snapshots.getValue("new-1"))
+      assertEquals(2, library.confirmedConfigVersion("g"))
+    }
+  }
+
+  @Test
+  fun newTargetMissingFromRemoteIsNotARemoteChange() = addingATargetIsAPlainUpload()
+
+  @Test
+  fun newTargetEmptyOnRemoteIsNotARemoteChange() = addingATargetIsAPlainUpload("extra" to emptyMap())
+
+  @Test
+  fun firstLinkUsesTheLatestVersionWhenLocalIsChosen() {
+    withLibrary { library ->
+      server.configVersion = 2
+      target("save")
+      target("extra", linked = false)
+      server.publish("s1", "save" to files("a.sav" to "a1"))
+      server.publish("s2", "save" to files("a.sav" to "a1"), "extra" to files("x.sav" to "x0"))
+      local = mapOf("save" to files("a.sav" to "a1"), "extra" to files("x.sav" to "x1"))
+      library.start(base = "s1", confirmed = 1)
+
+      val review = library.compare()
+      assertEquals(setOf("extra"), review.first)
+      assertEquals(emptySet<String>(), review.remoteChanges)
+      assertFalse(review.willConflict)
+      library.send(review)
+      assertBase("s2")
+      assertTrue("PUT /sync-targets/t-extra/binding" in server.calls)
+      assertEquals(local, server.snapshots.getValue("new-1"))
+      assertEquals(UploadState("g", base = "new-1"), library.dao.upload("g"))
+    }
+  }
+
+  @Test
+  fun firstLinkMixedWithAnUnconfirmedTargetKeepsBothProtected() {
+    withLibrary { library ->
+      server.configVersion = 2
+      target("save")
+      target("extra", linked = false)
+      server.publish(
+        "s1", "save" to files("a.sav" to "a1", "cfg.sav" to "remote"), "extra" to files("x.sav" to "x0")
+      )
+      local = mapOf("save" to files("a.sav" to "a1", "cfg.sav" to "mine"), "extra" to files("x.sav" to "x1"))
+      library.start(base = "s1", confirmed = 1)
+
+      val review = library.compare()
+      assertEquals(setOf("extra"), review.first)
+      assertEquals(setOf("save"), review.remoteChanges)
+      // 採用遠端只處理首次連結的目標，不可順帶推進基準或確認設定。
+      val plan = planRestore(review.scan, Source.LATEST, server.snapshot("s1"), review)
+      assertEquals(listOf("extra"), plan.selected.map { it.target.key })
+      assertFalse(plan.advanceBase)
+      // 採用本機時，另一個目標的遠端內容仍須以衝突保留。
+      assertThrows(ApiError::class.java) { library.send(review) }
+      assertBase(null)
+      assertEquals("s1", server.latest)
+      assertEquals(1, library.confirmedConfigVersion("g"))
+    }
+  }
+
+  @Test
+  fun configChangeWithoutALatestVersionCanStillUpload() {
+    withLibrary { library ->
+      server.configVersion = 2
+      target("save")
+      local = mapOf("save" to files("a.sav" to "a1"))
+      library.start(base = "gone", confirmed = 1)
+
+      needs(Attention.CONFIG, library.compare(settleConfig = false))
+      val review = library.compare()
+      assertNull(review.latest)
+      assertFalse(canPreviewRemote(review))
+      assertEquals(emptySet<String>(), review.downloadKeys)
+      library.send(review)
+      assertBase(null)
+      assertEquals("new-1", server.latest)
+    }
+  }
+
+  @Test
+  fun filesUnknownToRemoteDoNotForceAConflictButStopBackground() {
+    withLibrary { library ->
+      server.configVersion = 2
+      target("save")
+      server.publish("s1", "save" to files("a.sav" to "a1"))
+      local = mapOf("save" to files("a.sav" to "a1", "b.sav" to "b1"))
+      library.start(base = "s1", confirmed = 1)
+
+      needs(Attention.CONFIG, library.compare(settleConfig = false))
+      val review = library.compare()
+      assertFalse(review.willConflict)
+      library.send(review)
+      assertBase("s1")
+      assertEquals(local, server.snapshots.getValue("new-1"))
+    }
+  }
+
+  @Test
+  fun backgroundAdvancesTheBaseWithoutConfirmingConfig() {
+    withLibrary { library ->
+      server.configVersion = 2
+      target("save")
+      server.publish("s1", "save" to files("a.sav" to "a1"))
+      server.publish("s2", "save" to files("a.sav" to "a2"))
+      local = mapOf("save" to files("a.sav" to "a2"))
+      library.start(base = "s1", confirmed = 1)
+
+      val review = library.compare(settleConfig = false)
+      assertEquals(AutoStep.UPLOAD, autoStep(review))
+      library.send(review, settleConfig = false)
+      assertEquals("s2", library.dao.upload("g")?.base)
+      assertEquals(1, library.confirmedConfigVersion("g"))
+      library.compare()
+      assertEquals(2, library.confirmedConfigVersion("g"))
+    }
+  }
+
+  @Test
+  fun softDeletedGameKeepsPendingUntilRestored() {
+    withLibrary { library ->
+      library.startWithExcludedDifference()
+      server.lose = "/complete"
+      assertThrows(IOException::class.java) { library.send(library.compare()) }
+      val pending = library.dao.upload("g")
+
+      server.deleted = true
+      assertEquals(404, assertThrows(ApiError::class.java) { library.reconcilePendingUpload("g") }.status)
+      assertEquals(pending, library.dao.upload("g"))
+
+      server.deleted = false
+      library.reconcilePendingUpload("g")
+      assertEquals(UploadState("g", base = "new-1"), library.dao.upload("g"))
+    }
+  }
+
+  @Test
+  fun missingSnapshotOfALiveGameClearsPendingButKeepsBase() {
+    withLibrary { library ->
+      target("save")
+      library.dao.saveUpload(UploadState("g", base = "s1", pendingSnapshot = "purged"))
+      library.reconcilePendingUpload("g")
+      assertEquals(UploadState("g", base = "s1"), library.dao.upload("g"))
+    }
+  }
+
+  @Test
+  fun missingExcludedBlobAbandonsTheVersionAndKeepsBase() {
+    withLibrary { library ->
+      library.startWithExcludedDifference()
+      server.missing = listOf("remote".sha256())
+      assertThrows(IllegalStateException::class.java) { library.send(library.compare()) }
+      assertTrue("POST /snapshots/new-1/fail" in server.calls)
+      assertEquals("s1", server.latest)
+      assertEquals(UploadState("g", base = "s1"), library.dao.upload("g"))
+    }
+  }
+
+  @Test
+  fun confirmedConfigIsSeparatedByAccount() {
+    withLibrary { it.confirmConfig("g", 3) }
+    withLibrary(account.copy(userId = "u2")) { assertNull(it.confirmedConfigVersion("g")) }
+    withLibrary { assertEquals(3, it.confirmedConfigVersion("g")) }
+  }
+}

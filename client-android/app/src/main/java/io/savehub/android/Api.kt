@@ -24,7 +24,8 @@ private data class Reply(val status: Int, val body: String, val offset: Long?, v
 }
 
 // 整個程序只用 SyncRuntime.api 這一個實例，且所有呼叫都要持有 SyncRuntime.operations，避免同時使用同一枚 refresh token。
-class Api(private val store: SessionStore) {
+// open 只供測試替換伺服器回應。
+open class Api(private val store: SessionStore) {
   val transfer = MutableStateFlow<Transfer?>(null)
   private var session: JSONObject? = null
   private var accessToken: String? = null
@@ -84,7 +85,7 @@ class Api(private val store: SessionStore) {
     }
   }
 
-  fun json(method: String, path: String, body: JSONObject? = null) =
+  open fun json(method: String, path: String, body: JSONObject? = null): JSONObject =
     request(method, path, body?.toString()?.toByteArray()).checked().json()
 
   // 尚無有效 token 時回傳 null。換發只由 request 處理，不在這裡另開流程。
