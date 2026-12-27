@@ -1164,7 +1164,7 @@ fn cmd_sync_many(
                 .collect();
             if bound_games.is_empty() {
                 if ctx.global.json {
-                    return ui::print_json(&json!({ "results": [] }));
+                    return ui::print_json(&json!({ "results": [], "error": null, "exitCode": 0 }));
                 }
                 println!("目前沒有已綁定本機路徑的遊戲。請先使用 `savehub target add` 或 `savehub target bind`。");
                 return Ok(());
@@ -1235,7 +1235,11 @@ fn cmd_sync_many(
     }
 
     if ctx.global.json {
-        ui::print_json(&json!({ "results": json_results }))?;
+        ui::print_json(&json!({
+            "results": json_results,
+            "error": worst_err.as_ref().map(|e| &e.message),
+            "exitCode": worst_err.as_ref().map_or(0, |e| e.code),
+        }))?;
     }
     if let Some(err) = worst_err {
         if ctx.global.json {
