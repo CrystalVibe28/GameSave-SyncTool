@@ -30,6 +30,10 @@ data class Review(
 }
 
 class Upload(private val library: Library, private val api: Api, private val documents: Documents) {
+  private companion object {
+    const val MAX_UPLOAD_CONFLICT_RETRIES = 5
+  }
+
   private val dao = library.dao
 
   fun scan(game: Game) = Scan(game, Scanner(documents).scan(dao.targets(game.id), dao.bindings()))
@@ -192,24 +196,41 @@ class Upload(private val library: Library, private val api: Api, private val doc
   }
 
   private fun transfer(entry: Entry, limit: Long) {
-    var offset = api.offset(entry.hash) ?: return
-    check(offset == 0L || offset in 1 until entry.size) { "伺服器續傳位置異常" }
-    DataInputStream(documents.open(entry.documentId)).use { stream ->
-      var remaining = offset
-      while (remaining > 0) {
-        val skipped = stream.skip(remaining)
-        if (skipped > 0) remaining -= skipped else {
-          stream.readByte()
-          remaining--
+    var conflicts = 0
+    while (true) {
+      var offset = api.offset(entry.hash, entry.size) ?: return
+      check(offset == 0L || offset in 1 until entry.size) { "伺服器續傳位置異常" }
+      try {
+        DataInputStream(documents.open(entry.documentId)).use { stream ->
+          var remaining = offset
+          while (remaining > 0) {
+            val skipped = stream.skip(remaining)
+            if (skipped > 0) remaining -= skipped else {
+              stream.readByte()
+              remaining--
+            }
+          }
+          do {
+            val chunk = ByteArray(minOf(limit, entry.size - offset).toInt())
+            stream.readFully(chunk)
+            if (api.putBlob(entry.hash, chunk, offset, entry.size)) return
+            offset += chunk.size
+          } while (offset < entry.size)
+        }
+        error("伺服器未確認檔案上傳完成")
+      } catch (e: ApiError) {
+        val retryable = e.status == 409 &&
+          (e.code == "upload_offset_mismatch" || e.code == "upload_in_progress")
+        if (!retryable || ++conflicts > MAX_UPLOAD_CONFLICT_RETRIES) throw e
+        if (e.code == "upload_in_progress") {
+          try {
+            Thread.sleep(minOf(500L * conflicts, 2_000L))
+          } catch (interrupted: InterruptedException) {
+            Thread.currentThread().interrupt()
+            throw e
+          }
         }
       }
-      do {
-        val chunk = ByteArray(minOf(limit, entry.size - offset).toInt())
-        stream.readFully(chunk)
-        if (api.putBlob(entry.hash, chunk, offset, entry.size)) return
-        offset += chunk.size
-      } while (offset < entry.size)
     }
-    error("伺服器未確認檔案上傳完成")
   }
 }

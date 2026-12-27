@@ -99,6 +99,13 @@ class SaveHubModel(application: Application) : AndroidViewModel(application) {
       "snapshot_not_completed" -> "此版本尚未完成或已失效，無法執行操作"
       "snapshot_blobs_missing" -> "伺服器缺少部分存檔檔案，無法執行操作"
       "snapshot_not_found" -> "找不到指定版本，可能已被清理"
+      "upload_offset_mismatch" -> "上傳續傳位置與伺服器不一致，請重新上傳"
+      "upload_in_progress" -> "相同檔案正由其他連線上傳中，請稍後重試"
+      "blob_hash_mismatch" -> "上傳檔案校驗失敗，請確認遊戲已關閉後重試"
+      "storage_full" -> "伺服器儲存空間不足，請先清理空間後再上傳"
+      "storage_unavailable" -> "伺服器儲存區無法使用，請檢查 NAS 狀態"
+      "server_busy" -> "伺服器忙碌中，請稍後重試"
+      "config_outdated" -> "同步目標設定已更新，請重新掃描後再試"
       else -> e.message ?: "伺服器無法處理請求"
     }
     is SecurityException -> "無法存取遊戲庫，請重新授權原本的資料夾"

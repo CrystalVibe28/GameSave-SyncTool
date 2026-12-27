@@ -2,9 +2,12 @@ package io.savehub.android
 
 import java.io.File
 import java.io.FileOutputStream
+import java.io.IOException
 import java.io.InputStream
 import java.io.OutputStream
 import java.security.MessageDigest
+import java.util.zip.GZIPInputStream
+import java.util.zip.ZipException
 import javax.net.ssl.HttpsURLConnection
 
 data class Blob(val hash: String, val size: Long) {
@@ -41,8 +44,16 @@ fun InputStream.copyExactly(output: OutputStream, bytes: Long) {
   check(read() == -1) { "存檔超過預期大小" }
 }
 
-internal class Download(val blob: Blob, val file: File) {
-  private val offset = file.length().takeIf { it < blob.size } ?: 0L
+internal fun parseContentEncodings(headers: Map<String?, List<String>?>): List<String> =
+  headers.entries
+    .filter { it.key.equals("Content-Encoding", ignoreCase = true) }
+    .flatMap { it.value.orEmpty() }
+    .flatMap { it.split(',') }
+    .map { it.trim().lowercase() }
+    .filter { it.isNotEmpty() && it != "identity" }
+
+internal class Download(val blob: Blob, val file: File, resume: Boolean = true) {
+  val offset = if (resume && file.isFile && file.length() in 1 until blob.size) file.length() else 0L
 
   fun configure(connection: HttpsURLConnection) {
     connection.setRequestProperty("Accept-Encoding", "identity")
@@ -51,18 +62,45 @@ internal class Download(val blob: Blob, val file: File) {
 
   fun receive(connection: HttpsURLConnection, status: Int) {
     val append = status == 206
+    val encodings = parseContentEncodings(connection.headerFields)
+    val expected = if (append) blob.size - offset else blob.size
+    val contentLength = connection.contentLengthLong
     if (append) {
+      check(encodings.isEmpty()) {
+        "伺服器對續傳回應套用了內容編碼（${encodings.joinToString(", ")}），無法安全續傳"
+      }
       val range = "bytes $offset-${blob.size - 1}/${blob.size}"
       check(offset > 0 && connection.getHeaderField("Content-Range") == range) { "伺服器回傳錯誤的續傳區間" }
+      check(contentLength < 0 || contentLength == expected) { "伺服器續傳長度與預期不符" }
     } else {
       check(status == 200) { "下載回應異常" }
-    }
-    // 伺服器可能忽略 Range 而傳回 200，此時必須截斷暫存檔。
-    connection.inputStream.use { input ->
-      FileOutputStream(file, append).use { output ->
-        input.copyExactly(output, if (append) blob.size - offset else blob.size)
-        output.fd.sync()
+      check(encodings.isEmpty() || encodings == listOf("gzip")) {
+        "伺服器回傳不支援的內容編碼（${encodings.joinToString(", ")}），已停止下載"
       }
+      if (encodings.isEmpty()) {
+        check(contentLength < 0 || contentLength == expected) { "伺服器檔案長度與預期不符" }
+      }
+    }
+    val gzip = encodings == listOf("gzip")
+    // 伺服器可能忽略 Range 而傳回 200，此時必須截斷暫存檔。
+    try {
+      connection.inputStream.use { raw ->
+        (if (gzip) GZIPInputStream(raw) else raw).use { input ->
+          FileOutputStream(file, append).use { output ->
+            input.copyExactly(output, expected)
+            output.fd.sync()
+          }
+        }
+      }
+    } catch (e: ZipException) {
+      file.delete()
+      throw IllegalStateException("下載的壓縮內容損毀，請重試", e)
+    } catch (e: IOException) {
+      if (gzip) file.delete()
+      throw e
+    } catch (e: IllegalStateException) {
+      if (gzip || e.message == "存檔超過預期大小") file.delete()
+      throw e
     }
     if (!blob.matches(file)) {
       file.delete()
