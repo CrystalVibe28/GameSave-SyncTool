@@ -324,7 +324,7 @@ fun inspectCatalogTargets(
           truncated = true
           break@scan
         }
-        if (child.partial) {
+        if (child.partial || child.virtual) {
           truncated = true
           continue
         }
@@ -384,14 +384,9 @@ fun executeCatalogApply(
     )
   }
 
-  var gameId: String? = null
-  var gameName = ""
-  var createdGame = false
-
-  when (gameChoice) {
+  val (gameId, gameName, createdGame) = when (gameChoice) {
     is CatalogGameChoice.NewGame -> {
       val cleanName = gameChoice.name.trim()
-      gameName = cleanName
       checkCatalogGameName(cleanName)?.let { error ->
         for (t in selected) outcomeByKey[t.key] = CatalogApplyOutcome.Failed(t.key, "validate", error)
         return finishApplyResult(library, null, cleanName, false, items, outcomeByKey, "遊戲名稱不符合規定")
@@ -408,15 +403,9 @@ fun executeCatalogApply(
           outcomes = items.mapNotNull { outcomeByKey[it.key] }, gameError = "建立新遊戲失敗：$msg"
         )
       }
-      gameId = created.id
-      gameName = created.name
-      createdGame = true
+      Triple(created.id, created.name, true)
     }
-    is CatalogGameChoice.ExistingGame -> {
-      gameId = gameChoice.gameId
-      gameName = gameChoice.name
-      createdGame = false
-    }
+    is CatalogGameChoice.ExistingGame -> Triple(gameChoice.gameId, gameChoice.name, false)
   }
 
   val remoteTargets = try {
@@ -430,6 +419,21 @@ fun executeCatalogApply(
       gameId = gameId, gameName = gameName, createdGame = createdGame,
       outcomes = items.mapNotNull { outcomeByKey[it.key] },
       gameError = "套用前無法讀取遊戲「$gameName」的既有同步目標：$msg（尚未建立任何目標）"
+    )
+  }
+
+  // 與 Library.bind 相同：改綁前須先協調可能仍在重送的舊上傳請求，避免舊請求把新目標標成已連結。
+  try {
+    library.reconcilePendingUpload(gameId)
+  } catch (ce: CancellationException) {
+    throw ce
+  } catch (e: Exception) {
+    for (t in selected) {
+      if (t.key !in outcomeByKey) outcomeByKey[t.key] = CatalogApplyOutcome.NotRun(t.key, "因未完成的上傳協調而暫停套用")
+    }
+    return finishApplyResult(
+      library, gameId, gameName, createdGame, items, outcomeByKey,
+      "此遊戲先前有未完成的上傳請求，協調未完成。尚未新增或修改任何同步目標：${explainCatalogError(e)}"
     )
   }
 
