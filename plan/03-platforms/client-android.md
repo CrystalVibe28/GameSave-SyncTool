@@ -60,7 +60,7 @@ MVP 採使用者自選本地遊戲庫根目錄與同步目標。
 - 畫面與背景作業共用程序內的同一把鎖（`SyncRuntime.operations`）與同一個 `Api`，refresh token 只由一個流程換發。背景作業取得鎖後會重新核對帳號與設定，過期就停止。
 - 背景作業只重用手動的上傳與還原流程，且只放行不需選邊、不需勾選確認的操作。其餘情況見 `Attention`，一律停下並通知，不覆寫本機。
 - 封存：背景作業在讀取設定前、上傳前，以及寫入本機前各查詢一次 `GET /games/{gameId}` 的 `archivedAt`，不依賴 Room 快取。伺服器在封存期間仍允許下載，因此寫入本機前的檢查不可移除。
-- 待確認的上傳不由背景重送。畫面或背景讀到 `archivedAt` 時就清除未完成的建立請求與其 `operationId`，保留 base、首次連結、結果不明的 `complete`（`pendingSnapshot`）與發布（含原本的 `expectedLatest`）。封存期間不重送；解封後先確認原結果，再重新掃描並使用新的 `operationId`。
+- 待確認的上傳不由背景重送。畫面或背景讀到 `archivedAt`，或建立請求收到 `game_archived` 時，就清除未完成的建立請求、暫存檔與其 `operationId`，保留 base、首次連結、結果不明的 `complete`（`pendingSnapshot`）與發布（含原本的 `expectedLatest`）。封存期間不重送；解封後先確認原結果，再重新掃描並使用新的 `operationId`。
 - 超過 32 MiB 的傳輸需要 dataSync 前景服務；背景無法啟動時改為通知使用者，不自動改用其他方式。
 - WebSocket 只在 app 前景連線，事件只觸發 REST 重讀，不掃描也不傳輸。
 
