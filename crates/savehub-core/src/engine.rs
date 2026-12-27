@@ -3,7 +3,7 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, Mutex, MutexGuard, RwLock, RwLockReadGuard, RwLockWriteGuard, TryLockError};
 
 use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
@@ -112,6 +112,8 @@ struct Bound {
 pub struct Engine {
     pub store: Store,
     pub api: Api,
+    /// 會改動存檔或同步設定的操作持有讀鎖；`pause` 以寫鎖確認沒有操作並擋下新的。
+    gate: RwLock<()>,
     locks: Mutex<HashMap<String, Arc<Mutex<()>>>>,
     statuses: Mutex<HashMap<String, Status>>,
     /// 已嘗試但無法補齊的 (latest id, local token, config version)，避免每次完整掃描都重發全部 HEAD。
@@ -185,6 +187,7 @@ impl Engine {
         Engine {
             store,
             api,
+            gate: RwLock::default(),
             locks: Mutex::default(),
             statuses: Mutex::default(),
             repair_misses: Mutex::default(),
@@ -208,6 +211,21 @@ impl Engine {
         (self.changed)();
     }
 
+    /// 沒有任何操作進行中時暫停引擎，直到放開回傳值；期間新的操作會等待。有操作進行中時回傳 None。
+    /// 供即將結束程序的呼叫端使用，避免在替換存檔途中被中斷。
+    pub fn pause(&self) -> Option<RwLockWriteGuard<'_, ()>> {
+        match self.gate.try_write() {
+            Ok(guard) => Some(guard),
+            Err(TryLockError::Poisoned(e)) => Some(e.into_inner()),
+            Err(TryLockError::WouldBlock) => None,
+        }
+    }
+
+    /// 不可巢狀呼叫，且必須先於 `game_lock` 取得。
+    fn running(&self) -> RwLockReadGuard<'_, ()> {
+        self.gate.read().unwrap_or_else(|e| e.into_inner())
+    }
+
     /// 同一款遊戲的操作一次只做一個；上傳途中改變綁定會被 server 誤標為已連結。
     fn game_lock(&self, game_id: &str) -> Arc<Mutex<()>> {
         lock(&self.locks).entry(game_id.into()).or_default().clone()
@@ -215,6 +233,7 @@ impl Engine {
 
     /// 執行一個操作後接著同步。操作失敗時回傳錯誤；同步的錯誤只反映在狀態上。
     fn run(&self, game_id: &str, confirm_empty: Option<&str>, action: impl FnOnce() -> Result<()>) -> Result<Status> {
+        let _running = self.running();
         let game_lock = self.game_lock(game_id);
         let _guard = lock(&game_lock);
         let before = self.status(game_id);
@@ -365,6 +384,8 @@ impl Engine {
 
     /// 登入並記住帳號。換成另一個帳號時清除先前的綁定，備份檔案保留。
     pub fn login(&self, server: &str, username: &str, password: &str, device_name: &str) -> Result<()> {
+        // 換帳號時會回復中斷的替換
+        let _running = self.running();
         let installation = match self.store.setting("installation_id")? {
             Some(id) => id,
             None => {
@@ -1345,6 +1366,7 @@ impl Engine {
 
     /// 變更目標或路徑，不接著同步；首次同步可能很久，由呼叫端安排。上傳結果未確認或衝突未解決時不可進行，否則會套用到錯的路徑。
     fn configure(&self, game_id: &str, action: impl FnOnce() -> Result<()>) -> Result<()> {
+        let _running = self.running();
         let game_lock = self.game_lock(game_id);
         let _guard = lock(&game_lock);
         self.recover(game_id)?;
@@ -1547,6 +1569,38 @@ mod tests {
             base: None,
             linked: true,
         }
+    }
+
+    struct NoToken;
+
+    impl crate::api::TokenStore for NoToken {
+        fn load(&self) -> Option<String> {
+            None
+        }
+        fn save(&self, _: Option<&str>) -> std::result::Result<(), String> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn pause_refuses_running_operations_and_holds_back_new_ones() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(&dir.path().join("client.db")).unwrap();
+        let engine = Engine::new(store, Api::new(String::new(), Box::new(NoToken)), Box::new(|| {}));
+
+        let running = engine.running();
+        assert!(engine.pause().is_none(), "操作進行中不可暫停");
+        drop(running);
+
+        let paused = engine.pause().expect("沒有操作時可以暫停");
+        std::thread::scope(|s| {
+            let sync = s.spawn(|| engine.sync("game"));
+            std::thread::sleep(std::time::Duration::from_millis(100));
+            assert_eq!(engine.status("game"), None, "暫停期間不可開始同步");
+            drop(paused);
+            sync.join().unwrap().unwrap();
+        });
+        assert!(engine.status("game").is_some(), "放開後要繼續同步");
     }
 
     #[test]

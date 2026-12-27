@@ -47,10 +47,17 @@ impl DataPaths {
         ensure_private_dir(&self.root)
     }
 
-    /// 後期 `savehubd` daemon 的 IPC socket 預留路徑（優先使用 `$XDG_RUNTIME_DIR/savehub/savehubd.sock`）。
-    pub fn daemon_socket_path(&self) -> PathBuf {
-        let xdg_runtime = std::env::var_os("XDG_RUNTIME_DIR").map(PathBuf::from);
-        resolve_daemon_socket_with(xdg_runtime.as_deref(), &self.root)
+    /// `savehubd` 控制 socket：`SAVEHUB_DAEMON_SOCKET` > `$XDG_RUNTIME_DIR/savehub/savehubd.sock` > `<資料目錄>/savehubd.sock`。
+    pub fn daemon_socket_path(&self) -> Result<PathBuf, String> {
+        let path = match std::env::var_os("SAVEHUB_DAEMON_SOCKET").filter(|v| !v.is_empty()) {
+            Some(raw) => PathBuf::from(raw),
+            None => {
+                let xdg_runtime = std::env::var_os("XDG_RUNTIME_DIR").map(PathBuf::from);
+                resolve_daemon_socket_with(xdg_runtime.as_deref(), &self.root)
+            }
+        };
+        validate_unix_socket_path(&path)?;
+        Ok(path)
     }
 }
 
@@ -78,13 +85,33 @@ pub fn resolve_data_dir_with(
     Err("無法判斷 Linux 資料目錄，請設定 HOME、XDG_DATA_HOME 或以 --data-dir 指定位置".into())
 }
 
-/// 依 XDG 規範解析後期 daemon IPC socket 路徑。
+/// 依 XDG 規範解析 `savehubd` 控制 socket 的預設路徑。
 pub fn resolve_daemon_socket_with(xdg_runtime_dir: Option<&Path>, data_root: &Path) -> PathBuf {
     if let Some(runtime) = xdg_runtime_dir.filter(|p| p.is_absolute()) {
         lexical_clean(&runtime.join("savehub").join("savehubd.sock"))
     } else {
         lexical_clean(&data_root.join("savehubd.sock"))
     }
+}
+
+/// 檢查 Unix domain socket 路徑為絕對路徑（daemon 與 CLI 的工作目錄不同）且長度合法（Linux `sockaddr_un.sun_path` 上限為 108 位元組含結尾 NUL）。
+pub fn validate_unix_socket_path(path: &Path) -> Result<(), String> {
+    if !path.is_absolute() {
+        return Err(format!("Unix socket 路徑必須是絕對路徑：{}", path.display()));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        const MAX_UNIX_SOCKET_BYTES: usize = 104;
+        let len = path.as_os_str().as_bytes().len();
+        if len > MAX_UNIX_SOCKET_BYTES {
+            return Err(format!(
+                "Unix socket 路徑過長（{len} 位元組，上限 {MAX_UNIX_SOCKET_BYTES} 位元組）：{}。請以 SAVEHUB_DAEMON_SOCKET 指定較短路徑。",
+                path.display()
+            ));
+        }
+    }
+    Ok(())
 }
 
 /// 將使用者輸入的同步目標路徑轉成乾淨的絕對路徑（展開 `~` 並處理相對路徑，但不追蹤符號連結）。
@@ -141,29 +168,42 @@ pub fn lexical_clean(path: &Path) -> PathBuf {
     }
 }
 
-/// 建立並驗證私有目錄（拒絕 symlink，Unix 上強制 `0700`）。
+/// 建立並驗證私有目錄（拒絕 symlink，Unix 上驗證擁有者並強制 `0700`）。
 pub fn ensure_private_dir(dir: &Path) -> Result<(), String> {
     match fs::symlink_metadata(dir) {
         Ok(meta) => {
             if meta.file_type().is_symlink() {
-                return Err(format!("拒絕使用符號連結作為資料目錄：{}", dir.display()));
+                return Err(format!("拒絕使用符號連結作為私有目錄：{}", dir.display()));
             }
             if !meta.is_dir() {
-                return Err(format!("資料目錄路徑不是資料夾：{}", dir.display()));
+                return Err(format!("私有目錄路徑不是資料夾：{}", dir.display()));
+            }
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::MetadataExt;
+                let euid = unsafe { libc::geteuid() };
+                if meta.uid() != euid {
+                    return Err(format!(
+                        "拒絕使用非目前使用者擁有的私有目錄：{}（擁有者 uid={}，目前 euid={}）",
+                        dir.display(),
+                        meta.uid(),
+                        euid
+                    ));
+                }
             }
         }
         Err(e) if e.kind() == io::ErrorKind::NotFound => {
             create_dir_0700(dir)?;
         }
         Err(e) => {
-            return Err(format!("無法檢查資料目錄 {}：{e}", dir.display()));
+            return Err(format!("無法檢查私有目錄 {}：{e}", dir.display()));
         }
     }
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
         fs::set_permissions(dir, fs::Permissions::from_mode(0o700))
-            .map_err(|e| format!("無法設定資料目錄 {} 權限為 0700：{e}", dir.display()))?;
+            .map_err(|e| format!("無法設定私有目錄 {} 權限為 0700：{e}", dir.display()))?;
     }
     Ok(())
 }
@@ -234,7 +274,10 @@ impl InstanceLock {
                     || err.raw_os_error() == Some(libc::EAGAIN);
                 if busy {
                     return Err(
-                        "另一個 SaveHub 程序正在使用同一個資料目錄（例如前景 watch 或其他同步指令）。請等待其結束，或先停止 watch 後再執行。"
+                        "另一個 SaveHub 程序（例如 `savehubd` 常駐服務、前景 `savehub watch` 或其他同步指令）正在使用同一個資料目錄。\n\
+                         為避免同時寫入 SQLite、競爭存檔或重複換發 refresh token，無法並發執行。\n\
+                         若 `savehubd` 正在執行，請改用 `savehub daemon status` / `savehub daemon sync`；\n\
+                         需要執行互動式指令（如登入、還原或解決衝突）時，請先執行 `savehub daemon stop`（或 `systemctl --user stop savehubd`）。"
                             .into(),
                     );
                 }
@@ -345,6 +388,14 @@ mod tests {
             resolve_daemon_socket_with(None, root),
             PathBuf::from("/home/bob/.local/share/savehub/savehubd.sock")
         );
+    }
+
+    #[test]
+    fn socket_path_must_be_absolute_and_short() {
+        assert!(validate_unix_socket_path(Path::new("/run/user/1000/savehub/savehubd.sock")).is_ok());
+        assert!(validate_unix_socket_path(Path::new("savehubd.sock")).is_err());
+        assert!(validate_unix_socket_path(Path::new("")).is_err());
+        assert!(validate_unix_socket_path(&Path::new("/run").join("a".repeat(120))).is_err());
     }
 
     #[cfg(unix)]
