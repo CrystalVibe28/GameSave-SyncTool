@@ -103,6 +103,8 @@ function statusText(g: Game): string {
       return "需要選擇存檔";
     case "confirmEmpty":
       return "需要確認";
+    case "interrupted":
+      return "更新中斷，需要處理";
     case "error":
       return "同步失敗";
   }
@@ -128,7 +130,7 @@ function statusPanel(g: Game, s: Status | null): (Node | string)[] {
     case "held":
       return line(
         "目前是還原的舊版本",
-        "這份存檔只在這台電腦。繼續遊玩並存檔後，新的進度會照常上傳。",
+        "這份存檔只在這台電腦，繼續遊玩並存檔後會自動上傳。若還原後改過存檔位置或檔案規則，只新增檔案時不會自動上傳，請按「上傳為最新版」。",
         button("改回最新版", () => backToLatest(g)),
         button("上傳為最新版", () => api.uploadHeld(g.id), { class: "primary" }),
       );
@@ -148,9 +150,20 @@ function statusPanel(g: Game, s: Status | null): (Node | string)[] {
       return line(
         `「${s.keys.join("」「")}」在這台電腦上是空的`,
         "伺服器上還有存檔。如果不是你刪除的，請從伺服器取回。",
-        button("清空伺服器上的存檔", () => confirmEmpty(g)),
+        button("清空伺服器上的存檔", () => confirmEmpty(g, s.keys, s.token)),
         button("從伺服器取回", () => backToLatest(g, s.keys), { class: "primary" }),
       );
+    case "interrupted": {
+      const [source, when]: [Source | undefined, string] = s.backupId
+        ? [{ type: "backup", id: s.backupId }, "中斷前"]
+        : [g.latest ? { type: "snapshot", id: g.latest.id } : undefined, "伺服器最新版"];
+      return line(
+        "更新存檔時中斷，檔案可能又有變動",
+        "目前的存檔可能新舊混合。選擇要使用哪一份之前，這款遊戲會暫停同步。請先關閉遊戲。",
+        button("使用目前的存檔", () => keepInterrupted(g, source, when)),
+        ...(source ? [button(`改回${when}的存檔`, () => restore(g, source, when), { class: "primary" })] : []),
+      );
+    }
     case "error":
       return line("同步失敗", s.message, button("再試一次", () => api.sync(g.id), { class: "primary" }));
     default: {
@@ -192,6 +205,21 @@ async function restore(g: Game, source: Source, when: string) {
   if (answer) await api.restore(g.id, source, preview.token);
 }
 
+/** 更新中斷後，以目前可能新舊混合的內容繼續同步。 */
+async function keepInterrupted(g: Game, source: Source | undefined, when: string) {
+  const preview = source ? await api.preview(g.id, source) : await api.previewCurrent(g.id);
+  const answer = await ask(
+    "使用目前的存檔繼續同步？",
+    [
+      h("p", {}, "目前的內容會當成這台電腦的新存檔。請先在遊戲中確認它可以正常讀取。"),
+      h("p", {}, source ? `與${when}的存檔不同的檔案，標示為改回去時的變動：` : "沒有備份或伺服器版本可比較。這台電腦目前的檔案："),
+      diffView(preview.targets),
+    ],
+    [{ value: "yes", label: "使用目前的存檔" }],
+  );
+  if (answer) await api.keepInterrupted(g.id, preview.token);
+}
+
 async function publish(g: Game, snapshot: Summary) {
   const answer = await ask(
     `把 ${time(snapshot.latestFileModifiedAt)} 的存檔發布為最新版？`,
@@ -213,13 +241,15 @@ async function backToLatest(g: Game, keys?: string[]) {
   if (answer) await api.choose(g.id, keys ?? Object.keys(preview.targets), true, g.latest.id, preview.token);
 }
 
-async function confirmEmpty(g: Game) {
+async function confirmEmpty(g: Game, keys: string[], token: string) {
   const answer = await ask(
-    "清空伺服器上的存檔？",
+    `清空伺服器上的「${keys.join("」「")}」？`,
     [h("p", {}, "其他裝置上的這些檔案也會移除。舊版本仍會留在歷史中，之後可以還原。")],
     [{ value: "yes", label: "清空伺服器上的存檔" }],
   );
-  if (answer) await api.sync(g.id, true);
+  if (!answer) return;
+  const status = await api.sync(g.id, token);
+  if (status.state === "confirmEmpty") throw "存檔或伺服器版本在確認期間有變動，請重新確認。";
 }
 
 function slot(summary: Summary, title: string, latest: boolean, ...extra: Node[]) {
