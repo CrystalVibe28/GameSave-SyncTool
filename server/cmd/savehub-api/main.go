@@ -97,7 +97,7 @@ func run(ctx context.Context, args []string) error {
 		}
 		fmt.Printf("已檢查 %d 個 blob，%d 個有問題\n", checked, bad)
 		if bad > 0 {
-			return errors.New("有 blob 遺失或損壞；仍持有相同檔案的裝置下次同步時會補傳")
+			return errors.New("有 blob 遺失或損壞；僅當裝置已綁定路徑、符合篩選且持有相同內容時可由同步或手動補傳修復，否則請從備份還原")
 		}
 		return nil
 	}
