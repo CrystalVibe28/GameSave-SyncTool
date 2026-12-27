@@ -13,7 +13,7 @@ use uuid::Uuid;
 use crate::api::{Api, Game, Summary, SyncTarget, normalize_server};
 use crate::backup_restore::{self as restore, Change};
 use crate::hashing::hash_bytes;
-use crate::manifest::{Diff, FileEntry, Files, diff, fold, same, token};
+use crate::manifest::{Diff, FileEntry, Files, align_dirs, diff, fold, same, token};
 use crate::scanner::{HashCache, Kind, Rules, Target, scan};
 use crate::store::{Backup, BackupTarget, PathRow, Pending, Store};
 use crate::sync_planner::{Plan, State, plan};
@@ -730,9 +730,9 @@ impl Engine {
         let mut full = local.clone();
         for b in bound {
             let theirs = remote.get(&b.target.key).into_iter().flatten();
-            full.entry(b.target.key.clone())
-                .or_default()
-                .extend(theirs.filter(|e| !b.target.covers(e)).cloned());
+            let entries = full.entry(b.target.key.clone()).or_default();
+            entries.extend(theirs.filter(|e| !b.target.covers(e)).cloned());
+            align_dirs(entries);
         }
         let targets: Vec<_> = full
             .iter()
