@@ -201,10 +201,13 @@ Cloudflare Zero Trust 後台 Public Hostname 設定：
 - **Caddy 對 client 的逾時（`deploy/Caddyfile` global `servers.timeouts`）**：Caddy 官方預設 `read_body_idle`（讀取 client 請求 body 的閒置上限）與 `write_idle`（寫給 client 的回應閒置上限）都是 `1m`（60 秒），會與 API 的 60 秒閒置期限差不多同時到期、由 Caddy 搶先中斷。本設定將兩者明確設為 `120s`（仍為閒置性質，每次讀／寫進度會重置），讓 API 的 60 秒閒置判定先運作；`read_header` 保持預設 1m。刻意**不設定** `timeouts.write` 與 `timeouts.read_body`，因為依 Caddy 官方文件這兩項是**整個回應／整個上傳的硬性總時限**，設了會切斷慢速大檔傳輸。
 - **Caddy 對上游 API 的逾時（`reverse_proxy` 的 `transport http`）**：
   - `dial_timeout 10s`（連線到 API 的上限）
-  - `read_timeout 120s`、`write_timeout 120s`：依 Caddy 定義是等待「下一次讀／寫」的上限（閒置性質，**不是整個請求的總時限**），120 秒高於 API 的 60 秒閒置期限。
-  - `response_header_timeout 120s`：等待 API 回應標頭上限。
+  - **刻意不設 `read_timeout` 與 `write_timeout`**（Caddy 預設不限時）。官方說明是「等待下一次讀／寫的上限」，但實作只在每次 `Read`／`Write` 呼叫開始時設定期限，兩者都可能切斷仍有進度的上傳：
+    - `read_timeout`：HTTP/1.1 連線在送出 body 的同時，就有一個等待回應的讀取一直掛著，這個讀取的期限不會因為上傳有進度而延後。
+    - `write_timeout`：body 會走 `TCPConn.ReadFrom` 的連續複製，繞過「每次寫入重設期限」的包裝，沿用第一次寫入時設下的期限。
+    - 停滯偵測改由兩端負責：client 端由上面的 `read_body_idle`／`write_idle` 處理，API 端由 `ioTimeout` 處理。
+  - `response_header_timeout 120s`：等待 API 回應標頭上限；從請求（含 body）**完整送出後**才開始計時，不會限制上傳時間。
   - `keepalive 90s`：短於 API 的 `IdleTimeout=2m`，避免重用上游正要關閉的空閒連線造成偶發 502。
-- 請**不要**自行在 Caddy `servers.timeouts` 加上 `write` 或 `read_body` 硬性總時限，也不要設短的 `write_idle`／`read_body_idle`，否則大檔或慢速網路上傳會被無差別中斷。
+- 請**不要**自行在 Caddy `servers.timeouts` 加上 `write` 或 `read_body` 硬性總時限、在 `transport http` 加回 `read_timeout`／`write_timeout`，也不要設短的 `write_idle`／`read_body_idle`，否則大檔或慢速網路上傳會被無差別中斷。
 
 若 Caddy **前面還有一層反向代理**（NAS 內建反向代理、Nginx、Nginx Proxy Manager 等負責終止 TLS，再轉 HTTP 到 Caddy 的 `HTTP_PORT`），真實 IP 傳遞直接影響 API 的登入次數限制（API 只依 Caddy 寫入的 `X-Real-IP` 計算限流）：
 
