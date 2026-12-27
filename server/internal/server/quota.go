@@ -63,6 +63,41 @@ func (u *userQuotaState) reservedOtherLocked(excludeHash string) int64 {
 	return total
 }
 
+// pendingOtherLocked 合併計算同使用者除 excludeHash 外所有其他 hash 的暫時配額佔用：
+// 進行中的 hash 取預留量與磁碟 .part 實際大小的較大值（避免重複扣算），
+// 閒置但尚未清理的 .part 則計入其實際大小。
+func (u *userQuotaState) pendingOtherLocked(excludeHash string, partSizes map[string]int64) int64 {
+	var total int64
+	seen := make(map[string]struct{}, len(u.inFlight))
+	for h, reserved := range u.inFlight {
+		if h == excludeHash {
+			continue
+		}
+		seen[h] = struct{}{}
+		sz := reserved
+		if ps := partSizes[h]; ps > sz {
+			sz = ps
+		}
+		if total > math.MaxInt64-sz {
+			return math.MaxInt64
+		}
+		total += sz
+	}
+	for h, ps := range partSizes {
+		if h == excludeHash || ps <= 0 {
+			continue
+		}
+		if _, ok := seen[h]; ok {
+			continue
+		}
+		if total > math.MaxInt64-ps {
+			return math.MaxInt64
+		}
+		total += ps
+	}
+	return total
+}
+
 func (q *quotaTracker) inFlightBytes(userID string) int64 {
 	return q.inFlightExcluding(userID, nil)
 }
@@ -230,8 +265,37 @@ func (s *Server) reserveBlobQuota(ctx context.Context, k blobstore.Key, total in
 	}
 
 	delta := blobQuotaDelta(total, existingSize, existingMissing)
-	if exceedsQuota(quotaBytes, usedBytes, u.reservedOtherLocked(k.Hash), delta) {
-		return nil, errQuotaExceeded
+	if quotaBytes != nil && delta > 0 {
+		partSizes, err := s.blobs.PartSizes(k.User)
+		if err != nil {
+			if errors.Is(err, blobstore.ErrUnavailable) {
+				return nil, errStorageUnavailable
+			}
+			return nil, err
+		}
+		inFlightOther := u.reservedOtherLocked(k.Hash)
+		pendingOther := u.pendingOtherLocked(k.Hash, partSizes)
+		if exceedsQuota(quotaBytes, usedBytes, pendingOther, delta) {
+			if pendingOther > inFlightOther && !exceedsQuota(quotaBytes, usedBytes, inFlightOther, delta) {
+				if _, err := s.blobs.EvictIdlePartials(k.User, k.Hash); err != nil {
+					if errors.Is(err, blobstore.ErrUnavailable) {
+						return nil, errStorageUnavailable
+					}
+					return nil, err
+				}
+				partSizes, err = s.blobs.PartSizes(k.User)
+				if err != nil {
+					if errors.Is(err, blobstore.ErrUnavailable) {
+						return nil, errStorageUnavailable
+					}
+					return nil, err
+				}
+				pendingOther = u.pendingOtherLocked(k.Hash, partSizes)
+			}
+			if exceedsQuota(quotaBytes, usedBytes, pendingOther, delta) {
+				return nil, errQuotaExceeded
+			}
+		}
 	}
 	res := &quotaReservation{user: u, hash: k.Hash}
 	if delta > 0 {
