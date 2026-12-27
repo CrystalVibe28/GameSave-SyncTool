@@ -390,4 +390,37 @@ class GameCatalogTest {
     assertTrue(result.requiresFirstLinkConfirmation)
     assertEquals("指定本機 SAF 位置", catalogStageLabel("bind_target"))
   }
+
+  @Test
+  fun savehubExcludeIsAppendedOnlyWhenMissingWithAsciiCaseInsensitiveMatch() {
+    assertEquals(listOf(".savehub/**"), withSavehubExclude(emptyList()))
+    assertEquals(listOf(".savehub/**"), withSavehubExclude(listOf(".savehub/**")))
+    assertEquals(listOf("*.bak", ".savehub/**"), withSavehubExclude(listOf("*.bak")))
+    // 已有不分 ASCII 大小寫的同值規則時保留原值與原順序，不重複附加。
+    assertEquals(
+      listOf("*.tmp", ".SAVEHUB/**", "*.bak"),
+      withSavehubExclude(listOf("*.tmp", ".SAVEHUB/**", "*.bak"))
+    )
+    // 對齊 Rust eq_ignore_ascii_case：非 ASCII 的長 s（\u017F）不視為 ASCII s。
+    assertEquals(listOf(".\u017favehub/**", ".savehub/**"), withSavehubExclude(listOf(".\u017favehub/**")))
+  }
+
+  @Test
+  fun plannerAndPreviewSummaryIncludeDefaultSavehubExclude() {
+    val seed = seedBundle()
+    val mv = seed.games.first { it.id == "rpg-maker-mv" }
+    val mvTarget = mv.profiles.first { it.base == "game_root" }.targets.first()
+    assertEquals(emptyList<String>(), mvTarget.excludePatterns)
+
+    val plan = planCatalogTargets("MyMVGame", listOf(mvTarget), setOf(mvTarget.key))
+    assertEquals(listOf(".savehub/**"), plan.items.first().excludePatterns)
+    assertTrue(catalogPatternSummary(mvTarget.copy(excludePatterns = plan.items.first().excludePatterns)).contains(".savehub/**"))
+
+    val withCustom = planCatalogTargets(
+      "MyGame",
+      listOf(sampleTarget().copy(excludePatterns = listOf("*.tmp"))),
+      setOf("save")
+    )
+    assertEquals(listOf("*.tmp", ".savehub/**"), withCustom.items.first().excludePatterns)
+  }
 }

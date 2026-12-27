@@ -40,7 +40,9 @@
 
 ## 5. 套用安全保證、重複項與部分失敗
 
-按下最終「確認套用 N 個目標」前，必須完成位置檢查、遠端既有目標載入，並勾選確認核取方塊；切換 profile、錨點、目標相對路徑或遊戲歸屬時會重設勾選確認。
+按下最終「確認套用 N 個目標」前，必須完成位置檢查、遠端既有目標載入，並勾選確認核取方塊。確認勾選狀態由計畫檢查簽章（含 profile、錨點與各目標相對路徑）、遊戲歸屬、遊戲名稱與勾選集合鍵控，並在上述互動事件中同步重設；任何一項變更都會讓確認核取方塊自動失效，必須重新勾選才能套用。
+
+- **預設排除 `.savehub/**` 與 Rust 一致**：Catalog 規則格式中的 `excludePatterns` 允許為 `[]`（內建種子皆為 `[]`），但 server 建立同步目標時只有省略該欄才會寫入預設排除 `[".savehub/**"]`，明確 POST／PUT 空陣列會清掉預設值。因此比照 Rust `1dde804` `with_savehub_exclude`，在 `planCatalogTargets` 產生計畫時即以 `withSavehubExclude` 補齊（保留原規則順序；若無不分 ASCII 大小寫同值的 `.savehub/**` 則附加於結尾），並在 `inspectCatalogTargets` 預覽統計、POST `create_target`、PUT `update_rules`（執行前雙重保險）與本機 Room DAO `Target` 寫入全部使用同一份補齊後清單，預覽畫面也直接顯示補齊後的排除規則。投稿用的 `CatalogGame` JSON 仍維持規則格式本身定義，不強行改寫 metadata。
 
 - **不靜默覆寫**：遠端遊戲上已存在的 `key` 會標為「重複項」，自動取消勾選且不可勾選，完全不會呼叫其 `PUT /sync-targets/{id}` 或修改其綁定。套用執行前仍會再即時拉取一次 `GET /games/{id}/sync-targets` 預檢；若途中遇到 `409` 也歸類為「重複略過」，不覆寫內容。
 - **同名遊戲不靜默合併**：預設選項為建立新遊戲，若帳號下已有同名遊戲會明確警示；使用者也可主動改選套用至某一款既有遊戲（只新增不存在的 `key`）。
@@ -100,7 +102,7 @@ cd client-android
 ./gradlew :app:compileDebugKotlin :app:testDebugUnitTest
 ```
 
-單元測試 `GameCatalogTest` 涵蓋：內建種子載入與 MV／MZ 規則正確性、別名搜尋排序、各層未知欄位拒絕、`android` 平台值拒絕、絕對路徑／`..`／`~`／環境變數路徑拒絕、glob 子集、別名重複、非 https 與含帳密 URL、憑證標記、目標前綴重疊、預設值與 round-trip、`fromJson`／投稿 JSON 不含 `status` 或 `android`、草稿驗證與大小上限、純規劃器對重複 key／既有綁定重疊／根目錄空路徑的阻擋、缺 marker 僅警示、同名遊戲不自動合併，以及 `CatalogApplyResult` 各類結果分類。
+單元測試 `GameCatalogTest` 涵蓋：內建種子載入與 MV／MZ 規則正確性、別名搜尋排序、各層未知欄位拒絕、`android` 平台值拒絕、絕對路徑／`..`／`~`／環境變數路徑拒絕、glob 子集、別名重複、非 https 與含帳密 URL、憑證標記、目標前綴重疊、預設值與 round-trip、`fromJson`／投稿 JSON 不含 `status` 或 `android`、草稿驗證與大小上限、純規劃器對重複 key／既有綁定重疊／根目錄空路徑的阻擋、缺 marker 僅警示、同名遊戲不自動合併、`CatalogApplyResult` 各類結果分類，以及 `withSavehubExclude` 補齊預設排除（含 ASCII 大小寫邊界）與種子 `excludePatterns: []` 在計畫中的補齊結果。
 
 裝置／模擬器手動驗收建議：
 1. 搭配已合入 `t3/game-catalog-server` 的 NAS server 啟動後，確認全新安裝即可搜尋到 7 筆種子規則，搜尋 `RPGMV`、`RPGMZ`、`VX Ace` 可正確找到對應規則。
