@@ -66,12 +66,13 @@ internal class Download(val blob: Blob, val file: File, resume: Boolean = true) 
     val expected = if (append) blob.size - offset else blob.size
     val contentLength = connection.contentLengthLong
     if (append) {
-      check(encodings.isEmpty()) {
-        "伺服器對續傳回應套用了內容編碼（${encodings.joinToString(", ")}），無法安全續傳"
-      }
       val range = "bytes $offset-${blob.size - 1}/${blob.size}"
-      check(offset > 0 && connection.getHeaderField("Content-Range") == range) { "伺服器回傳錯誤的續傳區間" }
-      check(contentLength < 0 || contentLength == expected) { "伺服器續傳長度與預期不符" }
+      if (encodings.isNotEmpty() || offset == 0L || connection.getHeaderField("Content-Range") != range ||
+        (contentLength >= 0 && contentLength != expected)) {
+        // 保留暫存檔會讓每次重試都送出同一個續傳區間而失敗。
+        file.delete()
+        error("伺服器的續傳回應無效，請重試以重新下載完整檔案")
+      }
     } else {
       check(status == 200) { "下載回應異常" }
       check(encodings.isEmpty() || encodings == listOf("gzip")) {
