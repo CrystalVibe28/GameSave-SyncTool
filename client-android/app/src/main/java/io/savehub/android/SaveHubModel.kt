@@ -17,11 +17,16 @@ import kotlinx.coroutines.withContext
 import java.io.IOException
 import java.time.Instant
 
-data class VersionList(val source: Source, val versions: List<Version>)
+data class VersionList(
+  val source: Source,
+  val versions: List<Version>,
+  val filter: HistoryFilter = HistoryFilter.COMPLETED
+)
 
 data class Screen(
   val account: Account? = null,
   val root: String? = null,
+  val rootAccess: RootAccess = RootAccess.NONE,
   val games: List<Game> = emptyList(),
   val game: Game? = null,
   val targets: List<Target> = emptyList(),
@@ -75,7 +80,8 @@ class SaveHubModel(application: Application) : AndroidViewModel(application) {
             throw cancelled
           } catch (e: Exception) {
             val job = runCatching { library?.dao?.pending() }.getOrNull()
-            val fallback = job?.let(::recoveryScreen) ?: before.copy(scan = null)
+            val fallback = job?.let(::recoveryScreen)
+              ?: before.copy(scan = null, rootAccess = rootAccess(library?.root))
             fallback.copy(message = explain(e))
           }
         }
@@ -90,19 +96,36 @@ class SaveHubModel(application: Application) : AndroidViewModel(application) {
       "empty_target_unconfirmed" -> "為避免清空遠端目標，已停止上傳"
       "latest_changed" -> "伺服器最新版已變更，請重新比對後再選擇"
       "conflict_already_resolved", "conflict_not_found" -> "此衝突已處理或不存在，已重新讀取清單"
+      "snapshot_not_completed" -> "此版本尚未完成或已失效，無法執行操作"
+      "snapshot_blobs_missing" -> "伺服器缺少部分存檔檔案，無法執行操作"
+      "snapshot_not_found" -> "找不到指定版本，可能已被清理"
+      "upload_offset_mismatch" -> "上傳續傳位置與伺服器不一致，請重新上傳"
+      "upload_in_progress" -> "相同檔案正由其他連線上傳中，請稍後重試"
+      "blob_hash_mismatch" -> "上傳檔案校驗失敗，請確認遊戲已關閉後重試"
+      "storage_full" -> "伺服器儲存空間不足，請先清理空間後再上傳"
+      "storage_unavailable" -> "伺服器儲存區無法使用，請檢查 NAS 狀態"
+      "server_busy" -> "伺服器忙碌中，請稍後重試"
+      "config_outdated" -> "同步目標設定已更新，請重新掃描後再試"
       else -> e.message ?: "伺服器無法處理請求"
     }
     is SecurityException -> "無法存取遊戲庫，請重新授權原本的資料夾"
+    is UnsupportedOperationException -> "檔案供應者不支援這項操作，請改用內部儲存空間的資料夾"
     is IOException -> "讀寫失敗，請檢查網路和存檔位置後重試"
     is IllegalArgumentException, is IllegalStateException -> e.message ?: "操作失敗"
     else -> "無法完成操作，請重新登入或稍後重試"
+  }
+
+  private fun rootAccess(root: String?): RootAccess {
+    if (root == null) return RootAccess.NONE
+    return runCatching { Documents(resolver, Uri.parse(root)).accessState() }.getOrDefault(RootAccess.REVOKED)
   }
 
   private fun cached(id: String? = null): Screen {
     val games = current.dao.games()
     val selected = games.find { it.id == id }
     return Screen(
-      account = current.account, root = current.root, games = games, game = selected,
+      account = current.account, root = current.root, rootAccess = rootAccess(current.root),
+      games = games, game = selected,
       targets = selected?.let { current.dao.targets(it.id) }.orEmpty(),
       bindings = current.dao.bindings()
     )
@@ -117,7 +140,12 @@ class SaveHubModel(application: Application) : AndroidViewModel(application) {
 
   private fun reload(id: String?): Screen {
     return try {
-      if (id == null) current.refreshGames() else current.refreshGame(id)
+      if (id == null) {
+        current.refreshGames()
+      } else {
+        current.reconcilePendingUpload(id)
+        current.refreshGame(id)
+      }
       cached(id)
     } catch (e: Exception) {
       cached(id).copy(message = "顯示本機快取。進度未更新。\n${explain(e)}")
@@ -150,13 +178,27 @@ class SaveHubModel(application: Application) : AndroidViewModel(application) {
     return Documents(resolver, Uri.parse(uri))
   }
 
-  fun authorize(uri: Uri) = action("保存遊戲庫權限", recovery = true) {
+  fun authorize(uri: Uri) = action("保存遊戲庫權限", recovery = true) { state ->
     val pending = current.dao.pending()
     check(pending == null || uri.toString() == pending.root) { "請選擇中斷操作所使用的原遊戲庫" }
-    Documents(resolver, uri).authorize()
+    val previous = current.root
+    val writable = Documents(resolver, uri).authorize(requireWrite = pending != null)
     current.setRoot(uri.toString())
-    if (pending != null) recoveryScreen(pending).copy(message = "已重新授權，請繼續復原")
-    else cached().copy(message = "已保存遊戲庫。更換根目錄後，請重新指定各遊戲的存檔位置。")
+    val changed = previous != null && previous != uri.toString()
+    if (changed) releaseTreePermission(resolver, Uri.parse(previous))
+    if (pending != null) {
+      recoveryScreen(pending).copy(message = "已重新授權原遊戲庫，請繼續復原")
+    } else {
+      val note = when {
+        changed && writable -> "已更換遊戲庫。請重新指定各遊戲的存檔位置。"
+        changed -> "已更換遊戲庫，但僅取得讀取權限（下載或還原前請重新授權寫入）。請重新指定各遊戲的存檔位置。"
+        previous != null && writable -> "已重新授權遊戲庫。"
+        previous != null -> "已重新授權遊戲庫，但僅取得讀取權限；下載或還原需要寫入權限。"
+        writable -> "已保存遊戲庫。"
+        else -> "已保存遊戲庫，但僅取得讀取權限；下載或還原需要寫入權限。"
+      }
+      cached(if (changed) null else state.game?.id).copy(message = note)
+    }
   }
 
   fun browse(target: Target, path: String = "") = action("讀取資料夾") {
@@ -220,6 +262,18 @@ class SaveHubModel(application: Application) : AndroidViewModel(application) {
     updated.copy(message = updated.message ?: "已同步至伺服器")
   }
 
+  fun repairMissing() = action("檢查並補傳遺失存檔") { state ->
+    val game = checkNotNull(state.game)
+    val message = try {
+      MissingRepair(current, api, documents()).repair(game)
+    } catch (e: ApiError) {
+      if (e.code != "snapshot_conflict" && e.code != "conflict_open") throw e
+      return@action conflictList(game.id, e.message)
+    }
+    val updated = reload(game.id)
+    updated.copy(message = listOfNotNull(message, updated.message).joinToString("\n"))
+  }
+
   fun chooseRemote(review: Review) = action("比對選定目標的遠端版本") {
     val game = review.scan.game
     val plan = Restore(current, api, documents()).preview(game, Source.LATEST, review = review)
@@ -227,6 +281,7 @@ class SaveHubModel(application: Application) : AndroidViewModel(application) {
   }
 
   private fun conflictList(gameId: String, message: String? = null): Screen {
+    current.reconcilePendingUpload(gameId)
     current.refreshGame(gameId)
     val conflicts = Conflicts(current, api).open(gameId)
     return cached(gameId).copy(conflicts = conflicts, message = message)
@@ -263,7 +318,7 @@ class SaveHubModel(application: Application) : AndroidViewModel(application) {
     }
   }
 
-  fun versions(source: Source) = action("讀取版本清單") {
+  fun versions(source: Source, filter: HistoryFilter = HistoryFilter.COMPLETED) = action("讀取版本清單") {
     val id = checkNotNull(it.game).id
     val items = when (source) {
       Source.BACKUP -> current.dao.backups(id).map { backup ->
@@ -271,11 +326,30 @@ class SaveHubModel(application: Application) : AndroidViewModel(application) {
       }
       Source.HISTORY -> {
         current.refreshGame(id)
-        current.history(id)
+        current.history(id, filter)
       }
       Source.LATEST -> error("請直接選擇下載最新版")
     }
-    cached(id).copy(versions = VersionList(source, items))
+    val activeFilter = if (source == Source.HISTORY) filter else HistoryFilter.COMPLETED
+    cached(id).copy(versions = VersionList(source, items, activeFilter))
+  }
+
+  fun pin(version: Version, pinned: Boolean) = action(if (pinned) "釘選版本" else "取消釘選") { state ->
+    val game = checkNotNull(state.game)
+    val list = checkNotNull(state.versions)
+    check(list.source == Source.HISTORY && version in list.versions)
+    val rescued = pinned && list.filter == HistoryFilter.TRASHED
+    val updated = current.pin(version.id, pinned)
+    val nextFilter = if (rescued) HistoryFilter.COMPLETED else list.filter
+    current.refreshGame(game.id)
+    val items = current.history(game.id, nextFilter)
+    val note = when {
+      rescued -> "已釘選救回，已移至「已完成」分頁，可還原本機或發布為最新版。"
+      pinned -> "已釘選，此版本不會被自動清理。"
+      updated.purgeAt != null -> "已取消釘選，此版本已移入「待清理」寬限期。"
+      else -> "已取消釘選。"
+    }
+    cached(game.id).copy(versions = VersionList(Source.HISTORY, items, nextFilter), message = note)
   }
 
   fun preview(source: Source, id: String? = null) = action("掃描並比對本機存檔") {
@@ -287,14 +361,18 @@ class SaveHubModel(application: Application) : AndroidViewModel(application) {
     val game = checkNotNull(state.game)
     val list = checkNotNull(state.versions)
     check(list.source == Source.HISTORY && version in list.versions)
-    val message = try {
+    val published = try {
       current.publish(game, version)
-      "已發布為最新版。本機存檔未變更，如需套用請選擇「下載最新版」。"
     } catch (e: ApiError) {
       if (e.code != "latest_changed") throw e
-      explain(e)
+      val updated = reload(game.id)
+      return@action updated.copy(message = listOfNotNull(explain(e), updated.message).joinToString("\n"))
     }
     val updated = reload(game.id)
+    // 重送取得的是原本的發布結果，之後可能又有更新。
+    val message = if (updated.message == null && updated.game?.latestId != published) {
+      "先前的發布已完成，但之後最新版又有更新。若仍要發布此版本，請核對目前的最新版後重新操作。"
+    } else "已發布為最新版。本機存檔未變更，如需套用請選擇「下載最新版」。"
     updated.copy(message = listOfNotNull(message, updated.message).joinToString("\n"))
   }
 

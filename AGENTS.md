@@ -46,6 +46,7 @@
 - `feat/android-client`：實作 Android/Kotlin 客戶端，支援 Winlator / mtool 遊戲庫與手動同步。
 - `t3/game-catalog-server`：實作 Phase 5 遊戲規則清單後端、本機管理指令與 OpenAPI 契約。
 - `t3/windows-sync-ui-history`：修正 Windows 桌面版衝突選版、版本歷史寬限期與釘選救回，以及自動同步排程問題。
+- `fix/android-sync-recovery`：修復 Android 中斷復原、待確認上傳協調、SAF 授權與清單/寫入檢查、歷史待清理與釘選救回、排除規則再納入移除確認，以及上下載 409/416 與內容編碼處理。
 - `fix/core-save-safety`：修正 Rust core 的清空確認、中斷復原、hash 快取與放寬篩選造成的存檔資料風險。
 - `docs/e2ee-evaluation`：Roadmap Phase 6 端對端加密（E2EE）評估文件與架構成本分析。
 - `fix/server-snapshot-integrity`：修正 server 的 snapshot 連結與重送、路徑與 glob 防護、衝突版本救回，以及遺失 blob 的回報。
@@ -54,4 +55,5 @@
 - `t3/android-save-path-guide`：在 Android 遊戲庫接上可展開的 Winlator / mtool 選路引導，並修正計劃文件中路徑教學的歸屬。
 - `fix/blob-reliability`：修復 blob 分段續傳卡死、上下載協定對齊、pending 續期與 GC 刪檔可靠性。
 - `t3/blob-reliability-review`：依複審修正 `fix/blob-reliability` 的短寫進度、刪檔目錄同步與未登記落盤檔案。
+- `fix/missing-blob-repair`：實作跨端最新版遺失 blob 的安全補傳、輪詢標記與手動提示。
 - `t3/android-self-hosted-catalog`：實作 Android 自架遊戲清單介面，串接 NAS 已核准清單查詢與離線快取、SAF 規則預覽與確認套用（不覆寫、不自動連結）、規則投稿預覽與待審狀態查詢，並相容未支援清單 API 的舊版伺服器。

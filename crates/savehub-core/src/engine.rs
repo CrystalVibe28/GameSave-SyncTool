@@ -58,6 +58,10 @@ pub enum Status {
     Error {
         message: String,
     },
+    /// 伺服器最新版仍有遺失的 blob，且這台裝置無法全部補齊。
+    MissingBlobs {
+        message: String,
+    },
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -96,6 +100,8 @@ pub struct Engine {
     pub api: Api,
     locks: Mutex<HashMap<String, Arc<Mutex<()>>>>,
     statuses: Mutex<HashMap<String, Status>>,
+    /// 已嘗試但無法補齊的 (latest id, local token, config version)，避免每次完整掃描都重發全部 HEAD。
+    repair_misses: Mutex<HashMap<String, (String, String, i64)>>,
     changed: Box<dyn Fn() + Send + Sync>,
 }
 
@@ -125,6 +131,7 @@ impl Engine {
             api,
             locks: Mutex::default(),
             statuses: Mutex::default(),
+            repair_misses: Mutex::default(),
             changed,
         }
     }
@@ -135,6 +142,8 @@ impl Engine {
 
     pub fn clear_statuses(&self) {
         lock(&self.statuses).clear();
+        // 帳號或登入狀態改變時，上一個身分對補傳結果的快取不可沿用
+        lock(&self.repair_misses).clear();
         (self.changed)();
     }
 
@@ -370,9 +379,16 @@ impl Engine {
                 self.store.set_conflict(game_id, Some(&id))?;
                 self.store.set_pending(game_id, None)
             }
-            // 已失敗、已清除或缺少 blob：放棄這次，重新掃描後再上傳
-            Err(Error::Api { status, .. }) if (400..500).contains(&status) && ![401, 408, 429].contains(&status) => {
-                self.store.set_pending(game_id, None)
+            // 已失敗、已清除或缺少 blob：放棄這次；缺檔不可靜默重試，否則會反覆建立同樣失敗的版本
+            Err(Error::Api { status, code, .. }) if (400..500).contains(&status) && ![401, 408, 429].contains(&status) => {
+                let _ = self.api.fail(&pending.snapshot_id);
+                self.store.set_pending(game_id, None)?;
+                if code == "snapshot_blobs_missing" {
+                    return Err(Error::Invalid(
+                        "伺服器仍缺少部分檔案，請讓持有這些檔案且已綁定路徑的裝置同步或補傳".into(),
+                    ));
+                }
+                Ok(())
             }
             Err(e) => Err(e),
         }
@@ -497,6 +513,7 @@ impl Engine {
         }
 
         match action {
+            Plan::UpToDate if game.has_missing_blobs => self.repair_missing(&game, &bound, &local).map(Some),
             Plan::UpToDate => Ok(Some(Status::Synced)),
             Plan::Choose(keys) => Ok(Some(Status::Choose { keys })),
             Plan::Adopt(keys) => {
@@ -783,12 +800,65 @@ impl Engine {
                 }
             }
         }
+        if !missing.is_empty() {
+            let _ = self.api.fail(&created.snapshot_id);
+            return Err(Error::Invalid(format!(
+                "伺服器仍缺少 {} 個這台裝置沒有的檔案，無法完成此版本；請讓持有這些檔案的裝置補傳",
+                missing.len()
+            )));
+        }
         let pending = Pending {
             snapshot_id: created.snapshot_id,
             files: local.clone(),
         };
         self.store.set_pending(&game.id, Some(&pending))?;
         self.complete(&game.id, &pending)
+    }
+
+    /// 最新版缺 blob、但本機與遠端沒有一般變更時的安全補傳。
+    /// 一律直接按 hash 補傳 blob（不建立或 complete snapshot），因此多台裝置同時補傳不會假衝突，
+    /// 也不改動本機 base、pending 或遠端 manifest。
+    fn repair_missing(&self, game: &Game, bound: &[Bound], local: &Files) -> Result<Status> {
+        let Some(latest_id) = game.latest.as_ref().map(|s| s.id.as_str()) else {
+            return Ok(Status::Synced);
+        };
+        let attempt = (latest_id.to_string(), token(local), game.config_version);
+        // 同一版本、設定與本機內容已試過仍缺檔時不重發整批 HEAD；旗標變 false 由輪詢直接帶來 Synced。
+        if lock(&self.repair_misses).get(&game.id).is_some_and(|prev| prev == &attempt) {
+            return Ok(Status::MissingBlobs {
+                message: missing_message(false),
+            });
+        }
+
+        // 以這個 latest id 的 manifest 為準，只挑已綁定、符合篩選且同 hash/size 的本機檔案
+        let remote = self.api.snapshot(latest_id)?.files();
+        let sources = by_hash_sources(bound, local, &remote);
+        let total = sources.len();
+        let mut in_progress = false;
+        for (done, (hash, (target, entry))) in sources.into_iter().enumerate() {
+            self.set_status(&game.id, Status::Syncing { done, total });
+            if let Err(e) = self.api.upload(hash, &target.resolve(&entry.path), entry.size, REPAIR_CHUNK) {
+                // 另一台裝置正在補同一個 blob 不算同步失敗；不進錯誤退避，交給最後的旗標重讀判斷
+                if e.code() == "upload_in_progress" {
+                    in_progress = true;
+                    continue;
+                }
+                if matches!(e, Error::LocalChanged) {
+                    self.store.set_cache(&target.id, &HashMap::new())?;
+                }
+                return Err(e);
+            }
+        }
+
+        let fresh = self.api.game(&game.id)?;
+        if !fresh.has_missing_blobs {
+            lock(&self.repair_misses).remove(&game.id);
+            return Ok(Status::Synced);
+        }
+        if !in_progress {
+            lock(&self.repair_misses).insert(game.id.clone(), attempt);
+        }
+        Ok(Status::MissingBlobs { message: missing_message(in_progress) })
     }
 
     /// 掃描目前內容，並確認仍是使用者在畫面上看到的那份。
@@ -1071,6 +1141,43 @@ fn advances(bound: &[Bound], remote: &Files, taken: &HashSet<&str>) -> bool {
         })
 }
 
+/// 按 hash 直接補傳時使用的單段大小；server 的 maxUploadBytes 下限為 1 MiB。
+const REPAIR_CHUNK: u64 = 1 << 20;
+
+/// 補傳來源的身份與範圍：本機已核對的綁定路徑、目前篩選規則允許，且路徑、hash、size 都與遠端清單相同。
+/// 被排除、未綁定或本機已改新進度的路徑一律不碰；回傳路徑也是本機 `local` 的實際相對路徑。
+fn by_hash_sources<'a>(
+    bound: &'a [Bound],
+    local: &'a Files,
+    remote: &'a Files,
+) -> HashMap<&'a str, (&'a Target, &'a FileEntry)> {
+    let mut out = HashMap::new();
+    for b in bound {
+        let (Some(local_entries), Some(remote_entries)) = (local.get(&b.target.key), remote.get(&b.target.key)) else {
+            continue;
+        };
+        let local_by_path: HashMap<&str, &FileEntry> = local_entries.iter().map(|e| (e.path.as_str(), e)).collect();
+        for r in remote_entries {
+            if (b.target.kind == Kind::File || b.target.rules.allows(&r.path))
+                && let Some(l) = local_by_path.get(r.path.as_str())
+                && l.hash == r.hash
+                && l.size == r.size
+            {
+                out.entry(r.hash.as_str()).or_insert((&b.target, l));
+            }
+        }
+    }
+    out
+}
+
+fn missing_message(in_progress: bool) -> String {
+    if in_progress {
+        "其他裝置正在補傳部分缺少的檔案，目前伺服器仍顯示缺檔。本次未建立任何版本；旗標清除後輪詢會自動回到已同步，也可稍後手動重新檢查。".into()
+    } else {
+        "伺服器最新版仍有這台裝置無法補齊的遺失檔案（可能在未綁定或已從遊戲移除的目標、已排除的路徑，或本機內容不同）。已補上本機持有且與遠端相同 hash 的部分；請在持有完整檔案且已綁定路徑的裝置同步，或從備份還原。不會自動反覆重試。".into()
+    }
+}
+
 fn remove_backup_files(backup: &Backup) -> Result<()> {
     for target in &backup.targets {
         // dir 是 backups/<備份 ID>/target-<key>
@@ -1083,4 +1190,72 @@ fn remove_backup_files(backup: &Backup) -> Result<()> {
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn file(path: &str, hash: &str) -> FileEntry {
+        FileEntry {
+            path: path.into(),
+            hash: hash.into(),
+            size: 4,
+            modified_at: Timestamp::constant(1_700_000_000, 0),
+        }
+    }
+
+    fn bound(key: &str, exclude: &[&str]) -> Bound {
+        let rules = Rules::new(&["**/*".into()], &exclude.iter().map(|s| s.to_string()).collect::<Vec<_>>()).unwrap();
+        Bound {
+            target: Target {
+                id: format!("id-{key}"),
+                key: key.into(),
+                kind: Kind::Directory,
+                path: PathBuf::from("/tmp").join(key),
+                rules,
+            },
+            base: None,
+            linked: true,
+        }
+    }
+
+    #[test]
+    fn repair_sources_protect_excluded_unbound_and_local_progress() {
+        let bound = vec![bound("save", &["logs/**"])];
+        // 遠端含本機目前規則排除的 logs/debug.txt，local 掃描不會包含它
+        let local: Files = [("save".into(), vec![file("a.sav", "h1"), file("local.sav", "local-hash")])].into();
+        let remote: Files = [(
+            "save".into(),
+            vec![file("a.sav", "h1"), file("logs/debug.txt", "h2")],
+        ), ("config".into(), vec![file(".", "h3")])]
+            .into();
+
+        let sources = by_hash_sources(&bound, &local, &remote);
+        assert_eq!(sources.len(), 1);
+        assert!(sources.contains_key("h1"), "只可補傳綁定、未排除且與遠端同 hash 的內容");
+
+        // 本機同名檔案已有新進度（hash 不同）時也不可拿來補遠端該路徑的舊 hash
+        let changed_local: Files = [("save".into(), vec![file("a.sav", "new-hash")])].into();
+        assert!(by_hash_sources(&bound, &changed_local, &remote).is_empty());
+    }
+
+    #[test]
+    fn two_local_sources_can_heal_shared_missing_hashes_without_snapshots() {
+        // 模擬甲、乙兩台裝置同時以相同內容補同一批遺失 hash：按 hash 上傳只增補集合，不需建立或完成版本
+        let bound_a = vec![bound("save", &["logs/**"])];
+        let bound_b = vec![bound("save", &["logs/**"])];
+        let local_a: Files = [("save".into(), vec![file("a.sav", "h1"), file("b.sav", "h2")])].into();
+        let local_b: Files = [("save".into(), vec![file("b.sav", "h2"), file("a.sav", "h1")])].into();
+        let remote: Files = [("save".into(), vec![file("a.sav", "h1"), file("b.sav", "h2")])].into();
+        let mut missing: HashSet<&str> = ["h1", "h2"].into();
+
+        for (bound, local) in [(bound_a, local_a), (bound_b, local_b)] {
+            let sources = by_hash_sources(&bound, &local, &remote);
+            for hash in sources.keys() {
+                missing.remove(hash);
+            }
+        }
+        assert!(missing.is_empty(), "兩台裝置補完後所有遺失 hash 都補齊且不需改動 snapshot");
+    }
 }

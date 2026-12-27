@@ -1,5 +1,7 @@
 package io.savehub.android
 
+import android.content.Context
+import android.content.Intent
 import android.os.Build
 import android.os.Bundle
 import android.provider.DocumentsContract
@@ -56,10 +58,32 @@ class MainActivity : ComponentActivity() {
   }
 }
 
+private class PickLibraryTree : OpenDocumentTree() {
+  override fun createIntent(context: Context, input: Uri?): Intent {
+    val initial = input?.let {
+      runCatching {
+        if (DocumentsContract.isTreeUri(it)) {
+          DocumentsContract.buildDocumentUriUsingTree(it, DocumentsContract.getTreeDocumentId(it))
+        } else it
+      }.getOrDefault(it)
+    }
+    return super.createIntent(context, initial).addFlags(
+      Intent.FLAG_GRANT_READ_URI_PERMISSION or
+        Intent.FLAG_GRANT_WRITE_URI_PERMISSION or
+        Intent.FLAG_GRANT_PERSISTABLE_URI_PERMISSION or
+        Intent.FLAG_GRANT_PREFIX_URI_PERMISSION
+    )
+  }
+}
+
+private fun treeDisplay(uri: String) = runCatching {
+  DocumentsContract.getTreeDocumentId(Uri.parse(uri))
+}.getOrDefault(uri)
+
 @Composable
 private fun SaveHub(model: SaveHubModel) {
   val state = model.screen
-  val picker = rememberLauncherForActivityResult(OpenDocumentTree()) { uri ->
+  val picker = rememberLauncherForActivityResult(PickLibraryTree()) { uri ->
     if (uri != null) model.authorize(uri)
   }
   BackHandler(enabled = state.game != null || state.busy != null) { model.back() }
@@ -87,7 +111,7 @@ private fun SaveHub(model: SaveHubModel) {
         } else if (state.conflicts != null) {
           TextButton(onClick = model::conflicts) { Text("重新整理") }
         } else if (state.versions != null) {
-          TextButton(onClick = { model.versions(state.versions.source) }) { Text("重新整理") }
+          TextButton(onClick = { model.versions(state.versions.source, state.versions.filter) }) { Text("重新整理") }
         } else if (state.account != null && state.pending == null) {
           TextButton(onClick = model::refresh) { Text("重新整理") }
           if (state.game == null) TextButton(onClick = model::logout) { Text("登出") }
@@ -109,7 +133,9 @@ private fun SaveHub(model: SaveHubModel) {
           state.game == null -> Games(model, state) {
             picker.launch(state.root?.let { Uri.parse(it) })
           }
-          else -> GameDetail(model, state, state.game)
+          else -> GameDetail(model, state, state.game) {
+            picker.launch(state.root?.let { Uri.parse(it) })
+          }
         }
       }
     }
@@ -195,8 +221,13 @@ private fun Games(model: SaveHubModel, state: Screen, pickRoot: () -> Unit) {
         Hint(account.server)
         HorizontalDivider()
         Heading("本機遊戲庫")
-        Hint(state.root?.let { DocumentsContract.getTreeDocumentId(Uri.parse(it)) }
+        Hint(state.root?.let(::treeDisplay)
           ?: "建議選擇內部儲存空間的 Games 資料夾。下載和還原需要寫入權限。")
+        if (state.rootAccess == RootAccess.REVOKED) {
+          Text("遊戲庫權限已失效，請重新授權原本的資料夾或更換目錄。", color = MaterialTheme.colorScheme.error)
+        } else if (state.rootAccess == RootAccess.READ_ONLY) {
+          Text("目前僅有讀取權限，下載或還原前請重新授權並允許寫入。", color = MaterialTheme.colorScheme.error)
+        }
         OutlinedButton(onClick = pickRoot) { Text(if (state.root == null) "選擇資料夾" else "重新授權或更換") }
         SavePathGuide()
       }
@@ -266,7 +297,7 @@ private fun AddDialog(game: Game?, dismiss: () -> Unit, submit: (String, Boolean
 }
 
 @Composable
-private fun GameDetail(model: SaveHubModel, state: Screen, game: Game) {
+private fun GameDetail(model: SaveHubModel, state: Screen, game: Game, pickRoot: () -> Unit) {
   var adding by rememberSaveable(game.id) { mutableStateOf(false) }
   var unbind by remember { mutableStateOf<Target?>(null) }
   LazyColumn(contentPadding = insets, verticalArrangement = spacing) {
@@ -277,7 +308,23 @@ private fun GameDetail(model: SaveHubModel, state: Screen, game: Game) {
         if (game.conflicts > 0) {
           Button(onClick = model::conflicts, modifier = Modifier.fillMaxWidth()) { Text("處理同步衝突") }
         }
+        if (game.hasMissingBlobs) {
+          Hint("伺服器最新版缺少部分存檔內容。可用這台裝置相同內容的檔案手動補傳，維持手動操作、不會自動重試。")
+          OutlinedButton(
+            onClick = model::repairMissing,
+            enabled = state.root != null && state.targets.any { it.hint != null },
+            modifier = Modifier.fillMaxWidth()
+          ) { Text("補傳遺失的存檔") }
+        }
         if (state.root == null) Hint("請先返回遊戲清單選擇本機遊戲庫。")
+        if (state.rootAccess == RootAccess.REVOKED || state.rootAccess == RootAccess.READ_ONLY) {
+          Text(
+            if (state.rootAccess == RootAccess.REVOKED) "遊戲庫權限已失效，請重新授權原本的資料夾。"
+            else "遊戲庫目前僅有讀取權限，下載或還原前請重新授權並允許寫入。",
+            color = MaterialTheme.colorScheme.error
+          )
+          OutlinedButton(onClick = pickRoot) { Text("重新授權遊戲庫") }
+        }
         if (state.targets.none { it.hint != null }) Hint("新增或選擇目標，再指定存檔位置。")
         state.scan?.let { scan ->
           HorizontalDivider()
@@ -388,6 +435,15 @@ private fun ChooseDirection(model: SaveHubModel, review: Review, chooseLocal: ()
           Hint(if (review.first.isNotEmpty()) "本機目標是空的，請先下載存檔，避免清空遠端進度。"
             else "本機沒有其他變更，建議下載遠端的新進度。")
         }
+        if (review.downloadRemoved.isNotEmpty()) {
+          Text(
+            "採用遠端將移除本機 ${review.downloadRemoved.size} 個檔案（含重新納入規則但遠端尚未收錄的檔案）：",
+            color = MaterialTheme.colorScheme.error
+          )
+          LazyColumn(Modifier.heightIn(max = 140.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+            items(review.downloadRemoved) { path -> Hint("本機移除　$path") }
+          }
+        }
         Button(onClick = { model.chooseRemote(review) }, modifier = Modifier.fillMaxWidth()) {
           Text("採用遠端 · 預覽下載")
         }
@@ -413,6 +469,7 @@ private fun ConfirmUpload(model: SaveHubModel, review: Review) {
     return
   }
   var confirmed by remember(review) { mutableStateOf(false) }
+  val needsConfirm = review.removed.isNotEmpty() || review.emptied.isNotEmpty()
   AlertDialog(
     onDismissRequest = model::back, title = { Text("確認上傳「${review.scan.game.name}」") },
     text = {
@@ -427,18 +484,24 @@ private fun ConfirmUpload(model: SaveHubModel, review: Review) {
           LazyColumn(Modifier.heightIn(max = 180.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
             items(review.removed) { path -> Hint("移除　$path") }
           }
+          Hint("若這些檔案先前被排除、最近才重新納入同步，請取消並改用「下載最新版」取得，避免從遠端移除。")
         }
-        if (review.emptied.isNotEmpty()) {
+        if (needsConfirm) {
+          val confirmLabel = if (review.emptied.isNotEmpty()) {
+            "我確認上傳的版本會清空目標「${review.emptied.joinToString("、")}」，並從遠端移除上述檔案"
+          } else {
+            "我確認上傳的版本要從遠端移除上述 ${review.removed.size} 個檔案"
+          }
           Row(verticalAlignment = Alignment.CenterVertically) {
             Checkbox(checked = confirmed, onCheckedChange = { confirmed = it })
-            Text("我確認上傳的版本會清空目標「${review.emptied.joinToString("、")}」", color = MaterialTheme.colorScheme.error)
+            Text(confirmLabel, color = MaterialTheme.colorScheme.error)
           }
         }
         Hint("請先關閉遊戲。上傳前會再次檢查本機存檔。")
       }
     },
     confirmButton = {
-      Button(onClick = { model.upload(review) }, enabled = review.emptied.isEmpty() || confirmed) { Text("確認上傳") }
+      Button(onClick = { model.upload(review) }, enabled = !needsConfirm || confirmed) { Text("確認上傳") }
     },
     dismissButton = { TextButton(onClick = model::back) { Text("取消") } }
   )
@@ -447,23 +510,72 @@ private fun ConfirmUpload(model: SaveHubModel, review: Review) {
 @Composable
 private fun Versions(model: SaveHubModel, list: VersionList, game: Game) {
   val local = list.source == Source.BACKUP
+  val trashed = !local && list.filter == HistoryFilter.TRASHED
   var publishing by remember(list, game.latestId) { mutableStateOf<Version?>(null) }
   LazyColumn(contentPadding = insets, verticalArrangement = spacing) {
     item {
-      Heading(if (local) "本機備份" else "歷史版本")
-      Hint(if (local) "保留最近 5 份還原前的備份，可離線使用。" else "選擇版本以比對差異。從這裡還原只會影響本機。")
+      Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+        Heading(if (local) "本機備份" else "歷史版本")
+        if (!local) {
+          Row(horizontalArrangement = spacing) {
+            for (tab in HistoryFilter.entries) {
+              FilterChip(
+                selected = list.filter == tab,
+                onClick = { if (list.filter != tab) model.versions(Source.HISTORY, tab) },
+                label = { Text(tab.label) }
+              )
+            }
+          }
+        }
+        val subtitle = when {
+          local -> "保留最近 5 份還原前的備份，可離線使用。"
+          list.filter == HistoryFilter.COMPLETED -> "選擇版本以比對差異。從這裡還原只會影響本機；釘選的版本不會被自動清理。"
+          list.filter == HistoryFilter.CONFLICTED ->
+            "列出尚未解決的衝突版本，僅含當時提交的目標，可還原本機或發布為最新版。"
+          else -> "寬限期內的淘汰或衝突落選版本，釘選即可救回至「已完成」分頁。"
+        }
+        Hint(subtitle)
+      }
     }
-    if (list.versions.isEmpty()) item { Panel { Hint(if (local) "尚無本機備份" else "尚無歷史版本") } }
+    if (list.versions.isEmpty()) {
+      val empty = when {
+        local -> "尚無本機備份"
+        list.filter == HistoryFilter.COMPLETED -> "尚無歷史版本"
+        list.filter == HistoryFilter.CONFLICTED -> "尚無保留中的衝突版本"
+        else -> "目前沒有待清理的版本"
+      }
+      item { Panel { Hint(empty) } }
+    }
     items(list.versions, key = { it.id }) { version ->
       Panel {
         if (!local && version.id == game.latestId) {
           Text("伺服器最新版", color = MaterialTheme.colorScheme.primary, fontWeight = FontWeight.Bold)
         }
+        if (!local && version.status == "conflicted") {
+          Text(
+            if (trashed) "衝突落選版本 · 寬限期內" else "衝突版本 · 僅含當時提交的目標",
+            color = MaterialTheme.colorScheme.error,
+            fontWeight = FontWeight.Medium
+          )
+        }
+        if (!local && version.pinned) {
+          Text("已釘選（不自動清理）", color = MaterialTheme.colorScheme.primary)
+        }
         Heading("${version.device} · ${version.count} 個檔案")
         version.savedAt?.let { Hint("存檔時間　${localTime(it)}") }
         Hint("${if (local) "備份" else "上傳"}時間　${localTime(version.time)}")
-        OutlinedButton(onClick = { model.preview(list.source, version.id) }) { Text("比對本機存檔") }
-        if (!local && game.latestId != null && version.id != game.latestId) {
+        version.purgeAt?.let { Hint("預計清理　${localTime(it)}") }
+        Row(horizontalArrangement = spacing) {
+          OutlinedButton(onClick = { model.preview(list.source, version.id) }) { Text("比對本機存檔") }
+          if (trashed) {
+            Button(onClick = { model.pin(version, true) }) { Text("釘選救回") }
+          } else if (!local) {
+            TextButton(onClick = { model.pin(version, !version.pinned) }) {
+              Text(if (version.pinned) "取消釘選" else "釘選")
+            }
+          }
+        }
+        if (!local && !trashed && game.latestId != null && version.id != game.latestId) {
           TextButton(onClick = { publishing = version }) { Text("發布為最新版") }
         }
       }
@@ -480,6 +592,7 @@ private fun Versions(model: SaveHubModel, list: VersionList, game: Game) {
           Heading("將發布的版本 · ${version.device}")
           version.savedAt?.let { Hint("存檔時間　${localTime(it)}") }
           Hint("上傳時間　${localTime(version.time)} · ${version.count} 個檔案")
+          Text("此版本未包含的同步目標會沿用目前最新版。")
           Text("其他裝置下次同步時會看到這個版本。本機存檔不會被修改。")
         }
       },
@@ -510,6 +623,9 @@ private fun ConfirmRestore(model: SaveHubModel, plan: RestorePlan) {
         Text("${plan.version.device} · ${localTime(plan.version.time)}")
         plan.version.savedAt?.let { Hint("存檔時間　${localTime(it)}") }
         Hint("套用目標　${plan.selected.joinToString("、") { it.target.key }}")
+        if (plan.source == Source.HISTORY && plan.version.status == "conflicted") {
+          Hint("此為衝突版本，僅會套用當時提交且本機已綁定的目標。")
+        }
         if (!latest) Hint("遠端與同步基準都會維持原狀。")
         if (latest && !plan.advanceBase) Hint("還有其他目標尚未同步，套用後請再比對一次。")
         if (changes.isEmpty()) {
@@ -527,6 +643,9 @@ private fun ConfirmRestore(model: SaveHubModel, plan: RestorePlan) {
             }
           }
           Hint("請先關閉遊戲。套用前會自動備份，保留最近 5 份。")
+          if (removed > 0) {
+            Hint("若曾將原排除的檔案重新納入同步規則，而此版本未收錄該檔案，套用時會將其從本機移除，請先核對移除清單。")
+          }
           if (destructive) {
             Row(verticalAlignment = Alignment.CenterVertically) {
               Checkbox(checked = confirmed, onCheckedChange = { confirmed = it })
@@ -559,7 +678,7 @@ private fun Recovery(model: SaveHubModel, job: RestoreJob, authorize: () -> Unit
       Heading("上次還原中斷")
       Text("同步已暫停。請先關閉遊戲，再復原上次操作前的存檔。")
       Hint("無法辨識的變更會保留在原處。復原後仍可從本機備份取回原始存檔。")
-      Hint("原遊戲庫　${DocumentsContract.getTreeDocumentId(Uri.parse(job.root))}")
+      Hint("原遊戲庫　${treeDisplay(job.root)}")
       Row(verticalAlignment = Alignment.CenterVertically) {
         Checkbox(checked = confirmed, onCheckedChange = { confirmed = it })
         Text("已關閉遊戲，同意回復已寫入和未寫完的存檔")
