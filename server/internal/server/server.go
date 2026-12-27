@@ -111,7 +111,7 @@ func (s *Server) routes() []route {
 		{"POST /api/v1/conflicts/{conflictId}/resolve", false, s.resolveConflict},
 		{"GET /api/v1/health", true, s.health},
 		{"GET /api/v1/health/ready", true, s.ready},
-	}
+	}, s.catalogRoutes()...)
 }
 
 func (s *Server) Handler() http.Handler {
