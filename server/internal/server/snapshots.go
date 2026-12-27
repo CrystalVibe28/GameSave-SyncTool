@@ -269,9 +269,6 @@ func (s *Server) createSnapshot(w http.ResponseWriter, r *request) error {
 	digest := sha256.Sum256(canonical)
 
 	ctx := r.Context()
-	// 在取得 DB 連線前先讀取進行中上傳預留量，避免與持有 per-user 配額鎖的 PUT 互等連線池
-	snapHashes, snapSizes := collectSnapshotBlobSizes(in.Targets)
-	inFlight := s.quota.inFlightExcluding(r.userID, snapSizes)
 	status := 200
 	out := createResponse{MaxUploadBytes: s.cfg.MaxUploadBytes, MissingBlobHashes: []string{}}
 	err = s.tx(ctx, func(tx pgx.Tx) error {
@@ -336,7 +333,7 @@ func (s *Server) createSnapshot(w http.ResponseWriter, r *request) error {
 			// 只為補傳遺失的 blob：裝置內容就是最新版，舊 base 不該讓修復變成衝突
 			base = g.latest
 		}
-		if err := s.checkSnapshotQuota(ctx, tx, r.userID, snapHashes, snapSizes, inFlight); err != nil {
+		if err := s.checkSnapshotQuota(ctx, tx, r.userID, in.Targets); err != nil {
 			return err
 		}
 

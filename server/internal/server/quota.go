@@ -99,24 +99,10 @@ func (u *userQuotaState) pendingOtherLocked(excludeHash string, partSizes map[st
 }
 
 func (q *quotaTracker) inFlightBytes(userID string) int64 {
-	return q.inFlightExcluding(userID, nil)
-}
-
-func (q *quotaTracker) inFlightExcluding(userID string, exclude map[string]int64) int64 {
 	u := q.user(userID)
 	u.mu.Lock()
 	defer u.mu.Unlock()
-	var total int64
-	for h, n := range u.inFlight {
-		if _, skip := exclude[h]; skip {
-			continue
-		}
-		if total > math.MaxInt64-n {
-			return math.MaxInt64
-		}
-		total += n
-	}
-	return total
+	return u.reservedOtherLocked("")
 }
 
 type quotaReservation struct {
@@ -427,8 +413,10 @@ func collectSnapshotBlobSizes(targets []snapshotTarget) ([]string, map[string]in
 
 // checkSnapshotQuota 在建立 pending snapshot 前預檢所有去重新增 blob 是否會超過配額。
 // 已存在於 blobs 的 hash（含 missing = true 待修復）不重複扣算；新增為 0 時直接放行。
-// inFlight 必須在進入 DB transaction 之前先計算，避免已佔用 DB 連線時再等待 per-user 配額鎖造成連線池互等。
-func (s *Server) checkSnapshotQuota(ctx context.Context, tx pgx.Tx, userID string, hashes []string, sizes map[string]int64, inFlight int64) error {
+// 預檢僅依交易內已入庫的 usedBytes 判斷，不加計可能過期的記憶體 inFlight（也不取得 u.mu），
+// 避免與 DB 連線池互等，或因其他上傳於等待鎖期間完成而重複扣算誤回 403；並發上傳由 PUT 預留與提交複驗把關。
+func (s *Server) checkSnapshotQuota(ctx context.Context, tx pgx.Tx, userID string, targets []snapshotTarget) error {
+	hashes, sizes := collectSnapshotBlobSizes(targets)
 	if len(hashes) == 0 {
 		return nil
 	}
@@ -480,7 +468,7 @@ func (s *Server) checkSnapshotQuota(ctx context.Context, tx pgx.Tx, userID strin
 	if needed == 0 {
 		return nil
 	}
-	if exceedsQuota(quotaBytes, usedBytes, inFlight, needed) {
+	if exceedsQuota(quotaBytes, usedBytes, 0, needed) {
 		return errQuotaExceeded
 	}
 	return nil
