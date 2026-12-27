@@ -50,6 +50,8 @@
 - `.savehub` excluded。
 - offline change creates pending job。
 - restore creates backup。
+- restoring one file changes only that file, keeps the base, and waits for the user before uploading。
+- lost create / complete / publish response is retried with the original request, also after restart, without overwriting newer remote progress。
 - conflict shows both versions.
 
 ## Android Tests
@@ -58,6 +60,7 @@
 - user can select local game library root。
 - manual upload / download works。
 - app does not require `/Android/data`。
+- restoring one historical file changes only that `(targetKey, path)`, keeps the base, and does not publish。
 
 ## Large File Scenario
 

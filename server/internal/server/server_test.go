@@ -10,6 +10,8 @@ import (
 	"strings"
 	"testing"
 	"uuid"
+
+	"savehub/server/internal/blobstore"
 )
 
 // 契約與實作的端點必須一致。
@@ -334,6 +336,40 @@ func TestHeadAndGetDiskConsistency(t *testing.T) {
 	c.send("HEAD", "/api/v1/blobs/"+h, nil).want(200)
 	if r := c.send("GET", "/api/v1/blobs/"+h, nil).want(200); string(r.raw) != content {
 		t.Fatalf("repaired content = %q", r.raw)
+	}
+}
+
+// 讀取發現檔案異常時若有上傳持鎖，檔案可能即將或剛剛補好，不可標記遺失。
+func TestReadDoesNotMarkBlobBeingRepaired(t *testing.T) {
+	e := newEnv(t)
+	e.user("alice")
+	c := e.login("alice", "pc")
+	content := "repair-race"
+	h, uid := sum(content), e.userID("alice")
+	c.put(content).want(204)
+	path := filepath.Join(e.dir, uid, h[:2], h)
+
+	for name, damage := range map[string]func() error{
+		"missing":   func() error { return os.Remove(path) },
+		"truncated": func() error { return os.Truncate(path, 1) },
+	} {
+		if err := damage(); err != nil {
+			t.Fatal(err)
+		}
+		unlock, ok := e.blobs.TryLock(blobstore.Key{User: uid, Hash: h})
+		if !ok {
+			t.Fatal("blob unexpectedly locked")
+		}
+		c.send("GET", "/api/v1/blobs/"+h, nil).want(404, "blob_not_found")
+		c.send("HEAD", "/api/v1/blobs/"+h, nil).want(404)
+		if err := os.WriteFile(path, []byte(content), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		unlock()
+		if e.count(`SELECT count(*) FROM blobs WHERE missing`) != 0 {
+			t.Fatalf("%s: read marked a blob that was being repaired", name)
+		}
+		c.send("GET", "/api/v1/blobs/"+h, nil).want(200)
 	}
 }
 
