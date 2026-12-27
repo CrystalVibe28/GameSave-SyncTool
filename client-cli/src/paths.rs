@@ -52,6 +52,25 @@ impl DataPaths {
         let xdg_runtime = std::env::var_os("XDG_RUNTIME_DIR").map(PathBuf::from);
         resolve_daemon_socket_with(xdg_runtime.as_deref(), &self.root)
     }
+
+    /// 依優先序解析 `savehubd` 本機控制 socket 路徑：
+    /// `--socket` > `SAVEHUB_DAEMON_SOCKET` > `$XDG_RUNTIME_DIR/savehub/savehubd.sock` > `<data_dir>/savehubd.sock`。
+    pub fn resolve_daemon_socket(&self, override_socket: Option<&Path>) -> Result<PathBuf, String> {
+        let env_socket = std::env::var_os("SAVEHUB_DAEMON_SOCKET").map(PathBuf::from);
+        let xdg_runtime = std::env::var_os("XDG_RUNTIME_DIR").map(PathBuf::from);
+        let home = std::env::var_os("HOME").map(PathBuf::from);
+        let cwd = std::env::current_dir().map_err(|e| format!("無法取得目前工作目錄：{e}"))?;
+        let path = resolve_daemon_socket_override_with(
+            override_socket,
+            env_socket.as_deref(),
+            xdg_runtime.as_deref(),
+            &self.root,
+            home.as_deref(),
+            &cwd,
+        );
+        validate_unix_socket_path(&path)?;
+        Ok(path)
+    }
 }
 
 /// 依優先序解析資料目錄：`--data-dir` > `SAVEHUB_DATA_DIR` > `$XDG_DATA_HOME/savehub` > `$HOME/.local/share/savehub`。
@@ -85,6 +104,44 @@ pub fn resolve_daemon_socket_with(xdg_runtime_dir: Option<&Path>, data_root: &Pa
     } else {
         lexical_clean(&data_root.join("savehubd.sock"))
     }
+}
+
+/// 依完整優先序解析 daemon IPC socket 路徑（含 `--socket` 與 `SAVEHUB_DAEMON_SOCKET`）。
+pub fn resolve_daemon_socket_override_with(
+    override_socket: Option<&Path>,
+    env_socket: Option<&Path>,
+    xdg_runtime_dir: Option<&Path>,
+    data_root: &Path,
+    home: Option<&Path>,
+    cwd: &Path,
+) -> PathBuf {
+    if let Some(sock) = override_socket.filter(|p| !p.as_os_str().is_empty()) {
+        return normalize_path_with(sock, home, cwd);
+    }
+    if let Some(sock) = env_socket.filter(|p| !p.as_os_str().is_empty()) {
+        return normalize_path_with(sock, home, cwd);
+    }
+    resolve_daemon_socket_with(xdg_runtime_dir, data_root)
+}
+
+/// 檢查 Unix domain socket 路徑長度（Linux `sockaddr_un.sun_path` 上限為 108 位元組含結尾 NUL）。
+pub fn validate_unix_socket_path(path: &Path) -> Result<(), String> {
+    if path.as_os_str().is_empty() {
+        return Err("Unix socket 路徑不可為空".into());
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        const MAX_UNIX_SOCKET_BYTES: usize = 104;
+        let len = path.as_os_str().as_bytes().len();
+        if len > MAX_UNIX_SOCKET_BYTES {
+            return Err(format!(
+                "Unix socket 路徑過長（{len} 位元組，上限 {MAX_UNIX_SOCKET_BYTES} 位元組）：{}。請以 --socket 或 SAVEHUB_DAEMON_SOCKET 指定較短路徑。",
+                path.display()
+            ));
+        }
+    }
+    Ok(())
 }
 
 /// 將使用者輸入的同步目標路徑轉成乾淨的絕對路徑（展開 `~` 並處理相對路徑，但不追蹤符號連結）。
@@ -141,29 +198,42 @@ pub fn lexical_clean(path: &Path) -> PathBuf {
     }
 }
 
-/// 建立並驗證私有目錄（拒絕 symlink，Unix 上強制 `0700`）。
+/// 建立並驗證私有目錄（拒絕 symlink，Unix 上驗證擁有者並強制 `0700`）。
 pub fn ensure_private_dir(dir: &Path) -> Result<(), String> {
     match fs::symlink_metadata(dir) {
         Ok(meta) => {
             if meta.file_type().is_symlink() {
-                return Err(format!("拒絕使用符號連結作為資料目錄：{}", dir.display()));
+                return Err(format!("拒絕使用符號連結作為私有目錄：{}", dir.display()));
             }
             if !meta.is_dir() {
-                return Err(format!("資料目錄路徑不是資料夾：{}", dir.display()));
+                return Err(format!("私有目錄路徑不是資料夾：{}", dir.display()));
+            }
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::MetadataExt;
+                let euid = unsafe { libc::geteuid() };
+                if meta.uid() != euid {
+                    return Err(format!(
+                        "拒絕使用非目前使用者擁有的私有目錄：{}（擁有者 uid={}，目前 euid={}）",
+                        dir.display(),
+                        meta.uid(),
+                        euid
+                    ));
+                }
             }
         }
         Err(e) if e.kind() == io::ErrorKind::NotFound => {
             create_dir_0700(dir)?;
         }
         Err(e) => {
-            return Err(format!("無法檢查資料目錄 {}：{e}", dir.display()));
+            return Err(format!("無法檢查私有目錄 {}：{e}", dir.display()));
         }
     }
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
         fs::set_permissions(dir, fs::Permissions::from_mode(0o700))
-            .map_err(|e| format!("無法設定資料目錄 {} 權限為 0700：{e}", dir.display()))?;
+            .map_err(|e| format!("無法設定私有目錄 {} 權限為 0700：{e}", dir.display()))?;
     }
     Ok(())
 }
@@ -234,7 +304,10 @@ impl InstanceLock {
                     || err.raw_os_error() == Some(libc::EAGAIN);
                 if busy {
                     return Err(
-                        "另一個 SaveHub 程序正在使用同一個資料目錄（例如前景 watch 或其他同步指令）。請等待其結束，或先停止 watch 後再執行。"
+                        "另一個 SaveHub 程序（例如 `savehubd` 常駐服務、前景 `savehub watch` 或其他同步指令）正在使用同一個資料目錄。\n\
+                         為避免同時寫入 SQLite、競爭存檔或重複換發 refresh token，無法並發執行。\n\
+                         若 `savehubd` 正在執行，請改用 `savehub daemon status` / `savehub daemon sync`；\n\
+                         需要執行互動式指令（如登入、還原或解決衝突）時，請先執行 `savehub daemon stop`（或 `systemctl --user stop savehubd`）。"
                             .into(),
                     );
                 }
@@ -242,6 +315,43 @@ impl InstanceLock {
             }
         }
         Ok(Self { _file: file })
+    }
+
+    /// 以非阻塞方式檢查鎖定檔目前是否正被其他程序持有（不建立新檔案，也不干擾既有程序）。
+    pub fn is_held(lock_path: &Path) -> bool {
+        let meta = match fs::symlink_metadata(lock_path) {
+            Ok(m) if !m.file_type().is_symlink() && m.is_file() => m,
+            _ => return false,
+        };
+        let _ = meta;
+        let mut opts = OpenOptions::new();
+        opts.read(true).write(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.custom_flags(libc::O_NOFOLLOW);
+        }
+        let Ok(file) = opts.open(lock_path) else {
+            return false;
+        };
+        #[cfg(unix)]
+        {
+            use std::os::unix::io::AsRawFd;
+            let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
+            if rc != 0 {
+                let err = io::Error::last_os_error();
+                return err.kind() == io::ErrorKind::WouldBlock
+                    || err.raw_os_error() == Some(libc::EWOULDBLOCK)
+                    || err.raw_os_error() == Some(libc::EAGAIN);
+            }
+            let _ = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_UN) };
+            false
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = file;
+            false
+        }
     }
 }
 
