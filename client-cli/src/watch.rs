@@ -660,7 +660,9 @@ pub(crate) fn run_with_sink(
         let paths_by_game = group_watch_paths(ctx.engine.watch_paths()?);
         let mut realtime = watch_dir.is_some();
         for game in &games {
-            if !should_watch_game(ctx, game, &paths_by_game, config.include_disabled) {
+            let named = requests.games.contains(&game.id);
+            let watched = should_watch_game(ctx, game, &paths_by_game, config.include_disabled);
+            if !named && !watched {
                 continue;
             }
             if game.is_archived() {
@@ -708,12 +710,12 @@ pub(crate) fn run_with_sink(
                 sink.emit(&WatchEvent::Stopping);
                 return stopped(config.once, last.len(), once_err);
             }
-            // 具名同步可略過 auto_sync，但封存期間仍不可上傳或下載。
-            if game.is_archived() {
-                continue;
-            }
             let named = requests.games.contains(&game.id);
-            if !named && !should_watch_game(ctx, game, &paths_by_game, config.include_disabled) {
+            if !may_sync_game(
+                game,
+                named,
+                should_watch_game(ctx, game, &paths_by_game, config.include_disabled),
+            ) {
                 continue;
             }
             let forced = named || requests.sync_all;
@@ -898,6 +900,11 @@ fn should_watch_game(
         .store
         .game(&game.id)
         .is_ok_and(|row| row.auto_sync)
+}
+
+/// 具名同步可略過 `auto_sync`，但封存期間一般與具名同步都不可上傳或下載。
+fn may_sync_game(game: &Game, named: bool, watched: bool) -> bool {
+    !game.is_archived() && (named || watched)
 }
 
 #[cfg(unix)]
@@ -1217,5 +1224,28 @@ mod tests {
         };
         assert_ne!(remote_marker(&make(false)), remote_marker(&make(true)));
         assert_eq!(remote_marker(&make(true)), remote_marker(&make(true)));
+    }
+
+    #[test]
+    fn named_and_watched_sync_both_stop_when_archived() {
+        let archived = Game {
+            id: "g1".into(),
+            name: "game".into(),
+            config_version: 1,
+            latest: None,
+            open_conflict_count: 0,
+            has_missing_blobs: false,
+            deleted_at: None,
+            archived_at: Some(jiff::Timestamp::UNIX_EPOCH),
+        };
+        let open = Game {
+            archived_at: None,
+            ..archived.clone()
+        };
+        assert!(!may_sync_game(&archived, true, true), "具名同步也不可寫入封存遊戲");
+        assert!(!may_sync_game(&archived, false, true));
+        assert!(may_sync_game(&open, true, false), "未封存的具名同步可略過 auto_sync");
+        assert!(may_sync_game(&open, false, true));
+        assert!(!may_sync_game(&open, false, false));
     }
 }

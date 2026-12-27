@@ -210,10 +210,14 @@ fn respond(line: &str, ctx: &AppContext, control: &WatchControl) -> Result<Value
         DaemonCommand::Status => status(ctx, control),
         DaemonCommand::Sync { games } => {
             let known = bound_games(ctx)?;
-            let ids = games
+            let selected = games
                 .iter()
-                .map(|query| Ok(resolve_game_from_list(&known, query)?.id))
+                .map(|query| resolve_game_from_list(&known, query))
                 .collect::<Result<Vec<_>, CliError>>()?;
+            if let Some(game) = selected.iter().find(|game| game.is_archived()) {
+                return Err(crate::app::archived_error(game));
+            }
+            let ids = selected.into_iter().map(|game| game.id).collect();
             control.request_sync(ids);
             Ok(json!({ "queued": true }))
         }
@@ -245,6 +249,7 @@ fn status(ctx: &AppContext, control: &WatchControl) -> Result<Value, CliError> {
                 "id": g.id,
                 "name": g.name,
                 "autoSync": ctx.engine.store.game(&g.id)?.auto_sync,
+                "archived": g.is_archived(),
                 "status": ctx.engine.status(&g.id),
             }))
         })
@@ -348,7 +353,11 @@ fn print_status(result: &Value) {
             "  - {} ({})：{}{}",
             game["name"].as_str().unwrap_or_default(),
             game["id"].as_str().unwrap_or_default(),
-            describe(&game["status"]),
+            if game["archived"] == true {
+                "已封存，暫停同步".into()
+            } else {
+                describe(&game["status"])
+            },
             if game["autoSync"] == false { "（自動同步已關閉）" } else { "" }
         );
     }
@@ -460,6 +469,35 @@ mod tests {
     }
 
     #[test]
+    fn named_sync_refuses_archived_games() {
+        let dir = private_dir();
+        let ctx = context(dir.path());
+        let game = json!([{
+            "id": "g1", "name": "Hollow Knight", "configVersion": 1, "latest": null,
+            "openConflictCount": 0, "deletedAt": null, "archivedAt": "2026-12-27T01:00:00Z"
+        }]);
+        ctx.engine.store.set_setting("games", &game.to_string()).unwrap();
+        ctx.engine.store.set_path("g1", "t1", "/saves/g1", "{}").unwrap();
+        let control = WatchControl::default();
+        let own = data_dir_id(&ctx.paths);
+        let err = respond(
+            &json!(Request {
+                data_dir: own,
+                command: DaemonCommand::Sync {
+                    games: vec!["Hollow Knight".into()],
+                },
+            })
+            .to_string(),
+            &ctx,
+            &control,
+        )
+        .unwrap_err();
+        assert_eq!(err.code, crate::cli::exit_code::ACTION_REQUIRED);
+        assert!(err.message.contains("已封存"));
+        assert!(!control.stopping());
+    }
+
+    #[test]
     fn status_over_socket_lists_bound_games_without_credentials() {
         let dir = private_dir();
         let ctx = context(dir.path());
@@ -483,6 +521,7 @@ mod tests {
         let reply: Value = serde_json::from_str(&reply).unwrap();
         assert_eq!(reply["result"]["games"][0]["name"], "Hollow Knight");
         assert_eq!(reply["result"]["games"][0]["autoSync"], true);
+        assert_eq!(reply["result"]["games"][0]["archived"], false);
         assert_eq!(reply["result"]["games"][0]["status"], Value::Null);
         assert_eq!(reply["result"]["changeDetection"], "polling");
     }

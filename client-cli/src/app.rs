@@ -2748,7 +2748,7 @@ fn unsupported_or(err: CoreError, feature: &str) -> CliError {
     }
 }
 
-fn archived_error(game: &Game) -> CliError {
+pub(crate) fn archived_error(game: &Game) -> CliError {
     CliError::action_required(format!(
         "遊戲「{}」已封存，不會上傳或下載。\n\
          - 恢復同步：savehub game unarchive {}\n\
