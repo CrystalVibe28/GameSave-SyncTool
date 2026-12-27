@@ -7,7 +7,7 @@ use std::sync::{Arc, Mutex, MutexGuard};
 
 use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
-use serde_json::json;
+use serde_json::{Value, json};
 use uuid::Uuid;
 
 use crate::api::{Api, Game, Summary, SyncTarget, normalize_server};
@@ -71,6 +71,15 @@ pub enum Source {
     Backup { id: String },
 }
 
+/// 歷史版本中的一個檔案；`path` 是該版本清單中的路徑，檔案目標固定為 `.`。
+#[derive(Clone, Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FileSource {
+    pub snapshot_id: String,
+    pub target_key: String,
+    pub path: String,
+}
+
 #[derive(Debug, Serialize)]
 pub struct Preview {
     /// 使用者看到的本機內容；執行時不同就拒絕。
@@ -117,6 +126,14 @@ fn local_target(row: &PathRow, target: &SyncTarget) -> Result<Target> {
         path: row.path.clone(),
         rules: Rules::new(&target.include_patterns, &target.exclude_patterns)?,
     })
+}
+
+/// Server 明確拒絕，操作沒有生效。代理的錯誤頁（`http_*`）不能證明這點；413 除外，請求過大時不會送達。
+fn rejected(e: &Error) -> bool {
+    matches!(e, Error::Api { status, code, .. }
+        if (400..500).contains(status)
+            && ![401, 408, 429].contains(status)
+            && (*status == 413 || !code.starts_with("http_")))
 }
 
 fn covered(target: &Target, files: &Files) -> Option<Vec<FileEntry>> {
@@ -357,20 +374,48 @@ impl Engine {
         Err(Error::Invalid("檔案持續變動，稍後會再試".into()))
     }
 
-    /// 上次的 complete 沒有收到回應時，先確認結果；否則自己的上傳會被當成別人的變更而衝突。
+    /// 上次的上傳沒有收到回應時，先原樣重送以確認結果。否則自己的上傳會被當成別人的變更而衝突；
+    /// 換路徑之後才確認，還會把舊位置的內容記成新位置的 base。
     fn finish_pending(&self, game_id: &str) -> Result<()> {
-        let Some(pending) = self.store.game(game_id)?.pending else {
-            return Ok(());
+        let result = match self.store.game(game_id)?.pending {
+            None => return Ok(()),
+            Some(Pending::Create { request, files }) => self.resend_create(game_id, request, &files),
+            Some(Pending::Complete { snapshot_id, files }) => self.complete(game_id, &snapshot_id, &files),
         };
-        self.complete(game_id, &pending)
+        match result {
+            // 那次上傳沒有生效，已不再保存；接著依目前狀態重新判斷
+            Err(e) if rejected(&e) => Ok(()),
+            result => result,
+        }
     }
 
-    fn complete(&self, game_id: &str, pending: &Pending) -> Result<()> {
-        match self.api.complete(&pending.snapshot_id) {
-            Ok(()) => {
-                let bases = self.bases(game_id, &pending.files)?;
-                self.store.finish(game_id, &bases, Some(&pending.snapshot_id), None)
-            }
+    /// 被拒絕的上傳不再重送；結果不明時保留到下次確認。
+    fn drop_rejected<T>(&self, game_id: &str, result: Result<T>) -> Result<T> {
+        if result.as_ref().is_err_and(rejected) {
+            self.store.set_pending(game_id, None)?;
+        }
+        result
+    }
+
+    fn resend_create(&self, game_id: &str, request: Value, files: &Files) -> Result<()> {
+        let created = self.drop_rejected(game_id, self.api.create_snapshot(game_id, request))?;
+        if created.status == "completed" {
+            return self.uploaded(game_id, &created.snapshot_id, files);
+        }
+        // 還沒成為最新版。檔案可能已改變，清空的確認也可能過期，因此放棄它，從不變的 base 重新掃描上傳
+        let _ = self.api.fail(&created.snapshot_id);
+        self.store.set_pending(game_id, None)
+    }
+
+    /// 上傳已成立：以當時的本機內容作為 base，並清除 pending。
+    fn uploaded(&self, game_id: &str, snapshot_id: &str, files: &Files) -> Result<()> {
+        self.store
+            .finish(game_id, &self.bases(game_id, files)?, Some(snapshot_id), None)
+    }
+
+    fn complete(&self, game_id: &str, snapshot_id: &str, files: &Files) -> Result<()> {
+        match self.api.complete(snapshot_id) {
+            Ok(()) => self.uploaded(game_id, snapshot_id, files),
             Err(Error::Api {
                 code,
                 conflict_id: Some(id),
@@ -380,10 +425,10 @@ impl Engine {
                 self.store.set_pending(game_id, None)
             }
             // 已失敗、已清除或缺少 blob：放棄這次；缺檔不可靜默重試，否則會反覆建立同樣失敗的版本
-            Err(Error::Api { status, code, .. }) if (400..500).contains(&status) && ![401, 408, 429].contains(&status) => {
-                let _ = self.api.fail(&pending.snapshot_id);
+            Err(e) if rejected(&e) => {
+                let _ = self.api.fail(snapshot_id);
                 self.store.set_pending(game_id, None)?;
-                if code == "snapshot_blobs_missing" {
+                if e.code() == "snapshot_blobs_missing" {
                     return Err(Error::Invalid(
                         "伺服器仍缺少部分檔案，請讓持有這些檔案且已綁定路徑的裝置同步或補傳".into(),
                     ));
@@ -755,23 +800,23 @@ impl Engine {
             .iter()
             .map(|(key, entries)| json!({ "key": key, "entries": entries, "confirmEmpty": entries.is_empty() }))
             .collect();
-        let created = self.api.create_snapshot(
-            &game.id,
-            json!({
-                "operationId": Uuid::new_v4().to_string(),
-                "baseSnapshotId": base_id,
-                "configVersion": game.config_version,
-                "targets": targets,
-            }),
-        )?;
+        let request = json!({
+            "operationId": Uuid::new_v4().to_string(),
+            "baseSnapshotId": base_id,
+            "configVersion": game.config_version,
+            "targets": targets,
+        });
+        let pending = Pending::Create {
+            request: request.clone(),
+            files: local.clone(),
+        };
+        self.store.set_pending(&game.id, Some(&pending))?;
+        let created = self.drop_rejected(&game.id, self.api.create_snapshot(&game.id, request))?;
         if created.status == "completed" {
-            return self.store.finish(
-                &game.id,
-                &self.bases(&game.id, local)?,
-                Some(&created.snapshot_id),
-                None,
-            );
+            return self.uploaded(&game.id, &created.snapshot_id, local);
         }
+        // 已收到回應且還沒完成；上傳中斷時會重新掃描，不需要重送這一筆
+        self.store.set_pending(&game.id, None)?;
         let mut missing = created.missing_blob_hashes;
         let total = missing.len();
         for b in bound {
@@ -807,12 +852,12 @@ impl Engine {
                 missing.len()
             )));
         }
-        let pending = Pending {
-            snapshot_id: created.snapshot_id,
+        let pending = Pending::Complete {
+            snapshot_id: created.snapshot_id.clone(),
             files: local.clone(),
         };
         self.store.set_pending(&game.id, Some(&pending))?;
-        self.complete(&game.id, &pending)
+        self.complete(&game.id, &created.snapshot_id, local)
     }
 
     /// 最新版缺 blob、但本機與遠端沒有一般變更時的安全補傳。
@@ -979,18 +1024,115 @@ impl Engine {
                 }
             })?;
             local.extend(after);
-            let at_base = bound.iter().all(|b| {
-                b.base
-                    .as_deref()
-                    .is_some_and(|base| same(&b.target.covered(base), &local[&b.target.key]))
-            });
-            self.store.finish(game_id, &[], None, (!at_base).then_some(&local))?;
-            self.prune(game_id)
+            self.hold(game_id, &bound, &local)
         })
     }
 
+    /// 記錄只還原到本機之後的內容，不改動 base。內容與 base 相同時不需要等待使用者上傳。
+    fn hold(&self, game_id: &str, bound: &[Bound], local: &Files) -> Result<()> {
+        let at_base = bound.iter().all(|b| {
+            b.base
+                .as_deref()
+                .is_some_and(|base| same(&b.target.covered(base), &local[&b.target.key]))
+        });
+        self.store.finish(game_id, &[], None, (!at_base).then_some(local))?;
+        self.prune(game_id)
+    }
+
+    /// 只換掉 `source` 這個檔案的變動。連同目前的綁定、本機內容，以及代表這次選擇與本機內容的 token 一起回傳。
+    fn pick(&self, game_id: &str, source: &FileSource) -> Result<(Vec<Bound>, Files, Change, String)> {
+        let refuse = |why: &str| Error::Invalid(format!("無法還原「{}」：{why}", source.path));
+        // 只換一個檔案解決不了新舊混合的內容，也不可藉此恢復同步
+        if self.interrupted(game_id)?.is_some() {
+            return Err(refuse("請先選擇中斷後要使用的存檔"));
+        }
+        let bound = self.bound(game_id)?;
+        let local = self.scan_all(&bound)?;
+        let target = bound.iter().map(|b| &b.target).find(|t| t.key == source.target_key);
+        let target = target.ok_or_else(|| refuse("這台裝置沒有設定它的位置"))?.clone();
+        let snapshot = self.api.snapshot(&source.snapshot_id)?;
+        if snapshot.game_id != game_id {
+            return Err(refuse("這個版本不屬於這款遊戲"));
+        }
+        let files = snapshot.files().remove(&target.key).unwrap_or_default();
+        let entry = files.into_iter().find(|e| e.path == source.path);
+        let entry = entry.ok_or_else(|| refuse("這個版本沒有這個檔案"))?;
+        if !target.covers(&entry) {
+            return Err(refuse("它已被過濾規則排除"));
+        }
+        let seen = json!([source.snapshot_id, target.key, target.path, entry, token(&local)]).to_string();
+        let mine = local[&target.key].clone();
+        let mut after = mine.clone();
+        // 採用本機的大小寫，才不會改名或多出只差大小寫的目錄
+        match after.iter().position(|e| fold(&e.path) == fold(&entry.path)) {
+            Some(i) => {
+                after[i] = FileEntry {
+                    path: mine[i].path.clone(),
+                    ..entry
+                }
+            }
+            None => after.push(entry),
+        }
+        align_dirs(&mut after);
+        // 需要移除其他檔案才放得下時（檔案與目錄同名）在此拒絕
+        target.check(&after)?;
+        let change = Change {
+            target,
+            local: mine,
+            remote: after,
+        };
+        Ok((bound, local, change, hash_bytes(seen.as_bytes())))
+    }
+
+    /// 預覽只還原一個檔案的變動；已與本機相同時沒有任何變動。
+    pub fn preview_file(&self, game_id: &str, source: &FileSource) -> Result<Preview> {
+        let game_lock = self.game_lock(game_id);
+        let _guard = lock(&game_lock);
+        let (_, _, change, token) = self.pick(game_id, source)?;
+        let diff = diff(&change.local, &change.remote);
+        Ok(Preview {
+            token,
+            targets: [(change.target.key, diff)].into(),
+        })
+    }
+
+    /// 只把一個檔案還原到本機，不改動 base 與其他檔案。`seen` 是同一個 `source` 的 `preview_file` token。
+    ///
+    /// 之後與還原整個版本相同：所有目前的內容（包含其他尚未上傳的變更）等到檔案再次改變，
+    /// 或使用者以 `upload_held` 確認後才上傳，也不會被遠端新版覆蓋。
+    pub fn restore_file(&self, game_id: &str, source: &FileSource, seen: &str) -> Result<Status> {
+        self.run(game_id, None, || {
+            let (bound, mut local, change, token) = self.pick(game_id, source)?;
+            if token != seen {
+                return Err(Error::LocalChanged);
+            }
+            // 沒有還原任何內容，不可讓其他尚未上傳的變更停下來等待
+            if same(&change.local, &change.remote) {
+                return Ok(());
+            }
+            local.insert(change.target.key.clone(), change.remote.clone());
+            self.apply(game_id, vec![change], "restore", &mut |_, entry, to| {
+                self.api.download(entry, to)
+            })?;
+            self.hold(game_id, &bound, &local)
+        })
+    }
+
+    /// 結果不明時記住第一次的 `expected_latest`，使用者再次發布同一版本時沿用：那次已成功就得到原結果，
+    /// 沒成功而最新版已改變就被拒絕，不會蓋掉之後的新進度。使用者看到的是失敗，因此不自行重送。
     pub fn publish(&self, game_id: &str, snapshot_id: &str, expected_latest: &str) -> Result<Status> {
-        self.run(game_id, None, || self.api.publish(snapshot_id, expected_latest))
+        self.run(game_id, None, || {
+            let expected = match self.store.game(game_id)?.publishing {
+                Some((id, expected)) if id == snapshot_id => expected,
+                _ => expected_latest.into(),
+            };
+            self.store.set_publishing(game_id, Some((snapshot_id, expected.as_str())))?;
+            let result = self.api.publish(snapshot_id, &expected);
+            if result.is_ok() || result.as_ref().is_err_and(rejected) {
+                self.store.set_publishing(game_id, None)?;
+            }
+            result
+        })
     }
 
     pub fn conflict(&self, id: &str) -> Result<ConflictView> {

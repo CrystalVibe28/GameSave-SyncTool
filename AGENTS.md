@@ -53,9 +53,17 @@
 - `docs/e2ee-evaluation`：Roadmap Phase 6 端對端加密（E2EE）評估文件與架構成本分析。
 - `fix/server-snapshot-integrity`：修正 server 的 snapshot 連結與重送、路徑與 glob 防護、衝突版本救回，以及遺失 blob 的回報。
 - `t3/ci-platform-delivery`：補齊 Windows、Android、Go 與 Linux CLI 的 Forgejo 手動 workflow、封裝設定與發行維護文件；並依審查修正 JDK 17、Rust E2E、映像檢查、站內 artifact 與 Windows NSIS job。
+- `feat/nas-monitoring`：實作 NAS 定期完整性巡檢、可選 HTTPS Webhook 告警、稽核事件與維運指標。
 - `t3/websocket-live-notifications`：server 以 WebSocket 推送資料變更提示（PostgreSQL 觸發器、契約、ADR-019 與操作說明），輪詢仍為必要的 fallback。
 - `t3/android-save-path-guide`：在 Android 遊戲庫接上可展開的 Winlator / mtool 選路引導，並修正計劃文件中路徑教學的歸屬。
 - `fix/blob-reliability`：修復 blob 分段續傳卡死、上下載協定對齊、pending 續期與 GC 刪檔可靠性。
 - `t3/blob-reliability-review`：依複審修正 `fix/blob-reliability` 的短寫進度、刪檔目錄同步與未登記落盤檔案。
+- `t3/rust-sync-restore-safety`：Rust core 的建立、完成與發布在回應遺失後沿用原請求確認結果，並新增歷史版本的單檔預覽與本機還原 API。
 - `fix/missing-blob-repair`：實作跨端最新版遺失 blob 的安全補傳、輪詢標記與手動提示。
+- `feat/storage-quota`：實作 Phase 6 使用者儲存配額（獨立 migration、去重容量與並行預留控管、本機管理命令、OpenAPI 契約、回歸測試與維運文件）。
+- `t3/game-catalog-detection`：實作公共遊戲清單資料格式、平台存檔偵測、規則建議與使用者確認核心（不含自動綁定）。
+- `t3/android-single-file-restore`：在 Android 歷史快照中選擇單一 `(targetKey, path)`，只還原該檔到本機。
+- `t3/android-regression-tests`：補齊 Android 單元與裝置端回歸測試原始碼、測試來源設定，以及手動 CI 對單元與測試程式碼建置的涵蓋。
+- `t3/android-server-settings`：實作 Android 伺服器設定與管理（目標規則編輯、保留策略、遊戲與遠端目標管理、救回、修改密碼、裝置管理與撤銷、配額顯示與錯誤處理）。
+- `t3/android-self-hosted-catalog`：實作 Android 自架遊戲清單介面，串接 NAS 已核准清單查詢與離線快取、SAF 規則預覽與確認套用（不覆寫、不自動連結）、規則投稿預覽與待審狀態查詢，並相容未支援清單 API 的舊版伺服器。
 - `feat/linux-cli`：實作 Linux CLI（共用 Rust 核心、安全憑證處理、XDG 資料目錄、前景 watch 與後期 daemon 交界）。

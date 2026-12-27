@@ -11,7 +11,7 @@ SaveHub 的 Forgejo Actions 定義放在 [`.forgejo/workflows/`](../.forgejo/wor
 | [`ci.yml`](../.forgejo/workflows/ci.yml) | OpenAPI lint、Go server 測試、Rust workspace 測試 | 僅手動 |
 | [`e2e.yml`](../.forgejo/workflows/e2e.yml) | 自備 PostgreSQL 與測試 server 的 Rust 同步 E2E | 僅手動 |
 | [`desktop.yml`](../.forgejo/workflows/desktop.yml) | Windows/Tauri 前端建置與桌面端測試 | 僅手動 |
-| [`android.yml`](../.forgejo/workflows/android.yml) | 明確使用 JDK 17 與 Android SDK 35 組裝 debug APK | 僅手動 |
+| [`android.yml`](../.forgejo/workflows/android.yml) | 明確使用 JDK 17 與 Android SDK 35 組裝 debug APK、執行 JVM 單元測試，並組裝裝置測試 APK | 僅手動 |
 | [`cli.yml`](../.forgejo/workflows/cli.yml) | Linux CLI 測試與 release 建置 | 僅手動 |
 | [`image.yml`](../.forgejo/workflows/image.yml) | 依 `server/Dockerfile` 本機建置映像且不推送 | 僅手動 |
 | [`package.yml`](../.forgejo/workflows/package.yml) | 產生 server 執行檔、Linux CLI 壓縮檔、Android debug APK，以及 Windows NSIS | 僅手動 |
@@ -39,6 +39,8 @@ SaveHub 的 Forgejo Actions 定義放在 [`.forgejo/workflows/`](../.forgejo/wor
 `client-android/app/build.gradle.kts` 使用 `jvmToolchain(17)`。Android SDK 35 映像未必含 JDK 17，也未必含 checkout 所需的 Node。因此 `android.yml` 與 `package.yml` 的 Android job 改用 `node:24-bookworm`，再明確安裝並檢查 JDK 17，以及 Android SDK 35。
 
 這些安裝步驟尚未在 runner 上驗證。
+
+`android.yml` 會執行 `testDebugUnitTest` 與 `assembleDebugAndroidTest`。前者是 JVM 單元測試；後者只組裝裝置測試 APK。目前沒有模擬器或實機步驟，不可把裝置端測試寫成已執行或已通過。
 
 ## 映像檢查
 
