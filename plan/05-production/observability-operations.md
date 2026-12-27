@@ -1,5 +1,7 @@
 # 觀測性與營運
 
+日常操作見 [NAS 管理員操作指南](../../docs/nas-operator-guide.md)；環境變數、告警、指標與稽核事件的完整定義見 [NAS 監控](../../docs/nas-monitoring.md)。
+
 ## Logs
 
 JSON structured logs：
@@ -25,7 +27,7 @@ error_code
 
 ## Metrics
 
-後期再加入，MVP 先以 log 與 `GET /storage` 觀察：
+server 已提供 Prometheus 文字格式的 `GET /metrics`。預設停用，設定 `METRICS_ADDR` 後才在獨立的內網埠監聽，不經 Caddy 對外。主要指標：
 
 ```text
 api_request_total
@@ -37,7 +39,13 @@ snapshot_conflict_total
 sync_job_failed_total
 storage_used_bytes
 db_query_duration_ms
+integrity_check_runs_total
+alert_webhook_total
 ```
+
+## 告警
+
+設定 `ALERT_WEBHOOK_URL` 後，儲存區異常、空間不足與巡檢發現損壞或無法讀取的 blob 時，會送出 HTTPS Webhook。預設停用。API 本身停止時無法自行告警，需由外部監看 `/api/v1/health/ready`。
 
 ## Health Checks
 
@@ -66,9 +74,11 @@ GET /api/v1/health/ready
 
 ## 完整性檢查與缺檔補傳
 
+server 預設每 24 小時在背景執行一次 SHA-256 巡檢（`INTEGRITY_CHECK_INTERVAL`），標記規則與下述 `verify --checksum` 相同。
+
 `savehub-api verify [--checksum]`（`--checksum` 會重算 SHA-256）比對資料庫與磁碟，把缺少、大小不符或 hash 損壞的 blob 標記為遺失（`blobs.missing`），有問題 blob 時 exit code 非零。**它只標記問題，不會自行還原檔案位元。** 若管理者已從備份救回先前因 checksum 損壞而被標記的檔案，可再執行 `verify --checksum` 清除標記；client 成功補傳同一 hash 時，server 也會清除遺失標記。
 
-注意：`verify` 在檢查前**會先執行 `Migrate`** 並檢查 `.savehub-storage` 與 DB `storage_id` 是否相符，因此必須使用與預計運行的服務相同版本的 image，並建議以一次性容器執行（`docker compose -f deploy/compose.yaml run --rm savehub-api verify --checksum`），不要用較新版本 image 對準備降版回退的 DB 執行。詳見[部署規劃](deployment.md)的「完整性驗證與一次性容器」章節。
+注意：`verify` 在檢查前**會先執行 `Migrate`** 並檢查 `.savehub-storage` 與 DB `storage_id` 是否相符，因此必須使用與預計運行的服務相同版本的 image，並建議以一次性容器執行（`docker compose -f deploy/compose.yaml run --rm savehub-api savehub-api verify --checksum`），不要用較新版本 image 對準備降版回退的 DB 執行。詳見[部署規劃](deployment.md)的「完整性驗證與一次性容器」章節。
 
 `Game.hasMissingBlobs` 代表目前最新版引用了遺失的 blob（尚無最新版時為 false）。舊版 server 未提供此欄位時，client 以 `false` 處理，原本的上傳、下載與還原照常可用，但不會由這個旗標觸發缺檔修復。
 
@@ -110,13 +120,16 @@ Android 不做背景或自動補傳，也不因旗標自動重試：
 
 ## Audit Log
 
-以結構化 log 記錄（不另建資料表）：
+以結構化 log 記錄（不另建資料表），完整事件見 [NAS 監控](../../docs/nas-monitoring.md#結構化稽核日誌audit-log)：
 
 - login。
 - device register / revoke。
 - snapshot create / delete。
 - conflict resolve。
-- 儲存空間不足。
+- 儲存空間不足、儲存區異常、巡檢結果。
+- 帳號建立、密碼重設、配額變更。
+- 遊戲封存與匯出。
+- 遊戲清單投稿、審核與匯入。
 
 ## Client Diagnostics
 
