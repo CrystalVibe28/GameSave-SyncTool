@@ -1,7 +1,14 @@
 {
 	servers {
 		trusted_proxies static {$TRUSTED_PROXIES:127.0.0.1/32}
+		# 從右往左找第一個不可信 IP（需 Caddy >= 2.8），避免 client 在 XFF 左側塞假 IP 繞過登入限流
+		trusted_proxies_strict
 		client_ip_headers {$CLIENT_IP_HEADERS:CF-Connecting-IP}
+		timeouts {
+			# 對 client 的閒置讀寫上限；設 120s 高於 API 的 60s 閒置期限，且刻意不設 write／read_body 總時限
+			read_body_idle 120s
+			write_idle 120s
+		}
 	}
 }
 
