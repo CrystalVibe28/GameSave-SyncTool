@@ -1453,6 +1453,27 @@ mod tests {
     }
 
     #[test]
+    fn manual_repair_waits_for_pause_before_forcing_and_releases_the_gate() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(&dir.path().join("client.db")).unwrap();
+        let engine = Engine::new(store, Api::new(String::new(), Box::new(NoToken)), Box::new(|| {}));
+        lock(&engine.repair_misses).insert("game".into(), ("latest".into(), "token".into(), 1));
+
+        let paused = engine.pause().expect("沒有操作時可以暫停");
+        std::thread::scope(|s| {
+            let repair = s.spawn(|| engine.sync_repair("game"));
+            std::thread::sleep(std::time::Duration::from_millis(100));
+            assert_eq!(engine.status("game"), None, "暫停期間不可開始手動補傳");
+            assert!(lock(&engine.repair_misses).contains_key("game"), "暫停期間 force 不可生效");
+            drop(paused);
+            repair.join().unwrap().unwrap();
+        });
+        assert!(engine.status("game").is_some(), "放開後要繼續補傳");
+        assert!(!lock(&engine.repair_misses).contains_key("game"));
+        assert!(engine.pause().is_some(), "補傳結束後要能再次暫停");
+    }
+
+    #[test]
     fn repair_sources_protect_excluded_unbound_and_local_progress() {
         let bound = vec![bound("save", &["logs/**"])];
         // 遠端含本機目前規則排除的 logs/debug.txt，local 掃描不會包含它
