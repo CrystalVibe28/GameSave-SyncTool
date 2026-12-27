@@ -1118,14 +1118,20 @@ impl Engine {
     }
 
     /// 記錄只還原到本機之後的內容，不改動 base。內容與 base 相同時不需要等待使用者上傳；
-    /// 但封存期間還有未確認的上傳時，base 可能在解封後推進，一律等待。
+    /// 但封存期間還有未確認的上傳，或 base 已不是最新版時，解封後會被換掉，一律等待。
     fn hold(&self, game_id: &str, bound: &[Bound], local: &Files) -> Result<()> {
-        let settled = self.store.game(game_id)?.pending.is_none();
+        let row = self.store.game(game_id)?;
         let at_base = bound.iter().all(|b| {
             b.base
                 .as_deref()
                 .is_some_and(|base| same(&b.target.covered(base), &local[&b.target.key]))
         });
+        // 檔案已經換掉，查詢失敗不可中止記錄；寧可多等使用者決定一次
+        let settled = row.pending.is_none()
+            && self
+                .api
+                .game(game_id)
+                .is_ok_and(|g| !g.is_archived() || g.latest.map(|s| s.id) == row.base_id);
         self.store
             .finish_restore(game_id, (!(settled && at_base)).then_some(local))?;
         self.prune(game_id)

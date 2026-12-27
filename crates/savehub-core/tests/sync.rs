@@ -1205,6 +1205,24 @@ fn archived_game_pauses_sync_but_can_be_restored_locally() {
 }
 
 #[test]
+fn restoring_an_outdated_base_while_archived_is_not_replaced_after_unarchiving() {
+    let Some((one, two)) = pair() else { return };
+    let base = two.latest();
+    one.write("a", "2");
+    assert_eq!(one.sync(), Status::Synced);
+    one.engine.api.archive_game(&one.game).unwrap();
+
+    // two 還沒下載新版，還原的內容剛好等於它的 base，看起來像沒有變更
+    two.write("a", "played");
+    let source = Source::Snapshot { id: base };
+    let token = two.engine.preview(&two.game, &source).unwrap().token;
+    let status = two.engine.restore(&two.game, &source, &token).unwrap();
+    assert!(matches!(status, Status::Archived { .. }));
+    two.engine.api.unarchive_game(&two.game).unwrap();
+    assert_eq!((two.sync(), two.read("a").as_str()), (Status::Held, "1"));
+}
+
+#[test]
 fn uploads_lost_before_archiving_are_settled_after_unarchiving() {
     let ids = |proxy: &Lossy| -> Vec<serde_json::Value> {
         let sent = proxy.posts("/snapshots");
