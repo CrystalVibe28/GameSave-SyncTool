@@ -2122,7 +2122,7 @@ fn cmd_restore(
         return Err(err);
     }
 
-    let mut published = false;
+    let mut published = Some(false);
     let mut final_status = restore_outcome.status;
     if let Some(snap_id) = snapshot_id_for_publish.filter(|_| publish) {
         match publish_after_restore(ctx, &game, &snap_id) {
@@ -2132,11 +2132,11 @@ fn cmd_restore(
                 }
             }
             Ok(Some(status)) => {
-                published = true;
+                published = Some(true);
                 final_status = status;
             }
-            // 本機還原已經生效，後續失敗時也必須讓呼叫端知道
-            Err((status, err)) => {
+            // 本機還原已經生效，後續失敗時也必須讓呼叫端知道發布是否已生效
+            Err((status, published_result, err)) => {
                 if !ctx.global.json {
                     println!("本機還原已完成，但發布沒有成功。");
                     return Err(err);
@@ -2144,7 +2144,7 @@ fn cmd_restore(
                 ui::print_json(&json!({
                     "gameId": game.id,
                     "restored": true,
-                    "published": false,
+                    "published": published_result,
                     "status": status,
                     "error": err.message,
                     "exitCode": err.code,
@@ -2163,9 +2163,9 @@ fn cmd_restore(
             "uncoveredTargetKeys": uncovered,
         }))
     } else {
-        if !published && final_status == Status::Held && game.is_archived() {
+        if published != Some(true) && final_status == Status::Held && game.is_archived() {
             println!("提示：遊戲已封存，這份存檔只會留在本機；要上傳請先解封。");
-        } else if !published && final_status == Status::Held {
+        } else if published != Some(true) && final_status == Status::Held {
             println!(
                 "提示：這份存檔目前只在本機。繼續遊玩並存檔後會照常上傳；若要直接上傳為新版請執行 `savehub upload {} --from-held`。",
                 game.id
@@ -2263,34 +2263,77 @@ fn restore_applied(status: &Status) -> Option<bool> {
     }
 }
 
-/// 回傳 `Ok(None)` 表示使用者不發布；失敗時附上已知的同步狀態。
+/// 發布或解決衝突之後，核心會接著同步。Conflict、Choose 等狀態代表操作本身已完成；
+/// 離線或錯誤則無法區分是操作前失敗還是操作後同步失敗。
+fn mutation_applied(status: &Status) -> Option<bool> {
+    match status {
+        Status::Offline { .. } | Status::Error { .. } => None,
+        _ => Some(true),
+    }
+}
+
+/// 核心在操作本身失敗時回傳錯誤。網路中斷無法確定伺服器是否已收下；明確拒絕才是未執行。
+fn mutation_applied_err(err: &CoreError) -> Option<bool> {
+    match err {
+        CoreError::Network(_) => None,
+        CoreError::Api { status, code, .. }
+            if (400..500).contains(status)
+                && ![401, 408, 429].contains(status)
+                && (*status == 413 || !code.starts_with("http_")) =>
+        {
+            Some(false)
+        }
+        CoreError::LoggedOut | CoreError::Invalid(_) | CoreError::LocalChanged => Some(false),
+        _ => None,
+    }
+}
+
+fn emit_mutation_failure(
+    json_mode: bool,
+    payload: serde_json::Value,
+    err: CliError,
+) -> Result<(), CliError> {
+    if json_mode {
+        ui::print_json(&payload)?;
+        Err(err.with_json_emitted())
+    } else {
+        Err(err)
+    }
+}
+
+/// 回傳 `Ok(None)` 表示使用者不發布；失敗時附上已知的同步狀態與發布是否生效。
 fn publish_after_restore(
     ctx: &AppContext,
     game: &Game,
     snapshot_id: &str,
-) -> Result<Option<Status>, (Option<Status>, CliError)> {
-    let attempt = || -> Result<Option<SyncOutcome>, CliError> {
-        let latest = ctx
-            .engine
-            .api
-            .game(&game.id)?
-            .latest
-            .ok_or_else(|| CliError::general("伺服器尚無最新版，無法發布"))?;
-        if !ui::confirm(
-            "確認同時將此 snapshot 發布為新的伺服器最新版？（所有裝置都會跟進）",
-            ctx.global.yes,
-        )? {
-            return Ok(None);
+) -> Result<Option<Status>, (Option<Status>, Option<bool>, CliError)> {
+    let latest = ctx
+        .engine
+        .api
+        .game(&game.id)
+        .map_err(|e| (None, Some(false), CliError::from(e)))?
+        .latest
+        .ok_or_else(|| (None, Some(false), CliError::general("伺服器尚無最新版，無法發布")))?;
+    if !ui::confirm(
+        "確認同時將此 snapshot 發布為新的伺服器最新版？（所有裝置都會跟進）",
+        ctx.global.yes,
+    )
+    .map_err(|e| (None, Some(false), e))?
+    {
+        return Ok(None);
+    }
+    match ctx.engine.publish(&game.id, snapshot_id, &latest.id) {
+        Err(e) => Err((None, mutation_applied_err(&e), e.into())),
+        Ok(status) => {
+            let published = mutation_applied(&status);
+            match finish_followup_status(ctx, game, status, "已發布為伺服器最新版") {
+                Ok(SyncOutcome {
+                    status, err: Some(err), ..
+                }) => Err((Some(status), published, err)),
+                Ok(outcome) => Ok(Some(outcome.status)),
+                Err(err) => Err((None, published, err)),
+            }
         }
-        let status = ctx.engine.publish(&game.id, snapshot_id, &latest.id)?;
-        finish_followup_status(ctx, game, status, "已發布為伺服器最新版").map(Some)
-    };
-    match attempt().map_err(|err| (None, err))? {
-        None => Ok(None),
-        Some(SyncOutcome {
-            status, err: Some(err), ..
-        }) => Err((Some(status), err)),
-        Some(outcome) => Ok(Some(outcome.status)),
     }
 }
 
@@ -2302,6 +2345,7 @@ fn cmd_publish(
 ) -> Result<(), CliError> {
     ctx.require_logged_in()?;
     let game = resolve_game(ctx, game_query)?;
+    game_snapshot(ctx, &game, snapshot_id)?;
     let expected = match expected_latest {
         Some(id) => id.to_string(),
         None => game
@@ -2327,21 +2371,39 @@ fn cmd_publish(
         println!("已取消發布。");
         return Ok(());
     }
-    let status = ctx.engine.publish(&game.id, snapshot_id, &expected)?;
+    let status = match ctx.engine.publish(&game.id, snapshot_id, &expected) {
+        Ok(status) => status,
+        Err(e) => {
+            let published = mutation_applied_err(&e);
+            let err = CliError::from(e);
+            return emit_mutation_failure(
+                ctx.global.json,
+                json!({
+                    "gameId": game.id,
+                    "publishedSnapshotId": snapshot_id,
+                    "published": published,
+                    "error": err.message,
+                    "exitCode": err.code,
+                }),
+                err,
+            );
+        }
+    };
+    let published = mutation_applied(&status);
     let outcome = finish_followup_status(ctx, &game, status, "已發布為伺服器最新版")?;
     if let Some(err) = outcome.err {
-        if ctx.global.json {
-            ui::print_json(&json!({
+        return emit_mutation_failure(
+            ctx.global.json,
+            json!({
                 "gameId": game.id,
                 "publishedSnapshotId": snapshot_id,
-                "published": false,
+                "published": published,
                 "status": outcome.status,
                 "error": err.message,
                 "exitCode": err.code,
-            }))?;
-            return Err(err.with_json_emitted());
-        }
-        return Err(err);
+            }),
+            err,
+        );
     }
     if ctx.global.json {
         ui::print_json(&json!({
@@ -2604,26 +2666,47 @@ fn cmd_conflict(ctx: &AppContext, sub: ConflictCommand) -> Result<(), CliError> 
             }
 
             let expected = expected_latest.unwrap_or_else(|| view.latest.id.clone());
-            let status = ctx
-                .engine
-                .resolve(&resolved.id, &conflict.id, keep_local, &expected)?;
-            let outcome = finish_followup_status(ctx, &resolved, status, "衝突已解決")?;
             let resolution_str = if keep_local { "keep_local" } else { "keep_remote" };
+            let status = match ctx
+                .engine
+                .resolve(&resolved.id, &conflict.id, keep_local, &expected)
+            {
+                Ok(status) => status,
+                Err(e) => {
+                    let resolved_result = mutation_applied_err(&e);
+                    let err = CliError::from(e);
+                    return emit_mutation_failure(
+                        ctx.global.json,
+                        json!({
+                            "gameId": resolved.id,
+                            "conflictId": conflict.id,
+                            "resolution": resolution_str,
+                            "expectedLatestSnapshotId": expected,
+                            "resolved": resolved_result,
+                            "error": err.message,
+                            "exitCode": err.code,
+                        }),
+                        err,
+                    );
+                }
+            };
+            let resolved_result = mutation_applied(&status);
+            let outcome = finish_followup_status(ctx, &resolved, status, "衝突已解決")?;
             if let Some(err) = outcome.err {
-                if ctx.global.json {
-                    ui::print_json(&json!({
+                return emit_mutation_failure(
+                    ctx.global.json,
+                    json!({
                         "gameId": resolved.id,
                         "conflictId": conflict.id,
                         "resolution": resolution_str,
                         "expectedLatestSnapshotId": expected,
-                        "resolved": false,
+                        "resolved": resolved_result,
                         "status": outcome.status,
                         "error": err.message,
                         "exitCode": err.code,
-                    }))?;
-                    return Err(err.with_json_emitted());
-                }
-                return Err(err);
+                    }),
+                    err,
+                );
             }
             if ctx.global.json {
                 ui::print_json(&json!({
@@ -2878,6 +2961,39 @@ mod tests {
         assert_eq!(restore_applied(&Status::Conflict { conflict_id: "c1".into() }), Some(true));
         assert_eq!(restore_applied(&Status::Offline { pending: true }), None);
         assert_eq!(restore_applied(&Status::Error { message: "x".into() }), None);
+    }
+
+    #[test]
+    fn publish_and_resolve_results_distinguish_done_unknown_and_rejected() {
+        assert_eq!(mutation_applied(&Status::Synced), Some(true));
+        assert_eq!(
+            mutation_applied(&Status::Conflict { conflict_id: "c1".into() }),
+            Some(true)
+        );
+        assert_eq!(mutation_applied(&Status::Held), Some(true));
+        assert_eq!(mutation_applied(&Status::Offline { pending: false }), None);
+        assert_eq!(mutation_applied(&Status::Error { message: "x".into() }), None);
+
+        assert_eq!(mutation_applied_err(&CoreError::Network("timeout".into())), None);
+        assert_eq!(
+            mutation_applied_err(&CoreError::Api {
+                status: 409,
+                code: "latest_changed".into(),
+                message: "changed".into(),
+                conflict_id: None,
+            }),
+            Some(false)
+        );
+        assert_eq!(mutation_applied_err(&CoreError::LoggedOut), Some(false));
+        assert_eq!(
+            mutation_applied_err(&CoreError::Api {
+                status: 503,
+                code: "http_503".into(),
+                message: "unavailable".into(),
+                conflict_id: None,
+            }),
+            None
+        );
     }
 
     #[test]
