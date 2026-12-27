@@ -1,5 +1,5 @@
 import { listen } from "@tauri-apps/api/event";
-import { api, type AppState, type Backup, type DeletedGame, type Device, type Diffs, type Game, type Kind, type Source, type Status, type Storage, type Summary, type Target } from "./api";
+import { api, type AppState, type Backup, type Conflict, type DeletedGame, type Device, type Diffs, type Game, type HistoryStatus, type Kind, type Source, type Status, type Storage, type Summary, type Target } from "./api";
 import { ask, edit, h, size, time } from "./dom";
 
 let state: AppState;
@@ -90,7 +90,7 @@ function statusText(g: Game): string {
     case "noTargets":
       return "尚未設定";
     case "synced":
-      return "已同步";
+      return state.offline ? "離線" : "已同步";
     case "syncing":
       return s.total ? `同步中 ${s.done}/${s.total}` : "同步中";
     case "offline":
@@ -138,7 +138,7 @@ function statusPanel(g: Game, s: Status | null): (Node | string)[] {
       return line(
         "兩台裝置都有新的存檔",
         "兩份都已保存在伺服器。選擇要繼續使用的版本之前，這款遊戲會暫停同步。",
-        button("比較並選擇", () => showConflicts(g), { class: "primary" }),
+        button("比較並選擇", () => showConflicts(g, s.conflictId), { class: "primary" }),
       );
     case "choose":
       return line(
@@ -167,6 +167,9 @@ function statusPanel(g: Game, s: Status | null): (Node | string)[] {
     case "error":
       return line("同步失敗", s.message, button("再試一次", () => api.sync(g.id), { class: "primary" }));
     default: {
+      if (state.offline) {
+        return line("連不上伺服器", "目前無法與伺服器確認同步狀態，畫面保留的是最後一次已知結果。恢復連線後會自動繼續。", syncNow);
+      }
       const saved = g.latest?.latestFileModifiedAt;
       return line(statusText(g), saved ? `最新存檔：${time(saved)}，來自 ${g.latest!.deviceName}` : "還沒有上傳過存檔。", syncNow);
     }
@@ -177,22 +180,60 @@ function statusPanel(g: Game, s: Status | null): (Node | string)[] {
 
 function diffView(targets: Diffs): Node {
   const labels = { added: "新增", changed: "改變", removed: "移除" } as const;
-  const items: Node[] = [];
-  let total = 0;
+  const grouped = { added: [] as string[], changed: [] as string[], removed: [] as string[] };
   for (const [key, diff] of Object.entries(targets)) {
     for (const kind of ["added", "changed", "removed"] as const) {
       for (const file of diff[kind]) {
-        total++;
-        // 上萬個檔案全部列出會讓視窗停頓
-        if (items.length < 200) {
-          items.push(h("li", { class: kind }, h("span", {}, labels[kind]), file.path === "." ? key : `${key}/${file.path}`));
-        }
+        grouped[kind].push(file.path === "." ? key : `${key}/${file.path}`);
       }
     }
   }
+  const total = grouped.added.length + grouped.changed.length + grouped.removed.length;
   if (!total) return h("p", {}, "檔案內容完全相同。");
-  if (total > items.length) items.push(h("li", {}, `另外還有 ${total - items.length} 個檔案`));
-  return h("ul", { class: "diff", tabindex: 0, "aria-label": "檔案差異" }, ...items);
+
+  const list = h("ul", { class: "diff", tabindex: 0, "aria-label": "檔案差異" });
+  const initialLimit = 200;
+  // 移除項目單獨成組並排在最前，避免被大量新增或改變擠出截斷範圍
+  for (const kind of ["removed", "changed", "added"] as const) {
+    const paths = grouped[kind];
+    if (!paths.length) continue;
+    list.append(h("li", { class: "diff-heading" }, h("strong", {}, `${labels[kind]}（${paths.length} 個）`)));
+    const entry = (p: string) => h("li", { class: kind }, h("span", {}, labels[kind]), p);
+    for (const p of paths.slice(0, initialLimit)) list.append(entry(p));
+    if (paths.length > initialLimit) {
+      const rest = paths.slice(initialLimit);
+      const moreItem = h(
+        "li",
+        { class: "diff-more" },
+        h(
+          "button",
+          {
+            type: "button",
+            click: () => {
+              const fragment = document.createDocumentFragment();
+              for (const p of rest) fragment.append(entry(p));
+              moreItem.before(fragment);
+              moreItem.remove();
+            },
+          },
+          `展開全部 ${paths.length} 個「${labels[kind]}」項目`,
+        ),
+      );
+      list.append(moreItem);
+    }
+  }
+
+  const children: (Node | false)[] = [
+    h("p", { class: "quiet" }, `變動統計：新增 ${grouped.added.length}、改變 ${grouped.changed.length}、移除 ${grouped.removed.length}`),
+    list,
+    grouped.removed.length > 0 &&
+      h(
+        "p",
+        { class: "hint" },
+        "「移除」是這台電腦（或比較基準）有、但目標版本沒有的檔案；若曾調整排除規則，其中可能有過去被排除、並非真正刪除的檔案，請點上方按鈕展開完整移除清單確認。符合目前排除規則的本機檔案不會被移除，還原前的本機存檔也會先備份。",
+      ),
+  ];
+  return h("div", { class: "diff-block" }, ...children);
 }
 
 async function restore(g: Game, source: Source, when: string) {
@@ -258,6 +299,7 @@ function slot(summary: Summary, title: string, latest: boolean, ...extra: Node[]
     { class: latest ? "slot latest" : "slot" },
     h("h3", {}, title),
     latest && h("p", { class: "tag" }, "伺服器最新版"),
+    summary.status === "conflicted" && h("p", { class: "tag" }, "衝突版本（已保存在伺服器）"),
     h(
       "dl",
       {},
@@ -267,6 +309,8 @@ function slot(summary: Summary, title: string, latest: boolean, ...extra: Node[]
       h("dd", {}, time(summary.completedAt ?? summary.createdAt)),
       h("dt", {}, "檔案"),
       h("dd", {}, `${summary.fileCount} 個，共 ${size(summary.totalBytes)}`),
+      h("dt", {}, "裝置 ID"),
+      h("dd", { class: "quiet" }, summary.deviceId),
     ),
     ...extra,
   );
@@ -291,23 +335,81 @@ async function chooseSide(g: Game, keys: string[]) {
   if (answer) await api.choose(g.id, keys, answer === "remote", g.latest.id, preview.token);
 }
 
-async function showConflicts(g: Game) {
-  const [conflict] = await api.conflicts(g.id);
-  if (!conflict) {
+/** 列出未解決的衝突供使用者挑選（例如來自其他裝置的衝突）。 */
+async function pickConflict(candidates: Conflict[], localConflictId: string | null): Promise<string> {
+  const rows = candidates.map((c) => {
+    const open = (event: Event) => {
+      const dialog = (event.currentTarget as HTMLElement).closest("dialog");
+      if (dialog) {
+        dialog.returnValue = c.id;
+        dialog.close();
+      }
+    };
+    const isLocal = c.id === localConflictId || c.local.deviceId === state.deviceId;
+    return h(
+      "li",
+      { class: "slot" },
+      h("strong", {}, `${c.local.deviceName}${c.local.deviceId === state.deviceId ? "（這台電腦）" : ""}`),
+      h("span", { class: isLocal ? "tag" : "quiet" }, isLocal ? "本機衝突" : "其他裝置的衝突"),
+      h("span", { class: "quiet" }, `最後存檔 ${time(c.local.latestFileModifiedAt)}，上傳於 ${time(c.local.completedAt ?? c.local.createdAt)}`),
+      h("span", { class: "quiet" }, `衝突 ID：${c.id}`),
+      h("span", { class: "actions" }, h("button", { type: "button", click: open }, "比較並選擇")),
+    );
+  });
+  return ask(
+    "選擇要處理的衝突",
+    [
+      h("p", {}, `這台電腦：${state.deviceName}（裝置 ID：${state.deviceId}）。以下是有未解決衝突的裝置版本，請選擇要比較的一筆：`),
+      h("ul", { class: "slots" }, ...rows),
+    ],
+    [],
+  );
+}
+
+async function showConflicts(g: Game, conflictId?: string) {
+  const { localConflictId, conflicts } = await api.conflicts(g.id);
+  if (!conflicts.length) {
+    // 衝突可能已在其他裝置解決；同步一次以清除本機記錄的衝突狀態
     await api.sync(g.id);
     return;
   }
+  const preferred = conflictId ?? (g.status?.state === "conflict" ? g.status.conflictId : undefined) ?? localConflictId;
+  let conflict = conflicts.find((c) => c.id === preferred);
+  if (!conflict) {
+    // 本機衝突未由 conflictId 命中時（通常為其他裝置的衝突），提供選擇清單
+    const picked = await pickConflict(conflicts, localConflictId);
+    if (!picked) return;
+    conflict = conflicts.find((c) => c.id === picked);
+    if (!conflict) return;
+  }
   const { local, latest } = conflict;
+  const isLocalConflict = local.deviceId === state.deviceId || conflict.id === localConflictId;
+  const localLabel = local.deviceId === state.deviceId ? "使用這台電腦的版本" : `使用 ${local.deviceName} 的版本`;
   const answer = await ask(
     "要繼續使用哪個版本？",
     [
-      h("div", { class: "versus" }, slot(local, local.deviceName, false), slot(latest, latest.deviceName, true)),
-      h("p", {}, `${local.deviceName} 的版本與最新版相比：`),
+      h(
+        "p",
+        { class: "quiet" },
+        `本機身分：${state.deviceName}（裝置 ID：${state.deviceId}）。此筆${isLocalConflict ? "為本機衝突" : `為 ${local.deviceName} 的衝突`}，衝突 ID：${conflict.id}`,
+      ),
+      h(
+        "div",
+        { class: "versus" },
+        slot(local, local.deviceId === state.deviceId ? `${local.deviceName}（這台電腦）` : local.deviceName, false),
+        slot(latest, latest.deviceName, true),
+      ),
+      h("p", {}, `${local.deviceName} 的版本涵蓋目標「${Object.keys(conflict.targets).join("」「")}」，與目前伺服器最新版相比：`),
       diffView(conflict.targets),
-      h("p", {}, "沒選的版本會留在版本歷史，或上傳它的裝置的備份中，之後仍可還原。"),
+      h("p", {}, `選「${local.deviceName} 的版本」時，目前的伺服器最新版仍會保留在「版本歷史」中。`),
+      h(
+        "p",
+        {},
+        `未選的「${local.deviceName}」衝突版本不會留在一般版本歷史：若未釘選，會移入寬限期（預設 7 天，實際期限以「版本歷史 → 寬限期版本」的預定永久刪除時間為準），逾期將永久刪除；期限內仍可釘選救回或還原。若要確保保留，可先取消，到「衝突版本」頁將它釘選後再回來選擇（解決後也會以 completed 留在版本歷史）。`,
+      ),
     ],
     [
-      { value: "local", label: `使用 ${local.deviceName} 的版本` },
+      { value: "local", label: localLabel },
       { value: "latest", label: "使用伺服器最新版" },
     ],
   );
@@ -417,40 +519,146 @@ function renderTargets(g: Game, targets: Target[]) {
 
 // ── 歷史、備份與設定 ──────────────────────────
 
+let historyView: { gameId: string | null; filter: HistoryStatus; pages: number } = {
+  gameId: null,
+  filter: "completed",
+  pages: 1,
+};
+
+const historyLabels: Record<HistoryStatus, string> = {
+  completed: "版本歷史",
+  conflicted: "衝突版本",
+  trashed: "寬限期版本",
+};
+
+const historyDescriptions: Record<HistoryStatus, string> = {
+  completed: "保留中的正式版本（completed），由新到舊。釘選救回的版本也會列在這裡；調低保留版數時，超出部分會立即移入「寬限期版本」。",
+  conflicted: "尚未解決衝突的本地版本（狀態 conflicted），未解決前不會被自動清理。若已釘選，衝突解決後會以 completed 留在「版本歷史」；未釘選且未選中的版本則移入寬限期。",
+  trashed: "已被保留策略淘汰或衝突落選、仍在寬限期內的版本。到期前按「釘選救回」即可恢復為 completed 並回到「版本歷史」，不會被永久刪除。",
+};
+
 async function renderHistory(g: Game) {
-  const list = h("ol", { class: "slots" });
+  if (historyView.gameId !== g.id) {
+    historyView = { gameId: g.id, filter: "completed", pages: 1 };
+  }
+  const tabs = h("div", { class: "actions history-tabs", role: "group", "aria-label": "歷史分類" });
+  const desc = h("p", { class: "hint" });
+  const note = h("p", { role: "status", class: "hint" });
+  const content = h("div");
   const more = h("div", { class: "actions" });
-  const load = async (page: number) => {
-    const { snapshots, meta } = await api.history(g.id, page);
-    list.append(
-      ...snapshots.map((s) => {
-        const latest = s.id === g.latest?.id;
-        const when = time(s.latestFileModifiedAt);
-        const pin = button(s.pinned ? "取消釘選" : "釘選", async () => {
-          await api.pin({ type: "snapshot", id: s.id }, !s.pinned);
-          detailShown = "";
-        });
-        return h(
-          "li",
-          { class: latest ? "slot latest" : "slot" },
-          h("strong", {}, when),
-          h("span", {}, s.deviceName),
-          h("span", { class: "quiet" }, `${s.fileCount} 個檔案，${size(s.totalBytes)}`),
-          latest ? h("span", { class: "tag" }, "最新版") : s.pinned && h("span", { class: "tag" }, "已釘選"),
-          h(
-            "span",
-            { class: "actions" },
-            pin,
-            button("還原", () => restore(g, { type: "snapshot", id: s.id }, when), { "aria-label": `還原 ${when} 的版本` }),
-            !latest && button("發布為最新版", () => publish(g, s)),
-          ),
-        );
-      }),
+  let seq = 0;
+
+  const item = (s: Summary) => {
+    const latest = s.id === g.latest?.id;
+    const trashed = historyView.filter === "trashed" || s.purgeAt !== null;
+    const when = time(s.latestFileModifiedAt);
+    const pin = button(s.pinned ? "取消釘選" : trashed ? "釘選救回" : "釘選", async () => {
+      await api.pin({ type: "snapshot", id: s.id }, !s.pinned);
+      note.textContent = s.pinned
+        ? "已取消釘選。"
+        : trashed
+          ? "已釘選救回，此版本已恢復為 completed，可在「版本歷史」檢視與還原。"
+          : s.status === "conflicted"
+            ? "已釘選；衝突解決後即使未選中，也會以 completed 保留在「版本歷史」，不會進入寬限期。"
+            : "已釘選，此版本不會被自動清理。";
+      await reload();
+    });
+    return h(
+      "li",
+      { class: latest ? "slot latest" : "slot" },
+      h("strong", {}, when),
+      h("span", {}, s.deviceName),
+      h("span", { class: "quiet" }, `${s.fileCount} 個檔案，${size(s.totalBytes)}`),
+      latest && h("span", { class: "tag" }, "最新版"),
+      s.status === "conflicted" && h("span", { class: "tag" }, "衝突版本"),
+      s.pinned && h("span", { class: "tag" }, "已釘選"),
+      s.purgeAt
+        ? h("span", { class: "quiet" }, `預定永久刪除：${time(s.purgeAt)}`)
+        : s.status === "conflicted" && h("span", { class: "quiet" }, "尚未進入寬限期"),
+      h(
+        "span",
+        { class: "actions" },
+        pin,
+        button("還原", () => restore(g, { type: "snapshot", id: s.id }, when), { "aria-label": `還原 ${when} 的版本` }),
+        !latest && s.status !== "conflicted" && button("發布為最新版", () => publish(g, s)),
+      ),
     );
-    more.replaceChildren(...(page < meta.totalPages ? [button("載入更早的版本", () => load(page + 1))] : []));
   };
-  await load(1);
-  return [h("h2", {}, "版本歷史"), list.childElementCount ? list : h("p", {}, "第一次同步後，每個版本都會列在這裡。"), more];
+
+  const show = (snapshots: Summary[], totalPages: number) => {
+    desc.textContent = historyDescriptions[historyView.filter];
+    tabs.replaceChildren(
+      ...(Object.keys(historyLabels) as HistoryStatus[]).map((key) =>
+        h(
+          "button",
+          {
+            type: "button",
+            class: historyView.filter === key ? "primary" : undefined,
+            "aria-pressed": historyView.filter === key ? "true" : "false",
+            click: () => {
+              // 再按同一分頁也視為手動重新整理，保留已展開頁數
+              if (historyView.filter !== key) {
+                historyView.filter = key;
+                historyView.pages = 1;
+              }
+              note.textContent = "";
+              reload().catch((e) => (note.textContent = String(e)));
+            },
+          },
+          historyLabels[key],
+        ),
+      ),
+    );
+    const empty =
+      historyView.filter === "trashed"
+        ? "沒有寬限期內的版本。"
+        : historyView.filter === "conflicted"
+          ? "沒有尚未解決的衝突版本。"
+          : "第一次同步後，每個版本都會列在這裡。";
+    content.replaceChildren(
+      snapshots.length
+        ? h("ol", { class: "slots" }, ...snapshots.map(item))
+        : h("p", {}, empty),
+    );
+    more.replaceChildren(
+      ...(historyView.pages < totalPages
+        ? [
+            button("載入更早的版本", async () => {
+              historyView.pages += 1;
+              await reload();
+            }),
+          ]
+        : []),
+    );
+  };
+
+  async function reload() {
+    const mySeq = ++seq;
+    const filter = historyView.filter;
+    const wanted = historyView.pages;
+    const snapshots: Summary[] = [];
+    const seen = new Set<string>();
+    let totalPages = 1;
+    let loadedPages = 0;
+    for (let page = 1; page <= wanted; page++) {
+      const res = await api.history(g.id, page, filter);
+      totalPages = Math.max(1, res.meta.totalPages);
+      for (const s of res.snapshots) {
+        if (!seen.has(s.id)) {
+          seen.add(s.id);
+          snapshots.push(s);
+        }
+      }
+      loadedPages = page;
+      if (page >= totalPages || res.snapshots.length === 0) break;
+    }
+    if (mySeq !== seq) return;
+    historyView.pages = Math.max(1, Math.min(loadedPages, totalPages));
+    show(snapshots, totalPages);
+  }
+
+  await reload();
+  return [h("h2", {}, "版本歷史"), tabs, desc, note, content, more];
 }
 
 function renderBackups(g: Game, backups: Backup[]) {
@@ -497,6 +705,7 @@ async function renderOptions(g: Game) {
     number("這台電腦保留的備份份數", "backups", g.backupKeep, 1, 100),
     retention && number("伺服器保留的版本數", "max", retention.maxSnapshots, 1, 1000),
     retention && number("另外保留最近幾天的每日版本", "days", retention.keepDailyDays, 0, 365),
+    retention && h("p", { class: "hint" }, "調低保留版數後，超出的舊版本會立即移入「寬限期版本」，預設 7 天內可釘選救回。"),
     h("div", { class: "actions" }, done, h("button", {}, "儲存設定")),
   );
   form.addEventListener("submit", async (event) => {
@@ -506,7 +715,10 @@ async function renderOptions(g: Game) {
     alertBox.textContent = "";
     try {
       await api.setOptions(g.id, data.has("auto"), Number(data.get("backups")));
-      if (retention) await api.setRetention(g.id, { maxSnapshots: Number(data.get("max")), keepDailyDays: Number(data.get("days")) });
+      if (retention) {
+        await api.setRetention(g.id, { maxSnapshots: Number(data.get("max")), keepDailyDays: Number(data.get("days")) });
+        detailRevision++;
+      }
       done.textContent = "已儲存";
     } catch (e) {
       alertBox.textContent = String(e);
@@ -728,6 +940,7 @@ function renderSidebar() {
 }
 
 let detailTurn = 0;
+let detailRevision = 0;
 
 async function renderDetails(g: Game, first: boolean) {
   const turn = ++detailTurn;
@@ -750,7 +963,7 @@ async function renderDetails(g: Game, first: boolean) {
 }
 
 function render() {
-  const view = JSON.stringify([state, selected, settings]);
+  const view = JSON.stringify([state, selected, settings, detailRevision]);
   if (view === shown) return;
   const before: AppState | undefined = shown ? JSON.parse(shown)[0] : undefined;
   shown = view;
@@ -783,11 +996,19 @@ function render() {
   const panel = statusPanel(g, g.status);
   statusBox.dataset.state = g.status?.state ?? "";
   statusBox.replaceChildren(...panel);
-  if (g.openConflictCount > 0 && g.status?.state === "synced") {
-    statusBox.append(h("p", {}, "另一台裝置有未選擇的版本。", button("比較並選擇", () => showConflicts(g))));
+  if (state.watcherError) {
+    statusBox.append(h("p", { class: "hint" }, `檔案即時監看提示：${state.watcherError}（自動同步與定期掃描仍會運作）`));
+  }
+  if (
+    g.openConflictCount > 0 &&
+    g.status?.state !== "conflict" &&
+    g.status?.state !== "confirmEmpty" &&
+    g.status?.state !== "syncing"
+  ) {
+    statusBox.append(h("p", {}, "有尚未選擇的版本（可能來自其他裝置）。", button("比較並選擇", () => showConflicts(g))));
   }
   const settled = g.status?.state !== "syncing";
-  const detail = JSON.stringify([g.id, g.latest?.id, g.configVersion, g.status]);
+  const detail = JSON.stringify([g.id, g.latest?.id, g.configVersion, g.status, g.openConflictCount, detailRevision]);
   if (!detailShown.includes(g.id)) {
     alertBox.textContent = "";
     for (const box of [targetBox, historyBox, backupBox, optionBox]) box.replaceChildren();
