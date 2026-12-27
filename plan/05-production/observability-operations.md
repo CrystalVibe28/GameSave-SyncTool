@@ -68,7 +68,7 @@ GET /api/v1/health/ready
 
 `savehub-api verify [--checksum]`（`--checksum` 會重算 SHA-256）比對資料庫與磁碟，把缺少、大小不符或 hash 損壞的 blob 標記為遺失（`blobs.missing`），有問題 blob 時 exit code 非零。**它只標記問題，不會自行還原檔案位元。** 若管理者已從備份救回先前因 checksum 損壞而被標記的檔案，可再執行 `verify --checksum` 清除標記；client 成功補傳同一 hash 時，server 也會清除遺失標記。
 
-注意：`verify` 在檢查前**會先執行 `Migrate`** 並檢查 `.savehub-storage` 與 DB `storage_id` 是否相符，因此必須使用與預計運行的服務相同版本的 image，並建議以一次性容器執行（`docker compose -f deploy/compose.yaml run --rm savehub-api verify --checksum`），不要用較新版本 image 對準備降版回退的 DB 執行。詳見[部署規劃](deployment.md)的「完整性驗證與一次性容器」章節。
+注意：`verify` 在檢查前**會先執行 `Migrate`** 並檢查 `.savehub-storage` 與 DB `storage_id` 是否相符，因此必須使用與預計運行的服務相同版本的 image，並建議以一次性容器執行（`docker compose -f deploy/compose.yaml run --rm savehub-api savehub-api verify --checksum`），不要用較新版本 image 對準備降版回退的 DB 執行。詳見[部署規劃](deployment.md)的「完整性驗證與一次性容器」章節。
 
 `Game.hasMissingBlobs` 代表目前最新版引用了遺失的 blob（尚無最新版時為 false）。舊版 server 未提供此欄位時，client 以 `false` 處理，原本的上傳、下載與還原照常可用，但不會由這個旗標觸發缺檔修復。
 
