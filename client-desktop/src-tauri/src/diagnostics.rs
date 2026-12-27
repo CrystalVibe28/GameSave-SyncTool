@@ -51,6 +51,9 @@ pub fn report(engine: &Engine, remote: &Mutex<Remote>, version: &str) -> Result<
             Some(Status::Error { message }) => Some(Status::Error {
                 message: redact(&message, &private),
             }),
+            Some(Status::MissingBlobs { message }) => Some(Status::MissingBlobs {
+                message: redact(&message, &private),
+            }),
             other => other,
         };
         rows.push(json!({
@@ -58,6 +61,7 @@ pub fn report(engine: &Engine, remote: &Mutex<Remote>, version: &str) -> Result<
             "configVersion": game.config_version,
             "latestSnapshotId": game.latest.map(|s| s.id),
             "openConflictCount": game.open_conflict_count,
+            "hasMissingBlobs": game.has_missing_blobs,
             "status": status,
             "autoSync": row.auto_sync,
             "baseSnapshotId": row.base_id,
