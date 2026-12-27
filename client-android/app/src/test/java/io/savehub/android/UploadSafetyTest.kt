@@ -24,6 +24,14 @@ class UploadSafetyTest {
   }
 
   @Test
+  fun unsettledConfigIsConservativeAfterFirstSync() {
+    assertTrue(isConfigSettled(3, 3, "base"))
+    assertFalse(isConfigSettled(2, 3, "base"))
+    assertFalse(isConfigSettled(null, 3, "base"))
+    assertTrue(isConfigSettled(null, 3, null))
+  }
+
+  @Test
   fun pendingUploadClearsOnlyWhenGameIsStillLive() {
     val live = JSONObject("""{"id":"g1","deletedAt":null}""")
     val deleted = JSONObject("""{"id":"g1","deletedAt":"2026-12-27T09:00:00Z"}""")

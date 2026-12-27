@@ -472,7 +472,11 @@ private fun ChooseDirection(model: SaveHubModel, review: Review, chooseLocal: ()
   val saved = remember(review) { local.maxByOrNull { Instant.parse(it.modifiedAt) }?.modifiedAt }
   AlertDialog(
     onDismissRequest = model::back,
-    title = { Text(if (review.first.isNotEmpty()) "首次連結存檔" else "遠端已有新進度") },
+    title = { Text(when {
+      review.first.isNotEmpty() -> "首次連結存檔"
+      review.configChanged -> "同步設定已變更"
+      else -> "遠端已有新進度"
+    }) },
     text = {
       Column(Modifier.verticalScroll(rememberScrollState()), verticalArrangement = spacing) {
         Heading(review.scan.game.name)
@@ -484,6 +488,9 @@ private fun ChooseDirection(model: SaveHubModel, review: Review, chooseLocal: ()
           Hint(if (review.first.isNotEmpty()) "本機目標是空的，請先下載存檔，避免清空遠端進度。"
             else "本機沒有其他變更，建議下載遠端的新進度。")
         }
+        if (review.configChanged) {
+          Hint("設定版本已改變，無法把差異當成已確認的本機進度。請選擇要以哪一份為準，避免覆寫遠端。")
+        }
         if (review.downloadRemoved.isNotEmpty()) {
           Text(
             "採用遠端將移除本機 ${review.downloadRemoved.size} 個檔案（含重新納入規則但遠端尚未收錄的檔案）：",
@@ -491,6 +498,18 @@ private fun ChooseDirection(model: SaveHubModel, review: Review, chooseLocal: ()
           )
           LazyColumn(Modifier.heightIn(max = 140.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
             items(review.downloadRemoved) { path -> Hint("本機移除　$path") }
+          }
+        }
+        if (review.configChanged && review.changedPaths.isNotEmpty()) {
+          Text("採用本機將改動遠端 ${review.changedPaths.size} 個檔案：", color = MaterialTheme.colorScheme.error)
+          LazyColumn(Modifier.heightIn(max = 140.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+            items(review.changedPaths) { path -> Hint("改動　$path") }
+          }
+        }
+        if (review.configChanged && review.removed.isNotEmpty()) {
+          Text("採用本機將從遠端移除 ${review.removed.size} 個檔案：", color = MaterialTheme.colorScheme.error)
+          LazyColumn(Modifier.heightIn(max = 140.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+            items(review.removed) { path -> Hint("遠端移除　$path") }
           }
         }
         Button(onClick = { model.chooseRemote(review) }, modifier = Modifier.fillMaxWidth()) {
@@ -518,7 +537,8 @@ private fun ConfirmUpload(model: SaveHubModel, review: Review) {
     return
   }
   var confirmed by remember(review) { mutableStateOf(false) }
-  val needsConfirm = review.removed.isNotEmpty() || review.emptied.isNotEmpty()
+  val needsConfirm = review.removed.isNotEmpty() || review.emptied.isNotEmpty() ||
+    (review.configChanged && review.changedPaths.isNotEmpty())
   AlertDialog(
     onDismissRequest = model::back, title = { Text("確認上傳「${review.scan.game.name}」") },
     text = {
@@ -528,7 +548,15 @@ private fun ConfirmUpload(model: SaveHubModel, review: Review) {
           Heading("以本機為準　${review.first.joinToString("、")}")
         }
         Text("全部綁定目標與遠端相比，新增或變更 ${review.changed} 個檔案，移除 ${review.removed.size} 個檔案。")
+        if (review.configChanged) {
+          Hint("同步設定已變更。下列項目尚未能判定為已確認進度，上傳前請再核對。")
+        }
         if (review.willConflict) Hint("上傳後伺服器會保留兩個版本，待你解決衝突。")
+        if (review.changedPaths.isNotEmpty() && (review.configChanged || review.willConflict)) {
+          LazyColumn(Modifier.heightIn(max = 180.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+            items(review.changedPaths) { path -> Hint("改動　$path") }
+          }
+        }
         if (review.removed.isNotEmpty()) {
           LazyColumn(Modifier.heightIn(max = 180.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
             items(review.removed) { path -> Hint("移除　$path") }
@@ -536,10 +564,13 @@ private fun ConfirmUpload(model: SaveHubModel, review: Review) {
           Hint("若這些檔案先前被排除、最近才重新納入同步，請取消並改用「下載最新版」取得，避免從遠端移除。")
         }
         if (needsConfirm) {
-          val confirmLabel = if (review.emptied.isNotEmpty()) {
-            "我確認上傳的版本會清空目標「${review.emptied.joinToString("、")}」，並從遠端移除上述檔案"
-          } else {
-            "我確認上傳的版本要從遠端移除上述 ${review.removed.size} 個檔案"
+          val confirmLabel = when {
+            review.emptied.isNotEmpty() ->
+              "我確認上傳的版本會清空目標「${review.emptied.joinToString("、")}」，並從遠端移除上述檔案"
+            review.removed.isNotEmpty() ->
+              "我確認上傳的版本要從遠端移除上述 ${review.removed.size} 個檔案"
+            else ->
+              "我確認上傳的版本要改動上述 ${review.changedPaths.size} 個檔案"
           }
           Row(verticalAlignment = Alignment.CenterVertically) {
             Checkbox(checked = confirmed, onCheckedChange = { confirmed = it })

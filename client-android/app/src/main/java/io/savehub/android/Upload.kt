@@ -19,7 +19,9 @@ data class Review(
   val remoteChanges: Set<String>,
   val downloadOnly: Boolean,
   val remoteRemoved: Map<String, List<String>> = emptyMap(),
-  val excluded: Map<String, List<JSONObject>> = emptyMap()
+  val excluded: Map<String, List<JSONObject>> = emptyMap(),
+  val changedPaths: List<String> = emptyList(),
+  val configChanged: Boolean = false
 ) {
   val willConflict get() = remoteChanges.isNotEmpty() && !downloadOnly
   val downloadKeys: Set<String> get() {
@@ -78,8 +80,10 @@ class Upload(private val library: Library, private val api: Api, private val doc
     val removed = mutableListOf<String>()
     val remoteRemoved = mutableMapOf<String, List<String>>()
     val excluded = mutableMapOf<String, List<JSONObject>>()
+    val changedPaths = mutableListOf<String>()
     var changed = 0
     var localChanges = false
+    val configChanged = !isConfigSettled(library.confirmedConfigVersion(game.id), game.configVersion, base)
     for (part in scan.targets) {
       val key = part.target.key
       val ours = part.entries.associate { it.path to it.hash }
@@ -91,7 +95,9 @@ class Upload(private val library: Library, private val api: Api, private val doc
       if (ours == theirs) continue
       val localOnly = (ours.keys - theirs.keys).sorted().map { "$key/$it" }
       if (localOnly.isNotEmpty()) remoteRemoved[key] = localOnly
-      changed += ours.count { (path, hash) -> theirs[path] != hash }
+      val diffs = ours.filter { (path, hash) -> theirs[path] != hash }.keys.sorted().map { "$key/$it" }
+      changed += diffs.size
+      changedPaths += diffs
       removed += (theirs.keys - ours.keys).map { "$key/$it" }
       if (ours.isEmpty()) emptied += key
       if (rows.isNotEmpty() && (key in unlinked || base == null || part.target.id in linking)) {
@@ -106,13 +112,35 @@ class Upload(private val library: Library, private val api: Api, private val doc
         remoteFiles(part.target, previous?.get(key).orEmpty()).mapValues { it.value.hash }
       if (previous == null || old != ours) localChanges = true
       if (previous == null || old != theirs) remoteChanges += key
+      // 設定版本未確認時，不能把未同步或不同內容當成已確認更動去覆寫遠端。
+      if (configChanged) {
+        localChanges = true
+        remoteChanges += key
+      }
+    }
+    if (configChanged) {
+      for (part in scan.targets) {
+        val ours = part.entries.associate { it.path to it.hash }
+        val theirs = remoteFiles(part.target, remote[part.target.key].orEmpty()).mapValues { it.value.hash }
+        if (ours != theirs) {
+          localChanges = true
+          remoteChanges += part.target.key
+        }
+      }
+    }
+    if (!configChanged || scan.targets.all { part ->
+        part.entries.associate { it.path to it.hash } ==
+          remoteFiles(part.target, remote[part.target.key].orEmpty()).mapValues { it.value.hash }
+      }) {
+      library.confirmConfig(game.id, game.configVersion)
     }
     // 遠端缺少本機現有檔案（例如先前排除、現已重新納入同步規則的檔案）時，不強制僅下載，保留上傳選擇。
     val downloadWillRemove = remoteChanges.any { it in remoteRemoved }
     val downloadOnly = first.any { it in emptied } ||
-      (first.isEmpty() && remoteChanges.isNotEmpty() && !localChanges && !downloadWillRemove)
+      (first.isEmpty() && remoteChanges.isNotEmpty() && !localChanges && !downloadWillRemove && !configChanged)
     return Review(scan.copy(game = game), removed.sorted(), changed, emptied, latest?.let(::versionOf),
-      base, unlinked, first, remoteChanges, downloadOnly, remoteRemoved, excluded)
+      base, unlinked, first, remoteChanges, downloadOnly, remoteRemoved, excluded, changedPaths.sorted(),
+      configChanged)
   }
 
   fun submit(review: Review) {
@@ -131,7 +159,7 @@ class Upload(private val library: Library, private val api: Api, private val doc
     }
     // 首次選本機，或其他已連結目標的遠端內容沒變，才可採用已確認的最新版。
     // 任一舊目標有未同步進度就保留原基準，讓伺服器保存兩個版本。
-    val base = if (review.willConflict) state.base else expected.game.latestId
+    val base = if (review.willConflict || review.configChanged) state.base else expected.game.latestId
     val body = JSONObject().put("configVersion", game.configVersion)
       .put("baseSnapshotId", base ?: JSONObject.NULL)
     val targets = JSONArray()
@@ -258,3 +286,6 @@ internal fun missingLocalUploads(missingHashes: List<String>, blobs: Map<String,
 
 internal fun uploadConflictRetriesAfterProgress(conflicts: Int, progressed: Boolean) =
   if (progressed) 0 else conflicts
+
+internal fun isConfigSettled(confirmed: Int?, current: Int, base: String?) =
+  confirmed == current || (confirmed == null && base == null)

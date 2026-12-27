@@ -224,6 +224,16 @@ class Library(context: Context, val account: Account, private val api: Api) {
   val dao = db.dao()
   val root: String? get() = settings.getString("root", null)
 
+  // 確認過的設定版本放在既有 SharedPreferences，避免與 Room 快取代理搶 schema。
+  fun confirmedConfigVersion(gameId: String): Int? =
+    if (settings.contains(configKey(gameId))) settings.getInt(configKey(gameId), 0) else null
+
+  fun confirmConfig(gameId: String, version: Int) {
+    check(settings.edit().putInt(configKey(gameId), version).commit()) { "無法保存已確認的同步設定" }
+  }
+
+  private fun configKey(gameId: String) = "config:$gameId"
+
   fun close() = db.close()
 
   fun gameDirectory(gameId: String) = File(storage, gameId.sha256())
@@ -237,6 +247,7 @@ class Library(context: Context, val account: Account, private val api: Api) {
       }
       if (latest != null) dao.saveUpload((dao.upload(gameId) ?: UploadState(gameId)).settled(latest))
     }
+    if (latest != null) dao.games().find { it.id == gameId }?.let { confirmConfig(gameId, it.configVersion) }
   }
 
   private fun pendingCreateFile(gameId: String) = File(gameDirectory(gameId), "pending-create.json")
@@ -306,7 +317,10 @@ class Library(context: Context, val account: Account, private val api: Api) {
       throw e
     }
     dao.saveUpload(when (created.getString("status")) {
-      "completed" -> state.settled(created.getString("snapshotId"))
+      "completed" -> {
+        dao.games().find { it.id == gameId }?.let { confirmConfig(gameId, it.configVersion) }
+        state.settled(created.getString("snapshotId"))
+      }
       // 保留 operationId，相同內容再次上傳時可接續缺少的檔案。
       "pending" -> state.copy(pendingCreateDigest = null)
       "conflicted" -> state.settled()
@@ -334,6 +348,7 @@ class Library(context: Context, val account: Account, private val api: Api) {
       "無法確認上傳結果，請重新整理"
     }
     dao.saveUpload(state.settled(snapshot))
+    dao.games().find { it.id == state.gameId }?.let { confirmConfig(state.gameId, it.configVersion) }
   }
 
   fun link(parts: List<ScannedTarget>) {
