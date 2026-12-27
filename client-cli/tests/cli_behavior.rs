@@ -5,8 +5,8 @@ use std::path::{Path, PathBuf};
 
 use savehub_cli::app::AppContext;
 use savehub_cli::cli::{
-    ChooseSide, Command, ConflictChoice, ConflictCommand, GameCommand, GlobalOptions, InterruptedAction,
-    RestoreSource, TargetCommand, exit_code, help_text, parse_args,
+    CatalogCommand, ChooseSide, Command, ConflictChoice, ConflictCommand, GameCommand, GlobalOptions,
+    InterruptedAction, RestoreSource, TargetCommand, exit_code, help_text, parse_args,
 };
 use savehub_cli::credentials::{
     LinuxTokenStore, SecretString, TokenBackend, TokenStorePreference, load_token_file, save_token_file,
@@ -42,6 +42,7 @@ fn covers_all_planned_cli_commands_and_help_topics() {
         Some("watch"),
         Some("daemon"),
         Some("savehubd"),
+        Some("catalog"),
     ];
     for topic in topics {
         let text = help_text(topic);
@@ -92,6 +93,7 @@ fn covers_all_planned_cli_commands_and_help_topics() {
             recover_remote: false,
             confirm_empty_token: None,
             interrupted: Some(InterruptedAction::KeepCurrent),
+            start_token: None,
         }
     );
 
@@ -245,4 +247,61 @@ fn watch_fingerprint_tracks_save_files_without_reading_savehub_internals() {
 
     fs::write(save.join("save01.dat"), "abcdef").unwrap();
     assert_ne!(before, fingerprint_target(&save, Kind::Directory).unwrap());
+}
+
+#[test]
+fn catalog_commands_require_explicit_confirm_apply_and_start_token() {
+    let inv = parse_args(["catalog", "search", "Witcher", "--offline"]).unwrap();
+    assert_eq!(
+        inv.command,
+        Command::Catalog(CatalogCommand::Search {
+            query: "Witcher".into(),
+            platform: None,
+            offline: true,
+            page: 1,
+        })
+    );
+
+    let inv = parse_args([
+        "catalog",
+        "apply",
+        "rpg-maker-mv",
+        "--anchor",
+        "/games/mv",
+        "--confirm",
+        "--apply",
+    ])
+    .unwrap();
+    assert!(matches!(
+        inv.command,
+        Command::Catalog(CatalogCommand::Apply {
+            confirm: true,
+            apply: true,
+            ..
+        })
+    ));
+
+    let err = parse_args(["catalog", "apply", "rpg-maker-mv", "--anchor", "/games/mv", "--apply"]).unwrap_err();
+    assert_eq!(err.code, exit_code::USAGE);
+
+    let err = parse_args(["sync", "--all", "--start-token", "abc"]).unwrap_err();
+    assert_eq!(err.code, exit_code::USAGE);
+
+    let inv = parse_args(["sync", "g1", "--start-token", "tok-start"]).unwrap();
+    assert!(matches!(
+        inv.command,
+        Command::Sync {
+            start_token: Some(ref t),
+            ..
+        } if t == "tok-start"
+    ));
+
+    let inv = parse_args(["catalog", "submit", "--file", "rule.json"]).unwrap();
+    assert_eq!(
+        inv.command,
+        Command::Catalog(CatalogCommand::Submit {
+            file: "rule.json".into(),
+            confirm: false,
+        })
+    );
 }
