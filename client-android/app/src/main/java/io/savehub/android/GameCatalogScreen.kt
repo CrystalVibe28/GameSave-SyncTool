@@ -467,7 +467,6 @@ private fun CatalogDetailPage(
     var inspection by remember { mutableStateOf(emptyMap<String, CatalogSafInspection>()) }
     var inspecting by remember { mutableStateOf(false) }
     var completedSignature by remember { mutableStateOf<String?>(null) }
-    var confirmed by remember { mutableStateOf(false) }
     var applying by remember { mutableStateOf(false) }
     var applyError by remember { mutableStateOf<String?>(null) }
 
@@ -563,6 +562,8 @@ private fun CatalogDetailPage(
       }.toSet()
     }
     val effectiveSelectedKeys = selectedKeys ?: defaultSelectedKeys
+    // 錨點、目標路徑簽章、遊戲歸屬、遊戲名稱或勾選集合變更時，確認勾選一律失效，須重新確認。
+    var confirmed by remember(signature, gameChoice, gameName, effectiveSelectedKeys) { mutableStateOf(false) }
     val plan = planCatalogTargets(
       anchorSafPath = anchorSafPath.orEmpty(),
       targets = profile.targets,
@@ -650,7 +651,11 @@ private fun CatalogDetailPage(
                       anchorSafPath = mapped
                       anchorText = mapped
                       selectedKeys = null
-                      if (!nameEdited && game.kind == "engine") gameName = folder
+                      confirmed = false
+                      if (!nameEdited && game.kind == "engine") {
+                        gameName = folder
+                        if (gameChoice is CatalogGameChoice.NewGame) gameChoice = CatalogGameChoice.NewGame(folder)
+                      }
                     },
                     label = { Text(folder) }
                   )
@@ -664,6 +669,7 @@ private fun CatalogDetailPage(
                 val cleaned = value.trim().trim('/')
                 anchorSafPath = cleaned.ifEmpty { null }
                 selectedKeys = null
+                confirmed = false
               },
               label = { Text("錨點相對路徑（相對於遊戲庫，例如 MyGame 或 MyGame/save）") },
               singleLine = true,
@@ -693,6 +699,7 @@ private fun CatalogDetailPage(
                       anchorSafPath = chosen
                       anchorText = chosen
                       selectedKeys = null
+                      confirmed = false
                     }
                   },
                   enabled = browsePath.isNotEmpty()
@@ -717,7 +724,7 @@ private fun CatalogDetailPage(
           Row(verticalAlignment = Alignment.CenterVertically) {
             RadioButton(
               selected = gameChoice is CatalogGameChoice.NewGame,
-              onClick = { gameChoice = CatalogGameChoice.NewGame(gameName); selectedKeys = null }
+              onClick = { gameChoice = CatalogGameChoice.NewGame(gameName); selectedKeys = null; confirmed = false }
             )
             Text("新增一款遊戲到伺服器", style = MaterialTheme.typography.bodyMedium)
           }
@@ -728,6 +735,7 @@ private fun CatalogDetailPage(
                 gameName = value
                 nameEdited = true
                 gameChoice = CatalogGameChoice.NewGame(value)
+                confirmed = false
               },
               label = { Text("遊戲名稱") },
               singleLine = true,
@@ -745,7 +753,7 @@ private fun CatalogDetailPage(
               Row(verticalAlignment = Alignment.CenterVertically) {
                 RadioButton(
                   selected = (gameChoice as? CatalogGameChoice.ExistingGame)?.gameId == g.id,
-                  onClick = { gameChoice = CatalogGameChoice.ExistingGame(g.id, g.name); selectedKeys = null }
+                  onClick = { gameChoice = CatalogGameChoice.ExistingGame(g.id, g.name); selectedKeys = null; confirmed = false }
                 )
                 Text(
                   g.name + (if (g.name.equals(gameName.trim(), ignoreCase = true)) "（同名）" else ""),
