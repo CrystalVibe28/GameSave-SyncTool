@@ -365,26 +365,22 @@ impl Engine {
         Err(Error::Invalid("檔案持續變動，稍後會再試".into()))
     }
 
-    /// 上次的操作沒有收到回應時，先原樣重送以確認結果。否則自己的上傳會被當成別人的變更而衝突；
+    /// 上次的上傳沒有收到回應時，先原樣重送以確認結果。否則自己的上傳會被當成別人的變更而衝突；
     /// 換路徑之後才確認，還會把舊位置的內容記成新位置的 base。
     fn finish_pending(&self, game_id: &str) -> Result<()> {
         let result = match self.store.game(game_id)?.pending {
             None => return Ok(()),
             Some(Pending::Create { request, files }) => self.resend_create(game_id, request, &files),
             Some(Pending::Complete { snapshot_id, files }) => self.complete(game_id, &snapshot_id, &files),
-            Some(Pending::Publish {
-                snapshot_id,
-                expected_latest,
-            }) => self.send_publish(game_id, &snapshot_id, &expected_latest),
         };
         match result {
-            // 那次操作沒有生效，已不再保存；接著依目前狀態重新判斷
+            // 那次上傳沒有生效，已不再保存；接著依目前狀態重新判斷
             Err(e) if rejected(&e) => Ok(()),
             result => result,
         }
     }
 
-    /// 被拒絕的操作不再重送；結果不明時保留到下次確認。
+    /// 被拒絕的上傳不再重送；結果不明時保留到下次確認。
     fn drop_rejected<T>(&self, game_id: &str, result: Result<T>) -> Result<T> {
         if result.as_ref().is_err_and(rejected) {
             self.store.set_pending(game_id, None)?;
@@ -399,11 +395,6 @@ impl Engine {
         }
         // 還沒成為最新版。檔案可能已改變，清空的確認也可能過期，因此放棄它，從不變的 base 重新掃描上傳
         let _ = self.api.fail(&created.snapshot_id);
-        self.store.set_pending(game_id, None)
-    }
-
-    fn send_publish(&self, game_id: &str, snapshot_id: &str, expected_latest: &str) -> Result<()> {
-        self.drop_rejected(game_id, self.api.publish(snapshot_id, expected_latest))?;
         self.store.set_pending(game_id, None)
     }
 
@@ -1055,16 +1046,20 @@ impl Engine {
         })
     }
 
-    /// 沒有收到回應時會記住這次的參數，下次操作前以同一個 `expected_latest` 重送；
-    /// 最新版已被其他裝置推進時 server 會拒絕，不會蓋掉它。
+    /// 結果不明時記住第一次的 `expected_latest`，使用者再次發布同一版本時沿用：那次已成功就得到原結果，
+    /// 沒成功而最新版已改變就被拒絕，不會蓋掉之後的新進度。使用者看到的是失敗，因此不自行重送。
     pub fn publish(&self, game_id: &str, snapshot_id: &str, expected_latest: &str) -> Result<Status> {
         self.run(game_id, None, || {
-            let pending = Pending::Publish {
-                snapshot_id: snapshot_id.into(),
-                expected_latest: expected_latest.into(),
+            let expected = match self.store.game(game_id)?.publishing {
+                Some((id, expected)) if id == snapshot_id => expected,
+                _ => expected_latest.into(),
             };
-            self.store.set_pending(game_id, Some(&pending))?;
-            self.send_publish(game_id, snapshot_id, expected_latest)
+            self.store.set_publishing(game_id, Some((snapshot_id, expected.as_str())))?;
+            let result = self.api.publish(snapshot_id, &expected);
+            if result.is_ok() || result.as_ref().is_err_and(rejected) {
+                self.store.set_publishing(game_id, None)?;
+            }
+            result
         })
     }
 

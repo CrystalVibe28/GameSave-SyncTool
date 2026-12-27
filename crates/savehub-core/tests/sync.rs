@@ -958,18 +958,23 @@ fn restoring_after_a_rule_is_relaxed_needs_a_new_preview() {
 }
 
 #[test]
-fn old_database_gains_the_config_version_column() {
+fn old_database_gains_new_columns() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("client.db");
     drop(Store::open(&path).unwrap());
     rusqlite::Connection::open(&path)
         .unwrap()
-        .execute_batch("INSERT INTO games (id) VALUES ('g'); ALTER TABLE games DROP COLUMN config_version")
+        .execute_batch(
+            "INSERT INTO games (id) VALUES ('g'); ALTER TABLE games DROP COLUMN config_version;
+            ALTER TABLE games DROP COLUMN publishing",
+        )
         .unwrap();
     let store = Store::open(&path).unwrap();
     assert_eq!(store.game("g").unwrap().config_version, None);
     store.set_config_version("g", 2).unwrap();
     assert_eq!(store.game("g").unwrap().config_version, Some(2));
+    store.set_publishing("g", Some(("old", "latest"))).unwrap();
+    assert!(store.game("g").unwrap().publishing.is_some());
 }
 
 #[test]
@@ -1086,7 +1091,7 @@ fn lost_unchanged_response_does_not_link_a_new_path() {
 }
 
 #[test]
-fn lost_publish_response_does_not_publish_again() {
+fn retried_publish_keeps_the_latest_seen_the_first_time() {
     let Some((mut one, two, proxy, user)) = lossy_pair() else {
         return;
     };
@@ -1104,35 +1109,43 @@ fn lost_publish_response_does_not_publish_again() {
     assert_eq!(two.sync(), Status::Synced);
     let newest = two.latest();
 
+    // 同步不會自行重送；使用者以為失敗而再按一次時，得到原結果而不是蓋掉新進度
     one.restart(&user);
-    assert_eq!((one.sync(), one.versions()), (Status::Synced, 4));
-    assert_eq!((one.read("a").as_str(), one.latest()), ("newer", newest.clone()));
+    assert_eq!((one.sync(), proxy.posts("/publish").len()), (Status::Synced, 1));
+    assert_eq!(one.engine.publish(&one.game, &first, &newest).unwrap(), Status::Synced);
+    assert_eq!((one.latest(), one.versions()), (newest.clone(), 4));
+    assert_eq!(one.read("a"), "newer");
     let sent = proxy.posts("/publish");
     assert_eq!((sent.len(), &sent[0]), (2, &sent[1]));
+    let publishing = |d: &Device| d.engine.store.game(&d.game).unwrap().publishing;
+    assert_eq!(publishing(&one), None);
 
-    // 從未送達、最新版又已改變：放棄而不改用新的最新版
-    let never_sent = Pending::Publish {
-        snapshot_id: first,
-        expected_latest: latest,
-    };
-    two.engine.store.set_pending(&two.game, Some(&never_sent)).unwrap();
-    assert_eq!((two.sync(), two.latest(), two.pending()), (Status::Synced, newest, None));
+    // 第一次從未送達、最新版又已改變：拒絕後由使用者重新核對，才會以新的最新版發布
+    two.engine
+        .store
+        .set_publishing(&two.game, Some((first.as_str(), latest.as_str())))
+        .unwrap();
+    let refused = two.engine.publish(&two.game, &first, &newest).unwrap_err();
+    assert_eq!((refused.code(), two.latest()), ("latest_changed", newest.clone()));
+    assert_eq!(publishing(&two), None);
+    assert_eq!(two.engine.publish(&two.game, &first, &newest).unwrap(), Status::Synced);
+    assert_eq!((two.versions(), two.read("a").as_str()), (5, "1"));
 }
 
 #[test]
 fn unanswered_operations_survive_restart() {
     let dir = tempfile::tempdir().unwrap();
     let engine = offline(dir.path());
-    assert!(matches!(engine.publish("game", "old", "latest"), Err(Error::Network(_))));
-    // 還連不上時繼續保留
-    assert!(matches!(engine.sync("game").unwrap(), Status::Offline { .. }));
+    for expected in ["latest", "newer"] {
+        assert!(matches!(
+            engine.publish("game", "old", expected),
+            Err(Error::Network(_))
+        ));
+    }
     drop(engine);
     let store = offline(dir.path()).store;
-    let publish = Pending::Publish {
-        snapshot_id: "old".into(),
-        expected_latest: "latest".into(),
-    };
-    assert_eq!(store.game("game").unwrap().pending, Some(publish));
+    let publishing = store.game("game").unwrap().publishing;
+    assert_eq!(publishing, Some(("old".into(), "latest".into())));
 
     let entry = FileEntry {
         path: "a".into(),
@@ -1145,6 +1158,9 @@ fn unanswered_operations_survive_restart() {
         files: [("save".to_string(), vec![entry])].into(),
     };
     store.set_pending("game", Some(&create)).unwrap();
+    // 還連不上時繼續保留
+    let engine = offline(dir.path());
+    assert!(matches!(engine.sync("game").unwrap(), Status::Offline { .. }));
     assert_eq!(store.game("game").unwrap().pending, Some(create));
 
     // 較早的版本只記錄等待完成的上傳
