@@ -120,6 +120,8 @@ app 在前景且已登入時，會以 WebSocket 接收變更提示並重新讀�
 
 預設只在使用者操作時同步，背景同步需明確開啟。完整範圍見 [Android 客戶端計畫](../plan/03-platforms/client-android.md)。
 
+自架 NAS 遊戲清單搜尋、SAF 預覽套用、投稿與相容模式的說明見 [Android 自架遊戲清單介面](../docs/android-game-catalog.md)。
+
 ## 測試來源
 
 - JVM 單元測試在 `app/src/test/`，涵蓋路徑規則、篩選、清單比對、還原計劃、blob 讀寫、背景同步的判斷、傳輸取消與即時提示的重連。使用小型假資料。
