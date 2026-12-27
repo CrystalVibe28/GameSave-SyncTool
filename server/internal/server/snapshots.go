@@ -277,6 +277,11 @@ func (s *Server) createSnapshot(w http.ResponseWriter, r *request) error {
 			return err
 		}
 
+		// 遊戲鎖擋不住同一裝置對另一款遊戲重用 operationId，而兩張表的唯一約束互不相干。
+		// 固定先鎖遊戲再取此鎖，之後不再鎖其他遊戲，因此不會死結；必須是獨立的一句，才看得到等待期間提交的結果
+		if _, err := tx.Exec(ctx, `SELECT pg_advisory_xact_lock(hashtext($1), hashtext($2))`, r.deviceID, in.OperationID); err != nil {
+			return err
+		}
 		// 重送：回傳原本的結果，即使最新版之後又推進
 		var prevHash []byte
 		var prevGame string

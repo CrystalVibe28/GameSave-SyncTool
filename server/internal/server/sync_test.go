@@ -4,6 +4,7 @@ import (
 	"context"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -77,6 +78,55 @@ func TestRetriesAndNoChange(t *testing.T) {
 	b.do("POST", "/games/"+game+"/snapshots", changed).want(409, "operation_id_reused")
 	if n := e.count(`SELECT count(*) FROM conflicts`); n != 0 {
 		t.Fatalf("%d conflicts", n)
+	}
+}
+
+// 同一裝置對兩款遊戲同時送出同一個 operationId，只能有一筆成立，另一筆要得到明確的錯誤。
+func TestOperationIDIsUniqueAcrossGames(t *testing.T) {
+	e := newEnv(t)
+	a, _, game, _ := pair(e)
+	base := a.base
+	other := a.game("H")
+	a.bind(a.target(other, "save", "directory"))
+	a.base = nil
+	a.sync(other, map[string]files{"save": {"f": "v1"}}).want(200)
+	otherBase := a.base
+
+	for i := range 20 {
+		content := "v1" // 內容不變，寫入 unchanged_operations
+		if i%2 == 1 {
+			content = uuid.New().String() // 兩邊都寫入 snapshots
+		}
+		a.base = base
+		first := a.snapshotBody(game, map[string]files{"save": {"f": content}})
+		a.base = otherBase
+		second := a.snapshotBody(other, map[string]files{"save": {"f": uuid.New().String()}})
+		op := first["operationId"].(string)
+		second["operationId"] = strings.ToUpper(op) // 等價的寫法也是同一個 ID
+
+		urls := []string{"/games/" + game + "/snapshots", "/games/" + other + "/snapshots"}
+		bodies := []obj{first, second}
+		replies := make([]reply, 2)
+		var wg sync.WaitGroup
+		for j := range 2 {
+			wg.Go(func() { replies[j] = a.do("POST", urls[j], bodies[j]) })
+		}
+		wg.Wait()
+		won := 0
+		if replies[0].status == 409 {
+			won = 1
+		}
+		if s := replies[won].status; s != 200 && s != 201 {
+			t.Fatalf("round %d: %s", i, replies[won].raw)
+		}
+		replies[1-won].want(409, "operation_id_reused")
+		if r := a.do("POST", urls[won], bodies[won]).want(200); r.str("snapshotId") != replies[won].str("snapshotId") {
+			t.Fatalf("round %d: retry returned %s", i, r.raw)
+		}
+		if n := e.count(`SELECT (SELECT count(*) FROM snapshots WHERE operation_id = $1)
+			+ (SELECT count(*) FROM unchanged_operations WHERE operation_id = $1)`, op); n != 1 {
+			t.Fatalf("round %d: operation recorded %d times", i, n)
+		}
 	}
 }
 
