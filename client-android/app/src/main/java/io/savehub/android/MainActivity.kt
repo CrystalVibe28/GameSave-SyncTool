@@ -249,6 +249,7 @@ private fun Games(model: SaveHubModel, state: Screen, pickRoot: () -> Unit) {
         SavePathGuide()
       }
     }
+    item { Panel { BackgroundSyncSettings(model.background, model::setBackground) } }
     item {
       Row(verticalAlignment = Alignment.CenterVertically) {
         Heading("我的遊戲 · ${state.games.size}")

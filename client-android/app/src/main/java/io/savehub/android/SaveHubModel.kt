@@ -46,12 +46,16 @@ class SaveHubModel(application: Application) : AndroidViewModel(application) {
   // Activity 被關閉時，既有的檔案 IO 仍可能在執行；背景同步也使用同一把鎖。
   private val operations = SyncRuntime.operations
   private val api = SyncRuntime.api(application)
+  private val schedule = BackgroundSync(application)
   private val resolver = application.contentResolver
   private var library: Library? = null
   private val current get() = checkNotNull(library)
 
   val transfer = api.transfer.asStateFlow()
   var screen by mutableStateOf(Screen())
+    private set
+
+  var background by mutableStateOf(schedule.state())
     private set
 
   init {
@@ -91,7 +95,14 @@ class SaveHubModel(application: Application) : AndroidViewModel(application) {
           }
         }
       }
+      background = schedule.state()
     }
+  }
+
+  fun setBackground(enabled: Boolean, unmetered: Boolean, charging: Boolean) {
+    val account = screen.account ?: return
+    if (enabled) schedule.enable(account, unmetered, charging) else schedule.disable()
+    background = schedule.state()
   }
 
   private fun explain(e: Exception): String = when (e) {
@@ -137,6 +148,7 @@ class SaveHubModel(application: Application) : AndroidViewModel(application) {
   }
 
   private fun connect(account: Account): Screen {
+    schedule.keepOnly(account)
     library?.close()
     library = Library(getApplication(), account, api)
     current.dao.pending()?.let { return recoveryScreen(it) }
@@ -161,11 +173,16 @@ class SaveHubModel(application: Application) : AndroidViewModel(application) {
     connect(api.login(server, user, password, device))
   }
 
-  fun logout() = action("登出中") {
-    val failure = runCatching { api.logout() }.exceptionOrNull()
-    current.close()
-    library = null
-    Screen(message = if (failure != null) "已離開帳號，無法確認伺服器登出狀態" else null)
+  fun logout() {
+    if (screen.busy != null) return
+    // 登出要等同步鎖，因此先撤銷排程，讓執行中的背景同步停下。
+    schedule.disable()
+    action("登出中") {
+      val failure = runCatching { api.logout() }.exceptionOrNull()
+      current.close()
+      library = null
+      Screen(message = if (failure != null) "已離開帳號，無法確認伺服器登出狀態" else null)
+    }
   }
 
   fun refresh() = action("更新中") { reload(it.game?.id) }

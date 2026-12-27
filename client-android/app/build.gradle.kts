@@ -35,4 +35,5 @@ dependencies {
   implementation("androidx.work:work-runtime:2.10.5")
   ksp("androidx.room:room-compiler:2.7.2")
   testImplementation("junit:junit:4.13.2")
+  testImplementation("org.json:json:20240303")
 }
