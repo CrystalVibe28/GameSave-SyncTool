@@ -42,7 +42,7 @@ func main() {
 }
 
 func run(ctx context.Context, args []string) error {
-	cfg, minFree, err := loadConfig()
+	cfg, minFree, metricsAddr, err := loadConfig()
 	if err != nil {
 		return err
 	}
@@ -119,10 +119,10 @@ func run(ctx context.Context, args []string) error {
 		}
 		return nil
 	}
-	return serve(ctx, srv)
+	return serve(ctx, srv, metricsAddr)
 }
 
-func serve(ctx context.Context, srv *server.Server) error {
+func serve(ctx context.Context, srv *server.Server, metricsAddr string) error {
 	hs := &http.Server{
 		Addr:              ":" + getenv("PORT", "8080"),
 		Handler:           srv.Handler(),
@@ -131,6 +131,8 @@ func serve(ctx context.Context, srv *server.Server) error {
 		// 讀寫期限由 handler 依進度延長；全域逾時會中斷大檔傳輸
 	}
 	go srv.RunCleanup(ctx)
+	go srv.RunIntegrityPatrol(ctx)
+	ms := startMetricsServer(metricsAddr, srv.MetricsHandler())
 	eventsDone := make(chan struct{})
 	go func() {
 		defer close(eventsDone)
@@ -147,6 +149,7 @@ func serve(ctx context.Context, srv *server.Server) error {
 	slog.Info("shutting down")
 	shutdown, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
+	shutdownMetricsServer(shutdown, ms)
 	err := hs.Shutdown(shutdown)
 	select {
 	case <-eventsDone: // Shutdown 不等待 WebSocket 連線
@@ -170,7 +173,7 @@ func waitForDB(ctx context.Context, db *pgxpool.Pool) error {
 	return fmt.Errorf("無法連線資料庫: %w", err)
 }
 
-func loadConfig() (cfg server.Config, minFree int64, err error) {
+func loadConfig() (cfg server.Config, minFree int64, metricsAddr string, err error) {
 	num := func(key string, fallback, min int64) int64 {
 		v, perr := strconv.ParseInt(getenv(key, strconv.FormatInt(fallback, 10)), 10, 64)
 		if perr != nil || v < min {
@@ -186,7 +189,10 @@ func loadConfig() (cfg server.Config, minFree int64, err error) {
 		LoginPerMinute:    int(num("LOGIN_PER_MINUTE", 10, 1)),
 	}
 	minFree = num("MIN_FREE_BYTES", 1<<30, 0)
-	return cfg, minFree, err
+	var merr error
+	metricsAddr, merr = loadMonitoringConfig(&cfg)
+	err = errors.Join(err, merr)
+	return cfg, minFree, metricsAddr, err
 }
 
 func getenv(key, fallback string) string {

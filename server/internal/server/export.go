@@ -114,7 +114,7 @@ func (s *Server) exportSnapshot(w http.ResponseWriter, r *request) error {
 
 	w.Header().Set("Content-Type", "application/zip")
 	w.Header().Set("Content-Disposition", `attachment; filename="savehub-`+id+`.zip"`)
-	if err := s.writeExport(ctx, slowWriter{ResponseWriter: w}, r.userID, m); err != nil {
+	if err := s.writeExport(ctx, slowWriter{w, s.metrics}, r.userID, m); err != nil {
 		slog.Error("export aborted", "request_id", r.id, "user_id", r.userID, "snapshot_id", id, "error", err)
 		// 正常返回會讓 client 收到完整結束的 200，必須中斷連線
 		panic(http.ErrAbortHandler)

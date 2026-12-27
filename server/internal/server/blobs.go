@@ -30,6 +30,7 @@ const pendingExtendInterval = time.Minute
 func (s *Server) checkStorage() error {
 	if err := s.blobs.Check(); err != nil {
 		slog.Error("storage unavailable", "error", err)
+		s.reportStorageUnavailable("storage_check")
 		return errStorageUnavailable
 	}
 	return nil
@@ -45,7 +46,8 @@ func (s *Server) hasBlob(ctx context.Context, k blobstore.Key) (size int64, ok b
 
 // openBlob 驗證資料庫與磁碟狀態一致，並開啟 blob 檔案。
 // 僅在儲存區掛載仍正常的情況下，才會把遺失或大小不符的 blob 標記為 missing。
-func (s *Server) openBlob(ctx context.Context, k blobstore.Key) (*os.File, int64, error) {
+// locked 表示呼叫端已持有 TryLock；未持鎖時，查詢與開檔之間可能剛好有上傳補好檔案，因此標記前會取得鎖並全部重查。
+func (s *Server) openBlob(ctx context.Context, k blobstore.Key, locked bool) (*os.File, int64, error) {
 	if err := s.checkStorage(); err != nil {
 		return nil, 0, err
 	}
@@ -61,12 +63,11 @@ func (s *Server) openBlob(ctx context.Context, k blobstore.Key) (*os.File, int64
 		if cerr := s.checkStorage(); cerr != nil {
 			return nil, 0, cerr
 		}
-		// 標記遺失後，持有此檔案的 client 下次同步會補傳
-		slog.Error("blob file missing", "user_id", k.User, "hash", k.Hash)
-		if _, dbErr := s.db.Exec(ctx, `UPDATE blobs SET missing = true WHERE user_id = $1 AND hash = $2`, k.User, k.Hash); dbErr != nil {
-			return nil, 0, dbErr
+		if !locked {
+			return s.reopenLocked(ctx, k)
 		}
-		return nil, 0, errBlobNotFound
+		slog.Error("blob file missing", "user_id", k.User, "hash", k.Hash)
+		return nil, 0, s.markMissing(ctx, k)
 	}
 	if err != nil {
 		if cerr := s.checkStorage(); cerr != nil {
@@ -87,13 +88,30 @@ func (s *Server) openBlob(ctx context.Context, k blobstore.Key) (*os.File, int64
 		if cerr := s.checkStorage(); cerr != nil {
 			return nil, 0, cerr
 		}
-		slog.Error("blob file size mismatch", "user_id", k.User, "hash", k.Hash, "disk_size", fi.Size(), "db_size", size)
-		if _, dbErr := s.db.Exec(ctx, `UPDATE blobs SET missing = true WHERE user_id = $1 AND hash = $2`, k.User, k.Hash); dbErr != nil {
-			return nil, 0, dbErr
+		if !locked {
+			return s.reopenLocked(ctx, k)
 		}
-		return nil, 0, errBlobNotFound
+		slog.Error("blob file size mismatch", "user_id", k.User, "hash", k.Hash, "disk_size", fi.Size(), "db_size", size)
+		return nil, 0, s.markMissing(ctx, k)
 	}
 	return f, size, nil
+}
+
+func (s *Server) reopenLocked(ctx context.Context, k blobstore.Key) (*os.File, int64, error) {
+	unlock, ok := s.blobs.TryLock(k)
+	if !ok {
+		return nil, 0, errBlobNotFound // 正在上傳、清理或巡檢，由持鎖的一方決定標記
+	}
+	defer unlock()
+	return s.openBlob(ctx, k, true)
+}
+
+// markMissing 標記遺失後，持有此檔案的 client 下次同步會補傳。呼叫端必須持有 TryLock。
+func (s *Server) markMissing(ctx context.Context, k blobstore.Key) error {
+	if _, err := s.db.Exec(ctx, `UPDATE blobs SET missing = true WHERE user_id = $1 AND hash = $2`, k.User, k.Hash); err != nil {
+		return err
+	}
+	return errBlobNotFound
 }
 
 func setBlobHeaders(w http.ResponseWriter, hash string) {
@@ -109,7 +127,7 @@ func (s *Server) headBlob(w http.ResponseWriter, r *request) error {
 		return err
 	}
 	k := blobstore.Key{User: r.userID, Hash: hash}
-	f, size, err := s.openBlob(r.Context(), k)
+	f, size, err := s.openBlob(r.Context(), k, false)
 	if errors.Is(err, errBlobNotFound) {
 		w.Header().Set("Upload-Offset", strconv.FormatInt(s.blobs.Offset(k), 10))
 		return errBlobNotFound
@@ -202,7 +220,7 @@ func (s *Server) getBlob(w http.ResponseWriter, r *request) error {
 		return err
 	}
 	k := blobstore.Key{User: r.userID, Hash: hash}
-	f, size, err := s.openBlob(r.Context(), k)
+	f, size, err := s.openBlob(r.Context(), k, false)
 	if err != nil {
 		return err
 	}
@@ -228,23 +246,28 @@ func (s *Server) getBlob(w http.ResponseWriter, r *request) error {
 		w.Header().Set("Content-Range", fmt.Sprintf("bytes %d-%d/%d", start, end, size))
 		w.Header().Set("Content-Length", strconv.FormatInt(length, 10))
 		w.WriteHeader(http.StatusPartialContent)
-		_, _ = io.CopyBuffer(slowWriter{w}, io.LimitReader(f, length), buf)
+		_, _ = io.CopyBuffer(slowWriter{w, s.metrics}, io.LimitReader(f, length), buf)
 		return nil
 	}
 	w.Header().Set("Content-Length", strconv.FormatInt(size, 10))
 	w.WriteHeader(http.StatusOK)
 	if size > 0 {
-		_, _ = io.CopyBuffer(slowWriter{w}, io.LimitReader(f, size), buf)
+		_, _ = io.CopyBuffer(slowWriter{w, s.metrics}, io.LimitReader(f, size), buf)
 	}
 	return nil
 }
 
 // slowWriter 每次寫入都延長期限，只中斷停滯的下載。
-type slowWriter struct{ http.ResponseWriter }
+type slowWriter struct {
+	http.ResponseWriter
+	metrics *metricsRegistry
+}
 
 func (w slowWriter) Write(b []byte) (int, error) {
 	_ = http.NewResponseController(w.ResponseWriter).SetWriteDeadline(time.Now().Add(ioTimeout))
-	return w.ResponseWriter.Write(b)
+	n, err := w.ResponseWriter.Write(b)
+	w.metrics.addBlobDownloadBytes(int64(n))
+	return n, err
 }
 
 func (w slowWriter) Unwrap() http.ResponseWriter { return w.ResponseWriter }
@@ -326,7 +349,7 @@ func (s *Server) putBlob(w http.ResponseWriter, r *request) error {
 		return fail(409, "upload_in_progress", "同一 blob 正在上傳")
 	}
 	defer unlock()
-	f, _, err := s.openBlob(r.Context(), k)
+	f, _, err := s.openBlob(r.Context(), k, true)
 	if err == nil {
 		f.Close()
 		// 既有 blob 命中（去重或重送完成段）也代表上傳流程有進度，延長等待它的 pending snapshot
@@ -378,6 +401,9 @@ func (s *Server) putBlob(w http.ResponseWriter, r *request) error {
 
 	offset, done, err := s.blobs.Append(k, start, r.ContentLength, total, whole, uploadBody)
 	var wrong *blobstore.OffsetError
+	if !errors.As(err, &wrong) {
+		s.metrics.addBlobUploadBytes(offset - start)
+	}
 	switch {
 	case errors.As(err, &wrong):
 		w.Header().Set("Upload-Offset", strconv.FormatInt(wrong.Offset, 10))
@@ -386,9 +412,11 @@ func (s *Server) putBlob(w http.ResponseWriter, r *request) error {
 		return fail(400, "blob_hash_mismatch", "內容與 hash 不符")
 	case errors.Is(err, blobstore.ErrNoSpace):
 		slog.Error("storage full", "user_id", r.userID)
+		s.reportStorageLowSpace("upload", r.userID)
 		return fail(507, "storage_full", "NAS 剩餘空間不足")
 	case errors.Is(err, blobstore.ErrUnavailable):
 		slog.Error("storage unavailable", "error", err)
+		s.reportStorageUnavailable("upload")
 		return errStorageUnavailable
 	}
 
