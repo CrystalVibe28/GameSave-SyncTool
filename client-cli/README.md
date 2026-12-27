@@ -36,12 +36,14 @@ savehub status
 savehub password
 savehub device list
 savehub device revoke <DEVICE_ID>
-savehub storage
+savehub storage                             # NAS 空間與帳號配額
 savehub logout
 
 # 遊戲與同步目標
 savehub game add "Hollow Knight"
 savehub game list [--deleted]
+savehub game archive "Hollow Knight"        # 全裝置停止同步並變成唯讀
+savehub game unarchive "Hollow Knight"
 savehub game options "Hollow Knight" --auto-sync true --backup-keep 5
 savehub game retention "Hollow Knight" --max-snapshots 20 --keep-daily-days 7
 savehub target add "Hollow Knight" --key save --kind directory --path ~/.config/unity3d/Team\ Cherry/Hollow\ Knight
@@ -58,8 +60,11 @@ savehub backup list "Hollow Knight"
 savehub backup pin <BACKUP_ID> [--unpin]
 savehub restore "Hollow Knight" --snapshot <SNAPSHOT_ID> [--dry-run] [--publish]
 savehub restore "Hollow Knight" --backup <BACKUP_ID> [--dry-run]
+savehub restore "Hollow Knight" --snapshot <SNAPSHOT_ID> --path slot1/a.sav [--target save] [--dry-run]
 savehub publish "Hollow Knight" <SNAPSHOT_ID>
 savehub pin <SNAPSHOT_ID> [--unpin]
+savehub note <SNAPSHOT_ID> "通關前" ; savehub note <SNAPSHOT_ID> --clear
+savehub export "Hollow Knight" [--snapshot <SNAPSHOT_ID>] --output ~/hollow-knight.zip
 
 # 衝突處理（顯示雙方最後存檔時間、上傳時間、裝置名稱並高亮伺服器最新版）
 savehub conflict list ["Hollow Knight"]
@@ -79,9 +84,35 @@ savehub watch ["Hollow Knight"...] [--interval 5] [--debounce 10] [--poll 60] [-
 - **遠端缺檔補傳（`MissingBlobs`）**：`app.rs` 與 `watch.rs` 皆已相容 `Status::MissingBlobs` 與 `Game.has_missing_blobs` 輪詢標記，偵測到缺檔時會提示使用者於保有完整檔案的裝置執行同步補傳，並於前景 `watch` 避免重複洗版。
 - **退出碼**：`0` 成功、`1` 一般錯誤、`2` 參數錯誤、`3` 需使用者選擇或確認、`4` 離線／網路失敗、`5` 未登入或憑證失效。
 
+## 版本管理
+
+- **儲存配額**：`storage` 顯示配額上限與計入配額的用量。配額由 NAS 管理員設定；達上限時上傳會失敗（`quota_exceeded`），要刪除舊資料並等寬限期結束，或請管理員調高。
+- **封存**：`game archive` 需要確認。封存的遊戲不上傳也不下載：未指定遊戲的 `sync`／`upload`／`pull` 會略過它，明確指定時以退出碼 `3` 結束；`watch` 只提示一次並暫停，解封後立即重新掃描。歷史、匯出與只還原到本機照常。CLI 不會自動解封。
+- **備註**：`note` 會取代既有備註，最多 500 字；清除必須明確使用 `--clear`。
+- **匯出**：下載到目的地旁的暫存檔，由核心逐項驗證後才產生檔案，絕不覆寫既有檔案，也拒絕寫進同步中的存檔位置。以 Ctrl-C 強制中斷時，可能在該資料夾留下 `.tmp` 開頭的暫存檔，可直接刪除。
+- **單檔還原**：`restore --path` 只換掉一個檔案，流程與整版還原相同：先列出差異並確認，以核心的預覽權杖核對內容沒有變動，備份後才替換，之後進入 Held。不支援本機備份來源，也不可搭配 `--publish`。檔案已與本機相同時不做任何事。
+
+連到不支援備註、封存或匯出的舊版伺服器時，會提示更新伺服器；其他功能照常。
+
+## JSON 輸出
+
+加上 `--json` 後，結果與錯誤都寫到 stdout，`exitCode` 與程序退出碼相同。
+
+- 一般指令輸出一份 JSON。失敗時至少有 `error` 與 `exitCode`；在確認提示選擇取消時有 `cancelled: true`，退出碼為 `0`。非互動環境沒有加 `--yes` 時不會提示，直接以退出碼 `3` 結束。
+- `restore` 的 `restored` 為 `null` 表示無法確定本機是否已還原（例如途中斷線），請再執行 `savehub status` 或 `--dry-run` 檢查。本機已還原但發布失敗時，會是 `restored: true`、`published: false`。
+- `watch` 每行輸出一個事件，最後一行一定是 `finished`，包含 `exitCode`、`error`、`cancelled`（收到結束訊號）與 `checkedGames`。`watch --once` 被中斷而沒有做完時，退出碼為 `1`。
+- 開始監看前就失敗（例如參數錯誤或資料目錄被占用）時，只有一行 `error` 與 `exitCode`，沒有 `event`。
+
+```json
+{"event":"finished","exitCode":0,"error":null,"cancelled":false,"checkedGames":2}
+```
+
 ## 後期 Linux Daemon（`savehubd`）交界
 
 第一版刻意不做常駐背景服務，但在架構上已預留後期 `savehubd` + `systemd --user` 擴充交界：
 
 - `paths::DataPaths` 與 `paths::InstanceLock`：CLI 與未來 daemon 共用 `$XDG_DATA_HOME/savehub/client.db` 與 `savehub.lock`，並預留 `$XDG_RUNTIME_DIR/savehub/savehubd.sock` 作為本機 IPC socket 路徑。
 - `watch::WatchConfig`、`watch::WatchEvent` 與 `watch::WatchEventSink`：排程參數、重試退避與結構化事件已與終端輸出解耦，後期 daemon 可改以 `inotify` + 定期全掃描驅動相同同步流程，並透過 IPC 將狀態與衝突通知轉交 CLI 或桌面通知。
+- `watch::run` 負責安裝訊號處理並輸出最後的 `finished` 事件；排程迴圈 `run_with_sink` 目前是私有函式，daemon 要重用時再公開，並自行處理啟動與結束。
+- 每個指令（包含唯讀的 `status`、`history`）都會取得 `savehub.lock`，因此 daemon 執行期間 CLI 會被擋下，必須先完成 IPC 或讓 daemon 只在同步時持有鎖，否則使用者無法處理衝突。
+- 封存：迴圈以輪詢得到的 `archivedAt` 暫停遊戲；日後的 WebSocket 提示只能讓輪詢提早，不可取代它。
