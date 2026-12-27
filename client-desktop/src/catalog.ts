@@ -200,12 +200,12 @@ function defaultSubmissionGame(): CatalogGame {
 
 /**
  * 開啟「預覽 → 編輯草稿與即時檢查 → 明確最終確認 → 安全套用」對話框。
- * 不會跳過確認直接套用，也不會靜默覆寫既有目標。
+ * 不會跳過確認直接套用，也不會靜默覆寫既有目標。回傳對話框，登出時由呼叫端關閉。
  */
 function openApplyDialog(
   suggestion: GameSuggestion,
   hooks: CatalogControllerHooks,
-): void {
+): HTMLDialogElement {
   const dialog = h("dialog", {
     class: "catalog-dialog",
     "aria-labelledby": "catalog-apply-title",
@@ -236,7 +236,10 @@ function openApplyDialog(
   dialog.addEventListener("cancel", (event) => {
     if (busy) event.preventDefault();
   });
+  let closed = false;
   dialog.addEventListener("close", () => {
+    closed = true;
+    inspectSeq++;
     // 不論由按鈕或 Esc 關閉，未套用的確認計劃都要作廢
     if (confirmedPlan) void catalogApi.discardPlan(confirmedPlan.token).catch(() => {});
     dialog.remove();
@@ -493,7 +496,10 @@ function openApplyDialog(
             const targetGameId = mode === "existing" ? existingGameId : null;
             const targetGameName =
               mode === "existing" ? (hooks.getGames().find((g) => g.id === existingGameId)?.name ?? null) : null;
-            confirmedPlan = await catalogApi.confirmDraft(draft, targetGameId, targetGameName);
+            const plan = await catalogApi.confirmDraft(draft, targetGameId, targetGameName);
+            // 等待期間已登出並關閉對話框，計劃不可留著
+            if (closed) void catalogApi.discardPlan(plan.token).catch(() => {});
+            else confirmedPlan = plan;
           } catch (e) {
             actionError = String(e);
           } finally {
@@ -822,6 +828,7 @@ function openApplyDialog(
   dialog.showModal();
   renderStage();
   void runInspect();
+  return dialog;
 }
 
 export function createCatalogController(hooks: CatalogControllerHooks): CatalogController {
@@ -858,6 +865,7 @@ export function createCatalogController(hooks: CatalogControllerHooks): CatalogC
   let subBusy = false;
 
   let previewPanel: HTMLElement | null = null;
+  let applyDialog: HTMLDialogElement | null = null;
 
   let mySubFilter: SubmissionStatus | null = null;
   let mySubs: CatalogSubmissionPage | null = null;
@@ -957,16 +965,19 @@ export function createCatalogController(hooks: CatalogControllerHooks): CatalogC
   };
 
   const previewRuleProfile = async (game: CatalogGame, profile: RuleProfile, pickCustomDir: boolean) => {
+    const from = account;
     searchError = "";
     try {
       let anchor: string | null = null;
       if (pickCustomDir) {
         anchor = await api.pickPath("directory");
-        if (!anchor) return;
+        if (!anchor || from !== account) return;
       }
       const suggestion = await catalogApi.previewAnchor(game.id, profile.id, anchor);
-      openApplyDialog(suggestion, hooks);
+      if (from !== account) return;
+      applyDialog = openApplyDialog(suggestion, hooks);
     } catch (e) {
+      if (from !== account) return;
       searchError = String(e);
       renderView();
     }
@@ -1000,8 +1011,9 @@ export function createCatalogController(hooks: CatalogControllerHooks): CatalogC
               type: "button",
               disabled: syncing,
               click: async () => {
+                const from = account;
                 await doSync(true);
-                if (activeTab === "browse") await doSearch(1);
+                if (from === account && activeTab === "browse") await doSearch(1);
               },
             },
             syncing ? "同步中…" : "重新整理清單",
@@ -1020,12 +1032,14 @@ export function createCatalogController(hooks: CatalogControllerHooks): CatalogC
 
   const renderDetectSection = (): HTMLElement => {
     const addRoot = async (target: "game" | "library") => {
+      const from = account;
       try {
         const picked = await api.pickPath("directory");
         const list = target === "game" ? gameRoots : libraryRoots;
-        if (!picked || list.includes(picked)) return;
+        if (!picked || from !== account || list.includes(picked)) return;
         list.push(picked);
       } catch (e) {
+        if (from !== account) return;
         detectError = String(e);
       }
       renderView();
@@ -1105,7 +1119,9 @@ export function createCatalogController(hooks: CatalogControllerHooks): CatalogC
                     {
                       type: "button",
                       class: "primary",
-                      click: () => openApplyDialog(sug, hooks),
+                      click: () => {
+                        applyDialog = openApplyDialog(sug, hooks);
+                      },
                     },
                     "預覽並確認套用…",
                   ),
@@ -1379,8 +1395,10 @@ export function createCatalogController(hooks: CatalogControllerHooks): CatalogC
           const gid = prefillSelect.value;
           const found = games.find((g) => g.id === gid);
           if (!found) return;
+          const from = account;
           try {
             const remoteTargets = await api.targets(found.id);
+            if (from !== account) return;
             subGame.name = found.name;
             if (!subGame.id) subGame.id = slugifyName(found.name);
             if (remoteTargets.length > 0 && subGame.profiles.length > 0) {
@@ -1396,6 +1414,7 @@ export function createCatalogController(hooks: CatalogControllerHooks): CatalogC
             invalidateSubPreview();
             renderView();
           } catch (e) {
+            if (from !== account) return;
             subPreviewError = String(e);
             renderView();
           }
@@ -2254,14 +2273,20 @@ export function createCatalogController(hooks: CatalogControllerHooks): CatalogC
       if (!initialized) {
         initialized = true;
         void (async () => {
+          const from = account;
           await doSync(false);
-          await doSearch(1);
+          if (from === account) await doSearch(1);
         })();
       }
     },
     reset() {
       account++;
+      applyDialog?.close();
+      applyDialog = null;
       initialized = false;
+      onlyCurrentPlatform = true;
+      gameRoots = [];
+      libraryRoots = [];
       syncing = false;
       searching = false;
       detecting = false;
