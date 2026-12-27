@@ -31,6 +31,7 @@ info:
     ## 重試
 
     網路錯誤、429 與 5xx 可重試，有 `Retry-After` 時依其等待；其餘 4xx 不可原樣重試。
+    例外：blob 上傳收到 409 `upload_offset_mismatch` 或 `upload_in_progress` 時，client 應依 `Upload-Offset` 或 `HEAD /api/v1/blobs/{hash}` 查詢最新位置並做有限次續傳重試；blob 下載收到 416 時可捨棄本地部分檔案並改為不帶 `Range` 從頭下載。
     建立 snapshot 以 `operationId` 去重，complete、resolve 與 publish 可安全重送。
 
 servers:
@@ -1063,41 +1064,70 @@ paths:
       tags: [blobs]
       summary: 檢查 blob 是否已上傳
       description: |
-        供中斷後續傳使用。只反映目前使用者上傳過的 blob。
-        404 時 `Upload-Offset` 為已收到的位元組數，client 從該位置繼續上傳。
+        供中斷後續傳使用。只反映目前使用者上傳過的 blob，並與 `GET` 一致驗證磁碟檔案存在性與大小一致。
+        若磁碟檔案遺失或大小不符（且儲存區掛載正常），會標記為遺失並回傳 404 與 `Upload-Offset`。
+        200 時回傳與 `GET` 一致的標頭（`Content-Length`、`ETag`、`Accept-Ranges`、`Content-Type`、`Cache-Control: no-store, no-transform`）。
+        404 時 `Upload-Offset` 為已收到的位元組數（恆小於總長度），client 從該位置繼續上傳。
       parameters:
         - $ref: "#/components/parameters/BlobHash"
       responses:
         "200":
           description: Blob 已存在，`Content-Length` 為檔案大小
+          headers:
+            Content-Length:
+              schema:
+                type: integer
+                format: int64
+                minimum: 0
+              description: 檔案大小（bytes）
+            ETag:
+              schema:
+                type: string
+              description: 以雙引號包住的 SHA-256
+            Accept-Ranges:
+              schema:
+                type: string
+                const: bytes
         "401":
           description: 未授權
         "404":
-          description: 目前使用者沒有此 blob
+          description: 目前使用者沒有此 blob，或磁碟檔案遺失等待補傳
           headers:
             Upload-Offset:
               $ref: "#/components/headers/UploadOffset"
         "503":
-          description: 儲存區無法使用
+          description: 儲存區無法使用（storage_unavailable）
 
     get:
       operationId: downloadBlob
       tags: [blobs]
       summary: 下載 blob
       description: |
-        串流回傳檔案內容。支援 `Range` 請求，可用於續傳下載。
-        回應 200 表示內容從頭開始，不可附加到既有的部分檔案；完成後仍須驗證整檔 SHA-256。
+        串流回傳未經壓縮（`identity`）的原始檔案內容，並回傳 `Cache-Control: no-store, no-transform` 避免中介代理轉碼。
+        僅支援單一 `bytes` `Range` 請求（例如 `bytes=1048576-`、`bytes=0-1048575`、`bytes=-1024`），可用於續傳下載；
+        多範圍（multi-range）或非 `bytes` 單位會忽略 `Range` 並回傳 200 完整檔案，不回傳 `multipart/byteranges`。
+
+        - 回應 200 表示內容從頭開始，不可附加到既有的部分檔案。
+        - 回應 206 時，client 必須嚴格核對 `Content-Range` 與編碼（僅允許未壓縮 `identity`），不可接受不符預期範圍或經壓縮的回應。
+        - 回應 416 表示請求的 `Range` 超出檔案大小（包含對 0 位元組檔案請求 `Range`），`Content-Range` 為 `bytes */<total>`；client 可捨棄本地部分檔案並改為不帶 `Range` 從頭下載。
+        - 無論 200、206 或 416 回復下載，完成後皆須驗證整檔 SHA-256。
       parameters:
         - $ref: "#/components/parameters/BlobHash"
         - name: Range
           in: header
           schema:
             type: string
-          description: 例如 `bytes=1048576-`
+          description: 單一 `bytes` 範圍，例如 `bytes=1048576-`、`bytes=0-1048575` 或 `bytes=-1024`
       responses:
         "200":
           description: 完整檔案內容
           headers:
+            Content-Length:
+              schema:
+                type: integer
+                format: int64
+                minimum: 0
+              description: 完整檔案大小（bytes）
             ETag:
               schema:
                 type: string
@@ -1109,8 +1139,14 @@ paths:
           content:
             application/octet-stream: {}
         "206":
-          description: 指定範圍的檔案內容
+          description: 指定單一範圍的檔案內容
           headers:
+            Content-Length:
+              schema:
+                type: integer
+                format: int64
+                minimum: 0
+              description: 本次傳回範圍的位元組數
             ETag:
               schema:
                 type: string
@@ -1122,6 +1158,7 @@ paths:
             Content-Range:
               schema:
                 type: string
+              description: 格式固定為 `bytes <start>-<end>/<total>`
           content:
             application/octet-stream: {}
         "401":
@@ -1131,17 +1168,30 @@ paths:
               schema:
                 $ref: "#/components/schemas/Error"
         "404":
-          description: 目前使用者沒有此 blob
+          description: 目前使用者沒有此 blob，或磁碟檔案遺失等待補傳
           content:
             application/json:
               schema:
                 $ref: "#/components/schemas/Error"
         "416":
-          description: Range 超出檔案大小；`Content-Range` 含總長度
+          description: Range 超出檔案大小（range_not_satisfiable）；`Content-Range` 含總長度
           headers:
             Content-Range:
               schema:
                 type: string
+              description: 格式為 `bytes */<total>`
+            Accept-Ranges:
+              schema:
+                type: string
+                const: bytes
+            ETag:
+              schema:
+                type: string
+              description: 以雙引號包住的 SHA-256
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
         "503":
           description: 儲存區無法使用（storage_unavailable）
           content:
@@ -1159,9 +1209,9 @@ paths:
         - 不帶 `Content-Range`：body 為整個檔案，從頭開始。
         - 帶 `Content-Range: bytes <start>-<end>/<total>`：依序上傳其中一段，`start` 必須等於目前的 `Upload-Offset`。
 
-        收到完整檔案且 SHA-256 與路徑相符才保存並回 204；還有剩餘部分則回 202。
-        連線中斷時，已收到的部分會保留，以 `HEAD` 或回應的 `Upload-Offset` 得知續傳位置。
-        blob 已存在時直接回 204。超過 24 小時沒有進展的部分上傳會被清除。
+        收到完整檔案並落盤且 SHA-256 與路徑相符即完成保存並回 204（即使最後一段傳輸尾端伴隨連線異常，只要已收滿全部位元組且雜湊相符也會完成落盤，不會殘留 `Upload-Offset == total` 的卡死狀態）；還有剩餘部分則回 202。
+        連線中斷時，已收到的部分會保留，以 `HEAD` 或回應的 `Upload-Offset` 得知續傳位置；收到 409 `upload_offset_mismatch` 或 `upload_in_progress` 時，client 應依 `Upload-Offset` 或 `HEAD` 做有限次重試。
+        blob 已存在且磁碟檔案完整時直接回 204；只要上傳有實際進展（含傳輸途中、分段寫入、完成落盤或既有 blob 命中），server 皆會延長等待此 blob 的 pending snapshot 到期時間。超過 24 小時沒有進展的部分上傳會被清除。
       parameters:
         - $ref: "#/components/parameters/BlobHash"
         - name: Content-Range
@@ -1195,8 +1245,8 @@ paths:
                 $ref: "#/components/schemas/Error"
         "409":
           description: |
-            - `upload_offset_mismatch`：起點或總長度與已收到的部分不符，依 `Upload-Offset` 續傳。
-            - `upload_in_progress`：同一 blob 正在上傳，稍後以 HEAD 確認。
+            - `upload_offset_mismatch`：起點或總長度與已收到的部分不符，依 `Upload-Offset` 或 `HEAD` 做有限次續傳重試。
+            - `upload_in_progress`：同一 blob 正在上傳，退避後以 `HEAD` 確認並做有限次重試。
           headers:
             Upload-Offset:
               $ref: "#/components/headers/UploadOffset"
@@ -1617,6 +1667,7 @@ components:
         - upload_too_large
         - upload_offset_mismatch
         - upload_in_progress
+        - range_not_satisfiable
         # Storage
         - storage_full
         - storage_unavailable
