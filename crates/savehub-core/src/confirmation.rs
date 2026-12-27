@@ -2,6 +2,8 @@
 //!
 //! `apply` 只建立遊戲 / 同步目標、寫入規則並以 `linked = false` 綁定路徑；
 //! 不會呼叫 `sync`、不會上傳或下載，也不會改寫任何遊戲存檔。
+//! 確認計劃只代表同意建立設定，不代表同意開始同步：遊戲會停在 `Status::AwaitingStart`，
+//! 直到使用者另外以 `Engine::start_first_sync` 開始。
 
 use std::collections::HashSet;
 use std::path::PathBuf;
@@ -271,6 +273,8 @@ impl ConfirmedPlan {
     /// - `existing_game_id` 為 `None` 時建立新遊戲；為 `Some` 時加入既有遊戲（不可有同名 key）。
     /// - 建立目標後立刻更新 include / exclude 再綁定，避免把預設 `**/*` 留在本機設定。
     /// - 所有綁定保持 server 預設 `linked = false`，之後必須走既有首次連結流程。
+    /// - 整款遊戲（含既有目標）進入 `Status::AwaitingStart`，套用途中與之後的背景同步都不會傳輸；
+    ///   失敗時也不解除。呼叫端以 `Engine::first_sync` 讓使用者看過，再以 `Engine::start_first_sync` 開始。
     pub fn apply(
         &self,
         engine: &Engine,
@@ -345,7 +349,13 @@ impl ConfirmedPlan {
         let mut applied = Vec::new();
         for (index, target) in self.targets.iter().enumerate() {
             let path_text = target.local_path.to_str().unwrap_or_default();
-            let created = match engine.api.create_target(&game_id, &target.key, target.kind) {
+            // 新遊戲在有任何目標之前就先等待；之後不論成敗都只有使用者能開始首次同步
+            let ready = if created_game {
+                engine.store.set_awaiting_start(&game_id, true)
+            } else {
+                Ok(())
+            };
+            let created = match ready.and_then(|()| engine.api.create_target(&game_id, &target.key, target.kind)) {
                 Ok(created) => created,
                 Err(error) => {
                     return Err(ApplyError::target_failure(
@@ -366,10 +376,14 @@ impl ConfirmedPlan {
 
             // 雙重保險：即使未來有其他內部路徑建立 ConfirmedPlan，也不把空排除清單寫到 server。
             let exclude_patterns = with_savehub_exclude(&target.exclude_patterns);
-            let configured: SyncTarget = match engine
-                .api
-                .update_target(&created.id, &target.include_patterns, &exclude_patterns)
-            {
+            // 既有遊戲在第一個目標建立成功時開始等待；目標還沒綁定，在此之前的同步不會包含它。
+            // 建立前就失敗時什麼都沒改變，不可讓既有遊戲停止同步
+            let waiting = engine.store.set_awaiting_start(&game_id, true);
+            let configured: SyncTarget = match waiting.and_then(|()| {
+                engine
+                    .api
+                    .update_target(&created.id, &target.include_patterns, &exclude_patterns)
+            }) {
                 Ok(configured) => configured,
                 Err(error) => {
                     return Err(ApplyError::target_failure(
@@ -387,7 +401,7 @@ impl ConfirmedPlan {
                 }
             };
 
-            if let Err(error) = engine.bind(&game_id, &configured, path_text) {
+            if let Err(error) = engine.bind_awaiting_start(&game_id, &configured, path_text) {
                 return Err(ApplyError::target_failure(
                     game_id,
                     created_game,
@@ -491,7 +505,7 @@ pub struct ApplyReport {
     pub game_id: String,
     pub created_game: bool,
     pub applied: Vec<AppliedTarget>,
-    /// 固定為 true：此次套用不會建立 `linked = true`，也不會觸發同步。
+    /// 固定為 true：此次套用不會建立 `linked = true`，也不會觸發同步；使用者開始前遊戲維持 `AwaitingStart`。
     pub requires_first_link_confirmation: bool,
 }
 
@@ -721,6 +735,7 @@ mod tests {
         assert_eq!(error.stage, ApplyStage::Validate);
         assert!(error.applied.is_empty());
         assert!(error.created_target_ids.is_empty());
+        assert!(!engine.store.game("game-1").unwrap().awaiting_start, "什麼都沒改變時不可停止既有同步");
     }
 
     #[test]
