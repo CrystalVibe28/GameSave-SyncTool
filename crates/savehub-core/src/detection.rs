@@ -251,7 +251,10 @@ impl<'a> Detector<'a> {
         report
     }
 
-    /// 使用者在搜尋清單後手動指定 anchor 目錄時產生預覽；缺少 marker 只顯示警告，不阻擋預覽。
+    /// 使用者在搜尋清單後手動指定目錄時產生預覽；缺少 marker 只顯示警告，不阻擋預覽。
+    ///
+    /// `game_root` 規則的 `anchor` 是遊戲資料夾，會接上 `anchorPath`，與自動偵測一致；
+    /// 其他 base 的 `anchor` 就是存檔基準資料夾本身。
     pub fn preview_anchor(
         &self,
         game_id: &str,
@@ -274,6 +277,10 @@ impl<'a> Detector<'a> {
             return Err(Error::Invalid("Proton profile 只能用於 Linux".into()));
         }
 
+        if profile.base == LocationBase::GameRoot {
+            let resolved = join_rel(anchor, &profile.anchor_path);
+            return build_suggestion(game, self.catalog.revision, profile, platform, &resolved, Some(anchor), existing);
+        }
         build_suggestion(game, self.catalog.revision, profile, platform, anchor, None, existing)
     }
 
@@ -929,6 +936,37 @@ mod tests {
 
         let parsed = parse_library_vdf("\"path\" \"D:\\\\SteamLibrary\" // comment\n\"apps\" { \"1\" \"2\" }");
         assert_eq!(parsed, vec![PathBuf::from("D:\\SteamLibrary")]);
+    }
+
+    #[test]
+    fn manual_game_root_preview_joins_anchor_path_like_detection() {
+        let temp = tempfile::tempdir().unwrap();
+        let game_dir = temp.path().join("MyGame");
+        write(&game_dir.join("save/marker.txt"), "m");
+        write(&game_dir.join("save/slot1.sav"), "123");
+
+        let mut catalog = Catalog::builtin().unwrap().clone();
+        catalog.games.retain(|game| game.id == "rpg-maker-mv");
+        let profile = &mut catalog.games[0].profiles[0];
+        profile.anchor_path = "save".into();
+        profile.markers = vec!["marker.txt".into()];
+        profile.targets[0].relative_path = String::new();
+        profile.targets[0].include_patterns = vec!["*.sav".into()];
+        let profile_id = profile.id.clone();
+
+        let detector = Detector::new(&catalog).unwrap();
+        let manual = detector
+            .preview_anchor("rpg-maker-mv", &profile_id, Platform::Windows, &game_dir, &[])
+            .unwrap();
+        assert_eq!(manual.targets[0].local_path, game_dir.join("save"));
+        assert_eq!(manual.targets[0].matched_files, 1);
+        assert!(manual.missing_markers.is_empty());
+        assert_eq!(manual.suggested_name, "MyGame");
+
+        let mut ctx = DetectionContext::for_platform(Platform::Windows);
+        ctx.steam_roots.clear();
+        ctx.game_roots = vec![game_dir];
+        assert_eq!(detector.detect(&ctx, &[]).suggestions, vec![manual]);
     }
 
     #[cfg(unix)]
