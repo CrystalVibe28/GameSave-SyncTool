@@ -1,6 +1,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod auto_sync;
+mod catalog_ui;
 mod diagnostics;
 mod secrets;
 
@@ -27,10 +28,11 @@ use auto_sync::{Message, Remote};
 /// 開機自動啟動時帶入的參數，只留在通知區而不開視窗。
 const HIDDEN: &str = "--hidden";
 
-struct App {
-    engine: Arc<Engine>,
-    remote: Arc<Mutex<Remote>>,
-    wake: Sender<Message>,
+pub(crate) struct App {
+    pub(crate) engine: Arc<Engine>,
+    pub(crate) remote: Arc<Mutex<Remote>>,
+    pub(crate) wake: Sender<Message>,
+    pub(crate) catalog: catalog_ui::CatalogState,
 }
 
 type Reply<T> = Result<T, String>;
@@ -118,7 +120,9 @@ async fn login(
     password: String,
     device_name: String,
 ) -> Reply<()> {
-    blocking(&app, move |e| e.login(&server, &username, &password, &device_name)).await
+    blocking(&app, move |e| e.login(&server, &username, &password, &device_name)).await?;
+    app.catalog.clear_pending();
+    Ok(())
 }
 
 #[tauri::command]
@@ -126,6 +130,7 @@ async fn logout(app: State<'_, App>) -> Reply<()> {
     blocking(&app, |e| e.api.logout()).await?;
     *app.remote.lock().unwrap_or_else(|e| e.into_inner()) = Remote::default();
     app.engine.clear_statuses();
+    app.catalog.clear_pending();
     Ok(())
 }
 
@@ -450,6 +455,7 @@ fn setup(app: &mut tauri::App) -> Result<(), Box<dyn StdError>> {
         engine: engine.clone(),
         remote: remote.clone(),
         wake: wake.clone(),
+        catalog: catalog_ui::CatalogState::new(dir.join("catalog-cache")),
     });
     let handle = app.handle().clone();
     app.notification().on_action(move |_| show(&handle))?;
@@ -552,7 +558,18 @@ fn main() {
             choose,
             publish,
             conflicts,
-            resolve
+            resolve,
+            catalog_ui::catalog_sync,
+            catalog_ui::catalog_search,
+            catalog_ui::catalog_detect,
+            catalog_ui::catalog_preview_anchor,
+            catalog_ui::catalog_inspect_draft,
+            catalog_ui::catalog_confirm_draft,
+            catalog_ui::catalog_discard_plan,
+            catalog_ui::catalog_apply_plan,
+            catalog_ui::catalog_preview_submission,
+            catalog_ui::catalog_submit_game,
+            catalog_ui::catalog_my_submissions
         ])
         .run(tauri::generate_context!())
         .expect("無法啟動 SaveHub");
