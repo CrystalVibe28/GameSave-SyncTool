@@ -11,8 +11,8 @@ Android 只服務 Winlator / mtool 相關本地遊戲庫，不納入一般 Andro
 - Room。
 - Storage Access Framework。
 - DocumentFile。
-- WorkManager，後期。
-- Foreground Service，後期大量同步。
+- WorkManager，用於選用的背景同步，以及大量傳輸的 dataSync 前景服務。
+- OkHttp，只用於 app 前景的 WebSocket 提示。
 
 ## 路徑策略
 
@@ -48,11 +48,20 @@ MVP 採使用者自選本地遊戲庫根目錄與同步目標。
 - Room 保存 games、targets、jobs、snapshots。
 - conflict 顯示時間、裝置、高亮最新版本。
 - 還原前備份，預設保留 5 份。
+- 歷史快照可選擇單一 `(targetKey, path)` 只還原該檔到本機：預覽與確認、綁定與排除規則保護、確認前後核對、SAF 不完整或權限失效時停止、先備份、驗證 blob、中斷可恢復。不寫未選擇檔案，不推進整體 base，不自動發布。
+
+## 背景同步與即時提示
+
+- 預設手動。使用者明確開啟後，每個帳號只建立一個約 6 小時的週期排程；登出、換帳號、登入失效或關閉設定時撤銷。
+- 畫面與背景作業共用程序內的同一把鎖（`SyncRuntime.operations`）與同一個 `Api`，refresh token 只由一個流程換發。背景作業取得鎖後會重新核對帳號與設定，過期就停止。
+- 背景作業只重用手動的上傳與還原流程，且只放行不需選邊、不需勾選確認的操作。其餘情況見 `Attention`，一律停下並通知，不覆寫本機。
+- 封存：背景作業在讀取設定前、上傳前，以及寫入本機前各查詢一次 `GET /games/{gameId}` 的 `archivedAt`，不依賴 Room 快取。伺服器在封存期間仍允許下載，因此寫入本機前的檢查不可移除。
+- 待確認的上傳不由背景重送。解封後是否清除舊的 `operationId`，由封存功能處理。
+- 超過 32 MiB 的傳輸需要 dataSync 前景服務；背景無法啟動時改為通知使用者，不自動改用其他方式。
+- WebSocket 只在 app 前景連線，事件只觸發 REST 重讀，不掃描也不傳輸。
 
 ## 後期
 
-- WorkManager 排程。
-- Foreground Service 大量同步。
 - 更完整的 Winlator / mtool 引導，例如依引擎自動建議路徑。
 - 公共遊戲清單庫套用。
 
@@ -61,4 +70,5 @@ MVP 採使用者自選本地遊戲庫根目錄與同步目標。
 - App 重啟後 SAF permission 仍可用。
 - Android 可手動同步使用者選定目標。
 - 不依賴背景常駐連線。
+- 未開啟背景同步時不建立任何排程；背景作業不同步封存的遊戲，也不覆寫本機檔案。
 - 不要求 `/Android/data` 權限。

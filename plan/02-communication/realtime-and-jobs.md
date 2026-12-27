@@ -7,7 +7,7 @@ MVP 只用 polling（ADR-016）。有 WebSocket 提示時仍須保留。
 - `GET /games` 一次回傳所有遊戲的 `latest`、`configVersion` 與 `openConflictCount`，不必逐款查詢。
 - `configVersion` 改變時，先重新取得同步目標再掃描。
 - Windows / Linux：前景或常駐時定期 polling。
-- Android 前景：開啟畫面與手動同步時查詢；背景 polling 後期以 WorkManager 實作。
+- Android 前景：每分鐘查詢，WebSocket 連線時每 5 分鐘；只更新畫面，不自動同步。背景只有使用者開啟背景同步後，才由 WorkManager 約每 6 小時檢查。
 
 ## WebSocket 提示
 
@@ -54,7 +54,7 @@ sync_jobs
 
 尚未開始的 upload job 合併成最後狀態，但保留最早的 `base_snapshot_id`。已開始的 job 若發現來源檔案改變，呼叫 fail 後重新掃描。
 
-Windows / Linux 不另存 job 表：每次同步都重新掃描並與保存的 base 比對，等同於合併後的 upload job，重啟後也不會遺失。只有「已送出 complete 但沒收到回應」需要保存。
+Windows / Linux 不另存 job 表：每次同步都重新掃描並與保存的 base 比對，等同於合併後的 upload job，重啟後也不會遺失。只有「已送出 create、complete 或 publish 但沒收到回應」的請求需要保存，見[同步流程的失敗保證](sync-flows.md#失敗保證)。
 
 ## Retry
 
@@ -72,7 +72,7 @@ Android 使用 WorkManager 條件：
 - network connected。
 - Wi-Fi only 可選。
 - battery not low。
-- charging for large jobs 可選。
+- charging 可選。
 
 可重試：網路錯誤、429、5xx（依 `Retry-After`）。其餘 4xx 不可原樣重試。
 
