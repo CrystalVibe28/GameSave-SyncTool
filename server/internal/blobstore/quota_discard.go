@@ -62,6 +62,23 @@ func (s *Store) PartSizes(userID string) (map[string]int64, error) {
 // EvictIdlePartials 以 TryLock 清除指定使用者除 keepHash 外所有閒置中的部分上傳暫存檔，
 // 避免未完成或中斷的舊暫存檔長期佔用配額而阻擋正常上傳。正在上傳中（無法取得 TryLock）的項目不會被移除。
 func (s *Store) EvictIdlePartials(userID, keepHash string) (int64, error) {
+	return s.evictIdlePartials(userID, keepHash, nil)
+}
+
+// EvictIdlePartialHashes 僅對指定 hashes 集合以 TryLock 清除閒置中的部分上傳暫存檔，
+// 避免在釋放配額時誤刪已計入 blobs 的 missing 修復進度。
+func (s *Store) EvictIdlePartialHashes(userID string, hashes []string) (int64, error) {
+	if len(hashes) == 0 {
+		return 0, s.Check()
+	}
+	allow := make(map[string]struct{}, len(hashes))
+	for _, h := range hashes {
+		allow[h] = struct{}{}
+	}
+	return s.evictIdlePartials(userID, "", allow)
+}
+
+func (s *Store) evictIdlePartials(userID, keepHash string, allow map[string]struct{}) (int64, error) {
 	if err := s.Check(); err != nil {
 		return 0, err
 	}
@@ -83,6 +100,11 @@ func (s *Store) EvictIdlePartials(userID, keepHash string) (int64, error) {
 		hash := base[len(prefix):]
 		if len(hash) != 64 || hash == keepHash {
 			continue
+		}
+		if allow != nil {
+			if _, ok := allow[hash]; !ok {
+				continue
+			}
 		}
 		grouped[hash] = append(grouped[hash], e.Name())
 	}

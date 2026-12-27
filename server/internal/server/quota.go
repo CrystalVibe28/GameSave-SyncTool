@@ -173,6 +173,67 @@ func blobQuotaDelta(total int64, existingSize *int64, existingMissing *bool) int
 	return 0
 }
 
+// excessPartSizes 針對 .tmp 中的部分檔扣除 blobs 已登記的既有大小（避免修復 missing blob 時重複計費），
+// 並排除當前上傳自身的 excludeHash；僅保留實際額外佔用 > 0 的項目。
+func excessPartSizes(excludeHash string, partSizes, registered map[string]int64) map[string]int64 {
+	if len(partSizes) == 0 {
+		return nil
+	}
+	out := make(map[string]int64, len(partSizes))
+	for h, ps := range partSizes {
+		if h == excludeHash || ps <= 0 {
+			continue
+		}
+		if reg, ok := registered[h]; ok {
+			if ps <= reg {
+				continue
+			}
+			ps -= reg
+		}
+		out[h] = ps
+	}
+	if len(out) == 0 {
+		return nil
+	}
+	return out
+}
+
+func (s *Server) effectivePartSizes(ctx context.Context, userID, excludeHash string) (map[string]int64, error) {
+	partSizes, err := s.blobs.PartSizes(userID)
+	if err != nil {
+		if errors.Is(err, blobstore.ErrUnavailable) {
+			return nil, errStorageUnavailable
+		}
+		return nil, err
+	}
+	hashes := make([]string, 0, len(partSizes))
+	for h, ps := range partSizes {
+		if h != excludeHash && ps > 0 {
+			hashes = append(hashes, h)
+		}
+	}
+	if len(hashes) == 0 {
+		return nil, nil
+	}
+	rows, err := s.db.Query(ctx, `SELECT hash, size FROM blobs WHERE user_id = $1 AND hash = ANY($2)`, userID, hashes)
+	if err != nil {
+		return nil, err
+	}
+	type regBlob struct {
+		Hash string
+		Size int64
+	}
+	list, err := pgx.CollectRows(rows, pgx.RowToStructByPos[regBlob])
+	if err != nil {
+		return nil, err
+	}
+	registered := make(map[string]int64, len(list))
+	for _, b := range list {
+		registered[b.Hash] = b.Size
+	}
+	return excessPartSizes(excludeHash, partSizes, registered), nil
+}
+
 // userQuotaStatus 查詢使用者的儲存配額上限與計入配額的實際去重容量。
 // 計入範圍包含該使用者在 blobs 表中的所有去重記錄（含現行版本、歷史版本、衝突版本、
 // 軟刪除遊戲與 trashed snapshot 寬限期內的 blob、未過寬限期的無引用 blob，以及待修復的 missing blob）。
@@ -266,28 +327,26 @@ func (s *Server) reserveBlobQuota(ctx context.Context, k blobstore.Key, total in
 
 	delta := blobQuotaDelta(total, existingSize, existingMissing)
 	if quotaBytes != nil && delta > 0 {
-		partSizes, err := s.blobs.PartSizes(k.User)
+		partSizes, err := s.effectivePartSizes(ctx, k.User, k.Hash)
 		if err != nil {
-			if errors.Is(err, blobstore.ErrUnavailable) {
-				return nil, errStorageUnavailable
-			}
 			return nil, err
 		}
 		inFlightOther := u.reservedOtherLocked(k.Hash)
 		pendingOther := u.pendingOtherLocked(k.Hash, partSizes)
 		if exceedsQuota(quotaBytes, usedBytes, pendingOther, delta) {
 			if pendingOther > inFlightOther && !exceedsQuota(quotaBytes, usedBytes, inFlightOther, delta) {
-				if _, err := s.blobs.EvictIdlePartials(k.User, k.Hash); err != nil {
+				evictable := make([]string, 0, len(partSizes))
+				for h := range partSizes {
+					evictable = append(evictable, h)
+				}
+				if _, err := s.blobs.EvictIdlePartialHashes(k.User, evictable); err != nil {
 					if errors.Is(err, blobstore.ErrUnavailable) {
 						return nil, errStorageUnavailable
 					}
 					return nil, err
 				}
-				partSizes, err = s.blobs.PartSizes(k.User)
+				partSizes, err = s.effectivePartSizes(ctx, k.User, k.Hash)
 				if err != nil {
-					if errors.Is(err, blobstore.ErrUnavailable) {
-						return nil, errStorageUnavailable
-					}
 					return nil, err
 				}
 				pendingOther = u.pendingOtherLocked(k.Hash, partSizes)
