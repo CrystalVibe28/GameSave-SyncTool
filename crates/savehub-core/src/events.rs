@@ -134,7 +134,7 @@ impl Drop for EventSlot {
 pub trait EventAuth: Send + Sync {
     /// 取得可用憑證；`rejected` 為剛遭伺服器拒絕（401 / 4401）的 access token。
     fn credentials(&self, rejected: Option<&str>) -> Result<EventCredentials>;
-    /// 目前 session 世代；登入、refresh 或登出時應遞增。
+    /// 目前 session 世代；登入、refresh 或登出時必須遞增，連線靠它發現 token 已換掉。
     fn auth_generation(&self) -> u64;
     /// 目前是否仍處於登入狀態。
     fn is_logged_in(&self) -> bool;
@@ -703,13 +703,6 @@ impl SharedControl {
         lock(&self.state).shutdown
     }
 
-    fn take_auth_changed(&self) -> bool {
-        let mut guard = lock(&self.state);
-        let changed = guard.auth_changed;
-        guard.auth_changed = false;
-        changed
-    }
-
     fn clear_auth_changed(&self) {
         lock(&self.state).auth_changed = false;
     }
@@ -942,7 +935,7 @@ impl EventSubscriber {
         self.queue.current_state()
     }
 
-    /// 主動通知背景連線認證狀態已變更（例如自訂 `EventAuth` 在外部更新 token）。
+    /// 讓退避中的連線立即以目前憑證重試；連線中的 session 只看 [`EventAuth::auth_generation`] 是否改變。
     pub fn notify_auth_updated(&self) {
         self.control.notify_auth_changed();
     }
@@ -1095,6 +1088,11 @@ fn run_worker(
         let creds = match auth.credentials(rejected_token.as_ref().map(SecretToken::expose)) {
             Ok(creds) => {
                 rejected_token = None;
+                // 上面可能剛由這條執行緒自己換新 token，那次喚醒不算外部變更
+                control.clear_auth_changed();
+                if auth.auth_generation() != creds.generation {
+                    continue;
+                }
                 creds
             }
             Err(Error::LoggedOut) | Err(Error::Api { status: 401, .. }) => {
@@ -1330,7 +1328,7 @@ fn run_connected_session(
             close_gracefully(&mut ws, "client shutting down");
             return SessionOutcome::Stop(StopReason::Shutdown);
         }
-        if control.take_auth_changed() || auth.auth_generation() != connected_generation {
+        if auth.auth_generation() != connected_generation {
             close_gracefully(&mut ws, "session updated");
             if !auth.is_logged_in() {
                 return SessionOutcome::Stop(StopReason::LoggedOut);
@@ -1381,7 +1379,7 @@ fn run_connected_session(
                 return classify_close_code(code);
             }
             Err(tungstenite::Error::Io(ref err))
-                if matches!(err.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) =>
+                if matches!(err.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut | ErrorKind::Interrupted) =>
             {
                 if last_frame_at.elapsed() >= config.silence_timeout {
                     close_gracefully(&mut ws, "heartbeat timeout");
@@ -1589,6 +1587,11 @@ fn set_stream_timeouts(
 
 #[cfg(test)]
 mod tests {
+    use std::net::TcpListener;
+    use std::sync::atomic::AtomicU64;
+
+    use tungstenite::handshake::server::{ErrorResponse, Request, Response};
+
     use super::*;
 
     #[test]
@@ -1783,5 +1786,222 @@ mod tests {
             normal
         );
         assert!(ConnectionState::Stopped(StopReason::UnsupportedServer).is_legacy_polling_only());
+    }
+
+    #[test]
+    fn close_codes_and_http_statuses_decide_whether_to_reconnect() {
+        assert!(matches!(
+            classify_close_code(Some(4409)),
+            SessionOutcome::Stop(StopReason::ReplacedByNewerConnection)
+        ));
+        assert!(matches!(
+            classify_close_code(Some(1008)),
+            SessionOutcome::Stop(StopReason::ProtocolViolation { code: 1008 })
+        ));
+        assert!(matches!(classify_close_code(Some(4401)), SessionOutcome::TokenRejected));
+        for code in [Some(1001), Some(1013), Some(1000), None] {
+            assert!(matches!(classify_close_code(code), SessionOutcome::Retryable { .. }), "{code:?}");
+        }
+
+        assert!(matches!(classify_http_status(401, None), SessionOutcome::TokenRejected));
+        assert!(matches!(
+            classify_http_status(404, None),
+            SessionOutcome::Stop(StopReason::UnsupportedServer)
+        ));
+        // 重導向不可跟隨，否則權杖會送到其他主機
+        for status in [302, 400, 403, 426] {
+            assert!(matches!(
+                classify_http_status(status, None),
+                SessionOutcome::Stop(StopReason::ClientRejected { .. })
+            ));
+        }
+        for status in [429, 503] {
+            let wait = Duration::from_secs(10);
+            assert!(matches!(
+                classify_http_status(status, Some(wait)),
+                SessionOutcome::Retryable { retry_after: Some(d), .. } if d == wait
+            ));
+        }
+    }
+
+    struct FakeAuth {
+        server: String,
+        generation: AtomicU64,
+        logged_in: AtomicBool,
+        /// 下一次取得憑證時先換新 token，如同 access token 已過期。
+        expired: AtomicBool,
+        slot: Arc<AtomicBool>,
+        listeners: Mutex<Vec<Weak<dyn Fn() + Send + Sync>>>,
+    }
+
+    impl FakeAuth {
+        fn new(listener: &TcpListener, expired: bool) -> Arc<Self> {
+            Arc::new(Self {
+                server: format!("http://{}", listener.local_addr().unwrap()),
+                generation: AtomicU64::new(0),
+                logged_in: AtomicBool::new(true),
+                expired: AtomicBool::new(expired),
+                slot: Arc::default(),
+                listeners: Mutex::default(),
+            })
+        }
+
+        fn bump(&self) {
+            self.generation.fetch_add(1, Ordering::SeqCst);
+            for wake in lock(&self.listeners).iter().filter_map(Weak::upgrade) {
+                wake();
+            }
+        }
+
+        fn logout(&self) {
+            self.logged_in.store(false, Ordering::SeqCst);
+            self.bump();
+        }
+    }
+
+    impl EventAuth for FakeAuth {
+        fn credentials(&self, rejected: Option<&str>) -> Result<EventCredentials> {
+            if !self.is_logged_in() {
+                return Err(Error::LoggedOut);
+            }
+            if self.expired.swap(false, Ordering::SeqCst) || rejected.is_some() {
+                self.bump();
+            }
+            let generation = self.auth_generation();
+            Ok(EventCredentials {
+                server: self.server.clone(),
+                token: SecretToken::new(format!("token-{generation}")),
+                generation,
+            })
+        }
+
+        fn auth_generation(&self) -> u64 {
+            self.generation.load(Ordering::SeqCst)
+        }
+
+        fn is_logged_in(&self) -> bool {
+            self.logged_in.load(Ordering::SeqCst)
+        }
+
+        fn acquire_slot(&self) -> Result<EventSlot> {
+            EventSlot::from_flag(self.slot.clone())
+        }
+
+        fn subscribe_changes(&self, wake: Weak<dyn Fn() + Send + Sync>) {
+            lock(&self.listeners).push(wake);
+        }
+    }
+
+    fn fast_config() -> EventConfig {
+        EventConfig {
+            coalesce_window: Duration::ZERO,
+            backoff_initial: Duration::from_millis(10),
+            backoff_max: Duration::from_millis(20),
+            read_poll_interval: Duration::from_millis(10),
+            ..EventConfig::default()
+        }
+    }
+
+    /// 接受一條連線、確認權杖只在標頭中，再送出 `resync`。
+    fn accept(listener: &TcpListener, token: &str) -> WebSocket<TcpStream> {
+        let (tcp, _) = listener.accept().unwrap();
+        let expected = format!("Bearer {token}");
+        let check = |request: &Request, response: Response| -> std::result::Result<Response, ErrorResponse> {
+            assert_eq!(request.uri().to_string(), "/api/v1/events");
+            assert_eq!(request.headers().get(AUTHORIZATION).unwrap().to_str().unwrap(), expected);
+            Ok(response)
+        };
+        let mut ws = tungstenite::accept_hdr(tcp, check).unwrap();
+        ws.send(Message::text(r#"{"type":"resync"}"#)).unwrap();
+        ws
+    }
+
+    fn close(mut ws: WebSocket<TcpStream>, code: u16) {
+        let frame = CloseFrame {
+            code: CloseCode::from(code),
+            reason: "".into(),
+        };
+        let _ = ws.close(Some(frame));
+        while ws.read().is_ok() {}
+    }
+
+    #[test]
+    fn replaced_connection_stops_and_own_refresh_does_not_reconnect() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let auth = FakeAuth::new(&listener, true);
+        let (replace, wait) = std::sync::mpsc::channel();
+        let server = thread::spawn(move || {
+            let ws = accept(&listener, "token-1");
+            wait.recv().unwrap();
+            close(ws, CLOSE_CODE_REPLACED);
+            listener
+        });
+        let (subscriber, receiver) = EventSubscriber::start(auth.clone(), fast_config()).unwrap();
+        assert!(EventSubscriber::start(auth, fast_config()).is_err(), "每台裝置只能有一條連線");
+        replace.send(()).unwrap();
+
+        let mut plans = Vec::new();
+        while let Some(notice) = receiver.recv() {
+            if let EventNotice::Reload(plan) = notice {
+                plans.push(plan);
+            }
+        }
+        assert!(plans.iter().any(|p| p.full_resync));
+        assert_eq!(
+            subscriber.state(),
+            ConnectionState::Stopped(StopReason::ReplacedByNewerConnection)
+        );
+        let listener = server.join().unwrap();
+        listener.set_nonblocking(true).unwrap();
+        thread::sleep(Duration::from_millis(200));
+        assert_eq!(listener.accept().unwrap_err().kind(), ErrorKind::WouldBlock);
+    }
+
+    #[test]
+    fn rejected_token_is_refreshed_and_logout_stops() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let auth = FakeAuth::new(&listener, false);
+        let (reconnected, wait) = std::sync::mpsc::channel();
+        let server = thread::spawn(move || {
+            close(accept(&listener, "token-0"), CLOSE_CODE_TOKEN_INVALID);
+            let mut ws = accept(&listener, "token-1");
+            reconnected.send(()).unwrap();
+            while ws.read().is_ok() {}
+        });
+        let (subscriber, receiver) = EventSubscriber::start(auth.clone(), fast_config()).unwrap();
+        wait.recv_timeout(Duration::from_secs(10)).unwrap();
+        auth.logout();
+        while receiver.recv().is_some() {}
+        assert_eq!(subscriber.state(), ConnectionState::Stopped(StopReason::LoggedOut));
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn silent_connection_is_dropped_and_shutdown_interrupts_backoff() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let auth = FakeAuth::new(&listener, false);
+        let server = thread::spawn(move || {
+            let mut ws = accept(&listener, "token-0");
+            while ws.read().is_ok() {}
+        });
+        let config = EventConfig {
+            silence_timeout: Duration::from_millis(200),
+            backoff_initial: Duration::from_secs(60),
+            backoff_max: Duration::from_secs(60),
+            ..fast_config()
+        };
+        let (subscriber, receiver) = EventSubscriber::start(auth, config).unwrap();
+        loop {
+            let notice = receiver.recv_timeout(Duration::from_secs(10)).unwrap();
+            if let EventNotice::StateChanged(ConnectionState::Reconnecting { reason, .. }) = notice {
+                assert_eq!(reason, DisconnectReason::SilenceTimeout);
+                break;
+            }
+        }
+        let started = Instant::now();
+        subscriber.shutdown();
+        assert!(started.elapsed() < Duration::from_secs(5));
+        assert_eq!(subscriber.state(), ConnectionState::Stopped(StopReason::Shutdown));
+        server.join().unwrap();
     }
 }
