@@ -7,7 +7,6 @@ import androidx.test.platform.app.InstrumentationRegistry
 import org.junit.After
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
-import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertThrows
@@ -62,6 +61,12 @@ class SnapshotExportSafTest {
 
   private fun bind(documentId: String) = Binding("target", treeUri.toString(), "saves", documentId, "SAF/saves")
 
+  // 預設檔名符合建議格式，仍可能是使用者既有的 0 位元組檔。
+  private fun assertKeptWithHint(id: String, error: Exception) {
+    assertNotNull(tree.node(id))
+    assertTrue(error.message!!.contains("可能留有空檔"))
+  }
+
   @Test
   fun writesVerifiedArchiveToNewDocument() {
     val (id, uri) = document()
@@ -74,15 +79,12 @@ class SnapshotExportSafTest {
     val existing = "既有內容".toByteArray()
     val (id, uri) = document(existing)
     assertThrows(RejectedDestinationException::class.java) { write(uri) }
-    assertFalse(exporter.deleteLeftover(app.contentResolver, uri))
     assertArrayEquals(existing, tree.read(id))
 
     tree.write(id, ByteArray(0))
     tree.failOpen = true
     val error = assertThrows(RejectedDestinationException::class.java) { write(uri) }
-    assertTrue(error.message!!.contains("殘留空檔"))
-    assertFalse(exporter.deleteLeftover(app.contentResolver, uri))
-    assertNotNull(tree.node(id))
+    assertKeptWithHint(id, error)
   }
 
   @Test
@@ -91,8 +93,7 @@ class SnapshotExportSafTest {
     val nested = tree.add(saves, "slot", true).id
     for (parent in listOf(saves, nested)) {
       val (id, uri) = document(parent = parent)
-      assertThrows(RejectedDestinationException::class.java) { write(uri, bind(saves)) }
-      assertNull(tree.node(id))
+      assertKeptWithHint(id, assertThrows(RejectedDestinationException::class.java) { write(uri, bind(saves)) })
     }
     // 名稱前綴相同的旁系資料夾不可誤判。
     val sibling = tree.add(FakeDocumentsProvider.ROOT_ID, "saves-export", true).id
@@ -102,7 +103,7 @@ class SnapshotExportSafTest {
   }
 
   @Test
-  fun rejectedDestinationKeepsEmptyFilesNotCreatedByExport() {
+  fun boundSingleFileTargetIsRejectedAndKept() {
     val saves = tree.add(FakeDocumentsProvider.ROOT_ID, "saves", true).id
     val (id, uri) = document(name = "slot1.sav", parent = saves)
     val error = assertThrows(RejectedDestinationException::class.java) { write(uri, bind(saves)) }
@@ -114,8 +115,8 @@ class SnapshotExportSafTest {
   }
 
   @Test
-  fun cancellingWhileHashingWritingOrReadingBackRemovesTheDocument() {
-    for (processed in listOf(1L, content.size + 1L, content.size * 2 + 1L)) {
+  fun cancellingWhileWritingOrReadingBackRemovesTheDocument() {
+    for (processed in listOf(content.size + 1L, content.size * 2 + 1L)) {
       val (id, uri) = document()
       lateinit var transfer: Transfer
       transfer = Transfer("匯出", stopped = { transfer.progress.value.done >= processed }, resumable = false)
@@ -126,11 +127,14 @@ class SnapshotExportSafTest {
   }
 
   @Test
-  fun cancellingBeforeWritingKeepsAnEmptyFileWithAnotherName() {
-    val (id, uri) = document(name = "mine.zip")
-    val transfer = Transfer("匯出", resumable = false, onBegin = { it.cancel() })
-    assertThrows(VersionActionException::class.java) { api.track(transfer) { write(uri) } }
-    assertNotNull(tree.node(id))
+  fun cancellingBeforeWritingKeepsTheEmptyDocument() {
+    val (id, uri) = document()
+    lateinit var transfer: Transfer
+    // 取消發生在重算暫存檔雜湊時，尚未開啟目的檔。
+    transfer = Transfer("匯出", stopped = { transfer.progress.value.done >= 1L }, resumable = false)
+    val error = assertThrows(VersionActionException::class.java) { api.track(transfer) { write(uri) } }
+    assertTrue(error.cause is TransferCancelled)
+    assertKeptWithHint(id, error)
   }
 
   // 較舊 Android 的 Instant.parse 會拒絕非 Z 時區，JVM 測試看不出差異。
@@ -140,10 +144,9 @@ class SnapshotExportSafTest {
   }
 
   @Test
-  fun missingStagedArchiveRemovesTheEmptyDocument() {
+  fun missingStagedArchiveKeepsTheEmptyDocument() {
     val (id, uri) = document()
     temp.delete()
-    assertThrows(VersionActionException::class.java) { write(uri) }
-    assertNull(tree.node(id))
+    assertKeptWithHint(id, assertThrows(VersionActionException::class.java) { write(uri) })
   }
 }
