@@ -4,8 +4,8 @@ use std::collections::BTreeMap;
 use std::fmt;
 use std::io::{self, BufRead, Write};
 
-use savehub_core::api::Summary;
-use savehub_core::engine::ConflictView;
+use savehub_core::api::{Game, Summary};
+use savehub_core::engine::{ConflictView, Status};
 use savehub_core::manifest::Diff;
 use serde::Serialize;
 
@@ -93,6 +93,32 @@ pub fn print_json<T: Serialize>(value: &T) -> Result<(), CliError> {
         .map_err(|e| CliError::general(format!("JSON 序列化失敗：{e}")))?;
     println!("{text}");
     Ok(())
+}
+
+/// 兼容 `fix/missing-blob-repair`（`Status::MissingBlobs`）：
+/// 不依賴分支合入順序即可辨識 `missingBlobs` 狀態；合入後亦可在呼叫端改為直接比對 enum 變體。
+pub fn missing_blobs_message(status: &Status) -> Option<String> {
+    let value = serde_json::to_value(status).ok()?;
+    if value.get("state").and_then(|s| s.as_str()) == Some("missingBlobs") {
+        Some(
+            value
+                .get("message")
+                .and_then(|m| m.as_str())
+                .unwrap_or("伺服器最新版缺少部分存檔檔案，請於保有完整存檔的裝置執行同步以補傳")
+                .to_string(),
+        )
+    } else {
+        None
+    }
+}
+
+/// 兼容 `fix/missing-blob-repair`（`Game.has_missing_blobs`）：
+/// 不依賴分支合入順序即可讀取缺檔旗標；合入後可直接改讀 `game.has_missing_blobs`。
+pub fn game_has_missing_blobs(game: &Game) -> bool {
+    serde_json::to_value(game)
+        .ok()
+        .and_then(|v| v.get("hasMissingBlobs").and_then(|b| b.as_bool()))
+        .unwrap_or(false)
 }
 
 /// 印出各目標的檔案差異清單（與桌面版一致，超過 200 筆時彙整剩餘數量）。
@@ -282,5 +308,26 @@ mod tests {
     #[test]
     fn auto_yes_skips_tty_requirement() {
         assert!(confirm("測試確認", true).unwrap());
+    }
+
+    #[test]
+    fn missing_blobs_helpers_handle_non_missing_values_cleanly() {
+        assert_eq!(missing_blobs_message(&Status::Synced), None);
+        assert_eq!(
+            missing_blobs_message(&Status::Error {
+                message: "boom".into()
+            }),
+            None
+        );
+        let game: Game = serde_json::from_value(serde_json::json!({
+            "id": "g1",
+            "name": "game",
+            "configVersion": 1,
+            "latest": null,
+            "openConflictCount": 0,
+            "deletedAt": null
+        }))
+        .unwrap();
+        assert!(!game_has_missing_blobs(&game));
     }
 }

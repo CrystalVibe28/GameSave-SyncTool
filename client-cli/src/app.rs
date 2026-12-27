@@ -451,6 +451,7 @@ fn cmd_status(ctx: &AppContext, game_query: Option<&str>) -> Result<(), CliError
                     "configVersion": g.config_version,
                     "latest": g.latest,
                     "openConflictCount": g.open_conflict_count,
+                    "hasMissingBlobs": ui::game_has_missing_blobs(&g),
                     "boundTargets": local_by_game.get(&g.id).copied().unwrap_or(0),
                     "autoSync": row.auto_sync,
                     "backupKeep": row.backup_keep,
@@ -509,6 +510,9 @@ fn cmd_status(ctx: &AppContext, game_query: Option<&str>) -> Result<(), CliError
                 let mut flags = Vec::new();
                 if g.open_conflict_count > 0 || row.conflict_id.is_some() {
                     flags.push(ui::warn_badge(&format!("衝突({})", g.open_conflict_count.max(1))));
+                }
+                if ui::game_has_missing_blobs(&g) {
+                    flags.push(ui::warn_badge("遠端缺檔待補"));
                 }
                 if row.held.is_some() {
                     flags.push("本機還原保留(Held)".into());
@@ -1234,7 +1238,31 @@ fn handle_sync_status(
             CliError::general(format!("遊戲「{}」同步失敗：{message}", game.name)),
         )),
         Status::Syncing { done, total } => Ok(SyncOutcome::ok(Status::Syncing { done, total }, None)),
+        // TODO(fix/missing-blob-repair): 合入 2bb26eecea970f64d9e40ed8f7ac534bd698304c 後可改為直接比對 `Status::MissingBlobs { message }`
+        #[allow(unreachable_patterns)]
+        other => handle_other_sync_status(ctx, game, other),
     }
+}
+
+fn handle_other_sync_status(ctx: &AppContext, game: &Game, status: Status) -> Result<SyncOutcome, CliError> {
+    if let Some(message) = ui::missing_blobs_message(&status) {
+        if !ctx.global.json {
+            println!(
+                "[{}] {}：{message}",
+                game.name,
+                ui::warn_badge("伺服器缺少部分存檔（遠端缺檔待補）")
+            );
+            println!("提示：請於保有完整存檔的裝置執行 `savehub sync {}` 以自動補傳遺失的檔案。", game.id);
+        }
+        return Ok(SyncOutcome::with_err(
+            status,
+            CliError::general(format!("遊戲「{}」伺服器缺少部分存檔：{message}", game.name)),
+        ));
+    }
+    if !ctx.global.json {
+        println!("[{}] 同步狀態：{status:?}", game.name);
+    }
+    Ok(SyncOutcome::ok(status, None))
 }
 
 fn report_conflict_status(
@@ -1263,6 +1291,7 @@ fn report_conflict_status(
 }
 
 /// 處理替換存檔中斷且回復後仍混入其他變更的暫停狀態（`Status::Interrupted`）。
+/// 沒有備份與伺服器最新版時，使用 `Engine::preview_current` 列出目前本機檔案供 `keep_interrupted` 確認。
 fn handle_interrupted(
     ctx: &AppContext,
     game: &Game,
@@ -1276,32 +1305,43 @@ fn handle_interrupted(
         .or(game.latest.as_ref())
         .map(|s| s.id.clone());
 
-    let (source, when) = match (backup_id.as_deref(), latest_id) {
-        (Some(id), _) => (Source::Backup { id: id.to_string() }, "中斷前備份"),
-        (None, Some(id)) => (Source::Snapshot { id }, "伺服器最新版"),
-        (None, None) => {
-            return Ok(SyncOutcome::with_err(
-                Status::Interrupted { backup_id },
-                CliError::action_required(format!(
-                    "遊戲「{}」上次更新存檔時中斷，且目前沒有可供比對的備份或伺服器最新版；請確認連線後再試一次。",
-                    game.name
-                )),
-            ));
-        }
+    let (source, when): (Option<Source>, &str) = match (backup_id.as_deref(), latest_id) {
+        (Some(id), _) => (Some(Source::Backup { id: id.to_string() }), "中斷前備份"),
+        (None, Some(id)) => (Some(Source::Snapshot { id }), "伺服器最新版"),
+        (None, None) => (None, ""),
     };
 
-    let preview = ctx.engine.preview(&game.id, &source)?;
+    let preview = match &source {
+        Some(src) => ctx.engine.preview(&game.id, src)?,
+        None => ctx.engine.preview_current(&game.id)?,
+    };
     if !ctx.global.json {
         println!(
             "[{}] {}",
             game.name,
-            ui::warn_badge("上次更新存檔時中斷，之後檔案又有變動，已暫停同步")
+            ui::warn_badge("上次更新存檔時中斷，檔案可能又有變動，已暫停同步")
         );
-        println!("目前的存檔可能新舊混合；請先關閉遊戲並確認以下差異（與{when}相比，標示為改回去時的變動）：");
+        if source.is_some() {
+            println!("目前的存檔可能新舊混合；請先關閉遊戲並確認以下差異（與{when}相比，標示為改回去時的變動）：");
+        } else {
+            println!(
+                "目前的存檔可能新舊混合，且沒有備份或伺服器版本可比較；請先關閉遊戲並確認這台電腦目前的檔案："
+            );
+        }
         ui::print_diff(&preview.targets);
     }
 
     let action = match explicit_action {
+        Some(InterruptedAction::RestoreSafe) if source.is_none() => {
+            return Ok(SyncOutcome::with_err(
+                Status::Interrupted { backup_id },
+                CliError::action_required(format!(
+                    "遊戲「{}」目前沒有中斷前備份或伺服器最新版可供還原；\n\
+                     請先於遊戲中確認目前本機檔案可正常讀取後，改用 `savehub sync {} --interrupted keep` 繼續同步。",
+                    game.name, game.id
+                )),
+            ));
+        }
         Some(act) => {
             if !ctx.global.json {
                 let prompt = match act {
@@ -1328,35 +1368,49 @@ fn handle_interrupted(
         }
         None if !ctx.global.json => {
             let restore_label = format!("改回{when}的存檔（推薦，避免新舊混合）");
-            let picked = ui::prompt_choice(
-                "請選擇中斷復原後要使用的存檔：",
-                &[
-                    ("restore", &restore_label),
-                    ("keep", "使用目前的本機存檔繼續同步（請先在遊戲中確認可正常讀取）"),
-                ],
-            )?;
+            let keep_label = "使用目前的本機存檔繼續同步（請先在遊戲中確認可正常讀取）";
+            let options: Vec<(&str, &str)> = if source.is_some() {
+                vec![("restore", &restore_label), ("keep", keep_label)]
+            } else {
+                vec![("keep", keep_label)]
+            };
+            let picked = ui::prompt_choice("請選擇中斷復原後要使用的存檔：", &options)?;
             match picked.as_deref() {
-                Some("restore") => InterruptedAction::RestoreSafe,
+                Some("restore") if source.is_some() => InterruptedAction::RestoreSafe,
                 Some("keep") => InterruptedAction::KeepCurrent,
                 _ => {
-                    return Ok(SyncOutcome::with_err(
-                        Status::Interrupted { backup_id },
-                        CliError::action_required(format!(
+                    let hint = if source.is_some() {
+                        format!(
                             "遊戲「{}」因上次更新中斷已暫停同步，請檢視差異後執行：\n\
                              - 改回{when}：savehub sync {} --interrupted restore\n\
                              - 保留目前存檔：savehub sync {} --interrupted keep",
                             game.name, game.id, game.id
-                        )),
+                        )
+                    } else {
+                        format!(
+                            "遊戲「{}」因上次更新中斷已暫停同步（無備份與伺服器版本可還原），\n\
+                             確認目前檔案可正常讀取後請執行：savehub sync {} --interrupted keep",
+                            game.name, game.id
+                        )
+                    };
+                    return Ok(SyncOutcome::with_err(
+                        Status::Interrupted { backup_id },
+                        CliError::action_required(hint),
                     ));
                 }
             }
         }
         None => {
             let bid_display = backup_id.as_deref().unwrap_or("none").to_string();
+            let flag_hint = if source.is_some() {
+                "`--interrupted restore` 或 `--interrupted keep`"
+            } else {
+                "`--interrupted keep`"
+            };
             return Ok(SyncOutcome::with_err(
                 Status::Interrupted { backup_id },
                 CliError::action_required(format!(
-                    "遊戲「{}」處於中斷復原暫停狀態（backupId: {bid_display}），請明確指定 `--interrupted restore` 或 `--interrupted keep`",
+                    "遊戲「{}」處於中斷復原暫停狀態（backupId: {bid_display}），請明確指定 {flag_hint}",
                     game.name
                 )),
             ));
@@ -1368,10 +1422,18 @@ fn handle_interrupted(
             ctx.engine.keep_interrupted(&game.id, &preview.token)?,
             "已確認沿用中斷後的目前存檔",
         ),
-        InterruptedAction::RestoreSafe => (
-            ctx.engine.restore(&game.id, &source, &preview.token)?,
-            "已改回中斷前備份／伺服器最新版",
-        ),
+        InterruptedAction::RestoreSafe => match &source {
+            Some(src) => (
+                ctx.engine.restore(&game.id, src, &preview.token)?,
+                "已改回中斷前備份／伺服器最新版",
+            ),
+            None => {
+                return Ok(SyncOutcome::with_err(
+                    Status::Interrupted { backup_id },
+                    CliError::action_required("沒有可還原的備份或伺服器版本"),
+                ));
+            }
+        },
     };
     finish_followup_status(ctx, game, next, note)
 }
@@ -1424,6 +1486,19 @@ fn finish_followup_status(
             CliError::general(format!("遊戲「{}」同步失敗：{message}", game.name)),
         )),
         other => {
+            if let Some(message) = ui::missing_blobs_message(&other) {
+                if !ctx.global.json {
+                    println!(
+                        "[{}] {}：{message}",
+                        game.name,
+                        ui::warn_badge("伺服器缺少部分存檔（遠端缺檔待補）")
+                    );
+                }
+                return Ok(SyncOutcome::with_err(
+                    other,
+                    CliError::general(format!("遊戲「{}」伺服器缺少部分存檔：{message}", game.name)),
+                ));
+            }
             if !ctx.global.json {
                 println!("[{}] {note}（狀態：{other:?}）", game.name);
             }
@@ -2196,14 +2271,16 @@ mod tests {
     use super::*;
 
     fn fake_game(id: &str, name: &str) -> Game {
-        Game {
-            id: id.into(),
-            name: name.into(),
-            config_version: 1,
-            latest: None,
-            open_conflict_count: 0,
-            deleted_at: None,
-        }
+        // 以 JSON 反序列化建構，確保合入 `Game.has_missing_blobs`（#[serde(default)]）前後皆可編譯。
+        serde_json::from_value(json!({
+            "id": id,
+            "name": name,
+            "configVersion": 1,
+            "latest": null,
+            "openConflictCount": 0,
+            "deletedAt": null,
+        }))
+        .unwrap()
     }
 
     fn fake_target(id: &str, key: &str) -> SyncTarget {

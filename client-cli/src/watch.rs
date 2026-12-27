@@ -197,6 +197,16 @@ impl WatchEventSink for TerminalSink {
                     eprintln!("[{game_name}] {}：{message}", ui::warn_badge("同步失敗"));
                 }
                 Status::Syncing { .. } => {}
+                // TODO(fix/missing-blob-repair): 合入 2bb26eecea970f64d9e40ed8f7ac534bd698304c 後可改為直接比對 `Status::MissingBlobs { message }`
+                #[allow(unreachable_patterns)]
+                other => {
+                    if let Some(message) = ui::missing_blobs_message(other) {
+                        eprintln!(
+                            "[{game_name}] {}：{message}（請於保有完整檔案的裝置執行 `savehub sync {game_id}` 補傳）",
+                            ui::warn_badge("伺服器缺少部分存檔（遠端缺檔待補）")
+                        );
+                    }
+                }
             },
             WatchEvent::SyncError { game_name, message, .. } => {
                 eprintln!("[{game_name}] {}：{message}", ui::warn_badge("同步錯誤"));
@@ -287,7 +297,8 @@ pub fn fingerprint_game(targets: &[(PathBuf, Kind)]) -> GameFingerprint {
         .collect()
 }
 
-type RemoteMarker = (Option<String>, i64, i64);
+/// 遠端版本標記（含 `has_missing_blobs` 旗標，使缺檔狀態改變時也會重新觸發檢查與補傳）。
+type RemoteMarker = (Option<String>, i64, i64, bool);
 
 struct LastSync {
     marker: RemoteMarker,
@@ -300,6 +311,8 @@ fn remote_marker(game: &Game) -> RemoteMarker {
         game.latest.as_ref().map(|s| s.id.clone()),
         game.config_version,
         game.open_conflict_count,
+        // TODO(fix/missing-blob-repair): 合入 2bb26eecea970f64d9e40ed8f7ac534bd698304c 後可直接改讀 `game.has_missing_blobs`
+        ui::game_has_missing_blobs(game),
     )
 }
 
@@ -318,7 +331,8 @@ fn alert_signature(status: &Status) -> Option<String> {
             Some(format!("interrupted:{}", backup_id.as_deref().unwrap_or("")))
         }
         Status::Held => Some("held".into()),
-        _ => None,
+        // TODO(fix/missing-blob-repair): 合入 2bb26eecea970f64d9e40ed8f7ac534bd698304c 後可直接比對 `Status::MissingBlobs { message }`
+        other => ui::missing_blobs_message(other).map(|m| format!("missing_blobs:{m}")),
     }
 }
 
@@ -449,7 +463,8 @@ fn run_with_sink(ctx: &AppContext, config: WatchConfig, sink: &mut dyn WatchEven
                         fingerprints.insert(game.id.clone(), fingerprint_game(targets));
                     }
 
-                    let failed = matches!(status, Status::Error { .. } | Status::Offline { .. });
+                    let failed = matches!(status, Status::Error { .. } | Status::Offline { .. })
+                        || ui::missing_blobs_message(&status).is_some();
                     let paused_sig = alert_signature(&status);
                     let should_emit = match &paused_sig {
                         Some(sig) => last_alerts.get(&game.id) != Some(sig),
