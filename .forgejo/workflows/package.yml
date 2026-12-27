@@ -1,0 +1,47 @@
+name: package
+
+# 目前沒有 runner，只保留手動觸發。
+# 此 workflow 只在 runner 工作區產生本機產物，不上傳套件庫、不建立 Release、不推送映像。
+# Windows NSIS 安裝檔需在 Windows 主機執行，不在此 Linux container job 內建置。
+on:
+  workflow_dispatch:
+
+jobs:
+  server:
+    runs-on: docker
+    container:
+      image: node:24-bookworm
+    defaults:
+      run:
+        working-directory: server
+    steps:
+      - uses: https://data.forgejo.org/actions/checkout@v7
+      - uses: https://data.forgejo.org/actions/setup-go@v7
+        with:
+          go-version-file: server/go.mod
+          cache: false
+      - run: mkdir -p ../dist && CGO_ENABLED=0 go build -trimpath -o ../dist/savehub-api ./cmd/savehub-api
+      - run: ls -l ../dist/savehub-api
+
+  cli:
+    runs-on: docker
+    container:
+      image: node:24-bookworm
+    steps:
+      - uses: https://data.forgejo.org/actions/checkout@v7
+      - run: curl -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal
+      - run: ~/.cargo/bin/cargo build --release -p savehub-cli --locked
+      - run: mkdir -p dist && cp target/release/savehub-cli dist/savehub-cli && tar -C dist -czf dist/savehub-cli-linux.tar.gz savehub-cli && ls -l dist
+
+  android:
+    runs-on: docker
+    container:
+      image: ghcr.io/cirruslabs/android-sdk:35
+    defaults:
+      run:
+        working-directory: client-android
+    steps:
+      - uses: https://data.forgejo.org/actions/checkout@v7
+      - run: chmod +x gradlew
+      - run: ./gradlew assembleDebug --no-daemon
+      - run: mkdir -p ../dist && cp app/build/outputs/apk/debug/app-debug.apk ../dist/savehub-android-debug.apk && ls -l ../dist
