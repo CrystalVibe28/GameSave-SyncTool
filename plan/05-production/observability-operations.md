@@ -68,7 +68,7 @@ GET /api/v1/health/ready
 
 `savehub-api verify` 比對資料庫與磁碟（`--checksum` 會重算 SHA-256）。缺少或損壞的 blob 會在 DB 標記為遺失（`missing`），任何仍持有相同檔案的 client 下次同步時會自動補傳；有問題 blob 時 exit code 非零。
 
-注意：`verify` 在檢查前**會先執行 `Migrate`** 並檢查 `.savehub-storage` 與 DB `storage_id` 是否相符，因此必須使用與預計運行的服務相同版本的 image，並建議以一次性容器執行（`docker compose -f deploy/compose.yaml run --rm savehub-api verify --checksum`），不要用較新版本 image 對準備降版回退的 DB 執行。詳見[部署規劃](deployment.md#完整性驗證與一次性容器verify-會先-migrate)。
+注意：`verify` 在檢查前**會先執行 `Migrate`** 並檢查 `.savehub-storage` 與 DB `storage_id` 是否相符，因此必須使用與預計運行的服務相同版本的 image，並建議以一次性容器執行（`docker compose -f deploy/compose.yaml run --rm savehub-api verify --checksum`），不要用較新版本 image 對準備降版回退的 DB 執行。詳見[部署規劃](deployment.md)的「完整性驗證與一次性容器」章節。
 
 ## Audit Log
 
