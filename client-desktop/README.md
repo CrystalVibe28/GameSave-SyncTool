@@ -5,6 +5,7 @@ Tauri 2 + TypeScript UI（無前端框架）+ `crates/savehub-core`。
 - `src/`：UI。
 - `src-tauri/src/main.rs`：UI 命令、通知區圖示與單一執行個體。
 - `src-tauri/src/auto_sync.rs`：檔案監看、輪詢與重試排程。
+- `src/catalog.ts`、`src/catalog_api.ts`、`src-tauri/src/catalog_ui.rs`：遊戲規則清單，操作見 [docs/game-catalog-windows.md](../docs/game-catalog-windows.md)。
 - `src-tauri/src/diagnostics.rs`：匯出診斷資料。
 - `src-tauri/src/secrets.rs`：refresh token 存放於 Windows 認證管理員。
 
@@ -26,6 +27,7 @@ Linux 可以執行同一套 UI 供開發測試，但登入狀態只存在記憶�
 ## 本機資料
 
 - `%LOCALAPPDATA%\io.savehub.desktop\client.db`：綁定、base、hash cache 與備份記錄。
+- `%LOCALAPPDATA%\io.savehub.desktop\catalog-cache\`：遊戲規則清單快取，依伺服器與帳號分開，可安全刪除。
 - 每個存檔位置的 `.savehub/`：本地備份與下載暫存。
 
 伺服器網址必須是 `https://`，只有 localhost 可用 `http://`。

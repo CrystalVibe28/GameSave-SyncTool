@@ -9,7 +9,7 @@
 - 遵循 ADR-005 的原始精神擴充後期 Phase 5：自選同步目標仍是基礎，清單與自動偵測只提供**建議**，不取代使用者選擇。
 - **不會自動綁定**：`detect`、`preview_anchor`、`confirm` 全部是純記憶體或唯讀檔案系統操作；即使呼叫 `ConfirmedPlan::apply`，也只在使用者明確確認後才由 UI / CLI 主動呼叫。
 - **不改寫遊戲檔**：整個流程不建立、改名、覆寫或刪除任何遊戲存檔；`apply` 也不會觸發上傳、下載或 `sync`。
-- **保留首次連結確認**：`apply` 建立的目標沿用 server 預設 `linked = false`，必須由使用者再走既有「首次連結方向選擇與預覽」流程後才會同步。
+- **保留首次連結確認**：`apply` 建立的目標沿用 server 預設 `linked = false`，後續走既有首次連結流程：遠端沒有存檔時由自動同步上傳，遠端與本機都有且不同時必須由使用者選擇方向，不會自動覆寫。
 - **平台範圍**：Rust core 支援 `windows` 與 `linux`（含 Linux Steam Proton prefix）。依 ADR-002、ADR-006 與 `plan/03-platforms/shared-client-core.md`，Android 以 Kotlin + SAF 獨立實作，本階段不提供 Android 原生遊戲路徑，也不導入 UniFFI。
 - **無外部查詢依賴**：`detect` / `preview_anchor` 只讀取本機檔案系統與 `DetectionContext` 給定的環境路徑；`sources[].url` 只是給 UI 顯示的出處文字，Rust core **絕不**自動請求這些 URL。
 - **本分支範圍**：只實作 `savehub-core` 的種子資料格式、偵測、建議與確認核心；未修改 `server/`、`api/openapi.yaml` 或 `api.rs`。
@@ -214,7 +214,7 @@ let suggestion = detector.preview_anchor(
 
 - `ApplyReport.requires_first_link_confirmation` 固定為 `true`。呼叫端在 `apply` 成功後應：
   1. 重新取得遠端遊戲清單與目標（例如 `api.games()` 或觸發現有輪詢），更新 Tauri `app.remote` 或 CLI 顯示快取。`apply` 不會自動更新 UI 的 remote 記憶體清單。
-  2. 帶使用者進入既有的首次連結預覽（`Engine` 既有的首次連結比較、方向選擇流程）。在完成該步驟前不得把目標標為 `linked = true`，也不應直接呼叫 `sync` 期待上傳。
+  2. 帶使用者進入既有的首次連結預覽（`Engine` 既有的首次連結比較、方向選擇流程）。在完成該步驟前不得把目標標為 `linked = true`。桌面版的自動同步在輪詢後會處理新目標，遠端沒有存檔時會直接上傳，因此最終確認畫面必須先告知使用者。
 - 若目標位置本來就是空目錄或 0 個匹配檔案，確認後仍然成立，但 UI 應清楚提示首次連結時若遠端有檔案要選「下載/採用遠端」，避免以空目錄刪除遠端檔案；既有 server 的 `empty_target_unconfirmed` 保護仍會在同步階段生效。
 
 #### `ApplyError` 與部分完成處理
@@ -234,7 +234,7 @@ let suggestion = detector.preview_anchor(
 
 ## 5. 後續代理串接清單
 
-### Windows Tauri GUI（後續代理）
+### Windows Tauri GUI（已串接，見 [game-catalog-windows.md](game-catalog-windows.md)）
 
 1. 在 Tauri command 層包裝三組唯讀操作（或回傳給前端 JS）：
    - `catalog_search(query) -> Vec<CatalogGame>`（`CatalogGame` 已實作 `Serialize`，也可只回傳 UI 需要的摘要）。
@@ -244,10 +244,10 @@ let suggestion = detector.preview_anchor(
 3. 最終「確認建立並綁定」Tauri command 內：
    - 從 state 取出 `ConfirmedPlan`（用完即清或明確要求重新產生，避免重複點擊建立多個遊戲；`apply` 對既有遊戲有 key 檢查，但對 `NewGame` 重複點擊仍會建立新遊戲，UI 需在執行期間鎖住按鈕）。
    - 以 `blocking` worker 呼叫 `plan.apply(&engine, existing_game_id)`。
-   - 成功後刷新 `app.remote.games` 快取與 UI 遊戲列表，接著開啟首次連結預覽畫面。
+   - 成功後刷新 `app.remote.games` 快取與 UI 遊戲列表，並提供前往該遊戲的按鈕。
 4. 顯示 `sources` 連結（使用者點擊才開瀏覽器，背景不自動抓取）、`note`、`warnings` 與 `requires_first_link_confirmation`，並提供「重設為內建清單 / 重新拉取自架伺服器已批准清單」選項。
 
-### Linux CLI（後續代理）
+### Linux CLI（尚未串接，可用 API 見 [game-catalog-windows.md](game-catalog-windows.md#linux-cli-可用的-api)）
 
 1. `catalog search <關鍵字>`：顯示名稱、別名、引擎與平台。
 2. `catalog detect`：顯示 `DetectionReport`，預設只列出計劃摘要，不寫任何設定。
@@ -373,9 +373,9 @@ docker compose -f deploy/compose.yaml exec -T savehub-api savehub-api catalog ex
   - `name`、`aliases`、`engine`、`sources[].title`、`note` 等文字額外拒絕反斜線、開頭 `/` 或 `~`、磁碟機路徑（如 `C:/`）、反引號、`$(` 指令替換語法，以及疑似憑證標記（如 `-----BEGIN `、`password=`、`token=`、`api_key=`、`authorization:`，不分大小寫）。
   - `sources[].url` 額外拒絕 URL userinfo（帳密）；`note` 若存在必須 1..=512 字（空字串不合法）。
 
-### 7.7 客戶端拉取、快取 `revision` 與投稿串接（後續 `api.rs` / UI 待辦）
+### 7.7 客戶端拉取、快取 `revision` 與投稿串接
 
-後端 OpenAPI 已交付，但 `api.rs`、桌面 GUI、Rust CLI 與 Android 尚未呼叫這些端點。串接規則如下：
+Rust core（`catalog_client`）、桌面 GUI 與 Android 已依下列規則串接，Rust CLI 尚未呼叫：
 
 1. **拉取完整清單**：呼叫 `GET /api/v1/game-catalog/bundle` 取得 body 文字，先執行 `let catalog = Catalog::from_json_str(&text)?;` 驗證通過後，才將 `text` 寫入本機快取檔。不要直接信任未驗證的字串。
 2. **`revision` 比較規則（與種子 `revision` 不同！）**：
