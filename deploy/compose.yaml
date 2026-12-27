@@ -75,10 +75,11 @@ services:
       start_period: 60s
     volumes:
       # 18 起資料放在 <major>/docker 子目錄，volume 必須掛在上層
-      # 大版本升級時以 POSTGRES_VOLUME 指定全新 volume，保留舊 volume 供回退
-      - ${POSTGRES_VOLUME:-postgres_data}:/var/lib/postgresql
+      - postgres_data:/var/lib/postgresql
 
 volumes:
   caddy_data:
   postgres_data:
+    # 預設維持原本的 <專案名>_postgres_data；大版本升級設 POSTGRES_VOLUME 時改用完整指定的新 volume 名稱
+    name: ${POSTGRES_VOLUME:-${COMPOSE_PROJECT_NAME:-deploy}_postgres_data}
   blob_data:

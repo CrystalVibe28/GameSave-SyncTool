@@ -26,7 +26,7 @@ Volumes 與掛載：
 | 用途 | Compose 內掛載點 | 預設位置 | 覆寫方式 |
 | --- | --- | --- | --- |
 | blob 儲存區 | `/data/blobs` | 具名 volume `blob_data`（實際名稱 `<專案名>_blob_data`，預設 `deploy_blob_data`） | `BLOB_HOST_DIR` 填 NAS 絕對路徑則改為 bind mount；留空則用具名 volume |
-| PostgreSQL 資料 | `/var/lib/postgresql` | 具名 volume `postgres_data`（實際名稱 `<專案名>_postgres_data`） | `POSTGRES_VOLUME` 指定另一個具名 volume 名稱 |
+| PostgreSQL 資料 | `/var/lib/postgresql` | 具名 volume 邏輯名 `postgres_data`（實際名稱 `<專案名>_postgres_data`） | `POSTGRES_VOLUME` 填入時直接指定實際 volume 完整名稱（不加專案前綴）；留空維持預設 |
 | Caddy 憑證與狀態 | `/data`（容器） | 具名 volume `caddy_data` | 不建議手動變更 |
 
 PostgreSQL 18 起資料目錄位於 `/var/lib/postgresql/18/docker`（`<major>/docker` 子目錄），所以 volume **必須掛在 `/var/lib/postgresql`**，不要改掛 `/var/lib/postgresql/data`。
@@ -54,7 +54,7 @@ cp deploy/.env.example deploy/.env
 | `CLIENT_IP_HEADERS` | 從上游讀取真實 client IP 的標頭（空白分隔），預設 `CF-Connecting-IP`；非 Cloudflare 前置代理可改 `X-Forwarded-For` |
 | `TUNNEL_TOKEN` | Cloudflare Tunnel token；使用 `--profile tunnel` 時必填 |
 | `SAVEHUB_API_IMAGE` | API image 名稱與 tag，預設 `savehub-api:local`；`docker compose build` 會建置成此 tag，`up` 使用此 image |
-| `POSTGRES_IMAGE` / `POSTGRES_VOLUME` | 預設 `postgres:18-alpine` 與 `postgres_data`；PG 大版本升級時同時指定新 image 與新 volume |
+| `POSTGRES_IMAGE` / `POSTGRES_VOLUME` | `POSTGRES_IMAGE` 預設 `postgres:18-alpine`；`POSTGRES_VOLUME` 預設留空（使用 `<專案名>_postgres_data`），填入時直接作為實際 volume 完整名稱 |
 | `MAX_UPLOAD_BYTES` | **單次 PUT（單一 chunk）** 上限，預設 64 MiB；Cloudflare Free / Pro 單次請求上限 100 MB，不可超過 |
 | `MAX_BLOB_BYTES` | **單一檔案總大小**上限，預設 10 GiB；大檔會切成多個不超過 `MAX_UPLOAD_BYTES` 的請求上傳 |
 | `MIN_FREE_BYTES` | 磁碟保留空間，預設 1 GiB；應大於 8 × `MAX_UPLOAD_BYTES` |
@@ -393,7 +393,8 @@ PG 大版本（例如 18 → 19）**不能用改 `POSTGRES_IMAGE` tag 後直接�
    POSTGRES_VOLUME=postgres_data_pg19
    ```
 
-   - `POSTGRES_VOLUME` 指定一個**全新的具名 volume 名稱**（Compose 會建立 `<專案名>_postgres_data_pg19`），舊的 `postgres_data` volume 完全不動。
+   - `POSTGRES_VOLUME` 填入的字串就是 **實際的 Docker volume 完整名稱**（透過 Compose volume 的 `name:` 屬性指定，**不會**自動加 `<專案名>_` 前綴；只有留空時才用預設的 `<專案名>_postgres_data`）。因此上面範例建立的是名為 `postgres_data_pg19` 的全新 volume，舊的預設 volume（`deploy_postgres_data` 或 `<專案名>_postgres_data`）完全不動。
+   - 填入前請先用 `docker volume ls` 確認這個名字**尚未存在**（或確實是你指定要啟動的目標空 volume），絕不可誤填成還在使用的舊資料庫 volume 名稱。volume 名稱字元須符合 Docker 規則（英數字、`_`、`-`、`.`）。
    - 新 volume 第一次啟動時，entrypoint 會以 `.env` 的 `POSTGRES_PASSWORD` 建立 superuser `savehub` 與空資料庫 `savehub`，所以 API 之後連線用的密碼與 `.env` 自動一致。
    - 這裡不要額外指定 `POSTGRES_DB`／`POSTGRES_USER` 的 compose 覆寫（compose.yaml 已固定 `POSTGRES_DB: savehub`、`POSTGRES_USER: savehub`，與 `pg_dump` 來源一致）。
 
@@ -448,7 +449,7 @@ PG 大版本（例如 18 → 19）**不能用改 `POSTGRES_IMAGE` tag 後直接�
 因為舊 PG 18 volume 全程沒有被改動：
 
 1. 先 `docker compose -f deploy/compose.yaml down`（不加 `-v`）。
-2. 把 `.env` 的 `POSTGRES_IMAGE` 改回 `postgres:18-alpine`、`POSTGRES_VOLUME` 改回原本的 `postgres_data`。
+2. 把 `.env` 的 `POSTGRES_IMAGE` 改回 `postgres:18-alpine`，並把 `POSTGRES_VOLUME` 改回原本舊 volume 的完整名稱（預設專案即 `deploy_postgres_data`；也可直接設 `POSTGRES_VOLUME=` 留空，恢復預設 `<專案名>_postgres_data` 命名）。
 3. 若升級到新版 PG 的同時也升級了 API schema，請一併把 `SAVEHUB_API_IMAGE` 換回與舊資料庫相符的版本（否則若新版套用過新 migration，舊 API 會拒絕啟動）。
 4. `docker compose -f deploy/compose.yaml up -d`（Tunnel 記得 profile）並做健康檢查與 `verify`（用相同版本一次性容器）。
 
@@ -515,7 +516,7 @@ BK=/volume1/savehub-backups/latest
 
 4. **只啟動 postgres，並準備乾淨的 `savehub` 資料庫**
 
-   推薦使用**全新的 postgres volume**（在 `deploy/.env` 把 `POSTGRES_VOLUME` 設成尚未使用過的名字，例如 `postgres_data_restore_2026q4`），原舊 volume 完整保留：
+   推薦使用**全新的 postgres volume**：在 `deploy/.env` 把 `POSTGRES_VOLUME` 設成一個尚未使用過的完整名字（先用 `docker volume ls` 確認不存在），例如 `postgres_data_restore_2026q4`（實際 volume 名稱就是 `postgres_data_restore_2026q4`），原舊 volume 完整保留：
 
    ```bash
    docker compose -f deploy/compose.yaml up -d postgres
