@@ -487,10 +487,10 @@ fn remote_marker(game: &Game) -> RemoteMarker {
 }
 
 /// 由離線恢復連線時清除失敗退避，讓先前進入長時間退避的遊戲立即重試。
-/// 配額暫停不可被重連清掉，否則會立刻再上傳並再次超額。
+/// 配額暫停不可被重連清掉，否則會立刻再上傳並再次超額；它的 `failures` 固定為 0，因此會留下。
 fn reset_backoff_on_reconnect(was_online: bool, online: bool, last: &mut HashMap<String, LastSync>) {
     if !was_online && online {
-        last.retain(|_, l| l.failures == 0 && !l.quota_paused);
+        last.retain(|_, l| l.failures == 0);
     }
 }
 
