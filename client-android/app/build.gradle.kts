@@ -33,4 +33,6 @@ dependencies {
   implementation("androidx.lifecycle:lifecycle-viewmodel-ktx:2.9.1")
   implementation("androidx.room:room-runtime:2.7.2")
   ksp("androidx.room:room-compiler:2.7.2")
+  testImplementation("junit:junit:4.13.2")
+  testImplementation("org.json:json:20240303")
 }
