@@ -38,6 +38,7 @@ data class Screen(
   val storage: StorageInfo? = null,
   val serverSettings: ServerSettingsState? = null,
   val gameSettings: GameSettingsState? = null,
+  val pendingUploadGameIds: Set<String> = emptySet(),
   val sessionExpired: Boolean = false
 )
 
@@ -78,15 +79,23 @@ class SaveHubModel(application: Application) : AndroidViewModel(application) {
             val result = if (job != null && !recovery) recoveryScreen(job) else work(before)
             if (result.account == null) lastStorage = null
             else if (result.storage != null) lastStorage = result.storage
-            if (result.account != null && result.storage == null) result.copy(storage = lastStorage) else result
+            val pendingUploads = if (result.account != null) currentPendingUploadIds() else emptySet()
+            result.copy(
+              storage = if (result.account != null) result.storage ?: lastStorage else null,
+              pendingUploadGameIds = pendingUploads
+            )
           } catch (cancelled: CancellationException) {
             throw cancelled
           } catch (e: Exception) {
             val job = runCatching { library?.dao?.pending() }.getOrNull()
             val fallback = job?.let(::recoveryScreen) ?: before.copy(scan = null)
+            val pendingUploads = if (fallback.account != null) {
+              runCatching { currentPendingUploadIds() }.getOrDefault(fallback.pendingUploadGameIds)
+            } else emptySet()
             fallback.copy(
               message = explain(e),
               storage = if (fallback.account != null) fallback.storage ?: lastStorage else null,
+              pendingUploadGameIds = pendingUploads,
               sessionExpired = isSessionExpiredError(e)
             )
           }
@@ -348,6 +357,13 @@ class SaveHubModel(application: Application) : AndroidViewModel(application) {
   private fun serverClient() = ServerSettingsClient(api, current.account)
 
   private fun hasPendingUpload(gameId: String): Boolean = current.dao.upload(gameId)?.operation != null
+
+  private fun currentPendingUploadIds(): Set<String> {
+    val lib = library ?: return emptySet()
+    return lib.dao.games().mapNotNull { game ->
+      game.id.takeIf { lib.dao.upload(game.id)?.operation != null }
+    }.toSet()
+  }
 
   private fun pendingUploadGames(): List<String> =
     current.dao.games().filter { hasPendingUpload(it.id) }.map { it.name }
