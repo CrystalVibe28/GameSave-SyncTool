@@ -618,14 +618,14 @@ pub(crate) fn stop_realtime(realtime: Option<(EventSubscriber, JoinHandle<()>)>)
     }
 }
 
-/// 只有上次輪詢成功且即時通知已連線時，才放寬輪詢間隔。
+/// 只有上次輪詢成功且即時通知已連線時，才放寬輪詢間隔；使用者設定更長的間隔時不可縮短。
 pub(crate) fn effective_poll_interval(
     normal: Duration,
     online: bool,
     state: Option<&ConnectionState>,
 ) -> Duration {
     match state {
-        Some(state) if online => state.recommended_poll_interval(normal, DEFAULT_CONNECTED_POLL_INTERVAL),
+        Some(state) if online => state.recommended_poll_interval(normal, normal.max(DEFAULT_CONNECTED_POLL_INTERVAL)),
         _ => normal,
     }
 }
@@ -693,8 +693,9 @@ pub(crate) fn run_with_sink(
         if requests.poll {
             next_poll = Instant::now();
         }
-        let poll = effective_poll_interval(config.poll, online, control.ws_state().as_ref());
+        // 先取走旗標再讀狀態，兩者之間的斷線才會留到下一輪處理
         if control.take_interval_changed() {
+            let poll = effective_poll_interval(config.poll, online, control.ws_state().as_ref());
             next_poll = next_poll.min(Instant::now() + poll);
         }
 
@@ -1379,6 +1380,12 @@ mod tests {
             normal
         );
         assert_eq!(effective_poll_interval(normal, true, None), normal);
+        let long = Duration::from_secs(900);
+        assert_eq!(
+            effective_poll_interval(long, true, Some(&ConnectionState::Connected)),
+            long,
+            "自訂的較長間隔不可因連線而縮短"
+        );
     }
 
     #[test]
