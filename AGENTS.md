@@ -46,6 +46,7 @@
 - `feat/android-client`：實作 Android/Kotlin 客戶端，支援 Winlator / mtool 遊戲庫與手動同步。
 - `t3/game-catalog-server`：實作 Phase 5 遊戲規則清單後端、本機管理指令與 OpenAPI 契約。
 - `t3/windows-sync-ui-history`：修正 Windows 桌面版衝突選版、版本歷史寬限期與釘選救回，以及自動同步排程問題。
+- `fix/android-sync-recovery`：修復 Android 中斷復原、待確認上傳協調、SAF 授權與清單/寫入檢查、歷史待清理與釘選救回、排除規則再納入移除確認，以及上下載 409/416 與內容編碼處理。
 - `fix/core-save-safety`：修正 Rust core 的清空確認、中斷復原、hash 快取與放寬篩選造成的存檔資料風險。
 - `docs/e2ee-evaluation`：Roadmap Phase 6 端對端加密（E2EE）評估文件與架構成本分析。
 - `fix/server-snapshot-integrity`：修正 server 的 snapshot 連結與重送、路徑與 glob 防護、衝突版本救回，以及遺失 blob 的回報。
