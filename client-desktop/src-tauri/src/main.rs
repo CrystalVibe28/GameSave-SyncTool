@@ -489,7 +489,7 @@ fn setup(app: &mut tauri::App) -> Result<(), Box<dyn StdError>> {
         remote: remote.clone(),
         wake: wake.clone(),
     });
-    updater::init(app)?;
+    updater::init(app);
     let handle = app.handle().clone();
     app.notification().on_action(move |_| show(&handle))?;
     let handle = app.handle().clone();

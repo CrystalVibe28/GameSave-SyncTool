@@ -4,7 +4,7 @@
 //! 且目標平台為 Windows 時才會啟用；未配置時預設停用，不註冊 updater plugin，不做任何不安全 fallback。
 //! 檢查與安裝均由使用者主動觸發並二次確認。安裝時暫停同步引擎直到程序結束，不會中斷存檔寫入。
 
-use std::error::Error as StdError;
+use std::fmt::Display;
 use std::sync::{Arc, Mutex};
 
 use base64::Engine as _;
@@ -94,26 +94,30 @@ impl UpdaterState {
     }
 }
 
-/// 依建置期注入的 `plugins.updater` 設定決定是否啟用官方 updater plugin。
-pub fn init(app: &mut tauri::App) -> Result<(), Box<dyn StdError>> {
-    let config = parse_config(app.config().plugins.0.get("updater"));
-    if !SUPPORTED_PLATFORM {
-        app.manage(UpdaterState::disabled(DISABLED_UNSUPPORTED_OS));
-        return Ok(());
-    }
+/// 依建置期注入的 `plugins.updater` 設定決定是否啟用官方 updater plugin。更新是選用功能，失敗時不可影響啟動。
+pub fn init(app: &mut tauri::App) {
+    let state = if SUPPORTED_PLATFORM {
+        let config = parse_config(app.config().plugins.0.get("updater"));
+        start(config, || app.handle().plugin(tauri_plugin_updater::Builder::new().build()))
+    } else {
+        UpdaterState::disabled(DISABLED_UNSUPPORTED_OS)
+    };
+    app.manage(state);
+}
+
+/// 只有通過檢查的設定才呼叫 `register`。plugin 的解析可能比 `parse_config` 嚴格
+/// （例如同一選項以兩種寫法重複出現），此時停用更新，不改用較寬鬆的設定重試。
+fn start<E: Display>(config: ConfigState, register: impl FnOnce() -> Result<(), E>) -> UpdaterState {
     match config {
-        ConfigState::Configured => {
-            app.handle().plugin(tauri_plugin_updater::Builder::new().build())?;
-            app.manage(UpdaterState::enabled());
-        }
-        ConfigState::Unconfigured => {
-            app.manage(UpdaterState::disabled(DISABLED_UNCONFIGURED));
-        }
-        ConfigState::Invalid(reason) => {
-            app.manage(UpdaterState::disabled(format!("更新設定無效，已停用簽章更新：{reason}")));
-        }
+        ConfigState::Configured => match register() {
+            Ok(()) => UpdaterState::enabled(),
+            Err(e) => UpdaterState::disabled(format!(
+                "更新功能無法啟動，已停用簽章更新；同步等其他功能不受影響。請向提供這個安裝檔的人回報：{e}"
+            )),
+        },
+        ConfigState::Unconfigured => UpdaterState::disabled(DISABLED_UNCONFIGURED),
+        ConfigState::Invalid(reason) => UpdaterState::disabled(format!("更新設定無效，已停用簽章更新：{reason}")),
     }
-    Ok(())
 }
 
 fn parse_config(raw: Option<&Value>) -> ConfigState {
@@ -428,6 +432,24 @@ mod tests {
     fn unconfigured_updater_stays_disabled() {
         assert_eq!(parse_config(None), ConfigState::Unconfigured);
         assert_eq!(parse_config(Some(&Value::Null)), ConfigState::Unconfigured);
+    }
+
+    #[test]
+    fn plugin_failure_disables_updates_instead_of_failing_startup() {
+        let state = start(ConfigState::Configured, || Err("duplicate field `requireSignedVersion`"));
+        assert!(!state.enabled);
+        assert!(state.reason.unwrap().contains("duplicate field"), "要向使用者說明原因");
+
+        let state = start(ConfigState::Configured, || Ok::<(), String>(()));
+        assert!(state.enabled && state.reason.is_none());
+    }
+
+    #[test]
+    fn unchecked_config_never_registers_plugin() {
+        for config in [ConfigState::Unconfigured, ConfigState::Invalid("不安全".into())] {
+            let state = start(config, || -> Result<(), String> { panic!("不可註冊 plugin") });
+            assert!(!state.enabled && state.reason.is_some());
+        }
     }
 
     #[test]
