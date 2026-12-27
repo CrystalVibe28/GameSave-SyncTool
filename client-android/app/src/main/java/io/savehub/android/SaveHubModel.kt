@@ -37,11 +37,17 @@ data class Screen(
   val scan: Scan? = null,
   val review: Review? = null,
   val versions: VersionList? = null,
+  val historyFiles: HistoryFileList? = null,
   val conflicts: List<Conflict>? = null,
   val restore: RestorePlan? = null,
   val pending: RestoreJob? = null,
   val busy: String? = null,
-  val message: String? = null
+  val message: String? = null,
+  val storage: StorageInfo? = null,
+  val serverSettings: ServerSettingsState? = null,
+  val gameSettings: GameSettingsState? = null,
+  val pendingUploadGameIds: Set<String> = emptySet(),
+  val sessionExpired: Boolean = false
 )
 
 class SaveHubModel(application: Application) : AndroidViewModel(application) {
@@ -51,6 +57,7 @@ class SaveHubModel(application: Application) : AndroidViewModel(application) {
   private val schedule = BackgroundSync(application)
   private val resolver = application.contentResolver
   private var library: Library? = null
+  private var lastStorage: StorageInfo? = null
   private val current get() = checkNotNull(library)
 
   val transfer = api.transfer.asStateFlow()
@@ -76,27 +83,42 @@ class SaveHubModel(application: Application) : AndroidViewModel(application) {
   // transfer 表示這項操作會收發存檔，需要進度、取消，以及大量傳輸時的前景服務。
   private fun action(label: String, recovery: Boolean = false, transfer: Boolean = false, work: (Screen) -> Screen) {
     if (screen.busy != null) return
-    val before = screen.copy(message = null, review = null, restore = null)
+    val before = screen.copy(message = null, review = null, restore = null, sessionExpired = false)
     screen = before.copy(busy = label)
     viewModelScope.launch {
       screen = withContext(Dispatchers.IO) {
         operations.withLock {
           try {
             val job = library?.dao?.pending()
-            when {
+            val result = when {
               job != null && !recovery -> recoveryScreen(job)
               transfer -> api.track(Transfer(label) {
                 if (it.progress.value.total > LARGE_TRANSFER) TransferWorker.start(getApplication())
               }) { work(before) }
               else -> work(before)
             }
+            if (result.account == null) lastStorage = null
+            else if (result.storage != null) lastStorage = result.storage
+            val pendingUploads = if (result.account != null) currentPendingUploadIds() else emptySet()
+            result.copy(
+              storage = if (result.account != null) result.storage ?: lastStorage else null,
+              pendingUploadGameIds = pendingUploads
+            )
           } catch (cancelled: CancellationException) {
             throw cancelled
           } catch (e: Exception) {
             val job = runCatching { library?.dao?.pending() }.getOrNull()
             val fallback = job?.let(::recoveryScreen)
               ?: before.copy(scan = null, rootAccess = rootAccess(library?.root))
-            fallback.copy(message = explain(e))
+            val pendingUploads = if (fallback.account != null) {
+              runCatching { currentPendingUploadIds() }.getOrDefault(fallback.pendingUploadGameIds)
+            } else emptySet()
+            fallback.copy(
+              message = explain(e),
+              storage = if (fallback.account != null) fallback.storage ?: lastStorage else null,
+              pendingUploadGameIds = pendingUploads,
+              sessionExpired = isSessionExpiredError(e)
+            )
           }
         }
       }
@@ -122,7 +144,7 @@ class SaveHubModel(application: Application) : AndroidViewModel(application) {
         try {
           followEvents({ withContext(Dispatchers.IO) { operations.withLock { api.events() } } }, ::reread)
         } catch (e: ApiError) {
-          if (screen.busy == null) screen = screen.copy(message = explain(e))
+          if (screen.busy == null) screen = screen.copy(message = explain(e), sessionExpired = isSessionExpiredError(e))
         }
       }
     }
@@ -148,7 +170,7 @@ class SaveHubModel(application: Application) : AndroidViewModel(application) {
     if (library.account != before.account || library.dao.pending() != null) return null
     library.refreshGames()
     val id = before.game?.id ?: return before.copy(games = library.dao.games())
-    if (library.dao.games().none { it.id == id }) return cached().copy(message = "這款遊戲已從伺服器移除")
+    if (library.dao.games().none { it.id == id }) return cached().copy(message = "這款遊戲已從伺服器移除", storage = before.storage)
     library.refreshGame(id)
     val fresh = cached(id)
     return before.copy(
@@ -166,7 +188,9 @@ class SaveHubModel(application: Application) : AndroidViewModel(application) {
     background = schedule.state()
   }
 
-  private fun explain(e: Exception): String = when (e) {
+  private fun explain(e: Exception): String {
+    explainServerSettingsError(e)?.let { return it }
+    return when (e) {
     is ApiError -> when (e.code) {
       "token_invalid", "token_expired" -> "登入已失效，請回到遊戲庫登出並重新登入"
       "target_link_required" -> "此位置與遠端存檔不同，已停止上傳"
@@ -191,6 +215,7 @@ class SaveHubModel(application: Application) : AndroidViewModel(application) {
     is IllegalArgumentException, is IllegalStateException -> e.message ?: "操作失敗"
     else -> "無法完成操作，請重新登入或稍後重試"
   }
+  }
 
   private fun rootAccess(root: String?): RootAccess {
     if (root == null) return RootAccess.NONE
@@ -211,9 +236,13 @@ class SaveHubModel(application: Application) : AndroidViewModel(application) {
   private fun connect(account: Account): Screen {
     schedule.keepOnly(account)
     library?.close()
+    lastStorage = null
     library = Library(getApplication(), account, api)
     current.dao.pending()?.let { return recoveryScreen(it) }
-    return reload(null)
+    val loaded = reload(null)
+    val storage = if (loaded.sessionExpired) null else fetchStorageQuietly()
+    if (storage != null) lastStorage = storage
+    return loaded.copy(storage = storage)
   }
 
   private fun reload(id: String?): Screen {
@@ -225,8 +254,13 @@ class SaveHubModel(application: Application) : AndroidViewModel(application) {
         current.refreshGame(id)
       }
       cached(id)
+    } catch (e: CancellationException) {
+      throw e
     } catch (e: Exception) {
-      cached(id).copy(message = "顯示本機快取。進度未更新。\n${explain(e)}")
+      cached(id).copy(
+        message = "顯示本機快取。進度未更新。\n${explain(e)}",
+        sessionExpired = isSessionExpiredError(e)
+      )
     }
   }
 
@@ -246,7 +280,14 @@ class SaveHubModel(application: Application) : AndroidViewModel(application) {
     }
   }
 
-  fun refresh() = action("更新中") { reload(it.game?.id) }
+  fun refresh() = action("更新中") { state ->
+    val loaded = reload(state.game?.id)
+    if (state.game == null && !loaded.sessionExpired) {
+      val storage = fetchStorageQuietly()
+      if (storage != null) lastStorage = storage
+      loaded.copy(storage = storage ?: lastStorage)
+    } else loaded
+  }
   fun select(game: Game) = action("讀取同步目標") { reload(game.id) }
   fun createGame(name: String) = action("新增遊戲") { cached(current.createGame(name).id) }
 
@@ -303,9 +344,12 @@ class SaveHubModel(application: Application) : AndroidViewModel(application) {
     val folder = screen.folder
     when {
       screen.restore != null -> screen = screen.copy(restore = null)
+      screen.historyFiles != null -> screen = screen.copy(historyFiles = null, message = null)
       screen.conflicts != null -> screen = screen.copy(conflicts = null, message = null)
       screen.versions != null -> screen = screen.copy(versions = null, message = null)
       screen.review != null -> screen = screen.copy(review = null)
+      screen.gameSettings != null -> screen = screen.copy(gameSettings = null, message = null)
+      screen.serverSettings != null -> screen = screen.copy(serverSettings = null, message = null)
       folder != null && folder.path.isNotEmpty() -> browse(folder.target, folder.path.substringBeforeLast('/', ""))
       folder != null -> screen = screen.copy(folder = null, message = null)
       else -> screen = screen.copy(game = null, targets = emptyList(), scan = null, message = null)
@@ -440,6 +484,22 @@ class SaveHubModel(application: Application) : AndroidViewModel(application) {
     cached(plan.scan.game.id).copy(versions = it.versions, restore = plan)
   }
 
+  fun listHistoryFiles(version: Version) = action("讀取版本檔案清單") { state ->
+    val game = checkNotNull(state.game)
+    val list = checkNotNull(state.versions)
+    check(list.source == Source.HISTORY && version in list.versions)
+    val files = Restore(current, api, documents()).listHistoryFiles(game, version.id)
+    cached(game.id).copy(versions = list, historyFiles = files)
+  }
+
+  fun previewFile(file: SnapshotFile) = action("掃描並比對選定檔案") { state ->
+    val game = checkNotNull(state.game)
+    val files = checkNotNull(state.historyFiles)
+    val pick = FilePick(files.version.id, file.targetKey, file.path)
+    val plan = Restore(current, api, documents()).previewFile(game, pick)
+    cached(game.id).copy(versions = state.versions, historyFiles = files, restore = plan)
+  }
+
   fun publish(version: Version) = action("發布歷史版本") { state ->
     val game = checkNotNull(state.game)
     val list = checkNotNull(state.versions)
@@ -471,5 +531,299 @@ class SaveHubModel(application: Application) : AndroidViewModel(application) {
     val message = if (preserved == 0) "已復原中斷前的存檔" else
       "已保留 $preserved 個無法辨識的變更。請在上傳前檢查存檔，必要時還原本機備份。"
     cached(job.gameId).copy(message = message)
+  }
+
+  private fun serverClient() = ServerSettingsClient(api, current.account)
+
+  private fun hasPendingUpload(gameId: String): Boolean {
+    val state = current.dao.upload(gameId) ?: return false
+    return state.operation != null || state.pendingSnapshot != null || state.pendingCreateDigest != null
+  }
+
+  private fun currentPendingUploadIds(): Set<String> {
+    val lib = library ?: return emptySet()
+    return lib.dao.games().mapNotNull { game ->
+      val state = lib.dao.upload(game.id)
+      game.id.takeIf {
+        state != null && (state.operation != null || state.pendingSnapshot != null || state.pendingCreateDigest != null)
+      }
+    }.toSet()
+  }
+
+  private fun pendingUploadGames(): List<String> =
+    current.dao.games().filter { hasPendingUpload(it.id) }.map { it.name }
+
+  private fun fetchStorageQuietly(): StorageInfo? = try {
+    serverClient().fetchStorage()
+  } catch (e: CancellationException) {
+    throw e
+  } catch (_: Exception) {
+    null
+  }
+
+  fun openServerSettings() = loadServerSettings("讀取伺服器與帳號設定")
+
+  fun refreshServerSettings() = loadServerSettings("重新整理伺服器設定")
+
+  private fun loadServerSettings(label: String) = action(label) { state ->
+    val overview = serverClient().loadOverview(
+      pendingUploadGames = pendingUploadGames(),
+      previous = state.serverSettings,
+      explainError = ::explain
+    )
+    overview.storage?.let { lastStorage = it }
+    cached().copy(
+      storage = overview.storage ?: lastStorage,
+      serverSettings = overview,
+      sessionExpired = overview.sessionExpired
+    )
+  }
+
+  fun changePassword(currentPassword: String, newPassword: String, confirmPassword: String) =
+    action("修改密碼") { state ->
+      val validationError = validatePasswordChange(currentPassword, newPassword, confirmPassword)
+      require(validationError == null) { validationError ?: "密碼格式錯誤" }
+      val client = serverClient()
+      client.changePassword(currentPassword, newPassword)
+      val overview = client.loadOverview(
+        pendingUploadGames = pendingUploadGames(),
+        previous = state.serverSettings,
+        explainError = ::explain
+      )
+      overview.storage?.let { lastStorage = it }
+      cached().copy(
+        storage = overview.storage ?: lastStorage,
+        serverSettings = overview,
+        sessionExpired = overview.sessionExpired,
+        message = "密碼已修改。其他裝置的登入工作階段已失效，目前裝置維持登入。"
+      )
+    }
+
+  fun revokeDevice(device: DeviceInfo) = action("撤銷裝置") { state ->
+    val client = serverClient()
+    client.revokeDevice(device.id)
+    if (device.isCurrent) {
+      schedule.disable()
+      runCatching { api.logout() }
+      current.close()
+      library = null
+      lastStorage = null
+      return@action Screen(message = "已撤銷目前裝置「${device.name}」並登出。本機存檔與備份未受影響。")
+    }
+    val overview = client.loadOverview(
+      pendingUploadGames = pendingUploadGames(),
+      previous = state.serverSettings,
+      explainError = ::explain
+    )
+    overview.storage?.let { lastStorage = it }
+    cached().copy(
+      storage = overview.storage ?: lastStorage,
+      serverSettings = overview,
+      sessionExpired = overview.sessionExpired,
+      message = "已撤銷裝置「${device.name}」。該裝置已登出並移除遠端綁定，既有歷史版本與本機存檔不受影響。"
+    )
+  }
+
+  fun restoreDeletedGame(deleted: DeletedGame) = action("救回已刪除的遊戲") { state ->
+    val client = serverClient()
+    val restoredName = client.restoreGame(deleted.id)
+    var refreshError: String? = null
+    var refreshExpired = false
+    try {
+      current.refreshGames()
+    } catch (e: CancellationException) {
+      throw e
+    } catch (e: Exception) {
+      refreshError = explain(e)
+      refreshExpired = isSessionExpiredError(e)
+    }
+    val overview = client.loadOverview(
+      pendingUploadGames = pendingUploadGames(),
+      previous = state.serverSettings,
+      explainError = ::explain
+    )
+    overview.storage?.let { lastStorage = it }
+    val note = if (refreshError != null) {
+      "已救回遊戲「$restoredName」，但遊戲清單更新失敗：$refreshError"
+    } else {
+      "已救回遊戲「$restoredName」，已重新加入我的遊戲清單。"
+    }
+    cached().copy(
+      storage = overview.storage ?: lastStorage,
+      serverSettings = overview,
+      sessionExpired = overview.sessionExpired || refreshExpired,
+      message = note
+    )
+  }
+
+  fun openGameSettings() = loadGameSettings("讀取遊戲設定與保留策略")
+
+  fun refreshGameSettings() = loadGameSettings("重新整理遊戲設定")
+
+  private fun loadGameSettings(label: String) = action(label) { state ->
+    val id = checkNotNull(state.game).id
+    var gameError: String? = null
+    var expired = false
+    try {
+      current.refreshGame(id)
+    } catch (e: CancellationException) {
+      throw e
+    } catch (e: Exception) {
+      gameError = explain(e)
+      expired = isSessionExpiredError(e)
+    }
+    val settings = if (expired) {
+      GameSettingsState(
+        gameId = id,
+        retention = state.gameSettings?.takeIf { it.gameId == id }?.retention,
+        retentionError = gameError,
+        hasPendingUpload = hasPendingUpload(id),
+        sessionExpired = true
+      )
+    } else {
+      serverClient().loadGameSettings(
+        gameId = id,
+        hasPendingUpload = hasPendingUpload(id),
+        previous = state.gameSettings,
+        explainError = ::explain
+      )
+    }
+    val updated = cached(id)
+    val keepScan = state.scan?.takeIf {
+      it.game.id == id && it.game.configVersion == updated.game?.configVersion
+    }
+    updated.copy(
+      scan = keepScan,
+      gameSettings = settings,
+      sessionExpired = expired || settings.sessionExpired,
+      message = gameError
+    )
+  }
+
+  fun renameGame(name: String) = action("更新遊戲名稱") { state ->
+    val game = checkNotNull(state.game)
+    val client = serverClient()
+    client.renameGame(game.id, name)
+    var refreshError: String? = null
+    var refreshExpired = false
+    try {
+      current.refreshGame(game.id)
+    } catch (e: CancellationException) {
+      throw e
+    } catch (e: Exception) {
+      refreshError = explain(e)
+      refreshExpired = isSessionExpiredError(e)
+    }
+    val settings = state.gameSettings?.let {
+      if (refreshExpired) it.copy(sessionExpired = true)
+      else client.loadGameSettings(game.id, hasPendingUpload(game.id), it, ::explain)
+    }
+    val summary = "已更新遊戲名稱為「${name.trim()}」"
+    cached(game.id).copy(
+      gameSettings = settings,
+      sessionExpired = refreshExpired || settings?.sessionExpired == true,
+      message = listOfNotNull(summary, refreshError?.let { "重新讀取失敗：$it" }).joinToString("\n")
+    )
+  }
+
+  fun updateRetention(maxSnapshots: Int, keepDailyDays: Int) = action("更新伺服器保留策略") { state ->
+    val game = checkNotNull(state.game)
+    val client = serverClient()
+    val updated = client.updateRetention(game.id, maxSnapshots, keepDailyDays)
+    var refreshError: String? = null
+    var refreshExpired = false
+    try {
+      current.refreshGame(game.id)
+    } catch (e: CancellationException) {
+      throw e
+    } catch (e: Exception) {
+      refreshError = explain(e)
+      refreshExpired = isSessionExpiredError(e)
+    }
+    val settings = GameSettingsState(
+      gameId = game.id,
+      retention = updated,
+      hasPendingUpload = hasPendingUpload(game.id),
+      sessionExpired = refreshExpired
+    )
+    val summary = "已更新保留策略：最多保留 ${updated.maxSnapshots} 版，每日最後一版保留 ${updated.keepDailyDays} 天。"
+    cached(game.id).copy(
+      gameSettings = settings,
+      sessionExpired = refreshExpired,
+      message = listOfNotNull(summary, refreshError?.let { "重新讀取遊戲狀態失敗：$it" }).joinToString("\n")
+    )
+  }
+
+  fun updateTargetPatterns(
+    target: Target,
+    includePatterns: List<String>,
+    excludePatterns: List<String>
+  ) = action("更新同步目標規則") { state ->
+    val game = checkNotNull(state.game)
+    check(target.gameId == game.id) { "同步目標與目前遊戲不符" }
+    val client = serverClient()
+    client.updateTargetPatterns(target, includePatterns, excludePatterns)
+    var refreshError: String? = null
+    var refreshExpired = false
+    try {
+      current.refreshGame(game.id)
+    } catch (e: CancellationException) {
+      throw e
+    } catch (e: Exception) {
+      refreshError = explain(e)
+      refreshExpired = isSessionExpiredError(e)
+    }
+    val settings = state.gameSettings?.let {
+      if (refreshExpired) it.copy(sessionExpired = true)
+      else client.loadGameSettings(game.id, hasPendingUpload(game.id), it, ::explain)
+    }
+    val summary = "已更新「${target.key}」的篩選規則。同步設定已更新，下次上傳前請重新掃描。本機存檔不受影響。"
+    cached(game.id).copy(
+      scan = null,
+      gameSettings = settings,
+      sessionExpired = refreshExpired || settings?.sessionExpired == true,
+      message = listOfNotNull(summary, refreshError?.let { "重新讀取目標失敗：$it" }).joinToString("\n")
+    )
+  }
+
+  fun deleteRemoteTarget(target: Target) = action("移除遠端同步目標") { state ->
+    val game = checkNotNull(state.game)
+    check(target.gameId == game.id) { "同步目標與目前遊戲不符" }
+    val client = serverClient()
+    client.deleteTarget(target.id)
+    var refreshError: String? = null
+    var refreshExpired = false
+    try {
+      current.refreshGame(game.id)
+    } catch (e: CancellationException) {
+      throw e
+    } catch (e: Exception) {
+      refreshError = explain(e)
+      refreshExpired = isSessionExpiredError(e)
+    }
+    val settings = state.gameSettings?.let {
+      if (refreshExpired) it.copy(sessionExpired = true)
+      else client.loadGameSettings(game.id, hasPendingUpload(game.id), it, ::explain)
+    }
+    val summary = "已從遠端移除目標「${target.key}」。本機存檔與既有歷史版本均未刪除。"
+    cached(game.id).copy(
+      scan = null,
+      gameSettings = settings,
+      sessionExpired = refreshExpired || settings?.sessionExpired == true,
+      message = listOfNotNull(summary, refreshError?.let { "重新讀取目標失敗：$it" }).joinToString("\n")
+    )
+  }
+
+  fun deleteRemoteGame(game: Game) = action("刪除遠端遊戲") {
+    val client = serverClient()
+    client.deleteGame(game.id)
+    val loaded = reload(null)
+    val storage = if (loaded.sessionExpired) null else fetchStorageQuietly()
+    if (storage != null) lastStorage = storage
+    val note = "已將遠端遊戲「${game.name}」移入寬限期（預設 7 天內可在伺服器管理救回）。本機存檔與備份均未刪除。"
+    loaded.copy(
+      storage = storage ?: lastStorage,
+      message = listOfNotNull(note, loaded.message).joinToString("\n")
+    )
   }
 }

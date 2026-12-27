@@ -60,9 +60,9 @@ internal fun autoStep(review: Review): AutoStep {
   throw NeedsUser(attention)
 }
 
-// 暫時性錯誤由 WorkManager 退避重試；找不到檔案是本機問題，重試沒有幫助。
+// 暫時性錯誤由 WorkManager 退避重試；找不到本機檔案與伺服器空間不足（507）重試沒有幫助。
 internal fun isTransient(e: Exception) = when (e) {
-  is ApiError -> e.status == 408 || e.status == 429 || e.status >= 500
+  is ApiError -> e.status == 408 || e.status == 429 || (e.status >= 500 && e.status != 507)
   else -> e is IOException && e !is FileNotFoundException
 }
 
@@ -72,7 +72,7 @@ internal fun attentionText(e: Exception): String = when (e) {
     "conflict_open", "snapshot_conflict" -> Attention.CONFLICT.text
     "target_link_required" -> Attention.FIRST_LINK.text
     "empty_target_unconfirmed" -> Attention.EMPTIES.text
-    else -> e.message
+    else -> explainServerSettingsError(e) ?: e.message
   }
   is SecurityException, is FileNotFoundException -> Attention.ACCESS.text
   else -> e.message

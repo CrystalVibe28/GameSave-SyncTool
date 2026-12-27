@@ -48,13 +48,21 @@
 - `t3/game-catalog-server`：實作 Phase 5 遊戲規則清單後端、本機管理指令與 OpenAPI 契約。
 - `t3/windows-sync-ui-history`：修正 Windows 桌面版衝突選版、版本歷史寬限期與釘選救回，以及自動同步排程問題。
 - `fix/android-sync-recovery`：修復 Android 中斷復原、待確認上傳協調、SAF 授權與清單/寫入檢查、歷史待清理與釘選救回、排除規則再納入移除確認，以及上下載 409/416 與內容編碼處理。
+- `fix/nas-backup`：修正備份腳本提前覆寫與來源掛載風險，補齊 NAS 儲存與 PUID、HTTPS／Cloudflare／Tunnel 逾時、還原驗證、版本升降與 PG 大版本升級文件。
 - `fix/core-save-safety`：修正 Rust core 的清空確認、中斷復原、hash 快取與放寬篩選造成的存檔資料風險。
 - `docs/e2ee-evaluation`：Roadmap Phase 6 端對端加密（E2EE）評估文件與架構成本分析。
 - `fix/server-snapshot-integrity`：修正 server 的 snapshot 連結與重送、路徑與 glob 防護、衝突版本救回，以及遺失 blob 的回報。
 - `t3/ci-platform-delivery`：補齊 Windows、Android、Go 與 Linux CLI 的 Forgejo 手動 workflow、封裝設定與發行維護文件；並依審查修正 JDK 17、Rust E2E、映像檢查、站內 artifact 與 Windows NSIS job。
+- `feat/nas-monitoring`：實作 NAS 定期完整性巡檢、可選 HTTPS Webhook 告警、稽核事件與維運指標。
 - `t3/websocket-live-notifications`：server 以 WebSocket 推送資料變更提示（PostgreSQL 觸發器、契約、ADR-019 與操作說明），輪詢仍為必要的 fallback。
 - `t3/android-save-path-guide`：在 Android 遊戲庫接上可展開的 Winlator / mtool 選路引導，並修正計劃文件中路徑教學的歸屬。
 - `fix/blob-reliability`：修復 blob 分段續傳卡死、上下載協定對齊、pending 續期與 GC 刪檔可靠性。
 - `t3/blob-reliability-review`：依複審修正 `fix/blob-reliability` 的短寫進度、刪檔目錄同步與未登記落盤檔案。
+- `t3/rust-sync-restore-safety`：Rust core 的建立、完成與發布在回應遺失後沿用原請求確認結果，並新增歷史版本的單檔預覽與本機還原 API。
 - `fix/missing-blob-repair`：實作跨端最新版遺失 blob 的安全補傳、輪詢標記與手動提示。
+- `feat/storage-quota`：實作 Phase 6 使用者儲存配額（獨立 migration、去重容量與並行預留控管、本機管理命令、OpenAPI 契約、回歸測試與維運文件）。
+- `t3/game-catalog-detection`：實作公共遊戲清單資料格式、平台存檔偵測、規則建議與使用者確認核心（不含自動綁定）。
+- `t3/android-single-file-restore`：在 Android 歷史快照中選擇單一 `(targetKey, path)`，只還原該檔到本機。
+- `t3/android-regression-tests`：補齊 Android 單元與裝置端回歸測試原始碼、測試來源設定，以及手動 CI 對單元與測試程式碼建置的涵蓋。
+- `t3/android-server-settings`：實作 Android 伺服器設定與管理（目標規則編輯、保留策略、遊戲與遠端目標管理、救回、修改密碼、裝置管理與撤銷、配額顯示與錯誤處理）。
 - `t3/android-background-sync`：Android 選用的 WorkManager 背景同步、大量傳輸的前景服務與取消，以及 app 前景的 WebSocket 重讀提示。

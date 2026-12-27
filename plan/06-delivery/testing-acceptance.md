@@ -50,6 +50,8 @@
 - `.savehub` excluded。
 - offline change creates pending job。
 - restore creates backup。
+- restoring one file changes only that file, keeps the base, and waits for the user before uploading。
+- lost create / complete / publish response is retried with the original request, also after restart, without overwriting newer remote progress。
 - conflict shows both versions.
 
 ## Android Tests
@@ -58,6 +60,7 @@
 - user can select local game library root。
 - manual upload / download works。
 - app does not require `/Android/data`。
+- restoring one historical file changes only that `(targetKey, path)`, keeps the base, and does not publish。
 - 未開啟背景同步時沒有排程；開啟、重開、改條件後仍只有一個；登出或換帳號後為零。
 - 背景作業遇到封存、衝突、首次連結、移除、清空或覆寫時不寫入，且相同事項只通知一次。
 - 背景與前景同時需要換發 token 時，不會重複使用同一枚 refresh token。

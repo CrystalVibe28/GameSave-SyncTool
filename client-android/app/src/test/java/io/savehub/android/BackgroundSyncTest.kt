@@ -65,7 +65,7 @@ class BackgroundSyncTest {
   fun onlyTemporaryFailuresAreRetried() {
     for (status in listOf(408, 429, 500, 503)) assertTrue(isTransient(ApiError(status, "", "")))
     assertTrue(isTransient(SocketTimeoutException()))
-    for (status in listOf(400, 401, 404, 409)) assertFalse(isTransient(ApiError(status, "", "")))
+    for (status in listOf(400, 401, 403, 404, 409, 507)) assertFalse(isTransient(ApiError(status, "", "")))
     assertFalse(isTransient(FileNotFoundException()))
     assertFalse(isTransient(NeedsUser(Attention.LARGE)))
   }

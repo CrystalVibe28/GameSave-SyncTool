@@ -7,6 +7,7 @@ use std::time::Duration;
 use jiff::Timestamp;
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 
 use crate::backup_restore::Journal;
 use crate::manifest::{FileEntry, Files};
@@ -24,7 +25,8 @@ CREATE TABLE IF NOT EXISTS games (
   conflict_id TEXT,
   pending TEXT,
   journal TEXT,
-  config_version INTEGER
+  config_version INTEGER,
+  publishing TEXT
 );
 CREATE TABLE IF NOT EXISTS game_paths (
   target_id TEXT PRIMARY KEY,
@@ -65,18 +67,24 @@ pub struct GameRow {
     /// 只還原到本機的內容；檔案再次改變前不上傳。
     pub held: Option<Files>,
     pub conflict_id: Option<String>,
-    /// 已建立但不確定是否完成的上傳。
+    /// 已送出但結果不明的上傳。
     pub pending: Option<Pending>,
     pub journal: Option<Journal>,
     /// 最近一次確認所有 base 都與最新版相同時的設定版本。與目前不同時，
     /// 遠端少掉的檔案可能只是曾被排除，不能直接當成刪除。
     pub config_version: Option<i64>,
+    /// 還不知道結果的發布：來源版本，以及使用者當時看到的最新版。
+    pub publishing: Option<(String, String)>,
 }
 
-#[derive(Serialize, Deserialize)]
-pub struct Pending {
-    pub snapshot_id: String,
-    pub files: Files,
+/// 結果不明的上傳。送出前先保存，之後原樣重送，server 才會回傳原本的結果而不是再做一次。
+#[derive(Debug, PartialEq, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum Pending {
+    /// `request` 是含 `operationId` 的完整請求；`files` 只有本機內容，不含帶入的遠端檔案。
+    Create { request: Value, files: Files },
+    /// Blob 都已上傳。格式與較早的資料庫相同。
+    Complete { snapshot_id: String, files: Files },
 }
 
 /// 目標在本裝置的路徑。`target` 是最後一次取得的目標設定，供離線掃描使用。
@@ -125,6 +133,9 @@ impl Store {
         if db.prepare("SELECT config_version FROM games").is_err() {
             db.execute_batch("ALTER TABLE games ADD COLUMN config_version INTEGER")?;
         }
+        if db.prepare("SELECT publishing FROM games").is_err() {
+            db.execute_batch("ALTER TABLE games ADD COLUMN publishing TEXT")?;
+        }
         Ok(Store(Mutex::new(db)))
     }
 
@@ -148,8 +159,8 @@ impl Store {
     pub fn game(&self, id: &str) -> Result<GameRow> {
         let db = self.db();
         db.execute("INSERT OR IGNORE INTO games (id) VALUES (?)", [id])?;
-        let sql = "SELECT auto_sync, backup_keep, base_id, held, conflict_id, pending, journal, config_version
-            FROM games WHERE id = ?";
+        let sql = "SELECT auto_sync, backup_keep, base_id, held, conflict_id, pending, journal,
+            config_version, publishing FROM games WHERE id = ?";
         type Row = (
             bool,
             u32,
@@ -159,6 +170,7 @@ impl Store {
             Option<String>,
             Option<String>,
             Option<i64>,
+            Option<String>,
         );
         let row: Row = db.query_row(sql, [id], |r| {
             Ok((
@@ -170,6 +182,7 @@ impl Store {
                 r.get(5)?,
                 r.get(6)?,
                 r.get(7)?,
+                r.get(8)?,
             ))
         })?;
         Ok(GameRow {
@@ -181,6 +194,7 @@ impl Store {
             pending: from_json(row.5)?,
             journal: from_json(row.6)?,
             config_version: row.7,
+            publishing: from_json(row.8)?,
         })
     }
 
@@ -228,6 +242,11 @@ impl Store {
 
     pub fn set_pending(&self, id: &str, pending: Option<&Pending>) -> Result<()> {
         self.set_game(id, "pending", pending.map(serde_json::to_string).transpose()?)
+    }
+
+    pub fn set_publishing(&self, id: &str, publishing: Option<(&str, &str)>) -> Result<()> {
+        let value = publishing.map(|p| serde_json::to_string(&p)).transpose()?;
+        self.set_game(id, "publishing", value)
     }
 
     /// 回復完成後更新 journal；只有需要使用者處理時才留下。

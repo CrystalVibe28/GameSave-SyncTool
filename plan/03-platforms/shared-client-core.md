@@ -98,3 +98,21 @@ size / mtime 未變可用 cache；任一變更必須重新 hash。替換或回�
 檔案目標放在同一層目錄的 `.savehub/`。其餘本機狀態集中在應用程式資料夾的 `client.db`。
 
 套用遠端 snapshot 前必須先備份。
+
+### 單檔還原 API
+
+規則見[還原歷史版本](../02-communication/sync-flows.md#還原歷史版本)。
+
+```rust
+engine.preview_file(&game_id, &FileSource { snapshot_id, target_key, path })? // -> Preview
+engine.restore_file(&game_id, &source, &preview.token)?                       // -> Status
+```
+
+`FileSource` 可由 `{ "snapshotId", "targetKey", "path" }` 反序列化。介面接線：
+
+1. 檔案清單取自 `api.snapshot(id)?.files()`；`path` 必須是該清單中的原字串，檔案目標為 `.`，介面應改顯示目標名稱。也可沿用既有 `preview` 差異中的 `added` 與 `changed`；`removed` 不在該版本中，不可選。
+2. 呼叫 `preview_file`，顯示回傳的差異，並說明只改變這台裝置、會先備份。差異為空表示已相同，不需要還原。
+3. 使用者確認後，以同一個 `FileSource` 與 token 呼叫 `restore_file`。得到 `LocalChanged` 時重新預覽，不可自動重試。
+4. 其餘沿用還原整個版本的畫面：`held` 狀態提供「上傳為最新版」（`upload_held`），還原前的內容在本機備份中。`interrupted` 狀態時停用單檔還原。
+
+`publish` 得到網路錯誤時結果不明，介面應提示「結果尚未確認」並重新整理版本清單，不要自動重試。使用者再次發布同一版本時，core 會沿用第一次的最新版；得到 `latest_changed` 就重新顯示最新版再讓使用者決定。成功後也要重新讀取最新版，因為那次發布之後可能已有其他裝置的新進度。
