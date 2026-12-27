@@ -52,6 +52,7 @@ chore(deploy): 新增 postgres 服務
 | `android.yml` | Android debug APK、JVM 單元測試與裝置測試 APK 組裝 |
 | `cli.yml` | Linux CLI 測試與建置 |
 | `image.yml` | server 映像建置檢查，不推送 |
+| `compose.yml` | 以非敏感範本檢查 Compose 設定，不啟動服務 |
 | `package.yml` | 各平台封裝，只留在站內 artifact |
 
 Forgejo 尚無 runner，全部只能手動觸發，也**尚未在 runner 上跑過**，不能視為已驗證。path filter 等恢復自動觸發時再加。詳見 [CI 維護](../../docs/ci.md)。
