@@ -8,8 +8,9 @@
 //! - 偵測、搜尋、預覽、草稿檢查與投稿預覽皆不修改遊戲存檔或遠端同步目標。
 //! - 套用規則一律經過 `ConfirmationDraft::confirm` → 暫存單次 `ConfirmedPlan` → `ConfirmedPlan::apply`，
 //!   不可跳過使用者確認，也不會靜默覆寫既有遊戲目標。
-//! - 部分失敗時完整回報已完成／已建立／失敗／剩餘項目，不自動刪除任何遠端資料；
-//!   若新建遊戲在套用途中部分失敗，會先暫停該新遊戲的自動同步以免上傳半套設定。
+//! - 套用不代表同意開始同步：核心讓整款遊戲停在 `Status::AwaitingStart`，成功或部分失敗都一樣，
+//!   直到使用者在遊戲頁看過 `first_sync` 並按下開始。這裡不改動自動同步設定。
+//! - 部分失敗時完整回報已完成／已建立／失敗／剩餘項目，不自動刪除任何遠端資料。
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -157,7 +158,8 @@ pub struct ApplyFailureView {
     pub partial: bool,
     /// 建立請求已送出但沒有收到明確結果，伺服器可能已建立該項目。
     pub uncertain: bool,
-    pub auto_sync_paused: bool,
+    /// 整款遊戲已停下來等使用者開始首次同步；為 false 時既有遊戲照常同步。
+    pub awaiting_start: bool,
     pub applied: Vec<AppliedTarget>,
     pub created_target_ids: Vec<String>,
     pub failed_target: Option<FailedTarget>,
@@ -689,13 +691,10 @@ fn handle_apply_error(
     let partial = err.created_game || !err.applied.is_empty() || !err.created_target_ids.is_empty();
     let uncertain =
         matches!(err.stage, ApplyStage::CreateGame | ApplyStage::CreateTarget) && outcome_unknown(&err.source);
-    // 新建遊戲在套用途中失敗時，先暫停自動同步，避免背景同步只上傳部分目標；
-    // 既有遊戲保留原本的自動同步設定，不靜默修改。
-    let auto_sync_paused = err.created_game
-        && err
-            .game_id
-            .as_deref()
-            .is_some_and(|gid| engine.store.set_options(gid, false, 5).is_ok());
+    let awaiting_start = err
+        .game_id
+        .as_deref()
+        .is_some_and(|gid| engine.store.game(gid).is_ok_and(|row| row.awaiting_start));
     if partial || uncertain {
         let _ = wake.send(Message::Refresh);
     }
@@ -706,7 +705,7 @@ fn handle_apply_error(
         created_game: err.created_game,
         partial,
         uncertain,
-        auto_sync_paused,
+        awaiting_start,
         applied: err.applied,
         created_target_ids: err.created_target_ids,
         failed_target: err.failed_target,
@@ -831,7 +830,7 @@ mod tests {
     }
 
     #[test]
-    fn partial_failure_on_new_game_pauses_auto_sync_and_reports_pending() {
+    fn partial_failure_reports_waiting_without_touching_auto_sync() {
         let dir = std::env::temp_dir().join(format!("savehub-catalog-ui-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&dir).unwrap();
         let store = Store::open(&dir.join("client.db")).unwrap();
@@ -858,10 +857,13 @@ mod tests {
             source: savehub_core::Error::Network("timeout".into()),
         };
 
+        // 由核心的 `ConfirmedPlan::apply` 設定
+        engine.store.set_awaiting_start("game-new", true).unwrap();
         let view = handle_apply_error(&engine, &tx, err);
         assert!(view.partial);
-        assert!(view.auto_sync_paused);
-        assert!(!engine.store.game("game-new").unwrap().auto_sync);
+        assert!(view.awaiting_start);
+        let row = engine.store.game("game-new").unwrap();
+        assert!(row.awaiting_start && row.auto_sync, "失敗不解除等待，也不改使用者的設定");
         assert_eq!(view.applied.len(), 1);
         assert_eq!(view.pending, vec!["config"]);
 
@@ -896,7 +898,7 @@ mod tests {
         let view = handle_apply_error(&engine, &tx, failure(ApplyStage::CreateTarget, Error::Network("timeout".into())));
         assert!(!view.partial);
         assert!(view.uncertain, "請求可能已送達，不可宣稱伺服器沒有變更");
-        assert!(!view.auto_sync_paused);
+        assert!(!view.awaiting_start, "既有遊戲沒有任何改變，照常同步");
         assert!(rx.try_recv().is_ok(), "結果不明時要立即重讀伺服器狀態");
 
         assert!(handle_apply_error(&engine, &tx, failure(ApplyStage::CreateTarget, api_error(503))).uncertain);

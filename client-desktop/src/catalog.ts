@@ -78,26 +78,20 @@ const APPLY_STAGE_LABELS: Record<ApplyStage, string> = {
   bind_target: "綁定本機存檔路徑",
 };
 
-const FIRST_SYNC_RULES =
-  "伺服器上還沒有這些位置的存檔時，會直接上傳本機內容；只有伺服器有存檔時會下載到本機；兩邊都有且內容不同時，會先請你選擇要保留哪一邊。";
-
-/** 首次同步走既有流程（engine 的 plan），這裡必須如實說明會不會自動上傳。 */
-function firstSyncNotice(isNew: boolean, game: Game | undefined): HTMLElement {
-  // 新遊戲的本機設定預設開啟自動同步
-  const auto = game ? game.autoSync : isNew || undefined;
-  const [title, text] =
-    auto === true
-      ? [
-          isNew ? "新遊戲預設開啟自動同步" : "這款遊戲已開啟自動同步",
-          "套用後很快就會在背景開始首次同步，不會再次詢問。",
-        ]
-      : auto === false
-        ? [
-            "這款遊戲的自動同步目前關閉",
-            "套用後不會自動上傳或下載。到遊戲設定開啟自動同步，或按「立即同步」時，才會進行首次同步。",
-          ]
-        : ["首次同步依這款遊戲的自動同步設定進行", "若已開啟，套用後很快就會在背景開始，不會再次詢問。"];
-  return h("div", {}, h("strong", {}, title), h("p", {}, `${text}${FIRST_SYNC_RULES}`));
+/** 由核心的 `awaitingStart` 狀態保證，不是只靠這段提示。 */
+function firstSyncNotice(isNew: boolean): HTMLElement {
+  return h(
+    "div",
+    {},
+    h("strong", {}, "套用後不會開始同步"),
+    h(
+      "p",
+      {},
+      `到這款遊戲按「檢視並開始首次同步」，看過每個位置會上傳或下載什麼之後，才由你開始。${
+        isNew ? "" : "在那之前，這款遊戲在這台電腦上原有的位置也會暫停同步；自動同步設定不會改變。"
+      }`,
+    ),
+  );
 }
 
 const SUBMISSION_STATUS_LABELS: Record<SubmissionStatus, string> = {
@@ -651,7 +645,7 @@ function openApplyDialog(
           {},
           "套用只會建立同步目標、寫入規則並記錄本機路徑，不會改寫存檔。",
         ),
-        firstSyncNotice(!plan.existingGameId, hooks.getGames().find((g) => g.id === plan.existingGameId)),
+        firstSyncNotice(!plan.existingGameId),
       ),
       h(
         "ul",
@@ -689,7 +683,7 @@ function openApplyDialog(
             ? `已建立新遊戲並綁定 ${report.applied.length} 個同步目標。`
             : `已將 ${report.applied.length} 個新同步目標加入既有遊戲，原本的目標與規則保持不變。`,
         ),
-        firstSyncNotice(report.createdGame, hooks.getGames().find((g) => g.id === report.gameId)),
+        firstSyncNotice(report.createdGame),
       ),
       h(
         "ul",
@@ -711,7 +705,7 @@ function openApplyDialog(
               hooks.openGame(gid);
             },
           },
-          "前往該遊戲",
+          "前往該遊戲開始首次同步",
         ),
       ),
     );
@@ -803,8 +797,8 @@ function openApplyDialog(
             : failure.stage === "create_game"
               ? h("p", {}, "沒有收到伺服器的明確回應，本機沒有變更，但伺服器可能已建立同名的空遊戲。重試前請先看左側清單，有的話改選「加入既有遊戲」。")
               : h("p", {}, "沒有收到伺服器的明確回應，本機沒有變更，但伺服器可能已建立下方的目標。返回草稿會重新比對；若顯示已有同名 key，請到該遊戲的「存檔位置」設定。"),
-        failure.autoSyncPaused &&
-          h("p", {}, "為避免背景同步只上傳部分目標，已先暫停這個新遊戲的自動同步。補齊後不會自動恢復，請到遊戲設定重新開啟。"),
+        failure.awaitingStart &&
+          h("p", {}, "為避免只上傳部分目標，這款遊戲的所有位置都已暫停同步，也不會自動恢復。補齊後請到該遊戲按「檢視並開始首次同步」。"),
       ),
       failure.applied.length > 0 &&
         h(

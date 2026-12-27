@@ -248,7 +248,8 @@ export interface ApplyFailureView {
   partial: boolean;
   /** 建立請求已送出但沒有收到明確結果，伺服器可能已建立該項目。 */
   uncertain: boolean;
-  autoSyncPaused: boolean;
+  /** 整款遊戲已停下來等使用者開始首次同步；為 false 時既有遊戲照常同步。 */
+  awaitingStart: boolean;
   applied: AppliedTarget[];
   createdTargetIds: string[];
   failedTarget: FailedTarget | null;
