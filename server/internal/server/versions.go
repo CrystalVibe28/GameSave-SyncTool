@@ -52,7 +52,9 @@ func (s *Server) updateNote(w http.ResponseWriter, r *request) error {
 func (s *Server) archiveGame(w http.ResponseWriter, r *request) error {
 	return s.changeArchive(w, r, true, "game_archived",
 		`UPDATE games SET archived_at = now() WHERE id = $1`,
-		`UPDATE snapshots SET status = 'failed' WHERE game_id = $1 AND status = 'pending'`)
+		// 與 extendPendingSnapshots 依相同順序鎖定，否則兩邊各鎖住一部分就會死結
+		`WITH p AS (SELECT id FROM snapshots WHERE game_id = $1 AND status = 'pending' ORDER BY id FOR UPDATE)
+		UPDATE snapshots s SET status = 'failed' FROM p WHERE s.id = p.id`)
 }
 
 // unarchiveGame 恢復同步與清理。封存期間不計寬限期，因此重新起算，才不會一解封就清除。
