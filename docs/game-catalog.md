@@ -129,7 +129,7 @@ use savehub_core::detection::{Detector, DetectionContext, local_existing_binding
    - `steam_roots` 代表含有 `steamapps` 的 Steam 根目錄；偵測時會讀取其中的 `steamapps/libraryfolders.vdf` 與 `config/libraryfolders.vdf`（上限 2 MiB，只擷取 `"path"` 鍵值對並支援 `\\` 與 `\"` 轉義），自動找出次要 Steam 遊戲庫內的 Proton `compatdata`。
    - **明確指定額外搜尋範圍**：
      - `game_roots`：每一項直接被當成遊戲根目錄檢查（適合檔案選擇器選了某一款遊戲資料夾）。若不存在或不是資料夾會在 `report.warnings` 列出。
-     - `library_roots`：只掃描其**第一層子目錄**作為遊戲根目錄候選（適合使用者的 `D:\Games` 或 `/mnt/games`），不會遞迴掃描整個硬碟，也不跟隨 symlink 子目錄（超過 4096 個子目錄會截斷並警告）。
+     - `library_roots`：只掃描其**第一層子目錄**作為遊戲根目錄候選（適合使用者的 `D:\Games` 或 `/mnt/games`），不會遞迴掃描整個硬碟，也不跟隨 symlink 子目錄（超過 4096 個子目錄會截斷並警告）。`base = game_root` 的 profile 也會自動對各 Steam 遊戲庫的 `steamapps/common` 第一層做同樣掃描（因此 Steam 上的 MV / MZ 遊戲不需手動加入 `library_roots` 即可被發現）。
      - `include_proton`：Linux 預設 `true`，設 `false` 可只找原生路徑。
 2. 讀取目前本機綁定作為重疊依據：
    - `let existing = local_existing_bindings(&engine.store)?;`
@@ -145,7 +145,7 @@ use savehub_core::detection::{Detector, DetectionContext, local_existing_binding
    - 若使用者電腦同時有 Windows 原生路徑與 Linux Proton 路徑（跨機或模擬環境），或有多個相同引擎的遊戲資料夾，會各自成為獨立建議。UI 應讓使用者選擇要建立哪一個，而不是盲目全部合併。
    - `targets` 內 `available` 代表目前符合 `Engine::check_path` 的位置條件（加上 server `localPathHint` 最長 1024 字元限制）。
    - `selected` 預設為 `available && overlap_paths.is_empty()`。不可用的目標仍會列出並附原因，方便使用者改路徑後再勾選。
-   - `matched_files` / `matched_bytes` 是唯讀估算：不 hash 檔案、不存檔名清單、跳過 symlink 與 `.savehub`，最多計算 20,000 個檔案與 16 層深度；超出或讀取失敗會設 `scan_truncated = true` 並在 `warnings` 說明。
+   - `matched_files` / `matched_bytes` 是唯讀估算：不 hash 檔案、不存檔名清單、跳過 symlink 與 `.savehub`，最多檢視 50,000 個目錄項目、計入 20,000 個匹配檔案與 16 層深度；超出或讀取失敗會設 `scan_truncated = true` 並在 `warnings` 說明。
    - `overlap_paths` 列出與目前 `existing` 綁定重疊（含祖孫目錄、大小寫折疊後比較，規則同 `Engine::check_path`）的路徑。
 
 ### 4.3 搜尋後手動選擇位置預覽
@@ -189,7 +189,7 @@ let suggestion = detector.preview_anchor(
 `ConfirmedPlan::apply(&self, engine: &Engine, existing_game_id: Option<&str>)`：
 
 - `existing_game_id = None`：以 `game_name` 建立新遊戲，再加入所有確認目標。
-- `existing_game_id = Some(id)`：加入既有的遊戲；先呼叫 `api.targets(id)` 做 preflight，只要有任一 `key` 已存在就整批拒絕（在任何建立動作之前），不會自動覆寫既有目標或 patterns。也不會自動刪除或替換既有綁定。
+- `existing_game_id = Some(id)`：加入既有的遊戲；先檢查本機 `engine.store.game(id)` 沒有未解決衝突、未確認上傳或待復原 journal（與 `Engine::configure` 一致），再呼叫 `api.targets(id)` 做 preflight，只要有任一 `key` 已存在就整批拒絕（在任何建立動作之前），不會自動覆寫既有目標或 patterns。也不會自動刪除或替換既有綁定。
 - 會在背景使用 `engine.api` 與 `engine.bind`，因此**必須**與其他同步/設定操作一樣放在背景 worker 執行（例如 Tauri 的 blocking command helper），不要直接在 UI async runtime 執行緒上阻塞。
 
 #### 為什麼 `apply` 不用單一 `engine.add_target`？

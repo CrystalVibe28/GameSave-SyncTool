@@ -257,6 +257,32 @@ impl ConfirmedPlan {
 
         let mut created_target_ids = Vec::new();
         if let Some(game_id) = existing_game_id {
+            // Engine::configure 會拒絕有未解決衝突、未確認上傳或中斷 journal 的設定變更；
+            // 在建立任何遠端目標前先檢查，避免建立一堆無法綁定的遠端目標。
+            match engine.store.game(game_id) {
+                Ok(state)
+                    if state.conflict_id.is_some()
+                        || state.pending.is_some()
+                        || state.journal.is_some() =>
+                {
+                    return Err(ApplyError::preflight(
+                        Some(game_id.to_string()),
+                        pending_keys(),
+                        ApplyStage::Validate,
+                        Error::Invalid("既有遊戲有未解決衝突、未確認上傳或待復原狀態，請先處理後再套用建議".into()),
+                    ));
+                }
+                Ok(_) => {}
+                Err(error) => {
+                    return Err(ApplyError::preflight(
+                        Some(game_id.to_string()),
+                        pending_keys(),
+                        ApplyStage::Validate,
+                        error,
+                    ));
+                }
+            }
+
             let remote_targets = match engine.api.targets(game_id) {
                 Ok(targets) => targets,
                 Err(error) => {
@@ -578,6 +604,48 @@ mod tests {
         assert!(plan.verify().is_ok());
         plan.game_name.push_str("（已竄改）");
         assert!(plan.verify().is_err());
+    }
+
+    #[test]
+    fn apply_preflight_blocks_conflicted_game_before_network_calls() {
+        struct NoTokens;
+        impl crate::api::TokenStore for NoTokens {
+            fn load(&self) -> Option<String> {
+                None
+            }
+            fn save(&self, _token: Option<&str>) -> std::result::Result<(), String> {
+                Ok(())
+            }
+        }
+
+        let temp = tempfile::tempdir().unwrap();
+        let local = temp.path().join("local-save");
+        std::fs::create_dir_all(&local).unwrap();
+        let store = crate::store::Store::open(&temp.path().join("client.db")).unwrap();
+        let api = crate::api::Api::new("https://127.0.0.1:1".into(), Box::new(NoTokens));
+        let engine = Engine::new(store, api, Box::new(|| {}));
+        engine.store.set_conflict("game-1", Some("conflict-1")).unwrap();
+
+        let plan = ConfirmationDraft {
+            catalog_id: "custom".into(),
+            catalog_revision: 1,
+            game_name: "既有遊戲".into(),
+            targets: vec![DraftTarget {
+                key: "save".into(),
+                kind: Kind::Directory,
+                local_path: local,
+                include_patterns: vec!["**/*".into()],
+                exclude_patterns: vec![],
+                selected: true,
+            }],
+        }
+        .confirm(&[])
+        .unwrap();
+
+        let error = plan.apply(&engine, Some("game-1")).unwrap_err();
+        assert_eq!(error.stage, ApplyStage::Validate);
+        assert!(error.applied.is_empty());
+        assert!(error.created_target_ids.is_empty());
     }
 
     #[test]

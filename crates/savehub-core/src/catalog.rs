@@ -27,7 +27,7 @@ pub enum Platform {
 }
 
 impl Platform {
-    /// 桌面與 CLI 僅支援 Windows 與 Linux；其他平台不應呼叫 `from_current_platform`。
+    /// 桌面與 CLI 僅支援 Windows 與 Linux；其他平台不應使用 `DetectionContext::for_platform`。
     pub fn current() -> Self {
         if cfg!(target_os = "windows") {
             Self::Windows
@@ -379,12 +379,12 @@ fn validate_profile(game: &CatalogGame, profile: &RuleProfile) -> Result<()> {
     Ok(())
 }
 
-pub(crate) fn validate_slug(value: &str, label: &str) -> Result<()> {
+fn validate_slug(value: &str, label: &str) -> Result<()> {
     let bytes = value.as_bytes();
     let ok = !bytes.is_empty()
         && bytes.len() <= 64
         && matches!(bytes[0], b'a'..=b'z' | b'0'..=b'9')
-        && bytes.iter().all(|b| matches!(b, b'a'..=b'z' | b'0'..=b'9' | b'-'));
+        && bytes.iter().all(|b| matches!(*b, b'a'..=b'z' | b'0'..=b'9' | b'-'));
     if !ok {
         return Err(invalid(format!("{label} 格式錯誤：{value}")));
     }
@@ -453,6 +453,7 @@ fn validate_rel_path(path: &str, allow_empty: bool, label: &str) -> Result<()> {
             || segment == "."
             || segment == ".."
             || segment.len() > 255
+            || segment.ends_with([' ', '.'])
             || segment.chars().any(char::is_control)
             || segment.chars().any(|c| "\\<>:\"|?*".contains(c))
             || fold(segment) == crate::APP_DIR

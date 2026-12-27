@@ -3,7 +3,7 @@
 //! 只讀取 `DetectionContext` 指定的基底與已授權搜尋根目錄，不跟隨子目錄 symlink，
 //! 不建立目錄、不寫檔，也不建立或修改伺服器同步目標。
 
-use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::collections::{BTreeMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -20,6 +20,7 @@ use crate::{Error, Result};
 const MAX_LIBRARY_CHILDREN: usize = 4096;
 const MAX_VDF_BYTES: u64 = 2 * 1024 * 1024;
 const MAX_MEASURE_FILES: usize = 20_000;
+const MAX_MEASURE_VISITED: usize = 50_000;
 const MAX_MEASURE_DEPTH: usize = 16;
 
 /// 執行偵測時使用的已授權路徑與環境資訊。所有欄位都可覆寫，方便 GUI 選擇資料夾與測試。
@@ -292,7 +293,20 @@ impl<'a> Detector<'a> {
             for root in &context.game_roots {
                 add_existing_root(root, &mut candidates, warnings, true);
             }
-            for library in &context.library_roots {
+            // 除了呼叫端指定的 library_roots，也掃描各 Steam 遊戲庫的 steamapps/common 第一層，
+            // 讓 Steam 上已安裝的 MV / MZ 遊戲不需使用者逐一指定資料夾即可被發現。
+            let mut library_scan_roots: BTreeMap<String, PathBuf> = BTreeMap::new();
+            for root in &context.library_roots {
+                library_scan_roots.insert(path_dedupe_key(root), root.clone());
+            }
+            for steam_lib in steam_libraries {
+                let common = steam_lib.join("steamapps").join("common");
+                if common.is_dir() {
+                    library_scan_roots.entry(path_dedupe_key(&common)).or_insert(common);
+                }
+            }
+            for library in library_scan_roots.into_values() {
+                let library = &library;
                 let entries = match fs::read_dir(library) {
                     Ok(entries) => entries,
                     Err(err) => {
@@ -592,6 +606,7 @@ fn build_suggestion(
 struct Measurement {
     files: u64,
     bytes: u64,
+    visited: usize,
     truncated: bool,
     warnings: Vec<String>,
 }
@@ -601,6 +616,7 @@ fn measure_directory(root: &Path, rules: &Rules) -> Measurement {
     let mut result = Measurement {
         files: 0,
         bytes: 0,
+        visited: 0,
         truncated: false,
         warnings: Vec::new(),
     };
@@ -621,10 +637,11 @@ fn walk_measure(dir: &Path, prefix: &str, depth: usize, rules: &Rules, out: &mut
         }
     };
     for entry in entries {
-        if out.files as usize >= MAX_MEASURE_FILES {
+        if out.visited >= MAX_MEASURE_VISITED || out.files as usize >= MAX_MEASURE_FILES {
             out.truncated = true;
             return;
         }
+        out.visited += 1;
         let entry = match entry {
             Ok(entry) => entry,
             Err(err) => {
