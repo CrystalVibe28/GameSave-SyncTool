@@ -46,7 +46,8 @@ class PathAndFilterTest {
     assertTrue(rules.allows("nested", directory = true))
     assertFalse(rules.allows("notes.txt", directory = false))
     assertFalse(rules.allows("cache/skip.sav", directory = false))
-    assertFalse(rules.allows("cache", directory = true))
+    // cache/** 只排除子路徑；目錄本身仍允許進入，才能繼續掃描並過濾內容。
+    assertTrue(rules.allows("cache", directory = true))
     assertFalse(rules.allows("scratch.tmp", directory = false))
     assertFalse(rules.allows(".savehub", directory = true))
     assertFalse(rules.allows(".SAVEHUB", directory = false))
