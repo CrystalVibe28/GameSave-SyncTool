@@ -1,0 +1,2411 @@
+//! SaveHub Linux CLI 命令執行與與 `savehub-core` 整合層。
+
+use std::collections::{BTreeMap, HashSet};
+
+use savehub_core::Error as CoreError;
+use savehub_core::api::{Api, Conflict, Game, Retention, Summary, SyncTarget, normalize_server};
+use savehub_core::engine::{ConflictView, Engine, Source, Status};
+use savehub_core::scanner::Kind;
+use savehub_core::store::Store;
+use serde::{Deserialize, Serialize};
+use serde_json::json;
+
+use crate::cli::{
+    BackupCommand, ChooseSide, CliError, Command, ConflictChoice, ConflictCommand, DeviceCommand, GameCommand,
+    GlobalOptions, InterruptedAction, Invocation, RestoreSource, TargetCommand, help_text,
+};
+use crate::credentials::{
+    LinuxTokenStore, TokenBackend, TokenStorePreference, read_password_interactive, read_password_stdin,
+    remove_token_file, resolve_login_backend,
+};
+use crate::paths::{DataPaths, InstanceLock, default_device_name, harden_private_file, resolve_user_path};
+use crate::ui;
+
+/// CLI 執行上下文：負責 Linux 資料目錄、單實例鎖、安全憑證與 `savehub_core::Engine`。
+pub struct AppContext {
+    pub paths: DataPaths,
+    _lock: InstanceLock,
+    pub engine: Engine,
+    pub token_backend: TokenBackend,
+    pub global: GlobalOptions,
+}
+
+impl AppContext {
+    pub fn open(global: GlobalOptions, override_backend: Option<TokenBackend>) -> Result<Self, CliError> {
+        let paths = DataPaths::resolve(global.data_dir.as_deref()).map_err(CliError::general)?;
+        paths.ensure_ready().map_err(CliError::general)?;
+        let lock = InstanceLock::acquire(&paths.lock_path).map_err(CliError::general)?;
+        let store = Store::open(&paths.db_path)?;
+        harden_private_file(&paths.db_path).map_err(CliError::general)?;
+
+        let saved_backend = store.setting("token_store")?;
+        let token_backend = override_backend.unwrap_or_else(|| TokenBackend::from_setting(saved_backend.as_deref()));
+        let token_store = LinuxTokenStore::new(&paths.root, paths.token_file_path.clone(), token_backend);
+        if override_backend.is_none() {
+            token_store.verify_storage().map_err(CliError::auth)?;
+        }
+
+        let server = store.setting("server")?.unwrap_or_default();
+        let api = Api::new(server, Box::new(token_store));
+        let engine = Engine::new(store, api, Box::new(|| {}));
+        Ok(Self {
+            paths,
+            _lock: lock,
+            engine,
+            token_backend,
+            global,
+        })
+    }
+
+    pub fn current_device_id(&self) -> String {
+        self.engine
+            .store
+            .setting("device_id")
+            .ok()
+            .flatten()
+            .unwrap_or_default()
+    }
+
+    pub fn require_logged_in(&self) -> Result<(), CliError> {
+        if !self.engine.api.logged_in() {
+            return Err(CliError::auth(
+                "尚未登入，請先執行 `savehub login --server <https://...> --username <帳號>`",
+            ));
+        }
+        Ok(())
+    }
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct PaginationMeta {
+    total: u64,
+    page: u32,
+    per_page: u32,
+    total_pages: u32,
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct SnapshotListPage {
+    snapshots: Vec<Summary>,
+    meta: PaginationMeta,
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct DeviceInfo {
+    id: String,
+    name: String,
+    platform: String,
+    last_seen_at: String,
+    created_at: String,
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct DeviceList {
+    devices: Vec<DeviceInfo>,
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct StorageInfo {
+    status: String,
+    used_bytes: u64,
+    free_bytes: u64,
+    total_bytes: u64,
+}
+
+enum SyncIntent {
+    Sync {
+        choose: Option<ChooseSide>,
+        recover_remote: bool,
+        confirm_empty_token: Option<String>,
+        interrupted: Option<InterruptedAction>,
+    },
+    Upload {
+        from_held: bool,
+        choose_local: bool,
+        confirm_empty_token: Option<String>,
+        keep_interrupted: bool,
+    },
+    Pull {
+        use_remote: bool,
+        choose_remote: bool,
+        restore_interrupted: bool,
+    },
+}
+
+/// 依 `Invocation` 分派執行對應命令。
+pub fn execute(inv: Invocation) -> Result<(), CliError> {
+    match inv.command {
+        Command::Help(topic) => {
+            println!("{}", help_text(topic.as_deref()));
+            Ok(())
+        }
+        Command::Version => {
+            if inv.global.json {
+                ui::print_json(&json!({
+                    "name": "savehub",
+                    "version": env!("CARGO_PKG_VERSION"),
+                }))
+            } else {
+                println!("savehub {}", env!("CARGO_PKG_VERSION"));
+                Ok(())
+            }
+        }
+        Command::Login {
+            server,
+            username,
+            device_name,
+            password_stdin,
+            token_store,
+        } => cmd_login(inv.global, server, username, device_name, password_stdin, token_store),
+        Command::Logout => {
+            let ctx = AppContext::open(inv.global, None)?;
+            cmd_logout(&ctx)
+        }
+        Command::Status { game } => {
+            let ctx = AppContext::open(inv.global, None)?;
+            cmd_status(&ctx, game.as_deref())
+        }
+        Command::Password => {
+            let ctx = AppContext::open(inv.global, None)?;
+            cmd_password(&ctx)
+        }
+        Command::Device(sub) => {
+            let ctx = AppContext::open(inv.global, None)?;
+            cmd_device(&ctx, sub)
+        }
+        Command::Storage => {
+            let ctx = AppContext::open(inv.global, None)?;
+            cmd_storage(&ctx)
+        }
+        Command::Game(sub) => {
+            let ctx = AppContext::open(inv.global, None)?;
+            cmd_game(&ctx, sub)
+        }
+        Command::Target(sub) => {
+            let ctx = AppContext::open(inv.global, None)?;
+            cmd_target(&ctx, sub)
+        }
+        Command::Sync {
+            game,
+            all,
+            choose,
+            recover_remote,
+            confirm_empty_token,
+            interrupted,
+        } => {
+            let ctx = AppContext::open(inv.global, None)?;
+            cmd_sync_many(
+                &ctx,
+                game.as_deref(),
+                all,
+                &SyncIntent::Sync {
+                    choose,
+                    recover_remote,
+                    confirm_empty_token,
+                    interrupted,
+                },
+            )
+        }
+        Command::Upload {
+            game,
+            all,
+            from_held,
+            choose_local,
+            confirm_empty_token,
+            keep_interrupted,
+        } => {
+            let ctx = AppContext::open(inv.global, None)?;
+            cmd_sync_many(
+                &ctx,
+                game.as_deref(),
+                all,
+                &SyncIntent::Upload {
+                    from_held,
+                    choose_local,
+                    confirm_empty_token,
+                    keep_interrupted,
+                },
+            )
+        }
+        Command::Pull {
+            game,
+            all,
+            use_remote,
+            choose_remote,
+            restore_interrupted,
+        } => {
+            let ctx = AppContext::open(inv.global, None)?;
+            cmd_sync_many(
+                &ctx,
+                game.as_deref(),
+                all,
+                &SyncIntent::Pull {
+                    use_remote,
+                    choose_remote,
+                    restore_interrupted,
+                },
+            )
+        }
+        Command::History { game, page, all_pages } => {
+            let ctx = AppContext::open(inv.global, None)?;
+            cmd_history(&ctx, &game, page, all_pages)
+        }
+        Command::Backup(sub) => {
+            let ctx = AppContext::open(inv.global, None)?;
+            cmd_backup(&ctx, sub)
+        }
+        Command::Restore {
+            game,
+            source,
+            dry_run,
+            publish,
+        } => {
+            let ctx = AppContext::open(inv.global, None)?;
+            cmd_restore(&ctx, &game, source, dry_run, publish)
+        }
+        Command::Publish {
+            game,
+            snapshot_id,
+            expected_latest,
+        } => {
+            let ctx = AppContext::open(inv.global, None)?;
+            cmd_publish(&ctx, &game, &snapshot_id, expected_latest.as_deref())
+        }
+        Command::Pin { snapshot_id, pinned } => {
+            let ctx = AppContext::open(inv.global, None)?;
+            cmd_pin(&ctx, &snapshot_id, pinned)
+        }
+        Command::Conflict(sub) => {
+            let ctx = AppContext::open(inv.global, None)?;
+            cmd_conflict(&ctx, sub)
+        }
+        Command::Watch {
+            games,
+            interval_secs,
+            debounce_secs,
+            poll_secs,
+            once,
+            include_disabled,
+        } => {
+            let ctx = AppContext::open(inv.global, None)?;
+            let config = crate::watch::WatchConfig::from_cli(
+                games,
+                interval_secs,
+                debounce_secs,
+                poll_secs,
+                once,
+                include_disabled,
+            );
+            crate::watch::run(&ctx, config)
+        }
+    }
+}
+
+// ── 帳號與裝置 ────────────────────────────────
+
+fn cmd_login(
+    global: GlobalOptions,
+    server: Option<String>,
+    username: Option<String>,
+    device_name: Option<String>,
+    password_stdin: bool,
+    token_store: Option<TokenStorePreference>,
+) -> Result<(), CliError> {
+    let pref = TokenStorePreference::from_flag_or_env(token_store).map_err(CliError::usage)?;
+    let backend = resolve_login_backend(pref).map_err(CliError::general)?;
+
+    let server = match server {
+        Some(s) => s,
+        None => ui::prompt_text("伺服器網址（https://...）", None)?,
+    };
+    let server = normalize_server(&server)?;
+
+    let username = match username {
+        Some(u) => u.trim().to_string(),
+        None => ui::prompt_text("使用者名稱", None)?,
+    };
+    if username.is_empty() {
+        return Err(CliError::usage("使用者名稱不可為空"));
+    }
+
+    let default_dev = default_device_name();
+    let device_name = match device_name {
+        Some(d) => d.trim().to_string(),
+        None if password_stdin || !ui::is_stdin_tty() => default_dev,
+        None => ui::prompt_text("裝置名稱", Some(&default_dev))?,
+    };
+    if device_name.is_empty() || device_name.chars().count() > 64 {
+        return Err(CliError::usage("裝置名稱長度必須為 1 至 64 個字元"));
+    }
+
+    let password = if password_stdin {
+        read_password_stdin().map_err(CliError::usage)?
+    } else {
+        read_password_interactive("密碼: ").map_err(CliError::usage)?
+    };
+    if password.is_empty() {
+        return Err(CliError::usage("密碼不可為空"));
+    }
+
+    if backend == TokenBackend::File && !global.json {
+        eprintln!(
+            "注意：已依明確指定使用檔案後端（0600 權限）保存 refresh token；密碼不會被保存。"
+        );
+    }
+
+    let ctx = AppContext::open(global, Some(backend))?;
+    ctx.engine
+        .login(&server, &username, password.as_str(), &device_name)?;
+    ctx.engine.store.set_setting("token_store", backend.as_str())?;
+    if backend == TokenBackend::SecretService {
+        let _ = remove_token_file(&ctx.paths.token_file_path);
+    }
+    drop(password);
+
+    let device_id = ctx.current_device_id();
+    if ctx.global.json {
+        ui::print_json(&json!({
+            "loggedIn": true,
+            "server": server,
+            "username": username,
+            "deviceId": device_id,
+            "deviceName": device_name,
+            "tokenStore": backend.as_str(),
+            "dataDir": ctx.paths.root,
+        }))
+    } else {
+        println!("{}", ui::ok_badge("登入成功"));
+        println!("  伺服器：{server}");
+        println!("  帳號：{username}");
+        println!("  裝置：{device_name} ({device_id})");
+        println!("  憑證後端：{}", backend.as_str());
+        println!("  資料目錄：{}", ctx.paths.root.display());
+        Ok(())
+    }
+}
+
+fn cmd_logout(ctx: &AppContext) -> Result<(), CliError> {
+    if !ui::confirm("確認登出此裝置？（本機存檔與備份會保留）", ctx.global.yes)? {
+        println!("已取消登出。");
+        return Ok(());
+    }
+    ctx.engine.api.logout()?;
+    // 若曾切換過後端，額外清理可能殘留的檔案 token
+    let _ = remove_token_file(&ctx.paths.token_file_path);
+    if ctx.global.json {
+        ui::print_json(&json!({ "loggedOut": true }))
+    } else {
+        println!("已登出目前裝置並清除本機憑證。");
+        Ok(())
+    }
+}
+
+fn cmd_status(ctx: &AppContext, game_query: Option<&str>) -> Result<(), CliError> {
+    let setting = |k: &str| ctx.engine.store.setting(k).ok().flatten().unwrap_or_default();
+    let logged_in = ctx.engine.api.logged_in();
+    let server = setting("server");
+    let username = setting("username");
+    let device_id = setting("device_id");
+    let device_name = setting("device_name");
+    let local_paths = ctx.engine.store.all_paths()?;
+    let mut local_by_game: BTreeMap<String, usize> = BTreeMap::new();
+    for (gid, _) in &local_paths {
+        *local_by_game.entry(gid.clone()).or_default() += 1;
+    }
+
+    let (remote_games, remote_error) = if logged_in {
+        match ctx.engine.api.games() {
+            Ok(games) => (Some(games), None),
+            Err(e) => (None, Some(e.to_string())),
+        }
+    } else {
+        (None, None)
+    };
+
+    let filtered_games = match (game_query, remote_games.as_ref()) {
+        (Some(q), Some(games)) => Some(vec![resolve_game_from_list(games, q)?]),
+        (Some(_), None) => {
+            return Err(CliError::offline(
+                "離線或尚未登入，無法查詢指定遊戲的伺服器狀態；省略遊戲參數可檢視本機狀態",
+            ));
+        }
+        (None, Some(games)) => Some(games.clone()),
+        (None, None) => None,
+    };
+
+    if ctx.global.json {
+        let mut game_rows = Vec::new();
+        if let Some(games) = filtered_games {
+            for g in games {
+                let row = ctx.engine.store.game(&g.id)?;
+                let interrupted_backup = row.journal.as_ref().and_then(|j| j.paused.clone());
+                let pending_recover = row.journal.as_ref().is_some_and(|j| !j.targets.is_empty());
+                game_rows.push(json!({
+                    "id": g.id,
+                    "name": g.name,
+                    "configVersion": g.config_version,
+                    "latest": g.latest,
+                    "openConflictCount": g.open_conflict_count,
+                    "hasMissingBlobs": g.has_missing_blobs,
+                    "boundTargets": local_by_game.get(&g.id).copied().unwrap_or(0),
+                    "autoSync": row.auto_sync,
+                    "backupKeep": row.backup_keep,
+                    "baseSnapshotId": row.base_id,
+                    "held": row.held.is_some(),
+                    "conflictId": row.conflict_id,
+                    "pendingUpload": row.pending.is_some(),
+                    "interruptedBackupId": interrupted_backup,
+                    "interruptedPendingRecover": pending_recover,
+                }));
+            }
+        }
+        return ui::print_json(&json!({
+            "loggedIn": logged_in,
+            "server": server,
+            "username": username,
+            "deviceId": device_id,
+            "deviceName": device_name,
+            "tokenStore": ctx.token_backend.as_str(),
+            "dataDir": ctx.paths.root,
+            "daemonSocketReserved": ctx.paths.daemon_socket_path(),
+            "remoteError": remote_error,
+            "localBoundGames": local_by_game.len(),
+            "games": game_rows,
+        }));
+    }
+
+    println!("登入狀態：{}", if logged_in { "已登入" } else { "未登入" });
+    if !server.is_empty() {
+        println!("伺服器：{server}");
+    }
+    if !username.is_empty() {
+        println!("帳號：{username}");
+    }
+    if !device_name.is_empty() || !device_id.is_empty() {
+        println!("裝置：{device_name} ({device_id})");
+    }
+    println!("憑證後端：{}", ctx.token_backend.as_str());
+    println!("資料目錄：{}", ctx.paths.root.display());
+
+    if let Some(err) = remote_error {
+        println!("伺服器連線：{}", ui::warn_badge(&err));
+        println!("本機已綁定遊戲數：{}", local_by_game.len());
+        return Ok(());
+    }
+
+    if let Some(games) = filtered_games {
+        println!();
+        if games.is_empty() {
+            println!("尚無遊戲。使用 `savehub game add <名稱>` 建立第一款遊戲。");
+        } else {
+            println!("遊戲狀態（共 {} 款）：", games.len());
+            for g in games {
+                let row = ctx.engine.store.game(&g.id)?;
+                let bound_count = local_by_game.get(&g.id).copied().unwrap_or(0);
+                let mut flags = Vec::new();
+                if g.open_conflict_count > 0 || row.conflict_id.is_some() {
+                    flags.push(ui::warn_badge(&format!("衝突({})", g.open_conflict_count.max(1))));
+                }
+                if g.has_missing_blobs {
+                    flags.push(ui::warn_badge("遠端缺檔待補"));
+                }
+                if row.held.is_some() {
+                    flags.push("本機還原保留(Held)".into());
+                }
+                if row.pending.is_some() {
+                    flags.push("待完成上傳".into());
+                }
+                if row.journal.as_ref().is_some_and(|j| j.paused.is_some()) {
+                    flags.push(ui::warn_badge("中斷復原待選擇(Interrupted)"));
+                } else if row.journal.as_ref().is_some_and(|j| !j.targets.is_empty()) {
+                    flags.push("待回復中斷替換".into());
+                }
+                if bound_count == 0 {
+                    flags.push("未綁定本機路徑".into());
+                }
+                let latest_desc = match &g.latest {
+                    Some(s) => format!(
+                        "{}（{}，{}）",
+                        ui::format_time(s.latest_file_modified_at.as_ref()),
+                        s.device_name,
+                        &s.id[..s.id.len().min(8)]
+                    ),
+                    None => "尚無版本".into(),
+                };
+                let flag_text = if flags.is_empty() {
+                    String::new()
+                } else {
+                    format!(" [{}]", flags.join(", "))
+                };
+                println!(
+                    "  - {} ({}) | 綁定目標: {} | 最新: {}{}",
+                    g.name, g.id, bound_count, latest_desc, flag_text
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
+fn cmd_password(ctx: &AppContext) -> Result<(), CliError> {
+    ctx.require_logged_in()?;
+    let current = read_password_interactive("目前密碼: ").map_err(CliError::usage)?;
+    if current.is_empty() {
+        return Err(CliError::usage("目前密碼不可為空"));
+    }
+    let next = read_password_interactive("新密碼（至少 8 字元）: ").map_err(CliError::usage)?;
+    if next.as_str().len() < 8 || next.as_str().len() > 128 {
+        return Err(CliError::usage("新密碼長度必須為 8 至 128 字元"));
+    }
+    let repeat = read_password_interactive("再輸入一次新密碼: ").map_err(CliError::usage)?;
+    if next.as_str() != repeat.as_str() {
+        return Err(CliError::usage("兩次輸入的新密碼不相符"));
+    }
+    ctx.engine.api.change_password(current.as_str(), next.as_str())?;
+    drop(current);
+    drop(next);
+    drop(repeat);
+
+    if ctx.global.json {
+        ui::print_json(&json!({ "passwordChanged": true }))
+    } else {
+        println!("{}", ui::ok_badge("密碼已修改。其他裝置已登出，目前裝置維持登入。"));
+        Ok(())
+    }
+}
+
+fn cmd_device(ctx: &AppContext, sub: DeviceCommand) -> Result<(), CliError> {
+    ctx.require_logged_in()?;
+    match sub {
+        DeviceCommand::List => {
+            let value = ctx.engine.api.devices()?;
+            let list: DeviceList = serde_json::from_value(value).map_err(CoreError::from)?;
+            let mine = ctx.current_device_id();
+            if ctx.global.json {
+                return ui::print_json(&list);
+            }
+            if list.devices.is_empty() {
+                println!("目前沒有已登入裝置。");
+                return Ok(());
+            }
+            for d in list.devices {
+                let tag = if d.id == mine {
+                    format!(" {}", ui::highlight("[目前裝置]"))
+                } else {
+                    String::new()
+                };
+                println!(
+                    "  {} | {} | {} | 最後連線：{}{} ",
+                    d.id, d.name, d.platform, d.last_seen_at, tag
+                );
+            }
+            Ok(())
+        }
+        DeviceCommand::Revoke { device_id } => {
+            let mine = ctx.current_device_id();
+            let prompt = if device_id == mine {
+                "警告：這正是目前裝置！確認撤銷並立即登出？".to_string()
+            } else {
+                format!("確認撤銷裝置 {device_id}？（該裝置會立即登出，本機存檔不受影響）")
+            };
+            if !ui::confirm(&prompt, ctx.global.yes)? {
+                println!("已取消撤銷裝置。");
+                return Ok(());
+            }
+            ctx.engine.api.revoke_device(&device_id)?;
+            if ctx.global.json {
+                ui::print_json(&json!({ "revoked": device_id }))
+            } else {
+                println!("已撤銷裝置 {device_id}。");
+                Ok(())
+            }
+        }
+    }
+}
+
+fn cmd_storage(ctx: &AppContext) -> Result<(), CliError> {
+    ctx.require_logged_in()?;
+    let value = ctx.engine.api.storage()?;
+    let info: StorageInfo = serde_json::from_value(value).map_err(CoreError::from)?;
+    if ctx.global.json {
+        return ui::print_json(&info);
+    }
+    let status_label = match info.status.as_str() {
+        "ok" => ui::ok_badge("正常 (ok)"),
+        "low_space" => ui::warn_badge("空間不足 (low_space) — 無法上傳新存檔"),
+        "unavailable" => ui::warn_badge("儲存區無法使用 (unavailable) — 請檢查 NAS"),
+        other => other.to_string(),
+    };
+    println!("伺服器儲存狀態：{status_label}");
+    println!("  你的存檔占用：{}", ui::format_bytes(info.used_bytes));
+    if info.status != "unavailable" {
+        println!("  NAS 剩餘空間：{}", ui::format_bytes(info.free_bytes));
+        println!("  NAS 總空間：{}", ui::format_bytes(info.total_bytes));
+    }
+    Ok(())
+}
+
+// ── 遊戲管理 ──────────────────────────────────
+
+fn cmd_game(ctx: &AppContext, sub: GameCommand) -> Result<(), CliError> {
+    ctx.require_logged_in()?;
+    match sub {
+        GameCommand::Add { name } => {
+            if name.chars().count() > 128 {
+                return Err(CliError::usage("遊戲名稱不可超過 128 個字元"));
+            }
+            let game = ctx.engine.api.create_game(&name)?;
+            if ctx.global.json {
+                ui::print_json(&game)
+            } else {
+                println!("已建立遊戲：{} ({})", game.name, game.id);
+                println!("下一步：savehub target add {} --key save --kind directory --path <本機路徑>", game.id);
+                Ok(())
+            }
+        }
+        GameCommand::List { deleted } => {
+            let games = if deleted {
+                ctx.engine.api.deleted_games()?
+            } else {
+                ctx.engine.api.games()?
+            };
+            if ctx.global.json {
+                return ui::print_json(&games);
+            }
+            if games.is_empty() {
+                if deleted {
+                    println!("沒有寬限期內可救回的已刪除遊戲。");
+                } else {
+                    println!("尚無任何遊戲。使用 `savehub game add <名稱>` 建立。");
+                }
+                return Ok(());
+            }
+            for g in games {
+                if deleted {
+                    println!(
+                        "  {} | {} | 刪除時間：{}",
+                        g.id,
+                        g.name,
+                        ui::format_time(g.deleted_at.as_ref())
+                    );
+                } else {
+                    let row = ctx.engine.store.game(&g.id)?;
+                    let latest = g
+                        .latest
+                        .as_ref()
+                        .map(|s| {
+                            format!(
+                                "{} ({})",
+                                ui::format_time(s.latest_file_modified_at.as_ref()),
+                                s.device_name
+                            )
+                        })
+                        .unwrap_or_else(|| "尚無版本".into());
+                    let conflict = if g.open_conflict_count > 0 {
+                        format!(" {}", ui::warn_badge(&format!("[{} 個衝突]", g.open_conflict_count)))
+                    } else {
+                        String::new()
+                    };
+                    println!(
+                        "  {} | {} | 自動同步: {} | 備份保留: {} | 最新: {}{}",
+                        g.id,
+                        g.name,
+                        if row.auto_sync { "開" } else { "關" },
+                        row.backup_keep,
+                        latest,
+                        conflict
+                    );
+                }
+            }
+            Ok(())
+        }
+        GameCommand::Delete { game } => {
+            let resolved = resolve_game(ctx, &game)?;
+            let prompt = format!(
+                "確認刪除遊戲「{}」({})？（軟刪除，寬限期內可用 game restore 救回；各裝置本機存檔保留）",
+                resolved.name, resolved.id
+            );
+            if !ui::confirm(&prompt, ctx.global.yes)? {
+                println!("已取消刪除。");
+                return Ok(());
+            }
+            ctx.engine.api.delete_game(&resolved.id)?;
+            if ctx.global.json {
+                ui::print_json(&json!({ "deleted": resolved.id, "name": resolved.name }))
+            } else {
+                println!("已軟刪除遊戲「{}」({})。", resolved.name, resolved.id);
+                Ok(())
+            }
+        }
+        GameCommand::Restore { game_id } => {
+            ctx.engine.api.restore_game(&game_id)?;
+            if ctx.global.json {
+                ui::print_json(&json!({ "restored": game_id }))
+            } else {
+                println!("已救回遊戲 {game_id}。");
+                Ok(())
+            }
+        }
+        GameCommand::Options {
+            game,
+            auto_sync,
+            backup_keep,
+        } => {
+            let resolved = resolve_game(ctx, &game)?;
+            let row = ctx.engine.store.game(&resolved.id)?;
+            let new_auto = auto_sync.unwrap_or(row.auto_sync);
+            let new_keep = backup_keep.unwrap_or(row.backup_keep).clamp(1, 100);
+            if auto_sync.is_some() || backup_keep.is_some() {
+                ctx.engine.store.set_options(&resolved.id, new_auto, new_keep)?;
+            }
+            if ctx.global.json {
+                ui::print_json(&json!({
+                    "gameId": resolved.id,
+                    "name": resolved.name,
+                    "autoSync": new_auto,
+                    "backupKeep": new_keep,
+                }))
+            } else {
+                println!("遊戲「{}」本機設定：", resolved.name);
+                println!("  auto_sync：{}", if new_auto { "開啟" } else { "關閉" });
+                println!("  backup_keep：保留最近 {new_keep} 份（已釘選除外）");
+                Ok(())
+            }
+        }
+        GameCommand::Retention {
+            game,
+            max_snapshots,
+            keep_daily_days,
+        } => {
+            let resolved = resolve_game(ctx, &game)?;
+            let current = ctx.engine.api.retention(&resolved.id)?;
+            let updated = if max_snapshots.is_some() || keep_daily_days.is_some() {
+                let next = Retention {
+                    max_snapshots: max_snapshots.unwrap_or(current.max_snapshots),
+                    keep_daily_days: keep_daily_days.unwrap_or(current.keep_daily_days),
+                };
+                ctx.engine.api.set_retention(&resolved.id, &next)?
+            } else {
+                current
+            };
+            if ctx.global.json {
+                ui::print_json(&updated)
+            } else {
+                println!("遊戲「{}」伺服器保留策略：", resolved.name);
+                println!("  maxSnapshots：{}", updated.max_snapshots);
+                println!("  keepDailyDays：{} 天", updated.keep_daily_days);
+                Ok(())
+            }
+        }
+    }
+}
+
+// ── 同步目標管理 ──────────────────────────────
+
+fn cmd_target(ctx: &AppContext, sub: TargetCommand) -> Result<(), CliError> {
+    ctx.require_logged_in()?;
+    match sub {
+        TargetCommand::Add { game, key, kind, path } => {
+            let resolved = resolve_game(ctx, &game)?;
+            let abs = resolve_user_path(&path).map_err(CliError::usage)?;
+            let abs_str = abs
+                .to_str()
+                .ok_or_else(|| CliError::usage("本機路徑不是有效的 UTF-8 字串"))?;
+            ctx.engine.add_target(&resolved.id, &key, kind, abs_str)?;
+            if ctx.global.json {
+                ui::print_json(&json!({
+                    "gameId": resolved.id,
+                    "key": key,
+                    "kind": kind,
+                    "path": abs_str,
+                }))
+            } else {
+                println!(
+                    "已新增並綁定同步目標「{key}」({:?}) -> {}",
+                    kind,
+                    abs.display()
+                );
+                println!("提示：執行 `savehub sync {}` 或 `savehub upload {}` 進行首次同步。", resolved.id, resolved.id);
+                Ok(())
+            }
+        }
+        TargetCommand::List { game } => {
+            let resolved = resolve_game(ctx, &game)?;
+            let targets = ctx.engine.api.targets(&resolved.id)?;
+            let rows = ctx.engine.store.paths(&resolved.id)?;
+            let mine = ctx.current_device_id();
+            if ctx.global.json {
+                let items: Vec<_> = targets
+                    .iter()
+                    .map(|t| {
+                        let local_path = rows.iter().find(|r| r.target_id == t.id).map(|r| r.path.clone());
+                        let linked = t
+                            .bindings
+                            .iter()
+                            .find(|b| b.device_id == mine)
+                            .map(|b| b.linked);
+                        json!({
+                            "id": t.id,
+                            "key": t.key,
+                            "kind": t.kind,
+                            "localPath": local_path,
+                            "linked": linked,
+                            "includePatterns": t.include_patterns,
+                            "excludePatterns": t.exclude_patterns,
+                            "bindings": t.bindings,
+                        })
+                    })
+                    .collect();
+                return ui::print_json(&items);
+            }
+            if targets.is_empty() {
+                println!("遊戲「{}」尚無同步目標。", resolved.name);
+                return Ok(());
+            }
+            println!("遊戲「{}」的同步目標：", resolved.name);
+            for t in targets {
+                let local_path = rows
+                    .iter()
+                    .find(|r| r.target_id == t.id)
+                    .map(|r| r.path.display().to_string())
+                    .unwrap_or_else(|| "本裝置尚未綁定".into());
+                let linked_label = match t.bindings.iter().find(|b| b.device_id == mine) {
+                    Some(b) if b.linked => "已連結",
+                    Some(_) => "待首次連結",
+                    None => "未綁定",
+                };
+                let kind_label = match t.kind {
+                    Kind::Directory => "directory",
+                    Kind::File => "file",
+                };
+                println!("  - {} ({kind_label}) [{}] | ID: {}", t.key, linked_label, t.id);
+                println!("    本機路徑：{local_path}");
+                if !t.include_patterns.is_empty() {
+                    println!("    include：{}", t.include_patterns.join(", "));
+                }
+                if !t.exclude_patterns.is_empty() {
+                    println!("    exclude：{}", t.exclude_patterns.join(", "));
+                }
+            }
+            Ok(())
+        }
+        TargetCommand::Bind { game, target, path } => {
+            let resolved = resolve_game(ctx, &game)?;
+            let targets = ctx.engine.api.targets(&resolved.id)?;
+            let target = resolve_target_from_list(&targets, &target)?;
+            let abs = resolve_user_path(&path).map_err(CliError::usage)?;
+            let abs_str = abs
+                .to_str()
+                .ok_or_else(|| CliError::usage("本機路徑不是有效的 UTF-8 字串"))?;
+            ctx.engine.bind(&resolved.id, &target, abs_str)?;
+            if ctx.global.json {
+                ui::print_json(&json!({
+                    "gameId": resolved.id,
+                    "targetId": target.id,
+                    "key": target.key,
+                    "path": abs_str,
+                }))
+            } else {
+                println!("已將目標「{}」綁定至 {}。", target.key, abs.display());
+                println!("提示：執行 `savehub sync {}` 完成首次比對與連結。", resolved.id);
+                Ok(())
+            }
+        }
+        TargetCommand::Unbind { game, target } => {
+            let resolved = resolve_game(ctx, &game)?;
+            let targets = ctx.engine.api.targets(&resolved.id)?;
+            let target = resolve_target_from_list(&targets, &target)?;
+            let prompt = format!(
+                "確認解除本裝置對目標「{}」的綁定？（本機檔案與其他裝置不受影響）",
+                target.key
+            );
+            if !ui::confirm(&prompt, ctx.global.yes)? {
+                println!("已取消解除綁定。");
+                return Ok(());
+            }
+            ctx.engine.unbind(&resolved.id, &target.id)?;
+            if ctx.global.json {
+                ui::print_json(&json!({ "unbound": target.id, "key": target.key }))
+            } else {
+                println!("已解除本裝置對目標「{}」的綁定。", target.key);
+                Ok(())
+            }
+        }
+        TargetCommand::Rules {
+            game,
+            target,
+            include,
+            exclude,
+        } => {
+            let resolved = resolve_game(ctx, &game)?;
+            let targets = ctx.engine.api.targets(&resolved.id)?;
+            let target = resolve_target_from_list(&targets, &target)?;
+            let next_include = include.unwrap_or_else(|| target.include_patterns.clone());
+            let next_exclude = exclude.unwrap_or_else(|| target.exclude_patterns.clone());
+            if target.include_patterns != next_include || target.exclude_patterns != next_exclude {
+                ctx.engine
+                    .update_target(&resolved.id, &target.id, &next_include, &next_exclude)?;
+            }
+            if ctx.global.json {
+                ui::print_json(&json!({
+                    "targetId": target.id,
+                    "key": target.key,
+                    "includePatterns": next_include,
+                    "excludePatterns": next_exclude,
+                }))
+            } else {
+                println!("目標「{}」過濾規則（所有裝置共用，排除規則不刪除既有本機檔案）：", target.key);
+                println!("  include：{}", if next_include.is_empty() { "（全部）".into() } else { next_include.join(", ") });
+                println!("  exclude：{}", if next_exclude.is_empty() { "（無）".into() } else { next_exclude.join(", ") });
+                Ok(())
+            }
+        }
+        TargetCommand::Remove { game, target } => {
+            let resolved = resolve_game(ctx, &game)?;
+            let targets = ctx.engine.api.targets(&resolved.id)?;
+            let target = resolve_target_from_list(&targets, &target)?;
+            let prompt = format!(
+                "確認從所有裝置移除同步目標「{}」？（既有歷史版本與各裝置本機檔案皆會保留）",
+                target.key
+            );
+            if !ui::confirm(&prompt, ctx.global.yes)? {
+                println!("已取消移除目標。");
+                return Ok(());
+            }
+            ctx.engine.delete_target(&resolved.id, &target.id)?;
+            if ctx.global.json {
+                ui::print_json(&json!({ "deletedTarget": target.id, "key": target.key }))
+            } else {
+                println!("已從遊戲「{}」移除同步目標「{}」。", resolved.name, target.key);
+                Ok(())
+            }
+        }
+    }
+}
+
+// ── 同步、上傳與拉取 ──────────────────────────
+
+struct SyncOutcome {
+    status: Status,
+    note: Option<String>,
+    err: Option<CliError>,
+}
+
+impl SyncOutcome {
+    fn ok(status: Status, note: Option<String>) -> Self {
+        Self {
+            status,
+            note,
+            err: None,
+        }
+    }
+
+    fn with_err(status: Status, err: CliError) -> Self {
+        Self {
+            status,
+            note: None,
+            err: Some(err),
+        }
+    }
+}
+
+fn cmd_sync_many(
+    ctx: &AppContext,
+    game_query: Option<&str>,
+    all: bool,
+    intent: &SyncIntent,
+) -> Result<(), CliError> {
+    ctx.require_logged_in()?;
+    let games = if let Some(query) = game_query {
+        vec![resolve_game(ctx, query)?]
+    } else {
+        let all_remote = ctx.engine.api.games()?;
+        if all {
+            all_remote
+        } else {
+            // 未指定遊戲時，僅同步本機已綁定路徑的遊戲，避免對未綁定遊戲洗版
+            let bound_ids: HashSet<String> = ctx
+                .engine
+                .store
+                .all_paths()?
+                .into_iter()
+                .map(|(gid, _)| gid)
+                .collect();
+            let bound_games: Vec<Game> = all_remote
+                .into_iter()
+                .filter(|g| bound_ids.contains(&g.id))
+                .collect();
+            if bound_games.is_empty() {
+                if ctx.global.json {
+                    return ui::print_json(&json!({ "results": [] }));
+                }
+                println!("目前沒有已綁定本機路徑的遊戲。請先使用 `savehub target add` 或 `savehub target bind`。");
+                return Ok(());
+            }
+            bound_games
+        }
+    };
+
+    let multi = games.len() > 1;
+    let mut failed_count = 0usize;
+    let mut json_results = Vec::new();
+    let mut worst_err: Option<CliError> = None;
+
+    for game in games {
+        match sync_single_game(ctx, &game, intent) {
+            Ok(outcome) => {
+                if ctx.global.json {
+                    json_results.push(json!({
+                        "gameId": game.id,
+                        "name": game.name,
+                        "status": outcome.status,
+                        "note": outcome.note,
+                        "error": outcome.err.as_ref().map(|e| &e.message),
+                        "exitCode": outcome.err.as_ref().map(|e| e.code).unwrap_or(0),
+                    }));
+                } else if multi && let Some(ref err) = outcome.err {
+                    eprintln!("[{}] {}", game.name, err.message);
+                }
+                if let Some(err) = outcome.err {
+                    failed_count += 1;
+                    if worst_err.as_ref().is_none_or(|cur| err.code > cur.code) {
+                        worst_err = Some(err);
+                    }
+                }
+            }
+            Err(err) => {
+                failed_count += 1;
+                if ctx.global.json {
+                    json_results.push(json!({
+                        "gameId": game.id,
+                        "name": game.name,
+                        "error": err.message,
+                        "exitCode": err.code,
+                    }));
+                } else if multi {
+                    eprintln!("[{}] {}", game.name, err.message);
+                }
+                if worst_err.as_ref().is_none_or(|cur| err.code > cur.code) {
+                    worst_err = Some(err);
+                }
+            }
+        }
+    }
+
+    if ctx.global.json {
+        ui::print_json(&json!({ "results": json_results }))?;
+    }
+    if let Some(err) = worst_err {
+        if ctx.global.json {
+            return Err(err.with_json_emitted());
+        }
+        if multi {
+            return Err(CliError {
+                code: err.code,
+                message: format!("共 {failed_count} 款遊戲需要處理或同步失敗"),
+                json_emitted: false,
+            });
+        }
+        return Err(err);
+    }
+    Ok(())
+}
+
+fn sync_single_game(
+    ctx: &AppContext,
+    game: &Game,
+    intent: &SyncIntent,
+) -> Result<SyncOutcome, CliError> {
+    let explicit_empty_token = match intent {
+        SyncIntent::Sync { confirm_empty_token, .. } | SyncIntent::Upload { confirm_empty_token, .. } => {
+            confirm_empty_token.as_deref()
+        }
+        SyncIntent::Pull { .. } => None,
+    };
+
+    let initial = if let Some(seen) = explicit_empty_token {
+        ctx.engine.sync_confirm_empty(&game.id, seen)?
+    } else if matches!(intent, SyncIntent::Upload { from_held: true, .. })
+        && ctx.engine.store.game(&game.id)?.held.is_some()
+    {
+        ctx.engine.upload_held(&game.id)?
+    } else {
+        ctx.engine.sync(&game.id)?
+    };
+
+    handle_sync_status(ctx, game, initial, intent, explicit_empty_token.is_some())
+}
+
+fn handle_sync_status(
+    ctx: &AppContext,
+    game: &Game,
+    status: Status,
+    intent: &SyncIntent,
+    was_confirm_empty_attempt: bool,
+) -> Result<SyncOutcome, CliError> {
+    match status {
+        Status::Synced => {
+            let refreshed = ctx.engine.api.game(&game.id).ok();
+            let latest_id = refreshed
+                .as_ref()
+                .and_then(|g| g.latest.as_ref())
+                .map(|s| s.id.as_str())
+                .unwrap_or("無");
+            if !ctx.global.json {
+                println!(
+                    "[{}] {}（最新版：{}）",
+                    game.name,
+                    ui::ok_badge("已同步"),
+                    latest_id
+                );
+            }
+            Ok(SyncOutcome::ok(Status::Synced, None))
+        }
+        Status::NoTargets => {
+            if !ctx.global.json {
+                println!(
+                    "[{}] 尚未設定任何本機同步目標。使用 `savehub target add` 或 `savehub target bind`。",
+                    game.name
+                );
+            }
+            Ok(SyncOutcome::ok(Status::NoTargets, Some("尚未設定同步目標".into())))
+        }
+        Status::Offline { pending } => Ok(SyncOutcome::with_err(
+            Status::Offline { pending },
+            CliError::offline(if pending {
+                format!(
+                    "遊戲「{}」目前離線，本機有未上傳變更；恢復連線後請再執行同步。",
+                    game.name
+                )
+            } else {
+                format!("遊戲「{}」目前離線，無法連線至伺服器。", game.name)
+            }),
+        )),
+        Status::Held => {
+            if matches!(intent, SyncIntent::Pull { use_remote: true, .. }) {
+                let st = back_to_latest(ctx, game, None)?;
+                return finish_followup_status(ctx, game, st, "已改回伺服器最新版");
+            }
+            Ok(SyncOutcome::with_err(
+                Status::Held,
+                CliError::action_required(format!(
+                    "遊戲「{}」目前為本機還原保留狀態（Held），為保護還原進度已暫停自動同步。\n\
+                     - 若要將這份存檔上傳為新版本：savehub upload {} --from-held\n\
+                     - 若要放棄還原並改回伺服器最新版：savehub pull {} --use-remote",
+                    game.name, game.id, game.id
+                )),
+            ))
+        }
+        Status::Interrupted { backup_id } => {
+            let explicit_action = match intent {
+                SyncIntent::Sync { interrupted, .. } => *interrupted,
+                SyncIntent::Upload {
+                    keep_interrupted: true, ..
+                } => Some(InterruptedAction::KeepCurrent),
+                SyncIntent::Pull {
+                    restore_interrupted: true, ..
+                } => Some(InterruptedAction::RestoreSafe),
+                _ => None,
+            };
+            handle_interrupted(ctx, game, backup_id, explicit_action)
+        }
+        Status::Choose { keys } => {
+            let explicit_side = match intent {
+                SyncIntent::Sync { choose, .. } => *choose,
+                SyncIntent::Upload { choose_local: true, .. } => Some(ChooseSide::Local),
+                SyncIntent::Pull {
+                    use_remote,
+                    choose_remote,
+                    ..
+                } if *use_remote || *choose_remote => Some(ChooseSide::Remote),
+                _ => None,
+            };
+            handle_first_link_choose(ctx, game, keys, explicit_side)
+        }
+        Status::ConfirmEmpty { keys, token } => {
+            let allow_recover = matches!(
+                intent,
+                SyncIntent::Sync { recover_remote: true, .. } | SyncIntent::Pull { use_remote: true, .. }
+            );
+            handle_confirm_empty(ctx, game, keys, token, allow_recover, was_confirm_empty_attempt)
+        }
+        Status::Conflict { conflict_id } => report_conflict_status(ctx, game, conflict_id),
+        Status::MissingBlobs { message } => report_missing_blobs_status(ctx, game, message),
+        Status::Error { message } => Ok(SyncOutcome::with_err(
+            Status::Error {
+                message: message.clone(),
+            },
+            CliError::general(format!("遊戲「{}」同步失敗：{message}", game.name)),
+        )),
+        Status::Syncing { done, total } => Ok(SyncOutcome::ok(Status::Syncing { done, total }, None)),
+    }
+}
+
+fn report_missing_blobs_status(
+    ctx: &AppContext,
+    game: &Game,
+    message: String,
+) -> Result<SyncOutcome, CliError> {
+    if !ctx.global.json {
+        println!(
+            "[{}] {}：{message}",
+            game.name,
+            ui::warn_badge("伺服器缺少部分存檔（遠端缺檔待補）")
+        );
+        println!(
+            "提示：請於保有完整存檔且已綁定路徑的裝置執行 `savehub sync {}` 以自動補傳遺失的檔案。",
+            game.id
+        );
+    }
+    let err_msg = format!("遊戲「{}」伺服器缺少部分存檔：{message}", game.name);
+    Ok(SyncOutcome::with_err(
+        Status::MissingBlobs { message },
+        CliError::action_required(err_msg),
+    ))
+}
+
+fn report_conflict_status(
+    ctx: &AppContext,
+    game: &Game,
+    conflict_id: String,
+) -> Result<SyncOutcome, CliError> {
+    let view = ctx.engine.conflict(&conflict_id)?;
+    if !ctx.global.json {
+        println!("[{}] {}", game.name, ui::warn_badge("偵測到跨裝置同步衝突"));
+        println!("兩份存檔皆已保存在伺服器，選擇要保留的版本前將暫停同步。\n");
+        ui::print_conflict(&view, &ctx.current_device_id());
+        println!();
+        println!("請執行以下任一命令解決衝突：");
+        println!("  savehub conflict resolve {} {} --keep-local", game.id, conflict_id);
+        println!("  savehub conflict resolve {} {} --keep-remote", game.id, conflict_id);
+    }
+    let msg = format!(
+        "遊戲「{}」存在未解決衝突（{conflict_id}），請使用 `savehub conflict resolve` 處理",
+        game.name
+    );
+    Ok(SyncOutcome::with_err(
+        Status::Conflict { conflict_id },
+        CliError::action_required(msg),
+    ))
+}
+
+/// 處理替換存檔中斷且回復後仍混入其他變更的暫停狀態（`Status::Interrupted`）。
+/// 沒有備份與伺服器最新版時，使用 `Engine::preview_current` 列出目前本機檔案供 `keep_interrupted` 確認。
+fn handle_interrupted(
+    ctx: &AppContext,
+    game: &Game,
+    backup_id: Option<String>,
+    explicit_action: Option<InterruptedAction>,
+) -> Result<SyncOutcome, CliError> {
+    let refreshed = ctx.engine.api.game(&game.id).ok();
+    let latest_id = refreshed
+        .as_ref()
+        .and_then(|g| g.latest.as_ref())
+        .or(game.latest.as_ref())
+        .map(|s| s.id.clone());
+
+    let (source, when): (Option<Source>, &str) = match (backup_id.as_deref(), latest_id) {
+        (Some(id), _) => (Some(Source::Backup { id: id.to_string() }), "中斷前備份"),
+        (None, Some(id)) => (Some(Source::Snapshot { id }), "伺服器最新版"),
+        (None, None) => (None, ""),
+    };
+
+    let preview = match &source {
+        Some(src) => ctx.engine.preview(&game.id, src)?,
+        None => ctx.engine.preview_current(&game.id)?,
+    };
+    if !ctx.global.json {
+        println!(
+            "[{}] {}",
+            game.name,
+            ui::warn_badge("上次更新存檔時中斷，檔案可能又有變動，已暫停同步")
+        );
+        if source.is_some() {
+            println!("目前的存檔可能新舊混合；請先關閉遊戲並確認以下差異（與{when}相比，標示為改回去時的變動）：");
+        } else {
+            println!(
+                "目前的存檔可能新舊混合，且沒有備份或伺服器版本可比較；請先關閉遊戲並確認這台電腦目前的檔案："
+            );
+        }
+        ui::print_diff(&preview.targets);
+    }
+
+    let action = match explicit_action {
+        Some(InterruptedAction::RestoreSafe) if source.is_none() => {
+            return Ok(SyncOutcome::with_err(
+                Status::Interrupted { backup_id },
+                CliError::action_required(format!(
+                    "遊戲「{}」目前沒有中斷前備份或伺服器最新版可供還原；\n\
+                     請先於遊戲中確認目前本機檔案可正常讀取後，改用 `savehub sync {} --interrupted keep` 繼續同步。",
+                    game.name, game.id
+                )),
+            ));
+        }
+        Some(act) => {
+            if !ctx.global.json {
+                let prompt = match act {
+                    InterruptedAction::KeepCurrent => {
+                        "確認使用目前的本機存檔繼續同步？（請先在遊戲中確認它可正常讀取）".to_string()
+                    }
+                    InterruptedAction::RestoreSafe => {
+                        format!("確認改回{when}的存檔？（會先備份目前的本機檔案）")
+                    }
+                };
+                if !ui::confirm(&prompt, ctx.global.yes)? {
+                    return Ok(SyncOutcome::with_err(
+                        Status::Interrupted { backup_id },
+                        CliError::action_required("使用者已取消中斷復原處理"),
+                    ));
+                }
+            } else if !ctx.global.yes {
+                return Ok(SyncOutcome::with_err(
+                    Status::Interrupted { backup_id },
+                    CliError::action_required("JSON 非互動模式處理中斷復原狀態時，請明確加上 --yes"),
+                ));
+            }
+            act
+        }
+        None if !ctx.global.json => {
+            let restore_label = format!("改回{when}的存檔（推薦，避免新舊混合）");
+            let keep_label = "使用目前的本機存檔繼續同步（請先在遊戲中確認可正常讀取）";
+            let options: Vec<(&str, &str)> = if source.is_some() {
+                vec![("restore", &restore_label), ("keep", keep_label)]
+            } else {
+                vec![("keep", keep_label)]
+            };
+            let picked = ui::prompt_choice("請選擇中斷復原後要使用的存檔：", &options)?;
+            match picked.as_deref() {
+                Some("restore") if source.is_some() => InterruptedAction::RestoreSafe,
+                Some("keep") => InterruptedAction::KeepCurrent,
+                _ => {
+                    let hint = if source.is_some() {
+                        format!(
+                            "遊戲「{}」因上次更新中斷已暫停同步，請檢視差異後執行：\n\
+                             - 改回{when}：savehub sync {} --interrupted restore\n\
+                             - 保留目前存檔：savehub sync {} --interrupted keep",
+                            game.name, game.id, game.id
+                        )
+                    } else {
+                        format!(
+                            "遊戲「{}」因上次更新中斷已暫停同步（無備份與伺服器版本可還原），\n\
+                             確認目前檔案可正常讀取後請執行：savehub sync {} --interrupted keep",
+                            game.name, game.id
+                        )
+                    };
+                    return Ok(SyncOutcome::with_err(
+                        Status::Interrupted { backup_id },
+                        CliError::action_required(hint),
+                    ));
+                }
+            }
+        }
+        None => {
+            let bid_display = backup_id.as_deref().unwrap_or("none").to_string();
+            let flag_hint = if source.is_some() {
+                "`--interrupted restore` 或 `--interrupted keep`"
+            } else {
+                "`--interrupted keep`"
+            };
+            return Ok(SyncOutcome::with_err(
+                Status::Interrupted { backup_id },
+                CliError::action_required(format!(
+                    "遊戲「{}」處於中斷復原暫停狀態（backupId: {bid_display}），請明確指定 {flag_hint}",
+                    game.name
+                )),
+            ));
+        }
+    };
+
+    let (next, note) = match action {
+        InterruptedAction::KeepCurrent => (
+            ctx.engine.keep_interrupted(&game.id, &preview.token)?,
+            "已確認沿用中斷後的目前存檔",
+        ),
+        InterruptedAction::RestoreSafe => match &source {
+            Some(src) => (
+                ctx.engine.restore(&game.id, src, &preview.token)?,
+                "已改回中斷前備份／伺服器最新版",
+            ),
+            None => {
+                return Ok(SyncOutcome::with_err(
+                    Status::Interrupted { backup_id },
+                    CliError::action_required("沒有可還原的備份或伺服器版本"),
+                ));
+            }
+        },
+    };
+    finish_followup_status(ctx, game, next, note)
+}
+
+fn finish_followup_status(
+    ctx: &AppContext,
+    game: &Game,
+    status: Status,
+    note: &str,
+) -> Result<SyncOutcome, CliError> {
+    match status {
+        Status::Synced => {
+            if !ctx.global.json {
+                println!("[{}] {}（{note}）", game.name, ui::ok_badge("已同步"));
+            }
+            Ok(SyncOutcome::ok(Status::Synced, Some(note.into())))
+        }
+        Status::Held => {
+            if !ctx.global.json {
+                println!("[{}] {note}（目前狀態：Held，僅還原到本機）", game.name);
+            }
+            Ok(SyncOutcome::ok(Status::Held, Some(note.into())))
+        }
+        Status::Conflict { conflict_id } => report_conflict_status(ctx, game, conflict_id),
+        Status::ConfirmEmpty { keys, token } => {
+            handle_confirm_empty(ctx, game, keys, token, false, true)
+        }
+        Status::Interrupted { backup_id } => {
+            let bid = backup_id.as_deref().unwrap_or("none").to_string();
+            Ok(SyncOutcome::with_err(
+                Status::Interrupted { backup_id },
+                CliError::action_required(format!(
+                    "遊戲「{}」仍處於中斷復原暫停狀態（backupId: {bid}）",
+                    game.name
+                )),
+            ))
+        }
+        Status::Offline { pending } => Ok(SyncOutcome::with_err(
+            Status::Offline { pending },
+            CliError::offline(if pending {
+                format!("遊戲「{}」目前離線，本機有未上傳變更。", game.name)
+            } else {
+                format!("遊戲「{}」目前離線。", game.name)
+            }),
+        )),
+        Status::NoTargets => {
+            if !ctx.global.json {
+                println!("[{}] {note}（尚未設定本機同步目標）", game.name);
+            }
+            Ok(SyncOutcome::ok(Status::NoTargets, Some(note.into())))
+        }
+        Status::Syncing { done, total } => {
+            if !ctx.global.json {
+                println!("[{}] {note}（同步中 {done}/{total}）", game.name);
+            }
+            Ok(SyncOutcome::ok(Status::Syncing { done, total }, Some(note.into())))
+        }
+        Status::Choose { keys } => {
+            let joined = keys.join("、");
+            if !ctx.global.json {
+                println!(
+                    "[{}] {note}，但目標「{joined}」仍需選擇要以本機或遠端版本為準。請執行 `savehub sync {}`。",
+                    game.name, game.id
+                );
+            }
+            Ok(SyncOutcome::with_err(
+                Status::Choose { keys },
+                CliError::action_required(format!(
+                    "遊戲「{}」的目標「{joined}」需要選擇版本，請執行 `savehub sync {} --choose local|remote`",
+                    game.name, game.id
+                )),
+            ))
+        }
+        Status::MissingBlobs { message } => report_missing_blobs_status(ctx, game, message),
+        Status::Error { message } => Ok(SyncOutcome::with_err(
+            Status::Error {
+                message: message.clone(),
+            },
+            CliError::general(format!("遊戲「{}」同步失敗：{message}", game.name)),
+        )),
+    }
+}
+
+fn handle_first_link_choose(
+    ctx: &AppContext,
+    game: &Game,
+    keys: Vec<String>,
+    explicit_side: Option<ChooseSide>,
+) -> Result<SyncOutcome, CliError> {
+    let refreshed = ctx.engine.api.game(&game.id)?;
+    let latest = refreshed
+        .latest
+        .as_ref()
+        .ok_or_else(|| CliError::general("伺服器缺少最新 snapshot，請重試同步"))?;
+    let source = Source::Snapshot { id: latest.id.clone() };
+    let preview = ctx.engine.preview(&game.id, &source)?;
+
+    if !ctx.global.json {
+        println!(
+            "[{}] 首次連結：本機與伺服器在目標「{}」內容不同",
+            game.name,
+            keys.join("」「")
+        );
+        println!(
+            "  伺服器最新版：{}（裝置：{}，最後存檔：{}）",
+            latest.id,
+            latest.device_name,
+            ui::format_time(latest.latest_file_modified_at.as_ref())
+        );
+        println!("  若改用伺服器版本，本機將先備份並有以下變動：");
+        ui::print_diff_keys(&preview.targets, Some(&keys));
+    }
+
+    let side = match explicit_side {
+        Some(side) => {
+            if side == ChooseSide::Remote
+                && !ctx.global.json
+                && !ui::confirm("確認先備份本機存檔，並改用伺服器版本？", ctx.global.yes)?
+            {
+                return Ok(SyncOutcome::with_err(
+                    Status::Choose { keys },
+                    CliError::action_required("使用者已取消首次連結選擇"),
+                ));
+            }
+            side
+        }
+        None if !ctx.global.json => {
+            let picked = ui::prompt_choice(
+                "請選擇首次連結要以哪一份存檔為準：",
+                &[
+                    ("local", "使用這台電腦的存檔（遠端舊版仍留在歷史中）"),
+                    ("remote", "使用伺服器的存檔（會先備份這台電腦的存檔）"),
+                ],
+            )?;
+            match picked.as_deref() {
+                Some("local") => ChooseSide::Local,
+                Some("remote") => ChooseSide::Remote,
+                _ => {
+                    return Ok(SyncOutcome::with_err(
+                        Status::Choose { keys },
+                        CliError::action_required(format!(
+                            "遊戲「{}」需要完成首次連結選擇，請執行：\n\
+                             - 使用本機：savehub sync {} --choose local\n\
+                             - 使用遠端：savehub sync {} --choose remote",
+                            game.name, game.id, game.id
+                        )),
+                    ));
+                }
+            }
+        }
+        None => {
+            let joined = keys.join(", ");
+            return Ok(SyncOutcome::with_err(
+                Status::Choose { keys },
+                CliError::action_required(format!(
+                    "遊戲「{}」需要首次連結選擇（目標：{joined}），請加上 --choose local 或 --choose remote",
+                    game.name
+                )),
+            ));
+        }
+    };
+
+    let use_remote = side == ChooseSide::Remote;
+    let status = ctx
+        .engine
+        .choose(&game.id, &keys, use_remote, &latest.id, &preview.token)?;
+    let note = if use_remote {
+        "首次連結完成（選擇伺服器版本）"
+    } else {
+        "首次連結完成（選擇本機版本）"
+    };
+    finish_followup_status(ctx, game, status, note)
+}
+
+/// 處理本機清空遠端仍有檔案的保護狀態，全程綁定核心核發的確認 `token`（絕不使用無條件布林確認）。
+fn handle_confirm_empty(
+    ctx: &AppContext,
+    game: &Game,
+    keys: Vec<String>,
+    token: String,
+    allow_recover_remote: bool,
+    stale_attempt: bool,
+) -> Result<SyncOutcome, CliError> {
+    if !ctx.global.json {
+        if stale_attempt {
+            println!(
+                "[{}] {}",
+                game.name,
+                ui::warn_badge("存檔或伺服器版本在確認期間有變動，原清空確認 token 已失效，請重新確認")
+            );
+        }
+        println!(
+            "[{}] {}",
+            game.name,
+            ui::warn_badge(&format!(
+                "清空保護：目標「{}」在本機是空的，但伺服器上仍有存檔",
+                keys.join("」「")
+            ))
+        );
+        println!("  本次清空確認 token：{token}");
+    }
+
+    if allow_recover_remote {
+        let status = back_to_latest(ctx, game, Some(&keys))?;
+        return finish_followup_status(ctx, game, status, "已從伺服器取回存檔");
+    }
+
+    if !ctx.global.json && !stale_attempt && ui::is_stdin_tty() {
+        let confirm_label = format!(
+            "確認清空伺服器上的「{}」（其他裝置也會移除，舊版仍留在歷史中）",
+            keys.join("」「")
+        );
+        let picked = ui::prompt_choice(
+            "如果不是你刻意刪除存檔（例如磁碟未掛載或選錯資料夾），建議從伺服器取回：",
+            &[
+                ("recover", "從伺服器取回最新存檔（先備份目前狀態，推薦）"),
+                ("empty", &confirm_label),
+            ],
+        )?;
+        match picked.as_deref() {
+            Some("recover") => {
+                let status = back_to_latest(ctx, game, Some(&keys))?;
+                return finish_followup_status(ctx, game, status, "已從伺服器取回存檔");
+            }
+            Some("empty") => {
+                let next = ctx.engine.sync_confirm_empty(&game.id, &token)?;
+                return finish_followup_status(ctx, game, next, "已確認清空遠端目標");
+            }
+            _ => {}
+        }
+    }
+
+    let joined = keys.join(", ");
+    let msg = format!(
+        "遊戲「{}」的目標「{joined}」在本機為空而遠端仍有存檔（確認 token：{token}）。\n\
+         - 從伺服器安全取回：savehub pull {} --use-remote 或 savehub sync {} --recover-remote\n\
+         - 若確認清空遠端：savehub sync {} --confirm-empty-token {token}",
+        game.name, game.id, game.id, game.id
+    );
+    Ok(SyncOutcome::with_err(
+        Status::ConfirmEmpty { keys, token },
+        CliError::action_required(msg),
+    ))
+}
+
+/// 放棄目前本機狀態（例如 Held 或誤清空），備份後改用伺服器最新版。
+fn back_to_latest(ctx: &AppContext, game: &Game, only_keys: Option<&[String]>) -> Result<Status, CliError> {
+    let refreshed = ctx.engine.api.game(&game.id)?;
+    let latest = refreshed
+        .latest
+        .as_ref()
+        .ok_or_else(|| CliError::general("伺服器尚無最新版可取回"))?;
+    let source = Source::Snapshot { id: latest.id.clone() };
+    let preview = ctx.engine.preview(&game.id, &source)?;
+    let keys: Vec<String> = match only_keys {
+        Some(k) => k.to_vec(),
+        None => preview.targets.keys().cloned().collect(),
+    };
+    if keys.is_empty() {
+        return Err(CliError::general("沒有可套用的已綁定目標"));
+    }
+    if !ctx.global.json {
+        println!("準備改用伺服器最新版 {}（會先備份本機目前存檔）：", latest.id);
+        ui::print_diff_keys(&preview.targets, Some(&keys));
+        if !ui::confirm("確認改用伺服器最新版？", ctx.global.yes)? {
+            return Err(CliError::action_required("使用者已取消改回最新版"));
+        }
+    } else if !ctx.global.yes {
+        return Err(CliError::action_required(
+            "JSON 非互動模式改用伺服器最新版時，請明確加上 --yes",
+        ));
+    }
+
+    let status = ctx
+        .engine
+        .choose(&game.id, &keys, true, &latest.id, &preview.token)?;
+    if !ctx.global.json {
+        println!("[{}] 已套用伺服器最新版（狀態：{:?}）。", game.name, status);
+    }
+    Ok(status)
+}
+
+// ── 歷史、備份、還原與發布 ────────────────────
+
+fn cmd_history(ctx: &AppContext, game_query: &str, start_page: u32, all_pages: bool) -> Result<(), CliError> {
+    ctx.require_logged_in()?;
+    let game = resolve_game(ctx, game_query)?;
+    let latest_id = game.latest.as_ref().map(|s| s.id.as_str());
+
+    let mut page = start_page;
+    let mut snapshots = Vec::new();
+    let mut last_meta: Option<PaginationMeta> = None;
+    loop {
+        let value = ctx.engine.api.snapshots(&game.id, page)?;
+        let parsed: SnapshotListPage = serde_json::from_value(value).map_err(CoreError::from)?;
+        let total_pages = parsed.meta.total_pages;
+        snapshots.extend(parsed.snapshots);
+        last_meta = Some(parsed.meta);
+        if !all_pages || page >= total_pages {
+            break;
+        }
+        page += 1;
+    }
+
+    if ctx.global.json {
+        return ui::print_json(&json!({
+            "gameId": game.id,
+            "name": game.name,
+            "latestSnapshotId": latest_id,
+            "snapshots": snapshots,
+            "meta": last_meta,
+        }));
+    }
+
+    if snapshots.is_empty() {
+        println!("遊戲「{}」尚無歷史版本。", game.name);
+        return Ok(());
+    }
+    println!("遊戲「{}」的版本歷史：", game.name);
+    for s in &snapshots {
+        let mut tags = Vec::new();
+        if latest_id == Some(s.id.as_str()) {
+            tags.push(ui::highlight("[最新版]"));
+        }
+        if s.pinned {
+            tags.push("[已釘選]".into());
+        }
+        if s.purge_at.is_some() {
+            tags.push("[寬限期]".into());
+        }
+        let tag_str = if tags.is_empty() {
+            String::new()
+        } else {
+            format!(" {}", tags.join(" "))
+        };
+        println!(
+            "  {} | 存檔: {} | 上傳: {} | 裝置: {} | {} 檔 / {}{}",
+            s.id,
+            ui::format_time(s.latest_file_modified_at.as_ref()),
+            ui::upload_time(s),
+            s.device_name,
+            s.file_count,
+            ui::format_bytes(s.total_bytes),
+            tag_str
+        );
+    }
+    if let Some(meta) = last_meta
+        && !all_pages
+        && meta.page < meta.total_pages
+    {
+        println!(
+            "（第 {}/{} 頁，共 {} 筆；使用 `--page {}` 或 `--all` 檢視更多）",
+            meta.page,
+            meta.total_pages,
+            meta.total,
+            meta.page + 1
+        );
+    }
+    Ok(())
+}
+
+fn cmd_backup(ctx: &AppContext, sub: BackupCommand) -> Result<(), CliError> {
+    match sub {
+        BackupCommand::List { game } => {
+            // 若能連線則解析遊戲名稱；離線時允許直接傳遊戲 UUID 查本機備份
+            let (game_id, game_name) = match ctx.engine.api.games() {
+                Ok(games) => {
+                    let g = resolve_game_from_list(&games, &game)?;
+                    (g.id, g.name)
+                }
+                Err(_) => (game.clone(), game.clone()),
+            };
+            let backups = ctx.engine.store.backups(&game_id)?;
+            if ctx.global.json {
+                return ui::print_json(&backups);
+            }
+            if backups.is_empty() {
+                println!("遊戲「{game_name}」目前沒有本機備份。");
+                return Ok(());
+            }
+            println!("遊戲「{game_name}」的本機備份（由新到舊）：");
+            for b in backups {
+                let reason = match b.reason.as_str() {
+                    "download" => "下載新版前",
+                    "restore" => "還原前",
+                    other => other,
+                };
+                let pin = if b.pinned { " [已釘選]" } else { "" };
+                let targets: Vec<String> = b
+                    .targets
+                    .iter()
+                    .map(|t| format!("{}({} 檔)", t.key, t.entries.len()))
+                    .collect();
+                println!(
+                    "  {} | {} | {} | 目標: {}{}",
+                    b.id,
+                    b.created_at,
+                    reason,
+                    targets.join(", "),
+                    pin
+                );
+            }
+            Ok(())
+        }
+        BackupCommand::Pin { backup_id, pinned } => {
+            ctx.engine.store.pin_backup(&backup_id, pinned)?;
+            if ctx.global.json {
+                ui::print_json(&json!({ "backupId": backup_id, "pinned": pinned }))
+            } else {
+                println!(
+                    "已{}本機備份 {backup_id}。",
+                    if pinned { "釘選" } else { "取消釘選" }
+                );
+                Ok(())
+            }
+        }
+    }
+}
+
+fn cmd_restore(
+    ctx: &AppContext,
+    game_query: &str,
+    source_arg: RestoreSource,
+    dry_run: bool,
+    publish: bool,
+) -> Result<(), CliError> {
+    ctx.require_logged_in()?;
+    let game = resolve_game(ctx, game_query)?;
+    let (source, label, snapshot_id_for_publish) = match source_arg {
+        RestoreSource::Snapshot(id) => (
+            Source::Snapshot { id: id.clone() },
+            format!("伺服器 snapshot {id}"),
+            Some(id),
+        ),
+        RestoreSource::Backup(id) => (Source::Backup { id: id.clone() }, format!("本機備份 {id}"), None),
+    };
+
+    let preview = ctx.engine.preview(&game.id, &source)?;
+    if dry_run {
+        if ctx.global.json {
+            return ui::print_json(&json!({
+                "gameId": game.id,
+                "dryRun": true,
+                "preview": preview,
+            }));
+        }
+        println!("預覽還原 {label} 到遊戲「{}」（--dry-run，不會寫入磁碟）：", game.name);
+        ui::print_diff(&preview.targets);
+        return Ok(());
+    }
+
+    if !ctx.global.json {
+        println!("即將還原 {label} 到遊戲「{}」：", game.name);
+        println!("（預設僅影響本機，替換前會自動備份目前本機存檔）");
+        ui::print_diff(&preview.targets);
+    }
+
+    if !ui::confirm("確認執行本機還原？", ctx.global.yes)? {
+        if ctx.global.json {
+            return ui::print_json(&json!({ "gameId": game.id, "restored": false, "cancelled": true }));
+        }
+        println!("已取消還原。");
+        return Ok(());
+    }
+
+    let status = ctx.engine.restore(&game.id, &source, &preview.token)?;
+    let restore_outcome = finish_followup_status(ctx, &game, status, "本機還原完成")?;
+    if let Some(err) = restore_outcome.err {
+        if ctx.global.json {
+            ui::print_json(&json!({
+                "gameId": game.id,
+                "restored": false,
+                "published": false,
+                "status": restore_outcome.status,
+                "error": err.message,
+                "exitCode": err.code,
+            }))?;
+            return Err(err.with_json_emitted());
+        }
+        return Err(err);
+    }
+
+    let mut published = false;
+    let mut final_status = restore_outcome.status;
+    if publish {
+        let snap_id = snapshot_id_for_publish
+            .ok_or_else(|| CliError::usage("僅伺服器 snapshot 支援 --publish"))?;
+        let refreshed = ctx.engine.api.game(&game.id)?;
+        let expected_latest = refreshed
+            .latest
+            .as_ref()
+            .ok_or_else(|| CliError::general("伺服器尚無最新版，無法發布"))?
+            .id
+            .clone();
+        if !ui::confirm(
+            "確認同時將此 snapshot 發布為新的伺服器最新版？（所有裝置都會跟進）",
+            ctx.global.yes,
+        )? {
+            if !ctx.global.json {
+                println!("已完成本機還原，但未發布至伺服器。");
+            }
+        } else {
+            let st = ctx.engine.publish(&game.id, &snap_id, &expected_latest)?;
+            let pub_outcome = finish_followup_status(ctx, &game, st, "已發布為伺服器最新版")?;
+            if let Some(err) = pub_outcome.err {
+                if ctx.global.json {
+                    ui::print_json(&json!({
+                        "gameId": game.id,
+                        "restored": true,
+                        "published": false,
+                        "status": pub_outcome.status,
+                        "error": err.message,
+                        "exitCode": err.code,
+                    }))?;
+                    return Err(err.with_json_emitted());
+                }
+                return Err(err);
+            }
+            published = true;
+            final_status = pub_outcome.status;
+        }
+    }
+
+    if ctx.global.json {
+        ui::print_json(&json!({
+            "gameId": game.id,
+            "restored": true,
+            "published": published,
+            "status": final_status,
+        }))
+    } else {
+        if !published && final_status == Status::Held {
+            println!(
+                "提示：這份存檔目前只在本機。繼續遊玩並存檔後會照常上傳；若要直接上傳為新版請執行 `savehub upload {} --from-held`。",
+                game.id
+            );
+        }
+        Ok(())
+    }
+}
+
+fn cmd_publish(
+    ctx: &AppContext,
+    game_query: &str,
+    snapshot_id: &str,
+    expected_latest: Option<&str>,
+) -> Result<(), CliError> {
+    ctx.require_logged_in()?;
+    let game = resolve_game(ctx, game_query)?;
+    let expected = match expected_latest {
+        Some(id) => id.to_string(),
+        None => game
+            .latest
+            .as_ref()
+            .ok_or_else(|| CliError::general("此遊戲尚無最新版，無法執行 publish"))?
+            .id
+            .clone(),
+    };
+    let prompt = format!(
+        "確認將遊戲「{}」的 snapshot {snapshot_id} 發布為伺服器最新版？（目前最新版：{expected}，其他裝置將會跟進）",
+        game.name
+    );
+    if !ui::confirm(&prompt, ctx.global.yes)? {
+        if ctx.global.json {
+            return ui::print_json(&json!({
+                "gameId": game.id,
+                "publishedSnapshotId": snapshot_id,
+                "published": false,
+                "cancelled": true,
+            }));
+        }
+        println!("已取消發布。");
+        return Ok(());
+    }
+    let status = ctx.engine.publish(&game.id, snapshot_id, &expected)?;
+    let outcome = finish_followup_status(ctx, &game, status, "已發布為伺服器最新版")?;
+    if let Some(err) = outcome.err {
+        if ctx.global.json {
+            ui::print_json(&json!({
+                "gameId": game.id,
+                "publishedSnapshotId": snapshot_id,
+                "published": false,
+                "status": outcome.status,
+                "error": err.message,
+                "exitCode": err.code,
+            }))?;
+            return Err(err.with_json_emitted());
+        }
+        return Err(err);
+    }
+    if ctx.global.json {
+        ui::print_json(&json!({
+            "gameId": game.id,
+            "publishedSnapshotId": snapshot_id,
+            "published": true,
+            "status": outcome.status,
+        }))
+    } else {
+        Ok(())
+    }
+}
+
+fn cmd_pin(ctx: &AppContext, snapshot_id: &str, pinned: bool) -> Result<(), CliError> {
+    ctx.require_logged_in()?;
+    ctx.engine.api.pin(snapshot_id, pinned)?;
+    if ctx.global.json {
+        ui::print_json(&json!({ "snapshotId": snapshot_id, "pinned": pinned }))
+    } else {
+        println!(
+            "已{} snapshot {snapshot_id}。",
+            if pinned { "釘選" } else { "取消釘選" }
+        );
+        Ok(())
+    }
+}
+
+// ── 衝突檢視與解決 ────────────────────────────
+
+fn cmd_conflict(ctx: &AppContext, sub: ConflictCommand) -> Result<(), CliError> {
+    ctx.require_logged_in()?;
+    let mine = ctx.current_device_id();
+    match sub {
+        ConflictCommand::List { game } => {
+            let games = match game {
+                Some(q) => vec![resolve_game(ctx, &q)?],
+                None => ctx
+                    .engine
+                    .api
+                    .games()?
+                    .into_iter()
+                    .filter(|g| g.open_conflict_count > 0)
+                    .collect(),
+            };
+            let mut entries: Vec<(Game, Vec<ConflictView>)> = Vec::new();
+            for g in games {
+                let open = ctx.engine.api.open_conflicts(&g.id)?;
+                let mut views = Vec::new();
+                for c in open {
+                    views.push(ctx.engine.conflict(&c.id)?);
+                }
+                if !views.is_empty() {
+                    entries.push((g, views));
+                }
+            }
+            if ctx.global.json {
+                let payload: Vec<_> = entries
+                    .iter()
+                    .map(|(g, views)| {
+                        json!({
+                            "gameId": g.id,
+                            "name": g.name,
+                            "conflicts": views,
+                        })
+                    })
+                    .collect();
+                return ui::print_json(&payload);
+            }
+            if entries.is_empty() {
+                println!("目前沒有未解決的同步衝突。");
+                return Ok(());
+            }
+            for (g, views) in entries {
+                println!("遊戲「{}」({})：", g.name, g.id);
+                for v in views {
+                    let dev_mark = if v.local.device_id == mine { "（目前裝置）" } else { "" };
+                    println!(
+                        "  - 衝突 ID：{} | 衝突裝置：{}{} | 存檔：{} vs {} {}",
+                        v.id,
+                        v.local.device_name,
+                        dev_mark,
+                        ui::format_time(v.local.latest_file_modified_at.as_ref()),
+                        ui::format_time(v.latest.latest_file_modified_at.as_ref()),
+                        ui::highlight("[伺服器最新版]")
+                    );
+                }
+            }
+            Ok(())
+        }
+        ConflictCommand::Show { game, conflict_id } => {
+            let resolved = resolve_game(ctx, &game)?;
+            let conflict = resolve_open_conflict(ctx, &resolved, conflict_id.as_deref())?;
+            let view = ctx.engine.conflict(&conflict.id)?;
+            if ctx.global.json {
+                return ui::print_json(&view);
+            }
+            println!("遊戲「{}」({}) 衝突詳情：", resolved.name, resolved.id);
+            ui::print_conflict(&view, &mine);
+            Ok(())
+        }
+        ConflictCommand::Resolve {
+            game,
+            conflict_id,
+            choice,
+            expected_latest,
+        } => {
+            let resolved = resolve_game(ctx, &game)?;
+            let conflict = resolve_open_conflict(ctx, &resolved, conflict_id.as_deref())?;
+            let view = ctx.engine.conflict(&conflict.id)?;
+
+            if !ctx.global.json {
+                println!("遊戲「{}」({}) 衝突詳情：", resolved.name, resolved.id);
+                ui::print_conflict(&view, &mine);
+                println!();
+            }
+
+            let mut already_confirmed = false;
+            let chosen = match choice {
+                Some(c) => c,
+                None if !ctx.global.json => {
+                    let local_label = format!("保留 {} 的衝突版本（設為新的伺服器最新版）", view.local.device_name);
+                    let remote_label = format!(
+                        "使用伺服器最新版（{}，{}）",
+                        view.latest.device_name,
+                        ui::format_time(view.latest.latest_file_modified_at.as_ref())
+                    );
+                    let picked = ui::prompt_choice(
+                        "請選擇要繼續使用的版本（系統絕不依時間自動覆蓋）：",
+                        &[("local", &local_label), ("remote", &remote_label)],
+                    )?;
+                    already_confirmed = true;
+                    match picked.as_deref() {
+                        Some("local") => ConflictChoice::KeepLocal,
+                        Some("remote") => ConflictChoice::KeepRemote,
+                        _ => {
+                            println!("已取消解決衝突。");
+                            return Ok(());
+                        }
+                    }
+                }
+                None => {
+                    return Err(CliError::action_required(
+                        "非互動模式解決衝突必須明確指定 --keep-local 或 --keep-remote（不可依時間自動選擇）",
+                    ));
+                }
+            };
+
+            let keep_local = chosen == ConflictChoice::KeepLocal;
+            if !already_confirmed {
+                let desc = if keep_local {
+                    format!("保留 {} 的衝突版本並設為新的伺服器最新版", view.local.device_name)
+                } else {
+                    format!("保留伺服器最新版（{}）並套用至本機", view.latest.device_name)
+                };
+                if !ui::confirm(&format!("確認{desc}？"), ctx.global.yes)? {
+                    if ctx.global.json {
+                        return ui::print_json(&json!({
+                            "gameId": resolved.id,
+                            "conflictId": conflict.id,
+                            "resolved": false,
+                            "cancelled": true,
+                        }));
+                    }
+                    println!("已取消解決衝突。");
+                    return Ok(());
+                }
+            }
+
+            let expected = expected_latest.unwrap_or_else(|| view.latest.id.clone());
+            let status = ctx
+                .engine
+                .resolve(&resolved.id, &conflict.id, keep_local, &expected)?;
+            let outcome = finish_followup_status(ctx, &resolved, status, "衝突已解決")?;
+            let resolution_str = if keep_local { "keep_local" } else { "keep_remote" };
+            if let Some(err) = outcome.err {
+                if ctx.global.json {
+                    ui::print_json(&json!({
+                        "gameId": resolved.id,
+                        "conflictId": conflict.id,
+                        "resolution": resolution_str,
+                        "expectedLatestSnapshotId": expected,
+                        "resolved": false,
+                        "status": outcome.status,
+                        "error": err.message,
+                        "exitCode": err.code,
+                    }))?;
+                    return Err(err.with_json_emitted());
+                }
+                return Err(err);
+            }
+            if ctx.global.json {
+                ui::print_json(&json!({
+                    "gameId": resolved.id,
+                    "conflictId": conflict.id,
+                    "resolution": resolution_str,
+                    "expectedLatestSnapshotId": expected,
+                    "resolved": true,
+                    "status": outcome.status,
+                }))
+            } else {
+                Ok(())
+            }
+        }
+    }
+}
+
+// ── 遊戲、目標與衝突查找輔助 ──────────────────
+
+pub fn resolve_game(ctx: &AppContext, query: &str) -> Result<Game, CliError> {
+    let games = ctx.engine.api.games()?;
+    resolve_game_from_list(&games, query)
+}
+
+pub fn resolve_game_from_list(games: &[Game], query: &str) -> Result<Game, CliError> {
+    let q = query.trim();
+    if let Some(exact) = games.iter().find(|g| g.id == q) {
+        return Ok(exact.clone());
+    }
+    let exact_name: Vec<&Game> = games.iter().filter(|g| g.name == q).collect();
+    if exact_name.len() == 1 {
+        return Ok(exact_name[0].clone());
+    }
+    if exact_name.len() > 1 {
+        return Err(ambiguous_games_error(q, &exact_name));
+    }
+    let ci_name: Vec<&Game> = games
+        .iter()
+        .filter(|g| g.name.eq_ignore_ascii_case(q))
+        .collect();
+    if ci_name.len() == 1 {
+        return Ok(ci_name[0].clone());
+    }
+    if ci_name.len() > 1 {
+        return Err(ambiguous_games_error(q, &ci_name));
+    }
+    if q.len() >= 4 {
+        let prefix: Vec<&Game> = games.iter().filter(|g| g.id.starts_with(q)).collect();
+        if prefix.len() == 1 {
+            return Ok(prefix[0].clone());
+        }
+        if prefix.len() > 1 {
+            return Err(ambiguous_games_error(q, &prefix));
+        }
+    }
+    Err(CliError::general(format!(
+        "找不到遊戲「{q}」。請執行 `savehub game list` 確認遊戲 ID 或名稱。"
+    )))
+}
+
+fn ambiguous_games_error(query: &str, matches: &[&Game]) -> CliError {
+    let list: Vec<String> = matches.iter().map(|g| format!("{} ({})", g.name, g.id)).collect();
+    CliError::usage(format!(
+        "「{query}」符合多款遊戲，請改用完整 UUID 指定：{}",
+        list.join("、")
+    ))
+}
+
+pub fn resolve_target_from_list(targets: &[SyncTarget], query: &str) -> Result<SyncTarget, CliError> {
+    let q = query.trim();
+    if let Some(exact) = targets.iter().find(|t| t.id == q || t.key == q) {
+        return Ok(exact.clone());
+    }
+    if q.len() >= 4 {
+        let prefix: Vec<&SyncTarget> = targets.iter().filter(|t| t.id.starts_with(q)).collect();
+        if prefix.len() == 1 {
+            return Ok(prefix[0].clone());
+        }
+        if prefix.len() > 1 {
+            let ids: Vec<&str> = prefix.iter().map(|t| t.id.as_str()).collect();
+            return Err(CliError::usage(format!(
+                "「{q}」符合多個同步目標，請改用完整 ID 或 key：{}",
+                ids.join("、")
+            )));
+        }
+    }
+    let available: Vec<&str> = targets.iter().map(|t| t.key.as_str()).collect();
+    Err(CliError::general(format!(
+        "找不到同步目標「{q}」（目前可用：{}）",
+        if available.is_empty() {
+            "無".into()
+        } else {
+            available.join("、")
+        }
+    )))
+}
+
+fn resolve_open_conflict(
+    ctx: &AppContext,
+    game: &Game,
+    conflict_id: Option<&str>,
+) -> Result<Conflict, CliError> {
+    let open = ctx.engine.api.open_conflicts(&game.id)?;
+    if open.is_empty() {
+        return Err(CliError::general(format!(
+            "遊戲「{}」目前沒有未解決的衝突",
+            game.name
+        )));
+    }
+    if let Some(q) = conflict_id {
+        if let Some(exact) = open.iter().find(|c| c.id == q) {
+            return Ok(exact.clone());
+        }
+        if q.len() >= 4 {
+            let prefix: Vec<&Conflict> = open.iter().filter(|c| c.id.starts_with(q)).collect();
+            if prefix.len() == 1 {
+                return Ok(prefix[0].clone());
+            }
+        }
+        return Err(CliError::general(format!("找不到未解決的衝突「{q}」")));
+    }
+    if open.len() == 1 {
+        return Ok(open[0].clone());
+    }
+    let mine = ctx.current_device_id();
+    if let Some(own) = open.iter().find(|c| c.device_id == mine) {
+        return Ok(own.clone());
+    }
+    let ids: Vec<&str> = open.iter().map(|c| c.id.as_str()).collect();
+    Err(CliError::usage(format!(
+        "此遊戲有多筆未解決衝突，請指定衝突 ID：{}",
+        ids.join("、")
+    )))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn fake_game(id: &str, name: &str) -> Game {
+        Game {
+            id: id.into(),
+            name: name.into(),
+            config_version: 1,
+            latest: None,
+            open_conflict_count: 0,
+            has_missing_blobs: false,
+            deleted_at: None,
+        }
+    }
+
+    fn fake_target(id: &str, key: &str) -> SyncTarget {
+        SyncTarget {
+            id: id.into(),
+            key: key.into(),
+            kind: Kind::Directory,
+            include_patterns: vec![],
+            exclude_patterns: vec![],
+            bindings: vec![],
+        }
+    }
+
+    #[test]
+    fn resolves_game_by_id_name_or_unique_prefix() {
+        let games = vec![
+            fake_game("1111aaaa-0000-0000-0000-000000000001", "Elden Ring"),
+            fake_game("1111bbbb-0000-0000-0000-000000000002", "Hades"),
+            fake_game("2222cccc-0000-0000-0000-000000000003", "Duplicate"),
+            fake_game("3333dddd-0000-0000-0000-000000000004", "Duplicate"),
+        ];
+        assert_eq!(resolve_game_from_list(&games, "elden ring").unwrap().name, "Elden Ring");
+        assert_eq!(resolve_game_from_list(&games, "1111bbbb").unwrap().name, "Hades");
+        assert!(resolve_game_from_list(&games, "1111").is_err(), "模糊前綴應失敗");
+        assert!(resolve_game_from_list(&games, "Duplicate").is_err(), "同名遊戲應要求 UUID");
+        assert_eq!(
+            resolve_game_from_list(&games, "2222cccc-0000-0000-0000-000000000003")
+                .unwrap()
+                .id,
+            "2222cccc-0000-0000-0000-000000000003"
+        );
+    }
+
+    #[test]
+    fn resolves_target_by_key_or_id() {
+        let targets = vec![
+            fake_target("aaaa1111-0000-0000-0000-000000000001", "save"),
+            fake_target("bbbb2222-0000-0000-0000-000000000002", "config"),
+        ];
+        assert_eq!(resolve_target_from_list(&targets, "save").unwrap().key, "save");
+        assert_eq!(resolve_target_from_list(&targets, "bbbb2222").unwrap().key, "config");
+        assert!(resolve_target_from_list(&targets, "missing").is_err());
+    }
+}

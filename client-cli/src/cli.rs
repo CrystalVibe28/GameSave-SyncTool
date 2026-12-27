@@ -1,0 +1,1893 @@
+//! 命令列參數解析、說明文件與結構化退出碼。
+
+use std::fmt;
+use std::path::PathBuf;
+
+use savehub_core::Error as CoreError;
+use savehub_core::scanner::Kind;
+
+use crate::credentials::TokenStorePreference;
+
+/// CLI 標準化退出碼，便於腳本與後期 daemon 判斷狀態。
+pub mod exit_code {
+    pub const OK: u8 = 0;
+    pub const GENERAL: u8 = 1;
+    pub const USAGE: u8 = 2;
+    pub const ACTION_REQUIRED: u8 = 3;
+    pub const OFFLINE: u8 = 4;
+    pub const AUTH: u8 = 5;
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CliError {
+    pub code: u8,
+    pub message: String,
+    /// 若呼叫端已以 `--json` 印出含錯誤資訊的結構化 JSON，設為 `true` 避免重複輸出。
+    pub json_emitted: bool,
+}
+
+impl CliError {
+    pub fn general(message: impl Into<String>) -> Self {
+        Self {
+            code: exit_code::GENERAL,
+            message: message.into(),
+            json_emitted: false,
+        }
+    }
+
+    pub fn usage(message: impl Into<String>) -> Self {
+        Self {
+            code: exit_code::USAGE,
+            message: message.into(),
+            json_emitted: false,
+        }
+    }
+
+    pub fn action_required(message: impl Into<String>) -> Self {
+        Self {
+            code: exit_code::ACTION_REQUIRED,
+            message: message.into(),
+            json_emitted: false,
+        }
+    }
+
+    pub fn offline(message: impl Into<String>) -> Self {
+        Self {
+            code: exit_code::OFFLINE,
+            message: message.into(),
+            json_emitted: false,
+        }
+    }
+
+    pub fn auth(message: impl Into<String>) -> Self {
+        Self {
+            code: exit_code::AUTH,
+            message: message.into(),
+            json_emitted: false,
+        }
+    }
+
+    pub fn with_json_emitted(mut self) -> Self {
+        self.json_emitted = true;
+        self
+    }
+}
+
+impl fmt::Display for CliError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
+impl From<CoreError> for CliError {
+    fn from(err: CoreError) -> Self {
+        match err {
+            CoreError::LoggedOut => CliError::auth("尚未登入或登入狀態已失效，請先執行 `savehub login`"),
+            CoreError::Network(msg) => CliError::offline(format!("無法連線到伺服器：{msg}")),
+            CoreError::Api {
+                ref code,
+                ref message,
+                ..
+            } if matches!(
+                code.as_str(),
+                "latest_changed" | "conflict_open" | "snapshot_conflict" | "target_link_required" | "empty_target_unconfirmed"
+            ) =>
+            {
+                CliError::action_required(format!("{message}（{code}）"))
+            }
+            other => CliError::general(other.to_string()),
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct GlobalOptions {
+    pub data_dir: Option<PathBuf>,
+    pub json: bool,
+    pub yes: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ChooseSide {
+    Local,
+    Remote,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ConflictChoice {
+    KeepLocal,
+    KeepRemote,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum InterruptedAction {
+    KeepCurrent,
+    RestoreSafe,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum RestoreSource {
+    Snapshot(String),
+    Backup(String),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Invocation {
+    pub global: GlobalOptions,
+    pub command: Command,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Command {
+    Help(Option<String>),
+    Version,
+    Login {
+        server: Option<String>,
+        username: Option<String>,
+        device_name: Option<String>,
+        password_stdin: bool,
+        token_store: Option<TokenStorePreference>,
+    },
+    Logout,
+    Status {
+        game: Option<String>,
+    },
+    Password,
+    Device(DeviceCommand),
+    Storage,
+    Game(GameCommand),
+    Target(TargetCommand),
+    Sync {
+        game: Option<String>,
+        all: bool,
+        choose: Option<ChooseSide>,
+        recover_remote: bool,
+        confirm_empty_token: Option<String>,
+        interrupted: Option<InterruptedAction>,
+    },
+    Upload {
+        game: Option<String>,
+        all: bool,
+        from_held: bool,
+        choose_local: bool,
+        confirm_empty_token: Option<String>,
+        keep_interrupted: bool,
+    },
+    Pull {
+        game: Option<String>,
+        all: bool,
+        use_remote: bool,
+        choose_remote: bool,
+        restore_interrupted: bool,
+    },
+    History {
+        game: String,
+        page: u32,
+        all_pages: bool,
+    },
+    Backup(BackupCommand),
+    Restore {
+        game: String,
+        source: RestoreSource,
+        dry_run: bool,
+        publish: bool,
+    },
+    Publish {
+        game: String,
+        snapshot_id: String,
+        expected_latest: Option<String>,
+    },
+    Pin {
+        snapshot_id: String,
+        pinned: bool,
+    },
+    Conflict(ConflictCommand),
+    Watch {
+        games: Vec<String>,
+        interval_secs: u64,
+        debounce_secs: u64,
+        poll_secs: u64,
+        once: bool,
+        include_disabled: bool,
+    },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum DeviceCommand {
+    List,
+    Revoke { device_id: String },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum GameCommand {
+    Add { name: String },
+    List { deleted: bool },
+    Delete { game: String },
+    Restore { game_id: String },
+    Options {
+        game: String,
+        auto_sync: Option<bool>,
+        backup_keep: Option<u32>,
+    },
+    Retention {
+        game: String,
+        max_snapshots: Option<u32>,
+        keep_daily_days: Option<u32>,
+    },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum TargetCommand {
+    Add {
+        game: String,
+        key: String,
+        kind: Kind,
+        path: String,
+    },
+    List {
+        game: String,
+    },
+    Bind {
+        game: String,
+        target: String,
+        path: String,
+    },
+    Unbind {
+        game: String,
+        target: String,
+    },
+    Rules {
+        game: String,
+        target: String,
+        include: Option<Vec<String>>,
+        exclude: Option<Vec<String>>,
+    },
+    Remove {
+        game: String,
+        target: String,
+    },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum BackupCommand {
+    List { game: String },
+    Pin { backup_id: String, pinned: bool },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ConflictCommand {
+    List {
+        game: Option<String>,
+    },
+    Show {
+        game: String,
+        conflict_id: Option<String>,
+    },
+    Resolve {
+        game: String,
+        conflict_id: Option<String>,
+        choice: Option<ConflictChoice>,
+        expected_latest: Option<String>,
+    },
+}
+
+const PASSWORD_FLAG_ERROR: &str = "基於安全考量，禁止透過命令列參數傳遞密碼（可能留存在 shell 歷史與程序清單中）。\n\
+請直接執行以互動式隱藏輸入，或改用 --password-stdin 從標準輸入傳入密碼。";
+
+/// 解析命令列參數（不含 argv[0]）。
+pub fn parse_args<I, S>(iter: I) -> Result<Invocation, CliError>
+where
+    I: IntoIterator<Item = S>,
+    S: Into<String>,
+{
+    let raw: Vec<String> = iter.into_iter().map(Into::into).collect();
+    let mut global = GlobalOptions::default();
+    let mut rest = Vec::new();
+    let mut i = 0;
+
+    // 先抽出出現在任意位置的全域參數，並攔截不安全的密碼參數
+    while i < raw.len() {
+        let arg = &raw[i];
+        if arg == "--" {
+            rest.extend(raw[i..].iter().cloned());
+            break;
+        }
+        if is_forbidden_password_flag(arg) {
+            return Err(CliError::usage(PASSWORD_FLAG_ERROR));
+        }
+        match arg.as_str() {
+            "--json" => global.json = true,
+            "-y" | "--yes" => global.yes = true,
+            "--data-dir" => {
+                i += 1;
+                let value = raw
+                    .get(i)
+                    .ok_or_else(|| CliError::usage("--data-dir 缺少目錄路徑"))?;
+                global.data_dir = Some(PathBuf::from(value));
+            }
+            s if s.starts_with("--data-dir=") => {
+                let value = &s["--data-dir=".len()..];
+                if value.is_empty() {
+                    return Err(CliError::usage("--data-dir 不可為空"));
+                }
+                global.data_dir = Some(PathBuf::from(value));
+            }
+            _ => rest.push(arg.clone()),
+        }
+        i += 1;
+    }
+
+    if rest.is_empty() {
+        return Ok(Invocation {
+            global,
+            command: Command::Help(None),
+        });
+    }
+
+    let first = rest[0].as_str();
+    if matches!(first, "-h" | "--help") {
+        return Ok(Invocation {
+            global,
+            command: Command::Help(None),
+        });
+    }
+    if matches!(first, "-V" | "--version" | "version") {
+        return Ok(Invocation {
+            global,
+            command: Command::Version,
+        });
+    }
+    if first == "help" {
+        let topic = if rest.len() > 1 {
+            Some(rest[1..].join(" "))
+        } else {
+            None
+        };
+        return Ok(Invocation {
+            global,
+            command: Command::Help(topic),
+        });
+    }
+
+    let sub = &rest[1..];
+    // 任一子命令內帶 -h / --help 時直接顯示該子命令說明
+    if has_help_flag(sub) {
+        let topic = help_topic_for(first, sub);
+        return Ok(Invocation {
+            global,
+            command: Command::Help(Some(topic)),
+        });
+    }
+
+    let command = match first {
+        "login" => parse_login(sub)?,
+        "logout" => {
+            expect_no_args("logout", sub)?;
+            Command::Logout
+        }
+        "status" | "whoami" => parse_status(sub)?,
+        "password" => {
+            expect_no_args("password", sub)?;
+            Command::Password
+        }
+        "device" | "devices" => Command::Device(parse_device(sub)?),
+        "storage" => {
+            expect_no_args("storage", sub)?;
+            Command::Storage
+        }
+        "game" | "games" => Command::Game(parse_game(sub)?),
+        "target" | "targets" => Command::Target(parse_target(sub)?),
+        "sync" => parse_sync(sub)?,
+        "upload" => parse_upload(sub)?,
+        "pull" => parse_pull(sub)?,
+        "history" => parse_history(sub)?,
+        "backup" | "backups" => Command::Backup(parse_backup(sub)?),
+        "restore" => parse_restore(sub)?,
+        "publish" => parse_publish(sub)?,
+        "pin" => parse_pin(sub)?,
+        "conflict" | "conflicts" => Command::Conflict(parse_conflict(sub)?),
+        "watch" => parse_watch(sub)?,
+        other => {
+            return Err(CliError::usage(format!(
+                "未知的命令「{other}」。請執行 `savehub --help` 查看可用命令。"
+            )));
+        }
+    };
+
+    Ok(Invocation { global, command })
+}
+
+fn is_forbidden_password_flag(arg: &str) -> bool {
+    matches!(arg, "--password" | "-p" | "--pass" | "--passwd")
+        || arg.starts_with("--password=")
+        || arg.starts_with("--pass=")
+        || arg.starts_with("--passwd=")
+        || (arg.starts_with("-p") && arg.len() > 2)
+}
+
+fn has_help_flag(args: &[String]) -> bool {
+    for arg in args {
+        if arg == "--" {
+            break;
+        }
+        if matches!(arg.as_str(), "-h" | "--help") {
+            return true;
+        }
+    }
+    false
+}
+
+fn help_topic_for(cmd: &str, sub: &[String]) -> String {
+    let canonical = match cmd {
+        "whoami" => "status",
+        "devices" => "device",
+        "games" => "game",
+        "targets" => "target",
+        "backups" => "backup",
+        "conflicts" => "conflict",
+        other => other,
+    };
+    if matches!(canonical, "device" | "game" | "target" | "backup" | "conflict")
+        && let Some(first_sub) = sub.first()
+        && !first_sub.starts_with('-')
+    {
+        return format!("{canonical} {first_sub}");
+    }
+    canonical.to_string()
+}
+
+fn expect_no_args(name: &str, args: &[String]) -> Result<(), CliError> {
+    if args.is_empty() {
+        Ok(())
+    } else {
+        Err(CliError::usage(format!(
+            "`savehub {name}` 不接受多餘參數：{}",
+            args.join(" ")
+        )))
+    }
+}
+
+fn next_val<'a>(args: &'a [String], i: &mut usize, flag: &str) -> Result<&'a str, CliError> {
+    *i += 1;
+    args.get(*i)
+        .map(String::as_str)
+        .ok_or_else(|| CliError::usage(format!("{flag} 需要指定值")))
+}
+
+fn split_flag(arg: &str) -> (&str, Option<&str>) {
+    match arg.split_once('=') {
+        Some((k, v)) if k.starts_with("--") => (k, Some(v)),
+        _ => (arg, None),
+    }
+}
+
+fn take_val<'a>(args: &'a [String], i: &mut usize, flag: &str, inline: Option<&'a str>) -> Result<&'a str, CliError> {
+    match inline {
+        Some(v) => Ok(v),
+        None => next_val(args, i, flag),
+    }
+}
+
+fn parse_login(args: &[String]) -> Result<Command, CliError> {
+    let mut server = None;
+    let mut username = None;
+    let mut device_name = None;
+    let mut password_stdin = false;
+    let mut token_store = None;
+    let mut i = 0;
+    while i < args.len() {
+        let (flag, inline) = split_flag(&args[i]);
+        match flag {
+            "--server" | "-s" => server = Some(take_val(args, &mut i, "--server", inline)?.to_string()),
+            "--username" | "--user" | "-u" => {
+                username = Some(take_val(args, &mut i, "--username", inline)?.to_string());
+            }
+            "--device-name" | "--device" | "-d" => {
+                device_name = Some(take_val(args, &mut i, "--device-name", inline)?.to_string());
+            }
+            "--password-stdin" => password_stdin = true,
+            "--token-store" => {
+                let raw = take_val(args, &mut i, "--token-store", inline)?;
+                token_store = Some(TokenStorePreference::parse(raw).map_err(CliError::usage)?);
+            }
+            other => {
+                return Err(CliError::usage(format!(
+                    "`savehub login` 不認識參數「{other}」。請執行 `savehub login --help`。"
+                )));
+            }
+        }
+        i += 1;
+    }
+    Ok(Command::Login {
+        server,
+        username,
+        device_name,
+        password_stdin,
+        token_store,
+    })
+}
+
+fn parse_status(args: &[String]) -> Result<Command, CliError> {
+    if args.is_empty() {
+        return Ok(Command::Status { game: None });
+    }
+    if args.len() == 1 && !args[0].starts_with('-') {
+        return Ok(Command::Status {
+            game: Some(args[0].clone()),
+        });
+    }
+    Err(CliError::usage("用法：savehub status [<遊戲 ID 或名稱>]"))
+}
+
+fn parse_device(args: &[String]) -> Result<DeviceCommand, CliError> {
+    let Some((first, rest)) = args.split_first() else {
+        return Ok(DeviceCommand::List);
+    };
+    match first.as_str() {
+        "list" | "ls" => {
+            expect_no_args("device list", rest)?;
+            Ok(DeviceCommand::List)
+        }
+        "revoke" | "remove" | "rm" => {
+            if rest.len() != 1 || rest[0].starts_with('-') {
+                return Err(CliError::usage("用法：savehub device revoke <裝置 ID> [--yes]"));
+            }
+            Ok(DeviceCommand::Revoke {
+                device_id: rest[0].clone(),
+            })
+        }
+        other => Err(CliError::usage(format!(
+            "未知的 device 子命令「{other}」。可用：list、revoke"
+        ))),
+    }
+}
+
+fn parse_game(args: &[String]) -> Result<GameCommand, CliError> {
+    let Some((first, rest)) = args.split_first() else {
+        return Err(CliError::usage(
+            "請指定 game 子命令：add、list、delete、restore、options、retention",
+        ));
+    };
+    match first.as_str() {
+        "add" | "create" => {
+            let mut name = None;
+            let mut i = 0;
+            while i < rest.len() {
+                let (flag, inline) = split_flag(&rest[i]);
+                match flag {
+                    "--name" | "-n" => name = Some(take_val(rest, &mut i, "--name", inline)?.to_string()),
+                    other if other.starts_with('-') => {
+                        return Err(CliError::usage(format!("`savehub game add` 不認識參數「{other}」")));
+                    }
+                    pos => {
+                        if name.is_some() {
+                            return Err(CliError::usage("`savehub game add` 只能指定一個遊戲名稱"));
+                        }
+                        name = Some(pos.to_string());
+                    }
+                }
+                i += 1;
+            }
+            let name = name
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| CliError::usage("用法：savehub game add <遊戲名稱>"))?;
+            Ok(GameCommand::Add { name })
+        }
+        "list" | "ls" => {
+            let mut deleted = false;
+            for arg in rest {
+                match arg.as_str() {
+                    "--deleted" => deleted = true,
+                    other => {
+                        return Err(CliError::usage(format!(
+                            "`savehub game list` 不認識參數「{other}」"
+                        )));
+                    }
+                }
+            }
+            Ok(GameCommand::List { deleted })
+        }
+        "delete" | "rm" => {
+            if rest.len() != 1 || rest[0].starts_with('-') {
+                return Err(CliError::usage("用法：savehub game delete <遊戲 ID 或名稱> [--yes]"));
+            }
+            Ok(GameCommand::Delete {
+                game: rest[0].clone(),
+            })
+        }
+        "restore" => {
+            if rest.len() != 1 || rest[0].starts_with('-') {
+                return Err(CliError::usage("用法：savehub game restore <已刪除遊戲 ID>"));
+            }
+            Ok(GameCommand::Restore {
+                game_id: rest[0].clone(),
+            })
+        }
+        "options" | "config" => {
+            let mut game = None;
+            let mut auto_sync = None;
+            let mut backup_keep = None;
+            let mut i = 0;
+            while i < rest.len() {
+                let (flag, inline) = split_flag(&rest[i]);
+                match flag {
+                    "--auto-sync" => {
+                        let raw = take_val(rest, &mut i, "--auto-sync", inline)?;
+                        auto_sync = Some(parse_bool(raw, "--auto-sync")?);
+                    }
+                    "--backup-keep" => {
+                        let raw = take_val(rest, &mut i, "--backup-keep", inline)?;
+                        let n: u32 = raw
+                            .parse()
+                            .map_err(|_| CliError::usage("--backup-keep 必須為 1 到 100 的整數"))?;
+                        if !(1..=100).contains(&n) {
+                            return Err(CliError::usage("--backup-keep 範圍必須為 1 到 100"));
+                        }
+                        backup_keep = Some(n);
+                    }
+                    other if other.starts_with('-') => {
+                        return Err(CliError::usage(format!(
+                            "`savehub game options` 不認識參數「{other}」"
+                        )));
+                    }
+                    pos => {
+                        if game.is_some() {
+                            return Err(CliError::usage("`savehub game options` 只能指定一款遊戲"));
+                        }
+                        game = Some(pos.to_string());
+                    }
+                }
+                i += 1;
+            }
+            let game = game.ok_or_else(|| {
+                CliError::usage(
+                    "用法：savehub game options <遊戲> [--auto-sync true|false] [--backup-keep 1..100]",
+                )
+            })?;
+            Ok(GameCommand::Options {
+                game,
+                auto_sync,
+                backup_keep,
+            })
+        }
+        "retention" => {
+            let mut game = None;
+            let mut max_snapshots = None;
+            let mut keep_daily_days = None;
+            let mut i = 0;
+            while i < rest.len() {
+                let (flag, inline) = split_flag(&rest[i]);
+                match flag {
+                    "--max-snapshots" => {
+                        let raw = take_val(rest, &mut i, "--max-snapshots", inline)?;
+                        let n: u32 = raw
+                            .parse()
+                            .map_err(|_| CliError::usage("--max-snapshots 必須為 1 到 1000 的整數"))?;
+                        if !(1..=1000).contains(&n) {
+                            return Err(CliError::usage("--max-snapshots 範圍必須為 1 到 1000"));
+                        }
+                        max_snapshots = Some(n);
+                    }
+                    "--keep-daily-days" => {
+                        let raw = take_val(rest, &mut i, "--keep-daily-days", inline)?;
+                        let n: u32 = raw
+                            .parse()
+                            .map_err(|_| CliError::usage("--keep-daily-days 必須為 0 到 365 的整數"))?;
+                        if n > 365 {
+                            return Err(CliError::usage("--keep-daily-days 範圍必須為 0 到 365"));
+                        }
+                        keep_daily_days = Some(n);
+                    }
+                    other if other.starts_with('-') => {
+                        return Err(CliError::usage(format!(
+                            "`savehub game retention` 不認識參數「{other}」"
+                        )));
+                    }
+                    pos => {
+                        if game.is_some() {
+                            return Err(CliError::usage("`savehub game retention` 只能指定一款遊戲"));
+                        }
+                        game = Some(pos.to_string());
+                    }
+                }
+                i += 1;
+            }
+            let game = game.ok_or_else(|| {
+                CliError::usage(
+                    "用法：savehub game retention <遊戲> [--max-snapshots 1..1000] [--keep-daily-days 0..365]",
+                )
+            })?;
+            Ok(GameCommand::Retention {
+                game,
+                max_snapshots,
+                keep_daily_days,
+            })
+        }
+        other => Err(CliError::usage(format!(
+            "未知的 game 子命令「{other}」。可用：add、list、delete、restore、options、retention"
+        ))),
+    }
+}
+
+fn parse_target(args: &[String]) -> Result<TargetCommand, CliError> {
+    let Some((first, rest)) = args.split_first() else {
+        return Err(CliError::usage(
+            "請指定 target 子命令：add、list、bind、unbind、rules、remove",
+        ));
+    };
+    match first.as_str() {
+        "add" => {
+            let mut game = None;
+            let mut key = None;
+            let mut kind = None;
+            let mut path = None;
+            let mut i = 0;
+            while i < rest.len() {
+                let (flag, inline) = split_flag(&rest[i]);
+                match flag {
+                    "--game" | "-g" => game = Some(take_val(rest, &mut i, "--game", inline)?.to_string()),
+                    "--key" | "-k" => key = Some(take_val(rest, &mut i, "--key", inline)?.to_string()),
+                    "--kind" | "--type" => {
+                        let raw = take_val(rest, &mut i, "--kind", inline)?;
+                        kind = Some(parse_kind(raw)?);
+                    }
+                    "--path" => path = Some(take_val(rest, &mut i, "--path", inline)?.to_string()),
+                    other if other.starts_with('-') => {
+                        return Err(CliError::usage(format!(
+                            "`savehub target add` 不認識參數「{other}」"
+                        )));
+                    }
+                    pos => {
+                        if game.is_none() {
+                            game = Some(pos.to_string());
+                        } else if path.is_none() {
+                            path = Some(pos.to_string());
+                        } else {
+                            return Err(CliError::usage(format!(
+                                "`savehub target add` 多餘的位置參數「{pos}」"
+                            )));
+                        }
+                    }
+                }
+                i += 1;
+            }
+            let game = game.ok_or_else(|| {
+                CliError::usage(
+                    "用法：savehub target add <遊戲> --key <名稱> --kind <file|directory> --path <路徑>",
+                )
+            })?;
+            let key = key.ok_or_else(|| CliError::usage("請以 --key 指定同步目標名稱（例如 save）"))?;
+            validate_target_key(&key)?;
+            let kind = kind.ok_or_else(|| CliError::usage("請以 --kind 指定類型（file 或 directory）"))?;
+            let path = path.ok_or_else(|| CliError::usage("請以 --path 指定本機存檔路徑"))?;
+            Ok(TargetCommand::Add { game, key, kind, path })
+        }
+        "list" | "ls" => {
+            if rest.len() != 1 || rest[0].starts_with('-') {
+                return Err(CliError::usage("用法：savehub target list <遊戲>"));
+            }
+            Ok(TargetCommand::List {
+                game: rest[0].clone(),
+            })
+        }
+        "bind" => {
+            let mut game = None;
+            let mut target = None;
+            let mut path = None;
+            let mut i = 0;
+            while i < rest.len() {
+                let (flag, inline) = split_flag(&rest[i]);
+                match flag {
+                    "--path" => path = Some(take_val(rest, &mut i, "--path", inline)?.to_string()),
+                    other if other.starts_with('-') => {
+                        return Err(CliError::usage(format!(
+                            "`savehub target bind` 不認識參數「{other}」"
+                        )));
+                    }
+                    pos => {
+                        if game.is_none() {
+                            game = Some(pos.to_string());
+                        } else if target.is_none() {
+                            target = Some(pos.to_string());
+                        } else if path.is_none() {
+                            path = Some(pos.to_string());
+                        } else {
+                            return Err(CliError::usage(format!(
+                                "`savehub target bind` 多餘的位置參數「{pos}」"
+                            )));
+                        }
+                    }
+                }
+                i += 1;
+            }
+            let (Some(game), Some(target), Some(path)) = (game, target, path) else {
+                return Err(CliError::usage(
+                    "用法：savehub target bind <遊戲> <目標 key 或 ID> --path <本機路徑>",
+                ));
+            };
+            Ok(TargetCommand::Bind { game, target, path })
+        }
+        "unbind" => {
+            if rest.len() != 2 || rest.iter().any(|a| a.starts_with('-')) {
+                return Err(CliError::usage(
+                    "用法：savehub target unbind <遊戲> <目標 key 或 ID> [--yes]",
+                ));
+            }
+            Ok(TargetCommand::Unbind {
+                game: rest[0].clone(),
+                target: rest[1].clone(),
+            })
+        }
+        "rules" => {
+            let mut game = None;
+            let mut target = None;
+            let mut include: Vec<String> = Vec::new();
+            let mut exclude: Vec<String> = Vec::new();
+            let mut has_include = false;
+            let mut has_exclude = false;
+            let mut clear_include = false;
+            let mut clear_exclude = false;
+            let mut i = 0;
+            while i < rest.len() {
+                let (flag, inline) = split_flag(&rest[i]);
+                match flag {
+                    "--include" => {
+                        has_include = true;
+                        include.push(take_val(rest, &mut i, "--include", inline)?.to_string());
+                    }
+                    "--exclude" => {
+                        has_exclude = true;
+                        exclude.push(take_val(rest, &mut i, "--exclude", inline)?.to_string());
+                    }
+                    "--clear-include" => {
+                        has_include = true;
+                        clear_include = true;
+                    }
+                    "--clear-exclude" => {
+                        has_exclude = true;
+                        clear_exclude = true;
+                    }
+                    other if other.starts_with('-') => {
+                        return Err(CliError::usage(format!(
+                            "`savehub target rules` 不認識參數「{other}」"
+                        )));
+                    }
+                    pos => {
+                        if game.is_none() {
+                            game = Some(pos.to_string());
+                        } else if target.is_none() {
+                            target = Some(pos.to_string());
+                        } else {
+                            return Err(CliError::usage(format!(
+                                "`savehub target rules` 多餘的位置參數「{pos}」"
+                            )));
+                        }
+                    }
+                }
+                i += 1;
+            }
+            let (Some(game), Some(target)) = (game, target) else {
+                return Err(CliError::usage(
+                    "用法：savehub target rules <遊戲> <目標> [--include <glob>...] [--exclude <glob>...]",
+                ));
+            };
+            if clear_include {
+                include.clear();
+            }
+            if clear_exclude {
+                exclude.clear();
+            }
+            Ok(TargetCommand::Rules {
+                game,
+                target,
+                include: has_include.then_some(include),
+                exclude: has_exclude.then_some(exclude),
+            })
+        }
+        "remove" | "delete" | "rm" => {
+            if rest.len() != 2 || rest.iter().any(|a| a.starts_with('-')) {
+                return Err(CliError::usage(
+                    "用法：savehub target remove <遊戲> <目標 key 或 ID> [--yes]",
+                ));
+            }
+            Ok(TargetCommand::Remove {
+                game: rest[0].clone(),
+                target: rest[1].clone(),
+            })
+        }
+        other => Err(CliError::usage(format!(
+            "未知的 target 子命令「{other}」。可用：add、list、bind、unbind、rules、remove"
+        ))),
+    }
+}
+
+fn parse_sync(args: &[String]) -> Result<Command, CliError> {
+    let mut game = None;
+    let mut all = false;
+    let mut choose = None;
+    let mut recover_remote = false;
+    let mut confirm_empty_token = None;
+    let mut interrupted = None;
+    let mut i = 0;
+    while i < args.len() {
+        let (flag, inline) = split_flag(&args[i]);
+        match flag {
+            "--all" => all = true,
+            "--choose" => {
+                let raw = take_val(args, &mut i, "--choose", inline)?;
+                choose = Some(match raw.to_ascii_lowercase().as_str() {
+                    "local" => ChooseSide::Local,
+                    "remote" => ChooseSide::Remote,
+                    _ => return Err(CliError::usage("--choose 僅接受 local 或 remote")),
+                });
+            }
+            "--recover-remote" => recover_remote = true,
+            "--confirm-empty-token" => {
+                let raw = take_val(args, &mut i, "--confirm-empty-token", inline)?.trim();
+                if raw.is_empty() {
+                    return Err(CliError::usage("--confirm-empty-token 不可為空"));
+                }
+                confirm_empty_token = Some(raw.to_string());
+            }
+            "--confirm-empty" => {
+                return Err(CliError::usage(
+                    "禁止使用無條件布林確認 `--confirm-empty`。\n\
+                     請先執行 `savehub sync <遊戲>` 取得本次清空確認 token，再改用 `--confirm-empty-token <TOKEN>`，\n\
+                     或改用 `--recover-remote` 從伺服器安全取回存檔。",
+                ));
+            }
+            "--interrupted" => {
+                let raw = take_val(args, &mut i, "--interrupted", inline)?;
+                interrupted = Some(parse_interrupted_action(raw)?);
+            }
+            "--keep-interrupted" => interrupted = Some(InterruptedAction::KeepCurrent),
+            "--restore-interrupted" => interrupted = Some(InterruptedAction::RestoreSafe),
+            other if other.starts_with('-') => {
+                return Err(CliError::usage(format!("`savehub sync` 不認識參數「{other}」")));
+            }
+            pos => {
+                if game.is_some() {
+                    return Err(CliError::usage("`savehub sync` 一次只能指定一款遊戲，或改用 --all"));
+                }
+                game = Some(pos.to_string());
+            }
+        }
+        i += 1;
+    }
+    if game.is_some() && all {
+        return Err(CliError::usage("不可同時指定遊戲名稱與 --all"));
+    }
+    if confirm_empty_token.is_some() && game.is_none() {
+        return Err(CliError::usage(
+            "--confirm-empty-token 綁定單一遊戲與當時狀態，必須明確指定一款遊戲",
+        ));
+    }
+    if interrupted.is_some() && game.is_none() {
+        return Err(CliError::usage(
+            "--interrupted 處理中斷復原時，必須明確指定一款遊戲",
+        ));
+    }
+    Ok(Command::Sync {
+        game,
+        all,
+        choose,
+        recover_remote,
+        confirm_empty_token,
+        interrupted,
+    })
+}
+
+fn parse_upload(args: &[String]) -> Result<Command, CliError> {
+    let mut game = None;
+    let mut all = false;
+    let mut from_held = false;
+    let mut choose_local = false;
+    let mut confirm_empty_token = None;
+    let mut keep_interrupted = false;
+    let mut i = 0;
+    while i < args.len() {
+        let (flag, inline) = split_flag(&args[i]);
+        match flag {
+            "--all" => all = true,
+            "--from-held" => from_held = true,
+            "--choose" => {
+                let raw = take_val(args, &mut i, "--choose", inline)?;
+                match raw.to_ascii_lowercase().as_str() {
+                    "local" => choose_local = true,
+                    _ => {
+                        return Err(CliError::usage(
+                            "`savehub upload` 的 --choose 僅接受 local（欲改用遠端請用 `savehub pull --choose remote`）",
+                        ));
+                    }
+                }
+            }
+            "--choose-local" => choose_local = true,
+            "--confirm-empty-token" => {
+                let raw = take_val(args, &mut i, "--confirm-empty-token", inline)?.trim();
+                if raw.is_empty() {
+                    return Err(CliError::usage("--confirm-empty-token 不可為空"));
+                }
+                confirm_empty_token = Some(raw.to_string());
+            }
+            "--confirm-empty" => {
+                return Err(CliError::usage(
+                    "禁止使用無條件布林確認 `--confirm-empty`。\n\
+                     請先執行 `savehub upload <遊戲>` 取得本次清空確認 token，再改用 `--confirm-empty-token <TOKEN>`，\n\
+                     或改用 `savehub pull <遊戲> --use-remote` 從伺服器取回存檔。",
+                ));
+            }
+            "--keep-interrupted" => keep_interrupted = true,
+            other if other.starts_with('-') => {
+                return Err(CliError::usage(format!("`savehub upload` 不認識參數「{other}」")));
+            }
+            pos => {
+                if game.is_some() {
+                    return Err(CliError::usage("`savehub upload` 一次只能指定一款遊戲，或改用 --all"));
+                }
+                game = Some(pos.to_string());
+            }
+        }
+        i += 1;
+    }
+    if game.is_some() && all {
+        return Err(CliError::usage("不可同時指定遊戲名稱與 --all"));
+    }
+    if confirm_empty_token.is_some() && game.is_none() {
+        return Err(CliError::usage(
+            "--confirm-empty-token 綁定單一遊戲與當時狀態，必須明確指定一款遊戲",
+        ));
+    }
+    if keep_interrupted && game.is_none() {
+        return Err(CliError::usage("--keep-interrupted 必須明確指定一款遊戲"));
+    }
+    Ok(Command::Upload {
+        game,
+        all,
+        from_held,
+        choose_local,
+        confirm_empty_token,
+        keep_interrupted,
+    })
+}
+
+fn parse_pull(args: &[String]) -> Result<Command, CliError> {
+    let mut game = None;
+    let mut all = false;
+    let mut use_remote = false;
+    let mut choose_remote = false;
+    let mut restore_interrupted = false;
+    let mut i = 0;
+    while i < args.len() {
+        let (flag, inline) = split_flag(&args[i]);
+        match flag {
+            "--all" => all = true,
+            "--use-remote" => use_remote = true,
+            "--choose" => {
+                let raw = take_val(args, &mut i, "--choose", inline)?;
+                match raw.to_ascii_lowercase().as_str() {
+                    "remote" => choose_remote = true,
+                    _ => {
+                        return Err(CliError::usage(
+                            "`savehub pull` 的 --choose 僅接受 remote（欲改用本機請用 `savehub upload --choose local`）",
+                        ));
+                    }
+                }
+            }
+            "--choose-remote" => choose_remote = true,
+            "--restore-interrupted" => restore_interrupted = true,
+            other if other.starts_with('-') => {
+                return Err(CliError::usage(format!("`savehub pull` 不認識參數「{other}」")));
+            }
+            pos => {
+                if game.is_some() {
+                    return Err(CliError::usage("`savehub pull` 一次只能指定一款遊戲，或改用 --all"));
+                }
+                game = Some(pos.to_string());
+            }
+        }
+        i += 1;
+    }
+    if game.is_some() && all {
+        return Err(CliError::usage("不可同時指定遊戲名稱與 --all"));
+    }
+    if restore_interrupted && game.is_none() {
+        return Err(CliError::usage("--restore-interrupted 必須明確指定一款遊戲"));
+    }
+    Ok(Command::Pull {
+        game,
+        all,
+        use_remote,
+        choose_remote,
+        restore_interrupted,
+    })
+}
+
+fn parse_interrupted_action(raw: &str) -> Result<InterruptedAction, CliError> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "keep" | "keep-current" | "current" => Ok(InterruptedAction::KeepCurrent),
+        "restore" | "restore-backup" | "safe" => Ok(InterruptedAction::RestoreSafe),
+        other => Err(CliError::usage(format!(
+            "不支援的 --interrupted 選項「{other}」，請指定 keep 或 restore"
+        ))),
+    }
+}
+
+fn parse_history(args: &[String]) -> Result<Command, CliError> {
+    let mut game = None;
+    let mut page = 1u32;
+    let mut all_pages = false;
+    let mut i = 0;
+    while i < args.len() {
+        let (flag, inline) = split_flag(&args[i]);
+        match flag {
+            "--page" => {
+                let raw = take_val(args, &mut i, "--page", inline)?;
+                page = raw
+                    .parse::<u32>()
+                    .ok()
+                    .filter(|&n| n >= 1)
+                    .ok_or_else(|| CliError::usage("--page 必須為大於等於 1 的整數"))?;
+            }
+            "--all" => all_pages = true,
+            other if other.starts_with('-') => {
+                return Err(CliError::usage(format!("`savehub history` 不認識參數「{other}」")));
+            }
+            pos => {
+                if game.is_some() {
+                    return Err(CliError::usage("`savehub history` 只能指定一款遊戲"));
+                }
+                game = Some(pos.to_string());
+            }
+        }
+        i += 1;
+    }
+    let game = game.ok_or_else(|| CliError::usage("用法：savehub history <遊戲> [--page <頁碼>] [--all]"))?;
+    Ok(Command::History { game, page, all_pages })
+}
+
+fn parse_backup(args: &[String]) -> Result<BackupCommand, CliError> {
+    let Some((first, rest)) = args.split_first() else {
+        return Err(CliError::usage("請指定 backup 子命令：list、pin"));
+    };
+    match first.as_str() {
+        "list" | "ls" => {
+            if rest.len() != 1 || rest[0].starts_with('-') {
+                return Err(CliError::usage("用法：savehub backup list <遊戲>"));
+            }
+            Ok(BackupCommand::List {
+                game: rest[0].clone(),
+            })
+        }
+        "pin" => {
+            let mut backup_id = None;
+            let mut pinned = true;
+            for arg in rest {
+                match arg.as_str() {
+                    "--unpin" => pinned = false,
+                    other if other.starts_with('-') => {
+                        return Err(CliError::usage(format!(
+                            "`savehub backup pin` 不認識參數「{other}」"
+                        )));
+                    }
+                    pos => {
+                        if backup_id.is_some() {
+                            return Err(CliError::usage("`savehub backup pin` 只能指定一個備份 ID"));
+                        }
+                        backup_id = Some(pos.to_string());
+                    }
+                }
+            }
+            let backup_id =
+                backup_id.ok_or_else(|| CliError::usage("用法：savehub backup pin <備份 ID> [--unpin]"))?;
+            Ok(BackupCommand::Pin { backup_id, pinned })
+        }
+        other => Err(CliError::usage(format!(
+            "未知的 backup 子命令「{other}」。可用：list、pin"
+        ))),
+    }
+}
+
+fn parse_restore(args: &[String]) -> Result<Command, CliError> {
+    let mut game = None;
+    let mut snapshot = None;
+    let mut backup = None;
+    let mut dry_run = false;
+    let mut publish = false;
+    let mut i = 0;
+    while i < args.len() {
+        let (flag, inline) = split_flag(&args[i]);
+        match flag {
+            "--snapshot" => snapshot = Some(take_val(args, &mut i, "--snapshot", inline)?.to_string()),
+            "--backup" => backup = Some(take_val(args, &mut i, "--backup", inline)?.to_string()),
+            "--dry-run" | "--preview" => dry_run = true,
+            "--publish" => publish = true,
+            other if other.starts_with('-') => {
+                return Err(CliError::usage(format!("`savehub restore` 不認識參數「{other}」")));
+            }
+            pos => {
+                if game.is_none() {
+                    game = Some(pos.to_string());
+                } else if snapshot.is_none() && backup.is_none() {
+                    snapshot = Some(pos.to_string());
+                } else {
+                    return Err(CliError::usage(format!(
+                        "`savehub restore` 多餘的位置參數「{pos}」"
+                    )));
+                }
+            }
+        }
+        i += 1;
+    }
+    let game = game.ok_or_else(|| {
+        CliError::usage(
+            "用法：savehub restore <遊戲> (--snapshot <ID> | --backup <ID> | <Snapshot ID>) [--dry-run] [--publish] [--yes]",
+        )
+    })?;
+    let source = match (snapshot, backup) {
+        (Some(id), None) => RestoreSource::Snapshot(id),
+        (None, Some(id)) => {
+            if publish {
+                return Err(CliError::usage(
+                    "本機備份無法直接搭配 --publish；請先還原到本機，再以 `savehub upload <遊戲> --from-held` 上傳",
+                ));
+            }
+            RestoreSource::Backup(id)
+        }
+        (Some(_), Some(_)) => return Err(CliError::usage("--snapshot 與 --backup 只能二選一")),
+        (None, None) => {
+            return Err(CliError::usage(
+                "請指定要還原的 --snapshot <ID> 或 --backup <ID>",
+            ));
+        }
+    };
+    Ok(Command::Restore {
+        game,
+        source,
+        dry_run,
+        publish,
+    })
+}
+
+fn parse_publish(args: &[String]) -> Result<Command, CliError> {
+    let mut game = None;
+    let mut snapshot_id = None;
+    let mut expected_latest = None;
+    let mut i = 0;
+    while i < args.len() {
+        let (flag, inline) = split_flag(&args[i]);
+        match flag {
+            "--expected-latest" => {
+                expected_latest = Some(take_val(args, &mut i, "--expected-latest", inline)?.to_string());
+            }
+            other if other.starts_with('-') => {
+                return Err(CliError::usage(format!("`savehub publish` 不認識參數「{other}」")));
+            }
+            pos => {
+                if game.is_none() {
+                    game = Some(pos.to_string());
+                } else if snapshot_id.is_none() {
+                    snapshot_id = Some(pos.to_string());
+                } else {
+                    return Err(CliError::usage(format!(
+                        "`savehub publish` 多餘的位置參數「{pos}」"
+                    )));
+                }
+            }
+        }
+        i += 1;
+    }
+    let (Some(game), Some(snapshot_id)) = (game, snapshot_id) else {
+        return Err(CliError::usage(
+            "用法：savehub publish <遊戲> <Snapshot ID> [--expected-latest <ID>] [--yes]",
+        ));
+    };
+    Ok(Command::Publish {
+        game,
+        snapshot_id,
+        expected_latest,
+    })
+}
+
+fn parse_pin(args: &[String]) -> Result<Command, CliError> {
+    let mut snapshot_id = None;
+    let mut pinned = true;
+    for arg in args {
+        match arg.as_str() {
+            "--unpin" => pinned = false,
+            other if other.starts_with('-') => {
+                return Err(CliError::usage(format!("`savehub pin` 不認識參數「{other}」")));
+            }
+            pos => {
+                if snapshot_id.is_some() {
+                    return Err(CliError::usage("`savehub pin` 只能指定一個 Snapshot ID"));
+                }
+                snapshot_id = Some(pos.to_string());
+            }
+        }
+    }
+    let snapshot_id =
+        snapshot_id.ok_or_else(|| CliError::usage("用法：savehub pin <Snapshot ID> [--unpin]"))?;
+    Ok(Command::Pin { snapshot_id, pinned })
+}
+
+fn parse_conflict(args: &[String]) -> Result<ConflictCommand, CliError> {
+    let Some((first, rest)) = args.split_first() else {
+        return Ok(ConflictCommand::List { game: None });
+    };
+    match first.as_str() {
+        "list" | "ls" => {
+            if rest.is_empty() {
+                Ok(ConflictCommand::List { game: None })
+            } else if rest.len() == 1 && !rest[0].starts_with('-') {
+                Ok(ConflictCommand::List {
+                    game: Some(rest[0].clone()),
+                })
+            } else {
+                Err(CliError::usage("用法：savehub conflict list [<遊戲>]"))
+            }
+        }
+        "show" | "inspect" => {
+            if rest.is_empty() || rest.len() > 2 || rest.iter().any(|a| a.starts_with('-')) {
+                return Err(CliError::usage("用法：savehub conflict show <遊戲> [<衝突 ID>]"));
+            }
+            Ok(ConflictCommand::Show {
+                game: rest[0].clone(),
+                conflict_id: rest.get(1).cloned(),
+            })
+        }
+        "resolve" => {
+            let mut game = None;
+            let mut conflict_id = None;
+            let mut choice = None;
+            let mut expected_latest = None;
+            let mut i = 0;
+            while i < rest.len() {
+                let (flag, inline) = split_flag(&rest[i]);
+                match flag {
+                    "--keep-local" => {
+                        if choice.is_some() {
+                            return Err(CliError::usage("--keep-local 與 --keep-remote 不可同時指定"));
+                        }
+                        choice = Some(ConflictChoice::KeepLocal);
+                    }
+                    "--keep-remote" => {
+                        if choice.is_some() {
+                            return Err(CliError::usage("--keep-local 與 --keep-remote 不可同時指定"));
+                        }
+                        choice = Some(ConflictChoice::KeepRemote);
+                    }
+                    "--expected-latest" => {
+                        expected_latest = Some(take_val(rest, &mut i, "--expected-latest", inline)?.to_string());
+                    }
+                    other if other.starts_with('-') => {
+                        return Err(CliError::usage(format!(
+                            "`savehub conflict resolve` 不認識參數「{other}」"
+                        )));
+                    }
+                    pos => {
+                        if game.is_none() {
+                            game = Some(pos.to_string());
+                        } else if conflict_id.is_none() {
+                            conflict_id = Some(pos.to_string());
+                        } else {
+                            return Err(CliError::usage(format!(
+                                "`savehub conflict resolve` 多餘的位置參數「{pos}」"
+                            )));
+                        }
+                    }
+                }
+                i += 1;
+            }
+            let game = game.ok_or_else(|| {
+                CliError::usage(
+                    "用法：savehub conflict resolve <遊戲> [<衝突 ID>] [--keep-local | --keep-remote] [--expected-latest <ID>] [--yes]",
+                )
+            })?;
+            Ok(ConflictCommand::Resolve {
+                game,
+                conflict_id,
+                choice,
+                expected_latest,
+            })
+        }
+        other => Err(CliError::usage(format!(
+            "未知的 conflict 子命令「{other}」。可用：list、show、resolve"
+        ))),
+    }
+}
+
+fn parse_watch(args: &[String]) -> Result<Command, CliError> {
+    let mut games = Vec::new();
+    let mut interval_secs = 5u64;
+    let mut debounce_secs = 10u64;
+    let mut poll_secs = 60u64;
+    let mut once = false;
+    let mut include_disabled = false;
+    let mut i = 0;
+    while i < args.len() {
+        let (flag, inline) = split_flag(&args[i]);
+        match flag {
+            "--interval" => {
+                let raw = take_val(args, &mut i, "--interval", inline)?;
+                interval_secs = parse_positive_u64(raw, "--interval", 1)?;
+            }
+            "--debounce" => {
+                let raw = take_val(args, &mut i, "--debounce", inline)?;
+                debounce_secs = parse_positive_u64(raw, "--debounce", 0)?;
+            }
+            "--poll" => {
+                let raw = take_val(args, &mut i, "--poll", inline)?;
+                poll_secs = parse_positive_u64(raw, "--poll", 5)?;
+            }
+            "--once" => once = true,
+            "--include-disabled" => include_disabled = true,
+            other if other.starts_with('-') => {
+                return Err(CliError::usage(format!("`savehub watch` 不認識參數「{other}」")));
+            }
+            pos => games.push(pos.to_string()),
+        }
+        i += 1;
+    }
+    Ok(Command::Watch {
+        games,
+        interval_secs,
+        debounce_secs,
+        poll_secs,
+        once,
+        include_disabled,
+    })
+}
+
+fn parse_kind(raw: &str) -> Result<Kind, CliError> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "file" | "f" => Ok(Kind::File),
+        "directory" | "dir" | "d" => Ok(Kind::Directory),
+        other => Err(CliError::usage(format!(
+            "不支援的目標類型「{other}」，請指定 file 或 directory"
+        ))),
+    }
+}
+
+fn parse_bool(raw: &str, flag: &str) -> Result<bool, CliError> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "true" | "1" | "yes" | "on" => Ok(true),
+        "false" | "0" | "no" | "off" => Ok(false),
+        _ => Err(CliError::usage(format!("{flag} 必須為 true 或 false"))),
+    }
+}
+
+fn parse_positive_u64(raw: &str, flag: &str, min: u64) -> Result<u64, CliError> {
+    let val = raw
+        .parse::<u64>()
+        .map_err(|_| CliError::usage(format!("{flag} 必須為非負整數（秒）")))?;
+    if val < min {
+        return Err(CliError::usage(format!("{flag} 不可小於 {min} 秒")));
+    }
+    Ok(val)
+}
+
+/// 依 OpenAPI `SyncTargetKey` 規則驗證：`^[a-z0-9][a-z0-9_-]{0,63}$`。
+pub fn validate_target_key(key: &str) -> Result<(), CliError> {
+    let mut chars = key.chars();
+    let first_ok = chars
+        .next()
+        .is_some_and(|c| c.is_ascii_lowercase() || c.is_ascii_digit());
+    let rest_ok = chars.all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_' || c == '-');
+    if !first_ok || !rest_ok || key.len() > 64 {
+        return Err(CliError::usage(format!(
+            "目標 key「{key}」格式錯誤：必須為 1-64 字元，以小寫英文或數字開頭，僅允許小寫英文、數字、- 與 _"
+        )));
+    }
+    Ok(())
+}
+
+/// 輸出主說明或各子命令的詳細說明。
+pub fn help_text(topic: Option<&str>) -> &'static str {
+    match topic.map(str::trim) {
+        None | Some("") => MAIN_HELP,
+        Some("login") => HELP_LOGIN,
+        Some("logout") => HELP_LOGOUT,
+        Some("status") | Some("whoami") => HELP_STATUS,
+        Some("password") => HELP_PASSWORD,
+        Some("device") | Some("device list") | Some("device revoke") => HELP_DEVICE,
+        Some("storage") => HELP_STORAGE,
+        Some("game")
+        | Some("game add")
+        | Some("game list")
+        | Some("game delete")
+        | Some("game restore")
+        | Some("game options")
+        | Some("game retention") => HELP_GAME,
+        Some("target")
+        | Some("target add")
+        | Some("target list")
+        | Some("target bind")
+        | Some("target unbind")
+        | Some("target rules")
+        | Some("target remove") => HELP_TARGET,
+        Some("sync") => HELP_SYNC,
+        Some("upload") => HELP_UPLOAD,
+        Some("pull") => HELP_PULL,
+        Some("history") => HELP_HISTORY,
+        Some("backup") | Some("backup list") | Some("backup pin") => HELP_BACKUP,
+        Some("restore") => HELP_RESTORE,
+        Some("publish") => HELP_PUBLISH,
+        Some("pin") => HELP_PIN,
+        Some("conflict")
+        | Some("conflict list")
+        | Some("conflict show")
+        | Some("conflict resolve") => HELP_CONFLICT,
+        Some("watch") => HELP_WATCH,
+        _ => MAIN_HELP,
+    }
+}
+
+const MAIN_HELP: &str = "\
+SaveHub Linux CLI — 個人自架遊戲存檔同步管理工具
+
+用法：
+  savehub [全域選項] <命令> [參數...]
+
+全域選項：
+  --data-dir <目錄>     指定本機狀態目錄（預設 $SAVEHUB_DATA_DIR、$XDG_DATA_HOME/savehub 或 ~/.local/share/savehub）
+  --json                以 JSON 格式輸出結果
+  -y, --yes             確認一般提示（不自動跳過衝突、首次連結或清空保護）
+  -h, --help            顯示說明
+  -V, --version         顯示版本
+
+帳號與裝置：
+  login                 登入自架 SaveHub 伺服器（HTTPS；密碼僅支援互動輸入或 --password-stdin）
+  logout                登出目前裝置並清除本機 refresh token
+  status [<遊戲>]       檢視登入狀態、資料目錄與遊戲同步概況（別名：whoami）
+  password              修改帳號密碼（其他裝置會立即登出）
+  device list|revoke    列出或撤銷已登入裝置
+  storage               檢視伺服器儲存空間狀態
+
+遊戲與同步目標：
+  game add|list|delete|restore|options|retention
+                        管理遊戲、本機備份與自動同步選項、伺服器保留策略
+  target add|list|bind|unbind|rules|remove
+                        管理遊戲的檔案與目錄同步目標、本機綁定與過濾規則
+
+同步、歷史與還原：
+  upload [<遊戲>]       執行三方同步上傳本機變更（--from-held 可上傳還原後的存檔）
+  pull [<遊戲>]         執行三方同步拉取遠端更新（--use-remote 可改回伺服器最新版）
+  sync [<遊戲>]         雙向三方同步並處理首次連結或衝突
+  history <遊戲>        檢視伺服器 snapshot 版本歷史
+  backup list|pin       管理本機還原前自動備份
+  restore <遊戲> ...    還原歷史版本或本機備份（預設僅影響本機，還原前自動備份）
+  publish <遊戲> <ID>   將歷史 snapshot 發布為新的伺服器最新版
+  pin <Snapshot ID>     釘選或取消釘選伺服器 snapshot
+  conflict list|show|resolve
+                        檢視並解決跨裝置衝突（顯示雙方時間與裝置，高亮伺服器最新版）
+  watch [<遊戲>...]     前景監看本機變更並定時輪詢伺服器自動同步（不含 daemon）
+
+退出碼：
+  0 成功 | 1 一般錯誤 | 2 參數錯誤 | 3 需使用者選擇或確認 | 4 離線/網路失敗 | 5 未登入或憑證失效
+
+使用 `savehub <命令> --help` 查看各命令詳細用法。";
+
+const HELP_LOGIN: &str = "\
+用法：
+  savehub login [--server <URL>] [--username <帳號>] [--device-name <名稱>]
+                [--password-stdin] [--token-store auto|secret-service|file]
+
+說明：
+  登入自架 SaveHub 伺服器並取得裝置 session。非本機位址必須使用 https://。
+  基於安全原則，不接受 --password 命令列參數；密碼一律以終端機無回顯輸入，
+  或搭配 --password-stdin 由標準輸入傳入（例如從密碼管理器管線傳入）。
+
+憑證儲存（--token-store / SAVEHUB_TOKEN_STORE）：
+  auto            預設：優先使用系統 Secret Service（secret-tool），不可用時拒絕靜默明文落盤
+  secret-service  強制使用 Freedesktop Secret Service
+  file            明確同意在無桌面環境下以 0600 權限檔案保存 refresh token 於本機資料目錄";
+
+const HELP_LOGOUT: &str = "\
+用法：
+  savehub logout [--yes]
+
+說明：
+  通知伺服器撤銷目前 session 並清除本機保存的 refresh token。
+  本機遊戲存檔與備份不會被刪除。";
+
+const HELP_STATUS: &str = "\
+用法：
+  savehub status [<遊戲 ID 或名稱>]
+
+說明：
+  顯示伺服器位址、登入帳號、裝置名稱、Linux 資料目錄、憑證後端與各遊戲同步狀態。
+  離線時仍會顯示本機資料庫中的已綁定路徑與待處理狀態。";
+
+const HELP_PASSWORD: &str = "\
+用法：
+  savehub password
+
+說明：
+  互動式無回顯輸入目前密碼與新密碼（至少 8 字元）。
+  修改成功後，其他裝置會立即登出，目前裝置維持登入。";
+
+const HELP_DEVICE: &str = "\
+用法：
+  savehub device list
+  savehub device revoke <裝置 ID> [--yes]
+
+說明：
+  檢視或撤銷帳號下已登入的裝置。撤銷後該裝置立即登出，本機存檔與歷史 snapshot 仍保留。";
+
+const HELP_STORAGE: &str = "\
+用法：
+  savehub storage
+
+說明：
+  顯示伺服器端 NAS 儲存空間使用量、剩餘空間與健康狀態（ok / low_space / unavailable）。";
+
+const HELP_GAME: &str = "\
+用法：
+  savehub game add <遊戲名稱>
+  savehub game list [--deleted]
+  savehub game delete <遊戲> [--yes]
+  savehub game restore <已刪除遊戲 ID>
+  savehub game options <遊戲> [--auto-sync true|false] [--backup-keep 1..100]
+  savehub game retention <遊戲> [--max-snapshots 1..1000] [--keep-daily-days 0..365]
+
+說明：
+  <遊戲> 可輸入完整 UUID、唯一 UUID 前綴或完整遊戲名稱。
+  刪除遊戲採軟刪除（預設 7 天寬限期內可用 game restore 救回），不會刪除本機存檔。";
+
+const HELP_TARGET: &str = "\
+用法：
+  savehub target add <遊戲> --key <名稱> --kind <file|directory> --path <本機路徑>
+  savehub target list <遊戲>
+  savehub target bind <遊戲> <目標> --path <本機路徑>
+  savehub target unbind <遊戲> <目標> [--yes]
+  savehub target rules <遊戲> <目標> [--include <glob>...] [--exclude <glob>...]
+                       [--clear-include] [--clear-exclude]
+  savehub target remove <遊戲> <目標> [--yes]
+
+說明：
+  --key 僅允許小寫英文、數字、- 與 _（開頭須為小寫英文或數字），供跨裝置對應同一份存檔。
+  新增 --exclude 規則只會停止同步符合的檔案，絕不刪除既有本機檔案。";
+
+const HELP_SYNC: &str = "\
+用法：
+  savehub sync [<遊戲> | --all] [--choose local|remote] [--recover-remote]
+               [--confirm-empty-token <TOKEN>] [--interrupted keep|restore] [--yes]
+
+說明：
+  以共用核心執行安全三方比對同步；省略遊戲時同步所有本機已綁定的遊戲。
+  - 首次連結且雙方不同：顯示檔案差異並要求以 --choose local|remote（或互動確認）決定。
+  - 雙方皆有變更：上傳本機版本供保留並回報衝突（退出碼 3），不覆蓋任一方。
+  - 本機目標為空而遠端仍有檔案：回傳綁定當時狀態的確認 token；可用 --recover-remote 安全取回，
+    或明確傳入 `--confirm-empty-token <TOKEN>`（若內容或遠端已變更，token 會自動失效）。
+  - 替換中斷且混入其他變更（Interrupted）：暫停同步，請檢視差異後以 `--interrupted restore`
+    改回中斷前備份／伺服器最新版，或以 `--interrupted keep` 確認沿用目前存檔繼續同步。";
+
+const HELP_UPLOAD: &str = "\
+用法：
+  savehub upload [<遊戲> | --all] [--from-held] [--choose local]
+                 [--confirm-empty-token <TOKEN>] [--keep-interrupted] [--yes]
+
+說明：
+  以共用核心三方同步流程上傳本機存檔變更。
+  - 若遊戲處於本機還原後的保留狀態（Held），加上 --from-held 可將目前本機存檔上傳為新版本。
+  - 若為首次連結且雙方內容不同，加上 --choose local 可明確選擇以本機內容為準。
+  - 清空保護需傳入 `--confirm-empty-token <TOKEN>`（禁止無條件布林確認）。
+  - 中斷復原後若確認沿用目前存檔，可加上 `--keep-interrupted`。";
+
+const HELP_PULL: &str = "\
+用法：
+  savehub pull [<遊戲> | --all] [--use-remote] [--choose remote]
+               [--restore-interrupted] [--yes]
+
+說明：
+  以共用核心三方同步流程拉取遠端最新存檔（寫入前自動備份本機）。
+  - 加上 --use-remote 可在還原保留狀態（Held）或空目標保護時，備份本機後改回伺服器最新版。
+  - 加上 --choose remote 可在首次連結時選擇改用伺服器版本。
+  - 加上 --restore-interrupted 可於中斷復原暫停時改回中斷前備份或伺服器最新版。";
+
+const HELP_HISTORY: &str = "\
+用法：
+  savehub history <遊戲> [--page <頁碼>] [--all]
+
+說明：
+  由新到舊列出伺服器上的 snapshot 歷史，標示最新版、已釘選、最後存檔時間、上傳時間與裝置名稱。";
+
+const HELP_BACKUP: &str = "\
+用法：
+  savehub backup list <遊戲>
+  savehub backup pin <備份 ID> [--unpin]
+
+說明：
+  列出或釘選本機在下載/還原前自動建立的備份；已釘選備份不會因數量上限被自動清理。";
+
+const HELP_RESTORE: &str = "\
+用法：
+  savehub restore <遊戲> (--snapshot <ID> | --backup <ID> | <Snapshot ID>)
+                  [--dry-run] [--publish] [--yes]
+
+說明：
+  先預覽檔案差異並確認本機內容未變，備份目前本機存檔後再套用目標版本。
+  - 預設只還原到本機（不改動伺服器最新版與其他裝置）。
+  - --dry-run 僅顯示差異不寫入磁碟。
+  - --publish（僅限 snapshot）將指定版本同時發布為新的伺服器最新版，其他裝置會跟進。";
+
+const HELP_PUBLISH: &str = "\
+用法：
+  savehub publish <遊戲> <Snapshot ID> [--expected-latest <ID>] [--yes]
+
+說明：
+  將指定的歷史 snapshot 發布為伺服器最新完成版本，不需重新上傳 blob，所有裝置會跟進。";
+
+const HELP_PIN: &str = "\
+用法：
+  savehub pin <Snapshot ID> [--unpin]
+
+說明：
+  釘選或取消釘選伺服器上的 snapshot；釘選版本不會被保留策略自動清除。";
+
+const HELP_CONFLICT: &str = "\
+用法：
+  savehub conflict list [<遊戲>]
+  savehub conflict show <遊戲> [<衝突 ID>]
+  savehub conflict resolve <遊戲> [<衝突 ID>] [--keep-local | --keep-remote]
+                           [--expected-latest <ID>] [--yes]
+
+說明：
+  檢視或解決跨裝置同步衝突。系統會顯示雙方最後存檔時間、上傳時間、裝置名稱與差異，
+  並高亮標示伺服器最新版，絕不依時間戳記自動覆蓋。";
+
+const HELP_WATCH: &str = "\
+用法：
+  savehub watch [<遊戲>...] [--interval <秒>] [--debounce <秒>] [--poll <秒>]
+                [--once] [--include-disabled]
+
+選項：
+  --interval <秒>      本機檔案中繼資料掃描間隔（預設 5 秒，最少 1 秒）
+  --debounce <秒>      偵測到存檔變動後的靜止等待時間（預設 10 秒）
+  --poll <秒>          遠端伺服器輪詢間隔（預設 60 秒，最少 5 秒）
+  --once               執行單輪檢查與同步後立即結束
+  --include-disabled   一併監看本機關閉 auto_sync 的遊戲
+
+說明：
+  於前景監看本機已綁定存檔路徑並定時輪詢伺服器，遇到衝突、首次連結或空目標保護時會暫停該遊戲並提示。
+  按 Ctrl-C 或送出 SIGTERM 會等待目前同步動作安全結束後退出。
+  常駐 daemon（savehubd）與 systemd user service 將於後期實作。";
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn parse(args: &[&str]) -> Result<Invocation, CliError> {
+        parse_args(args.iter().copied())
+    }
+
+    #[test]
+    fn rejects_password_on_command_line_everywhere() {
+        for case in [
+            vec!["login", "--password", "secret"],
+            vec!["login", "--password=secret"],
+            vec!["login", "-p", "secret"],
+            vec!["login", "-psecret"],
+            vec!["password", "--pass", "12345678"],
+            vec!["--passwd=abc", "login"],
+        ] {
+            let err = parse(&case).unwrap_err();
+            assert_eq!(err.code, exit_code::USAGE, "{case:?}");
+            assert!(err.message.contains("禁止透過命令列參數傳遞密碼"));
+        }
+    }
+
+    #[test]
+    fn rejects_unconditional_confirm_empty_flag_and_accepts_token() {
+        for case in [vec!["sync", "g1", "--confirm-empty"], vec!["upload", "g1", "--confirm-empty"]] {
+            let err = parse(&case).unwrap_err();
+            assert_eq!(err.code, exit_code::USAGE, "{case:?}");
+        }
+        assert!(parse(&["sync", "--all", "--confirm-empty-token", "abc"]).is_err());
+        assert!(matches!(
+            parse(&["sync", "g1", "--confirm-empty-token", "tok123"]).unwrap().command,
+            Command::Sync { confirm_empty_token: Some(ref t), .. } if t == "tok123"
+        ));
+        assert!(matches!(
+            parse(&["sync", "g1", "--interrupted", "keep"]).unwrap().command,
+            Command::Sync { interrupted: Some(InterruptedAction::KeepCurrent), .. }
+        ));
+        assert!(matches!(
+            parse(&["sync", "g1", "--interrupted", "restore"]).unwrap().command,
+            Command::Sync { interrupted: Some(InterruptedAction::RestoreSafe), .. }
+        ));
+        assert!(matches!(
+            parse(&["upload", "g1", "--keep-interrupted"]).unwrap().command,
+            Command::Upload { keep_interrupted: true, .. }
+        ));
+        assert!(matches!(
+            parse(&["pull", "g1", "--restore-interrupted"]).unwrap().command,
+            Command::Pull { restore_interrupted: true, .. }
+        ));
+    }
+
+    #[test]
+    fn parses_global_options_before_or_after_subcommand() {
+        let inv = parse(&["--data-dir", "/tmp/sh", "game", "add", "Hollow Knight", "--json"]).unwrap();
+        assert_eq!(inv.global.data_dir, Some(PathBuf::from("/tmp/sh")));
+        assert!(inv.global.json);
+        assert_eq!(
+            inv.command,
+            Command::Game(GameCommand::Add {
+                name: "Hollow Knight".into()
+            })
+        );
+    }
+
+    #[test]
+    fn parses_all_plan_commands() {
+        assert!(matches!(
+            parse(&["login", "--server", "https://sh.example", "--username", "amy", "--password-stdin", "--token-store", "file"]).unwrap().command,
+            Command::Login { password_stdin: true, token_store: Some(TokenStorePreference::File), .. }
+        ));
+        assert!(matches!(
+            parse(&["target", "add", "g1", "--key", "save", "--kind", "dir", "--path", "/saves/g1"]).unwrap().command,
+            Command::Target(TargetCommand::Add { kind: Kind::Directory, .. })
+        ));
+        assert!(matches!(
+            parse(&["upload", "g1", "--from-held"]).unwrap().command,
+            Command::Upload { from_held: true, .. }
+        ));
+        assert!(matches!(
+            parse(&["pull", "g1", "--use-remote"]).unwrap().command,
+            Command::Pull { use_remote: true, .. }
+        ));
+        assert!(matches!(
+            parse(&["restore", "g1", "--snapshot", "s1", "--dry-run"]).unwrap().command,
+            Command::Restore { source: RestoreSource::Snapshot(_), dry_run: true, publish: false, .. }
+        ));
+        assert!(matches!(
+            parse(&["history", "g1", "--page", "2"]).unwrap().command,
+            Command::History { page: 2, all_pages: false, .. }
+        ));
+        assert!(matches!(
+            parse(&["conflict", "resolve", "g1", "--keep-remote"]).unwrap().command,
+            Command::Conflict(ConflictCommand::Resolve { choice: Some(ConflictChoice::KeepRemote), .. })
+        ));
+        assert!(matches!(
+            parse(&["watch", "g1", "--interval", "2", "--debounce", "4", "--poll", "30", "--once"]).unwrap().command,
+            Command::Watch { interval_secs: 2, debounce_secs: 4, poll_secs: 30, once: true, .. }
+        ));
+    }
+
+    #[test]
+    fn validates_target_keys_per_openapi() {
+        assert!(validate_target_key("save").is_ok());
+        assert!(validate_target_key("slot_1-a").is_ok());
+        for bad in ["", "Save", "-save", "_save", "a/b", "a.b", &"a".repeat(65)] {
+            assert!(validate_target_key(bad).is_err(), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn backup_restore_disallows_publish() {
+        let err = parse(&["restore", "g1", "--backup", "b1", "--publish"]).unwrap_err();
+        assert_eq!(err.code, exit_code::USAGE);
+    }
+}
