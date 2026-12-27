@@ -1,4 +1,4 @@
-export type Child = Node | string | null | false | undefined;
+type Child = Node | string | null | false | undefined;
 type Props = Record<string, string | number | boolean | EventListener | undefined>;
 
 /** 建立元素。文字一律成為文字節點，檔名與裝置名稱不會被當成 HTML。 */
