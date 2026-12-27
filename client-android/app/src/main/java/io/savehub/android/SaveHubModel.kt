@@ -9,6 +9,7 @@ import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.job
 import kotlinx.coroutines.sync.withLock
@@ -49,6 +50,7 @@ class SaveHubModel(application: Application) : AndroidViewModel(application) {
   private var library: Library? = null
   private val current get() = checkNotNull(library)
 
+  val transfer = api.transfer.asStateFlow()
   var screen by mutableStateOf(Screen())
     private set
 
@@ -62,7 +64,8 @@ class SaveHubModel(application: Application) : AndroidViewModel(application) {
   private fun recoveryScreen(job: RestoreJob) =
     Screen(account = current.account, root = job.root, pending = job)
 
-  private fun action(label: String, recovery: Boolean = false, work: (Screen) -> Screen) {
+  // transfer 表示這項操作會收發存檔，需要進度、取消，以及大量傳輸時的前景服務。
+  private fun action(label: String, recovery: Boolean = false, transfer: Boolean = false, work: (Screen) -> Screen) {
     if (screen.busy != null) return
     val before = screen.copy(message = null, review = null, restore = null)
     screen = before.copy(busy = label)
@@ -71,7 +74,13 @@ class SaveHubModel(application: Application) : AndroidViewModel(application) {
         operations.withLock {
           try {
             val job = library?.dao?.pending()
-            if (job != null && !recovery) recoveryScreen(job) else work(before)
+            when {
+              job != null && !recovery -> recoveryScreen(job)
+              transfer -> api.track(Transfer(label) {
+                if (it.progress.value.total > LARGE_TRANSFER) TransferWorker.start(getApplication())
+              }) { work(before) }
+              else -> work(before)
+            }
           } catch (cancelled: CancellationException) {
             throw cancelled
           } catch (e: Exception) {
@@ -247,7 +256,7 @@ class SaveHubModel(application: Application) : AndroidViewModel(application) {
     cached(review.scan.game.id).copy(scan = review.scan, review = review)
   }
 
-  fun upload(review: Review) = action("複查並上傳存檔") {
+  fun upload(review: Review) = action("複查並上傳存檔", transfer = true) {
     try {
       uploader().submit(review)
     } catch (e: ApiError) {
@@ -258,7 +267,7 @@ class SaveHubModel(application: Application) : AndroidViewModel(application) {
     updated.copy(message = updated.message ?: "已同步至伺服器")
   }
 
-  fun repairMissing() = action("檢查並補傳遺失存檔") { state ->
+  fun repairMissing() = action("檢查並補傳遺失存檔", transfer = true) { state ->
     val game = checkNotNull(state.game)
     val message = try {
       MissingRepair(current, api, documents()).repair(game)
@@ -372,7 +381,7 @@ class SaveHubModel(application: Application) : AndroidViewModel(application) {
     updated.copy(message = listOfNotNull(message, updated.message).joinToString("\n"))
   }
 
-  fun restore(plan: RestorePlan) = action("驗證檔案、備份並套用版本") {
+  fun restore(plan: RestorePlan) = action("驗證檔案、備份並套用版本", transfer = true) {
     val result = Restore(current, api, documents()).apply(plan)
     cached(plan.scan.game.id).copy(message = result)
   }
