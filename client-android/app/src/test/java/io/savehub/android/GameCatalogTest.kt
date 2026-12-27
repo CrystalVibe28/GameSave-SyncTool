@@ -366,6 +366,12 @@ class GameCatalogTest {
     assertTrue(okPathMissingMarker.gameWarnings.isNotEmpty())
     assertTrue(okPathMissingMarker.gameNameError == null)
 
+    // 選單濾掉封存的遊戲後，仍要提醒同名並說明須先解封。
+    val archivedSameName = planCatalogTargets("GameA", targets, setOf("save"))
+      .withInspection(emptyMap(), choice, listOf(CatalogExistingGame("g1", "same name", archived = true)))
+    assertEquals(2, archivedSameName.gameWarnings.size)
+    assertTrue("解封" in archivedSameName.gameWarnings.last())
+
     val blankName = planCatalogTargets("GameA", targets, setOf("save"))
       .withInspection(emptyMap(), CatalogGameChoice.NewGame("   "), existingGames)
     assertFalse(blankName.canConfirm)
