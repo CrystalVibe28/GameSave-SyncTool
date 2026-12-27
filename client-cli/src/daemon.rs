@@ -28,7 +28,8 @@ use crate::watch::{self, TerminalSink, WatchConfig, WatchControl};
 
 const MAX_REQUEST: u64 = 64 * 1024;
 const IO_TIMEOUT: Duration = Duration::from_secs(5);
-const STOP_TIMEOUT: Duration = Duration::from_secs(120);
+/// 與 `savehubd.service` 的 `TimeoutStopSec` 一致。
+const STOP_TIMEOUT: Duration = Duration::from_secs(240);
 /// 遊戲連續寫檔時合併喚醒，避免反覆掃描。
 /// shortcut: 檔案目標會監看整個所在目錄，該目錄很忙碌時最多每 2 秒掃描一次；造成負擔時再依檔名過濾
 const WAKE_GAP: Duration = Duration::from_secs(2);

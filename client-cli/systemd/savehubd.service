@@ -13,8 +13,9 @@ RestartSec=60
 RestartSteps=5
 RestartMaxDelaySec=30min
 RestartPreventExitStatus=2
-# 等目前的同步結束；逾時被強制結束時，下次啟動會從中斷處復原
-TimeoutStopSec=120
+# 等目前的同步結束；逾時被強制結束時，下次啟動會從中斷處復原。
+# 須長於換發 token 的網路逾時（合計約 205 秒），否則可能遺失新 token 而要重新登入
+TimeoutStopSec=240
 NoNewPrivileges=yes
 
 [Install]
