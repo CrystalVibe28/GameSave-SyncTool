@@ -94,6 +94,10 @@
 | `user_created` | `savehub-api user create` | `user_id` |
 | `password_reset` | `savehub-api user reset-password` | `user_id` |
 | `password_changed` | `POST /api/v1/auth/password` | `user_id`, `device_id` |
+| `user_quota_updated`／`user_quota_cleared` | `savehub-api user set-quota`、`user clear-quota` | `user_id`, `quota_bytes`（僅 `updated`） |
+| `game_catalog_submitted` | `POST /api/v1/game-catalog/submissions` | `user_id`, `device_id`, `submission_id` |
+| `game_catalog_approved`／`game_catalog_rejected` | `savehub-api catalog approve`、`reject` | `submission_id`；`approved` 另有 `entry_id`, `outcome` |
+| `game_catalog_imported` | `savehub-api catalog import` | `on_conflict`, `upstream_revision`, `inserted`, `updated`, `skipped` |
 | `device_registered` | 新裝置首次登入建立裝置紀錄 | `user_id`, `device_id`, `platform` |
 | `login` | `POST /api/v1/auth/login` | `user_id`, `device_id` |
 | `device_revoked` | `DELETE /api/v1/devices/{deviceId}` | `user_id`, `device_id` |
