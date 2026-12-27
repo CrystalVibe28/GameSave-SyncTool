@@ -1321,6 +1321,116 @@ fn publish_refused_while_archived_keeps_an_earlier_unanswered_one() {
     assert_eq!((one.latest(), one.read("a").as_str()), (published, "1"));
 }
 
+/// 只供補傳使用的假 server：最新版缺少所有 blob，收到第一個上傳後遊戲就被封存。回傳網址與收到的上傳次數。
+fn archived_after_first_upload(save: &Path, entries: &[FileEntry]) -> (String, Arc<Mutex<usize>>) {
+    let now = Timestamp::now();
+    let mut latest = json!({
+        "id": "s", "deviceId": "d", "deviceName": "one", "status": "completed", "pinned": false,
+        "fileCount": entries.len(), "totalBytes": 0, "createdAt": now, "completedAt": now,
+    });
+    let game = json!({
+        "id": "g", "name": "game", "configVersion": 1, "latest": latest,
+        "openConflictCount": 0, "hasMissingBlobs": true,
+    });
+    let files = entries.iter().map(|e| {
+        let mut file = serde_json::to_value(e).unwrap();
+        file["targetKey"] = json!("save");
+        file
+    });
+    latest["manifest"] = json!({ "entries": files.collect::<Vec<_>>() });
+    latest["gameId"] = json!("g");
+    latest["targetKeys"] = json!(["save"]);
+    let targets = json!({ "syncTargets": [{
+        "id": "t", "key": "save", "kind": "directory", "includePatterns": [], "excludePatterns": [],
+        "bindings": [{ "deviceId": "d", "localPathHint": save, "linked": true }],
+    }] });
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let uploads = Arc::new(Mutex::new(0));
+    let count = uploads.clone();
+    thread::spawn(move || {
+        for client in listener.incoming() {
+            let mut client = client.unwrap();
+            let mut reader = BufReader::new(client.try_clone().unwrap());
+            let mut first = String::new();
+            if reader.read_line(&mut first).unwrap() == 0 {
+                continue;
+            }
+            let mut length = 0;
+            loop {
+                let mut line = String::new();
+                reader.read_line(&mut line).unwrap();
+                if let Some(value) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+                    length = value.trim().parse().unwrap();
+                }
+                if line.trim().is_empty() {
+                    break;
+                }
+            }
+            reader.read_exact(&mut vec![0; length]).unwrap();
+            let mut uploads = count.lock().unwrap();
+            let route = first.rsplit_once(' ').unwrap().0.replace("/api/v1", "");
+            let (status, body) = match route.as_str() {
+                "POST /auth/refresh" => (
+                    "200 OK",
+                    json!({ "accessToken": "a", "refreshToken": "r", "expiresIn": 3600 }).to_string(),
+                ),
+                "GET /games/g" => {
+                    let mut game = game.clone();
+                    game["archivedAt"] = json!((*uploads > 0).then_some(now));
+                    ("200 OK", game.to_string())
+                }
+                "GET /games/g/sync-targets" => ("200 OK", targets.to_string()),
+                "GET /snapshots/s" => ("200 OK", latest.to_string()),
+                put if put.starts_with("PUT /blobs/") => {
+                    *uploads += 1;
+                    ("204 No Content", String::new())
+                }
+                _ => ("404 Not Found", String::new()),
+            };
+            // 204 不可帶 Content-Length
+            let length = match status {
+                "204 No Content" => String::new(),
+                _ => format!("Content-Length: {}\r\n", body.len()),
+            };
+            let head = format!("HTTP/1.1 {status}\r\nConnection: close\r\nContent-Type: application/json\r\n{length}\r\n");
+            let _ = client.write_all((head + &body).as_bytes());
+        }
+    });
+    (url, uploads)
+}
+
+#[test]
+fn repairing_missing_blobs_stops_once_archived() {
+    let dir = tempfile::tempdir().unwrap();
+    let save = dir.path().join("save");
+    fs::create_dir(&save).unwrap();
+    for name in ["a", "b", "c"] {
+        fs::write(save.join(name), name).unwrap();
+    }
+    let target = Target {
+        id: "t".into(),
+        key: "save".into(),
+        kind: Kind::Directory,
+        path: save.clone(),
+        rules: Rules::new(&[], &[]).unwrap(),
+    };
+    let entries = scan(&target, &mut HashCache::new()).unwrap();
+    let (url, uploads) = archived_after_first_upload(&save, &entries);
+
+    let store = Store::open(&dir.path().join("client.db")).unwrap();
+    store.set_setting("device_id", "d").unwrap();
+    store.set_path("g", "t", save.to_str().unwrap(), "{}").unwrap();
+    store.set_target("t", "{}", Some(&entries)).unwrap();
+    store.set_base_id("g", "s").unwrap();
+    store.set_config_version("g", 1).unwrap();
+    let tokens = Memory(Mutex::new(Some("x".into())));
+    let engine = Engine::new(store, Api::new(url, Box::new(tokens)), Box::new(|| {}));
+    assert_eq!(engine.sync("g").unwrap(), Status::Archived { pending: false });
+    assert_eq!(*uploads.lock().unwrap(), 1);
+}
+
 #[test]
 fn exports_cannot_land_in_any_synced_location() {
     let dir = tempfile::tempdir().unwrap();

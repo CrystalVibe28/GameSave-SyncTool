@@ -1012,6 +1012,10 @@ impl Engine {
         let total = sources.len();
         let mut in_progress = false;
         for (done, (hash, (target, entry))) in sources.into_iter().enumerate() {
+            // blob 上傳不屬於任何遊戲，server 不會因封存而拒絕；補傳可能很久，每個檔案前都要重查
+            if self.api.game(&game.id)?.is_archived() {
+                return Ok(self.archived_status(&game.id));
+            }
             self.set_status(&game.id, Status::Syncing { done, total });
             if let Err(e) = self.api.upload(hash, &target.resolve(&entry.path), entry.size, REPAIR_CHUNK) {
                 // 另一台裝置正在補同一個 blob 不算同步失敗；不進錯誤退避，交給最後的旗標重讀判斷
