@@ -100,16 +100,21 @@ func (s *Server) RunCleanup(ctx context.Context) {
 }
 
 func (s *Server) Cleanup(ctx context.Context) error {
-	if _, err := s.db.Exec(ctx, `UPDATE snapshots SET status = 'failed' WHERE status = 'pending' AND expires_at < now()`); err != nil {
+	// 一次鎖定多列 pending 時一律依 id 順序，才不會與 extendPendingSnapshots 互相死結；等到鎖之後會重查條件，剛延長的不受影響
+	tag, err := s.db.Exec(ctx, `WITH expired AS MATERIALIZED (
+			SELECT id FROM snapshots WHERE status = 'pending' AND expires_at < now() ORDER BY id FOR NO KEY UPDATE)
+		UPDATE snapshots s SET status = 'failed' FROM expired e WHERE s.id = e.id`)
+	if err != nil {
 		return err
 	}
+	s.recordSnapshotsExpired(tag.RowsAffected())
 	// 失敗的 snapshot 多留一個 TTL，讓 client 重試時能得到明確結果
 	if _, err := s.db.Exec(ctx, `DELETE FROM snapshots WHERE status = 'failed' AND expires_at < now() - $1::interval`, pendingTTL); err != nil {
 		return err
 	}
 
 	// 每日一版會隨時間過期，因此要定期重算
-	rows, err := s.db.Query(ctx, `SELECT id, user_id FROM games WHERE deleted_at IS NULL`)
+	rows, err := s.db.Query(ctx, `SELECT id, user_id FROM games WHERE deleted_at IS NULL AND archived_at IS NULL`)
 	if err != nil {
 		return err
 	}
@@ -119,24 +124,28 @@ func (s *Server) Cleanup(ctx context.Context) error {
 		return err
 	}
 	for _, g := range games {
-		err := s.tx(ctx, func(tx pgx.Tx) error {
-			if _, err := lockGame(ctx, tx, g.User, g.ID); err != nil {
+		var trashed, purged []deletedSnapshot
+		err := s.tx(ctx, func(tx pgx.Tx) (err error) {
+			if _, err = lockGame(ctx, tx, g.User, g.ID); err != nil {
 				return err
 			}
-			return applyRetention(ctx, tx, g.ID)
+			if trashed, err = applyRetention(ctx, tx, g.ID); err != nil {
+				return err
+			}
+			// 必須持有遊戲鎖才刪除，否則會清掉剛封存的遊戲的版本
+			purged, err = collect[deletedSnapshot](ctx, tx, `DELETE FROM snapshots WHERE game_id = $1 AND deleted_at < now() - make_interval(days => $2)
+				RETURNING id, user_id, game_id, 'grace_expired'::text`, g.ID, s.cfg.GraceDays)
+			return err
 		})
-		if err != nil && !errors.Is(err, errGameNotFound) {
+		if err != nil && !errors.Is(err, errGameNotFound) && !errors.Is(err, errGameArchived) {
 			return err
 		}
+		s.recordSnapshotsDeleted("trashed", trashed)
+		s.recordSnapshotsDeleted("purged", purged)
 	}
 
-	for _, sql := range []string{
-		`DELETE FROM snapshots WHERE deleted_at < now() - make_interval(days => $1)`,
-		`DELETE FROM games WHERE deleted_at < now() - make_interval(days => $1)`,
-	} {
-		if _, err := s.db.Exec(ctx, sql, s.cfg.GraceDays); err != nil {
-			return err
-		}
+	if _, err := s.db.Exec(ctx, `DELETE FROM games WHERE deleted_at < now() - make_interval(days => $1)`, s.cfg.GraceDays); err != nil {
+		return err
 	}
 	return s.collectBlobs(ctx)
 }
@@ -150,6 +159,7 @@ func (s *Server) collectBlobs(ctx context.Context) error {
 	}
 	if err := s.blobs.CleanTemp(pendingTTL); err != nil {
 		if errors.Is(err, blobstore.ErrUnavailable) {
+			s.reportStorageUnavailable("cleanup")
 			return errStorageUnavailable
 		}
 		return err
@@ -280,6 +290,7 @@ func (s *Server) purgeBlobDeletionLocked(ctx context.Context, k blobstore.Key) e
 		if !exists {
 			if err := s.blobs.Remove(k); err != nil {
 				if errors.Is(err, blobstore.ErrUnavailable) {
+					s.reportStorageUnavailable("cleanup")
 					return errStorageUnavailable
 				}
 				return err
@@ -291,6 +302,7 @@ func (s *Server) purgeBlobDeletionLocked(ctx context.Context, k blobstore.Key) e
 }
 
 // Verify 比對資料庫與磁碟，更新每個 blob 的遺失標記，回傳檢查數與問題數。
+// 讀取失敗的 blob 狀態未知：不變更標記，全部檢查完後回傳錯誤。
 func (s *Server) Verify(ctx context.Context, checksum bool) (checked, bad int, err error) {
 	if err := s.blobs.Check(); err != nil {
 		return 0, 0, err
@@ -308,12 +320,23 @@ func (s *Server) Verify(ctx context.Context, checksum bool) (checked, bad int, e
 	if err != nil {
 		return 0, 0, err
 	}
+	unreadable := 0
 	for _, b := range list {
-		verr := s.blobs.Verify(blobstore.Key{User: b.User, Hash: b.Hash}, b.Size, checksum)
+		k := blobstore.Key{User: b.User, Hash: b.Hash}
+		if s.onPatrolBeforeBlob != nil {
+			s.onPatrolBeforeBlob(k)
+		}
+		verr := s.blobs.Verify(k, b.Size, checksum)
 		if verr != nil {
 			// 若在檢查途中儲存區掛載消失，立刻中止，避免把完好的 blob 全數誤標為 missing
 			if cerr := s.blobs.Check(); cerr != nil {
 				return checked, bad, cerr
+			}
+			var damage *blobstore.DamageError
+			if !errors.As(verr, &damage) {
+				unreadable++
+				slog.Error("blob unreadable", "user_id", b.User, "hash", b.Hash, "error", verr)
+				continue
 			}
 			bad++
 			slog.Error("blob damaged", "user_id", b.User, "hash", b.Hash, "error", verr)
@@ -325,6 +348,9 @@ func (s *Server) Verify(ctx context.Context, checksum bool) (checked, bad int, e
 				return checked, bad, err
 			}
 		}
+	}
+	if unreadable > 0 {
+		return checked, bad, fmt.Errorf("已檢查 %d 個 blob，%d 個有問題；另有 %d 個讀取失敗，未變更標記", checked, bad, unreadable)
 	}
 	return checked, bad, nil
 }

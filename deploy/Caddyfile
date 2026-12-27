@@ -1,7 +1,14 @@
 {
 	servers {
 		trusted_proxies static {$TRUSTED_PROXIES:127.0.0.1/32}
-		client_ip_headers CF-Connecting-IP
+		# 從右往左找第一個不可信 IP（需 Caddy >= 2.8），避免 client 在 XFF 左側塞假 IP 繞過登入限流
+		trusted_proxies_strict
+		client_ip_headers {$CLIENT_IP_HEADERS:CF-Connecting-IP}
+		timeouts {
+			# 對 client 的閒置讀寫上限；設 120s 高於 API 的 60s 閒置期限，且刻意不設 write／read_body 總時限
+			read_body_idle 120s
+			write_idle 120s
+		}
 	}
 }
 
@@ -9,5 +16,13 @@
 	reverse_proxy savehub-api:8080 {
 		# API 以此標頭限制登入次數；一律覆寫，client 無法偽造
 		header_up X-Real-IP {client_ip}
+		transport http {
+			dial_timeout 10s
+			# 刻意不設 read_timeout／write_timeout：上傳期間這兩個期限不會隨進度重設，會切斷超過期限但仍在傳輸的 PUT
+			# response_header_timeout 從請求完整送出後才開始計時，不影響慢速上傳
+			response_header_timeout 120s
+			# 短於上游 server.go 的 2 分鐘 IdleTimeout，避免重用到正要關閉的連線
+			keepalive 90s
+		}
 	}
 }
