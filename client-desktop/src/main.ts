@@ -1178,7 +1178,16 @@ function render() {
     statusBox.append(h("p", {}, "有尚未選擇的版本（可能來自其他裝置）。", button("比較並選擇", () => showConflicts(g))));
   }
   const settled = g.status?.state !== "syncing";
-  const detail = JSON.stringify([g.id, g.latest?.id, g.configVersion, g.status, isArchived(g), g.openConflictCount, detailRevision]);
+  const detail = JSON.stringify([
+    g.id,
+    g.latest?.id,
+    g.configVersion,
+    g.status,
+    isArchived(g),
+    g.openConflictCount,
+    g.revision,
+    detailRevision,
+  ]);
   if (!detailShown.includes(g.id)) {
     alertBox.textContent = "";
     for (const box of [targetBox, historyBox, backupBox, optionBox]) box.replaceChildren();

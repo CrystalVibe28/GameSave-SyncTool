@@ -70,6 +70,7 @@ struct GameView {
     backup_keep: u32,
     /// 目前是只還原到本機的內容；封存或離線時狀態不會顯示 `held`，因此另外提供。
     held: bool,
+    revision: u64,
 }
 
 #[derive(Serialize)]
@@ -99,6 +100,7 @@ fn state(app: State<'_, App>) -> Reply<AppView> {
             auto_sync: row.auto_sync,
             backup_keep: row.backup_keep,
             held: row.held.is_some(),
+            revision: remote.revisions.get(&game.id).copied().unwrap_or_default(),
         });
     }
     let mut device_name = setting("device_name");
@@ -125,7 +127,9 @@ async fn login(
     password: String,
     device_name: String,
 ) -> Reply<()> {
-    blocking(&app, move |e| e.login(&server, &username, &password, &device_name)).await
+    blocking(&app, move |e| e.login(&server, &username, &password, &device_name)).await?;
+    let _ = app.wake.send(Message::LoggedIn);
+    Ok(())
 }
 
 #[tauri::command]

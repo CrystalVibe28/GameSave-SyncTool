@@ -47,6 +47,8 @@ export interface Game {
   archivedAt: string | null;
   /** 這台電腦目前是只還原到本機、還沒決定上傳的內容。 */
   held: boolean;
+  /** 歷史版本或同步目標收到變更提示時遞增。 */
+  revision: number;
 }
 
 export interface DeletedGame {
