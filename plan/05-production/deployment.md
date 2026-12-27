@@ -18,7 +18,7 @@
 caddy          Caddy HTTPS reverse proxy（image: caddy:2.11.9-alpine，不可低於 2.11.6-alpine）
 savehub-api    Go API（由 server/ 建置，或由 SAVEHUB_API_IMAGE 指定既有 image）
 postgres       PostgreSQL（預設 image: postgres:18-alpine）
-cloudflared    選用；profiles: [tunnel]，只在啟用 tunnel profile 時建立
+cloudflared    選用；profiles: [tunnel]，只在啟用 tunnel profile 時建立（image: cloudflare/cloudflared:2026.12.2）
 ```
 
 Volumes 與掛載：
@@ -150,6 +150,26 @@ docker compose -f deploy/compose.yaml up -d caddy
 docker compose -f deploy/compose.yaml exec caddy caddy version
 ```
 
+### cloudflared 版本
+
+`compose.yaml` 固定 `cloudflare/cloudflared:2026.12.2`，不使用浮動的 `latest`。查證時（2026-12-27）官方 GitHub Release `2026.12.2` 為當時最新穩定版，Docker Hub 同名 tag 與當時的 `latest` 都只提供 `linux/amd64` 與 `linux/arm64`，與既有 Tunnel 服務使用的多架構 tag 一致。Cloudflare 說明會支援距最新發布一年內的 `cloudflared` 版本。
+
+來源：
+
+- GitHub Releases：<https://github.com/cloudflare/cloudflared/releases>
+- 本次固定版本：<https://github.com/cloudflare/cloudflared/releases/tag/2026.12.2>
+- Docker Hub tags：<https://hub.docker.com/r/cloudflare/cloudflared/tags>
+- Cloudflare 下載與支援範圍：<https://developers.cloudflare.com/cloudflare-one/connections/connect-networks/downloads/>
+
+日後要更新 cloudflared，請先核對上述來源確認新的穩定 tag 仍提供 `linux/amd64` 與 `linux/arm64`，再改 `compose.yaml` 的版本號並看過該版 release notes，然後執行：
+
+```bash
+docker compose -f deploy/compose.yaml --profile tunnel pull cloudflared
+docker compose -f deploy/compose.yaml --profile tunnel up -d cloudflared
+```
+
+只執行 `pull cloudflared` 而不改 `compose.yaml` 的固定 tag，不會換成較新版本。
+
 ### HTTPS 直連（不經 Cloudflare）
 
 - `CADDY_SITE_ADDRESS=savehub.example.com`（填你的網域），Caddy 自動申請並續期 ACME 憑證。
@@ -191,7 +211,7 @@ Cloudflare Zero Trust 後台 Public Hostname 設定：
 - Service type：`HTTP`；URL：**`http://caddy:80`**。
 - **不要**把 Tunnel 直接指向 `http://savehub-api:8080`：繞過 Caddy 後不會有覆寫 `X-Real-IP` 與 `trusted_proxies` 保護，client 可偽造 `X-Real-IP` 繞過登入次數限制。指向 `http://caddy:80` 時，cloudflared 位於 Docker 內部網路（屬於 `private_ranges`），Caddy 會採信 Cloudflare 送來的 `CF-Connecting-IP` 並覆寫 `X-Real-IP` 給 API。
 - Tunnel 只需 NAS 對外建立連線（outbound），**不要在路由器對外開放／轉發 NAS 的 80 或 443**；若原本直連有做 port forwarding，切到 Tunnel 後應關掉外部轉發規則。`TRUSTED_PROXIES=private_ranges` 會信任所有私有網段，**必須同時把 Caddy 的 `ports` 改成只綁本機**（`HTTP_PORT=127.0.0.1:8080`、`HTTPS_PORT=127.0.0.1:8443`），否則內網裝置可以直連 Caddy 並用偽造的 `CF-Connecting-IP` 繞過登入次數限制。Tunnel 走的是 Docker 內部網路 `caddy:80`，不依賴主機發布埠；內網裝置也請走對外網域。
-- `cloudflared` 以 `--no-autoupdate run` 執行，更新 image 由管理者在 NAS 上 `docker compose ... pull cloudflared` 後重新 `up -d` 控制。
+- `cloudflared` 以 `--no-autoupdate run` 執行。image 已固定為 `cloudflare/cloudflared:2026.12.2`，更新時先改 `compose.yaml` 的版本號，再依上方「cloudflared 版本」拉取並重建該服務。
 
 ### 代理與寫入／讀取逾時（HTTPS 直連、Cloudflare、上層反向代理）
 
