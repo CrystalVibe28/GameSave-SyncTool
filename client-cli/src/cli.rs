@@ -84,6 +84,8 @@ impl From<CoreError> for CliError {
         match err {
             CoreError::LoggedOut => CliError::auth("尚未登入或登入狀態已失效，請先執行 `savehub login`"),
             CoreError::Network(msg) => CliError::offline(format!("無法連線到伺服器：{msg}")),
+            // 預覽後內容又變了，沒有寫入任何東西
+            CoreError::LocalChanged => CliError::action_required(CoreError::LocalChanged.to_string()),
             CoreError::Api {
                 ref code,
                 ref message,

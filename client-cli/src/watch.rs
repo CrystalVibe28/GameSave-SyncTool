@@ -454,7 +454,7 @@ fn run_with_sink(ctx: &AppContext, config: WatchConfig, sink: &mut dyn WatchEven
             return stopped(config.once, last.len());
         }
 
-        // 1.定期輪詢伺服器遊戲清單與版本標記
+        // 1. 定期輪詢伺服器遊戲清單與版本標記
         if Instant::now() >= next_poll {
             next_poll = Instant::now() + config.poll;
             let was_online = online;

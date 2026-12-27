@@ -1580,8 +1580,13 @@ fn handle_first_link_choose(
 
     let side = match explicit_side {
         Some(side) => {
+            if side == ChooseSide::Remote && ctx.global.json && !ctx.global.yes {
+                return Ok(SyncOutcome::with_err(
+                    Status::Choose { keys },
+                    CliError::action_required("JSON 非互動模式改用伺服器版本時，請明確加上 --yes"),
+                ));
+            }
             if side == ChooseSide::Remote
-                && !ctx.global.json
                 && !ui::confirm("確認先備份本機存檔，並改用伺服器版本？", ctx.global.yes)?
             {
                 return Ok(SyncOutcome::with_err(
@@ -1926,12 +1931,13 @@ fn cmd_restore(
     }
 
     let status = ctx.engine.restore(&game.id, &source, &preview.token)?;
+    let restored = restore_applied(&status);
     let restore_outcome = finish_followup_status(ctx, &game, status, "本機還原完成")?;
     if let Some(err) = restore_outcome.err {
         if ctx.global.json {
             ui::print_json(&json!({
                 "gameId": game.id,
-                "restored": false,
+                "restored": restored,
                 "published": false,
                 "status": restore_outcome.status,
                 "error": err.message,
@@ -1944,42 +1950,33 @@ fn cmd_restore(
 
     let mut published = false;
     let mut final_status = restore_outcome.status;
-    if publish {
-        let snap_id = snapshot_id_for_publish
-            .ok_or_else(|| CliError::usage("僅伺服器 snapshot 支援 --publish"))?;
-        let refreshed = ctx.engine.api.game(&game.id)?;
-        let expected_latest = refreshed
-            .latest
-            .as_ref()
-            .ok_or_else(|| CliError::general("伺服器尚無最新版，無法發布"))?
-            .id
-            .clone();
-        if !ui::confirm(
-            "確認同時將此 snapshot 發布為新的伺服器最新版？（所有裝置都會跟進）",
-            ctx.global.yes,
-        )? {
-            if !ctx.global.json {
-                println!("已完成本機還原，但未發布至伺服器。");
-            }
-        } else {
-            let st = ctx.engine.publish(&game.id, &snap_id, &expected_latest)?;
-            let pub_outcome = finish_followup_status(ctx, &game, st, "已發布為伺服器最新版")?;
-            if let Some(err) = pub_outcome.err {
-                if ctx.global.json {
-                    ui::print_json(&json!({
-                        "gameId": game.id,
-                        "restored": true,
-                        "published": false,
-                        "status": pub_outcome.status,
-                        "error": err.message,
-                        "exitCode": err.code,
-                    }))?;
-                    return Err(err.with_json_emitted());
+    if let Some(snap_id) = snapshot_id_for_publish.filter(|_| publish) {
+        match publish_after_restore(ctx, &game, &snap_id) {
+            Ok(None) => {
+                if !ctx.global.json {
+                    println!("已完成本機還原，但未發布至伺服器。");
                 }
-                return Err(err);
             }
-            published = true;
-            final_status = pub_outcome.status;
+            Ok(Some(status)) => {
+                published = true;
+                final_status = status;
+            }
+            // 本機還原已經生效，後續失敗時也必須讓呼叫端知道
+            Err((status, err)) => {
+                if !ctx.global.json {
+                    println!("本機還原已完成，但發布沒有成功。");
+                    return Err(err);
+                }
+                ui::print_json(&json!({
+                    "gameId": game.id,
+                    "restored": true,
+                    "published": false,
+                    "status": status,
+                    "error": err.message,
+                    "exitCode": err.code,
+                }))?;
+                return Err(err.with_json_emitted());
+            }
         }
     }
 
@@ -1998,6 +1995,46 @@ fn cmd_restore(
             );
         }
         Ok(())
+    }
+}
+
+/// 還原指令回傳狀態時，本機內容是否已經換掉。核心在還原前的復原或還原後的同步失敗時
+/// 都會回傳離線或錯誤，無法區分，因此以 `None` 表示不確定而不謊報。
+fn restore_applied(status: &Status) -> Option<bool> {
+    match status {
+        Status::Offline { .. } | Status::Error { .. } | Status::Interrupted { .. } => None,
+        _ => Some(true),
+    }
+}
+
+/// 回傳 `Ok(None)` 表示使用者不發布；失敗時附上已知的同步狀態。
+fn publish_after_restore(
+    ctx: &AppContext,
+    game: &Game,
+    snapshot_id: &str,
+) -> Result<Option<Status>, (Option<Status>, CliError)> {
+    let attempt = || -> Result<Option<SyncOutcome>, CliError> {
+        let latest = ctx
+            .engine
+            .api
+            .game(&game.id)?
+            .latest
+            .ok_or_else(|| CliError::general("伺服器尚無最新版，無法發布"))?;
+        if !ui::confirm(
+            "確認同時將此 snapshot 發布為新的伺服器最新版？（所有裝置都會跟進）",
+            ctx.global.yes,
+        )? {
+            return Ok(None);
+        }
+        let status = ctx.engine.publish(&game.id, snapshot_id, &latest.id)?;
+        finish_followup_status(ctx, game, status, "已發布為伺服器最新版").map(Some)
+    };
+    match attempt().map_err(|err| (None, err))? {
+        None => Ok(None),
+        Some(SyncOutcome {
+            status, err: Some(err), ..
+        }) => Err((Some(status), err)),
+        Some(outcome) => Ok(Some(outcome.status)),
     }
 }
 
@@ -2399,6 +2436,14 @@ mod tests {
             exclude_patterns: vec![],
             bindings: vec![],
         }
+    }
+
+    #[test]
+    fn uncertain_restore_results_are_not_reported_as_done_or_undone() {
+        assert_eq!(restore_applied(&Status::Held), Some(true));
+        assert_eq!(restore_applied(&Status::Conflict { conflict_id: "c1".into() }), Some(true));
+        assert_eq!(restore_applied(&Status::Offline { pending: true }), None);
+        assert_eq!(restore_applied(&Status::Error { message: "x".into() }), None);
     }
 
     #[test]
