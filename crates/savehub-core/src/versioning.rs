@@ -328,8 +328,9 @@ fn read_export_manifest<R: Read + Seek>(
     max_manifest_bytes: u64,
 ) -> Result<ExportManifest> {
     let mut file = archive.by_index(0).map_err(|e| zip_err("第一個項目", e))?;
+    let name = file.name().map_err(|e| zip_err("名稱", e))?.into_owned();
     if file.name_raw() != MANIFEST_NAME.as_bytes()
-        || file.name().map_err(|e| zip_err("名稱", e))?.as_ref() != MANIFEST_NAME
+        || name != MANIFEST_NAME
         || file.enclosed_name().is_none_or(|p| p != Path::new(MANIFEST_NAME))
     {
         return Err(Error::Invalid("ZIP 第一個項目必須是 manifest.json".into()));
