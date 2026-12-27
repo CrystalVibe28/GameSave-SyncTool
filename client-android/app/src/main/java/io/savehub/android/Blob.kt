@@ -32,7 +32,7 @@ fun InputStream.digest(): Blob {
   return Blob(digest.digest().hex(), size)
 }
 
-fun InputStream.copyExactly(output: OutputStream, bytes: Long) {
+fun InputStream.copyExactly(output: OutputStream, bytes: Long, copied: (Int) -> Unit = {}) {
   val buffer = ByteArray(64 * 1024)
   var left = bytes
   while (left > 0) {
@@ -40,6 +40,7 @@ fun InputStream.copyExactly(output: OutputStream, bytes: Long) {
     check(count > 0) { "存檔資料不完整" }
     output.write(buffer, 0, count)
     left -= count
+    copied(count)
   }
   check(read() == -1) { "存檔超過預期大小" }
 }
@@ -52,7 +53,9 @@ internal fun parseContentEncodings(headers: Map<String?, List<String>?>): List<S
     .map { it.trim().lowercase() }
     .filter { it.isNotEmpty() && it != "identity" }
 
-internal class Download(val blob: Blob, val file: File, resume: Boolean = true) {
+internal class Download(
+  val blob: Blob, val file: File, resume: Boolean = true, private val transfer: Transfer? = null
+) {
   val offset = if (resume && file.isFile && file.length() in 1 until blob.size) file.length() else 0L
 
   fun configure(connection: HttpsURLConnection) {
@@ -88,7 +91,8 @@ internal class Download(val blob: Blob, val file: File, resume: Boolean = true) 
       connection.inputStream.use { raw ->
         (if (gzip) GZIPInputStream(raw) else raw).use { input ->
           FileOutputStream(file, append).use { output ->
-            input.copyExactly(output, expected)
+            if (append) transfer?.advance(offset)
+            input.copyExactly(output, expected) { transfer?.advance(it.toLong()) }
             output.fd.sync()
           }
         }
