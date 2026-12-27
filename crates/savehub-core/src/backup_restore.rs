@@ -22,6 +22,7 @@ pub struct Change {
 
 pub struct Staged {
     target: Target,
+    before: Vec<FileEntry>,
     delete: Vec<FileEntry>,
     /// 要寫入的檔案、被取代的本機檔案，以及已驗證的暫存檔。
     write: Vec<(FileEntry, Option<FileEntry>, PathBuf)>,
@@ -29,12 +30,20 @@ pub struct Staged {
 
 #[derive(Debug, Serialize, Deserialize)]
 pub struct Journal {
-    targets: Vec<JournalTarget>,
+    /// 尚待回復的目標；回復後清空。
+    pub targets: Vec<JournalTarget>,
+    #[serde(default)]
+    pub backup_id: String,
+    /// 回復後內容仍與替換前不同時，記下替換前的備份 ID 並暫停同步，直到使用者選擇要用哪一份。
+    pub paused: Option<String>,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
-struct JournalTarget {
-    root: PathBuf,
+pub struct JournalTarget {
+    pub root: PathBuf,
+    /// 替換前的完整內容，用來確認回復後沒有混入其他變更。
+    #[serde(default)]
+    pub before: Vec<FileEntry>,
     backup: PathBuf,
     files: Vec<Touched>,
 }
@@ -129,6 +138,7 @@ pub fn stage(
         }
         out.push(Staged {
             target: change.target.clone(),
+            before: change.local.clone(),
             delete: d.removed,
             write,
         });
@@ -201,12 +211,15 @@ pub fn journal(staged: &[Staged], backup_id: &str) -> Journal {
         }
         JournalTarget {
             root: s.target.path.clone(),
+            before: s.before.clone(),
             backup: backup_dir(&s.target, backup_id),
             files,
         }
     });
     Journal {
         targets: targets.collect(),
+        backup_id: backup_id.into(),
+        paused: None,
     }
 }
 
@@ -265,7 +278,8 @@ fn remove_empty_parents(root: &Path, path: &Path) {
     }
 }
 
-/// 回復到替換前的內容，可重複執行。當機後又被遊戲改過的檔案保持不動，備份仍在。
+/// 回復到替換前的內容，可重複執行。當機後又被遊戲改過的檔案保持不動，備份仍在；
+/// 呼叫端必須比對 `before`，內容不同就不能自動上傳。
 pub fn recover(journal: &Journal) -> Result<()> {
     for target in &journal.targets {
         for file in &target.files {

@@ -8,6 +8,8 @@ pub struct State {
     pub base: Option<Vec<FileEntry>>,
     /// 最新版的內容；最新版不含此目標時為 None。
     pub remote: Option<Vec<FileEntry>>,
+    /// 最新版在此目標有檔案，包含被排除而不在 `remote` 的檔案。
+    pub remote_exists: bool,
     pub linked: bool,
 }
 
@@ -33,8 +35,8 @@ pub fn plan(states: &[State]) -> Plan {
     for s in states {
         let base = s.base.as_deref().unwrap_or_default();
         let remote = s.remote.as_deref();
-        let has_remote = remote.is_some_and(|r| !r.is_empty());
-        let first_link = has_remote && (!s.linked || s.base.is_none());
+        // 只剩被排除的檔案時也算：server 以完整清單判斷，未連結就上傳不同內容會被拒絕
+        let first_link = s.remote_exists && (!s.linked || s.base.is_none());
         if remote.is_some_and(|r| same(&s.local, r)) {
             if first_link || s.base.is_none() || !same(base, &s.local) {
                 adopt.push(s.key.clone());
@@ -44,7 +46,7 @@ pub fn plan(states: &[State]) -> Plan {
         } else {
             if !same(&s.local, base) {
                 local_changed = true;
-                if s.local.is_empty() && has_remote {
+                if s.local.is_empty() && s.remote_exists {
                     emptied.push(s.key.clone());
                 }
             }
@@ -79,11 +81,11 @@ mod tests {
     use super::*;
     use crate::manifest::entry;
 
-    /// 每個字元代表一種內容，`-` 為空清單，`?` 為 None。
+    /// 每個字元代表一種內容，`-` 為空清單，`?` 為 None，`x` 為遠端只有被排除的檔案。
     fn state(key: &str, local: &str, base: &str, remote: &str, linked: bool) -> State {
         let files = |s: &str| match s {
             "?" => None,
-            "-" => Some(vec![]),
+            "-" | "x" => Some(vec![]),
             s => Some(vec![entry("f", s)]),
         };
         State {
@@ -91,6 +93,7 @@ mod tests {
             local: files(local).unwrap(),
             base: files(base),
             remote: files(remote),
+            remote_exists: !matches!(remote, "?" | "-"),
             linked,
         }
     }
@@ -118,6 +121,13 @@ mod tests {
             // 重新登入成新裝置，binding 重設但本機仍有 base
             ("1", "1", "2", false, Plan::Choose(a())),
             ("1", "1", "1", false, Plan::Adopt(a())),
+            // 遠端只剩被排除的檔案：沒有可比較的內容就直接連結，本機有檔案時仍要詢問
+            ("-", "?", "x", false, Plan::Adopt(a())),
+            ("-", "-", "x", false, Plan::Adopt(a())),
+            ("2", "?", "x", false, Plan::Choose(a())),
+            ("2", "-", "x", false, Plan::Choose(a())),
+            ("2", "-", "x", true, Plan::Upload),
+            ("-", "-", "x", true, Plan::UpToDate),
         ] {
             assert_eq!(
                 plan(&[state("a", local, base, remote, linked)]),
@@ -135,6 +145,9 @@ mod tests {
 
     #[test]
     fn linking_comes_before_upload() {
+        // 另一個目標有變更時，也要先連結只剩被排除檔案的目標，否則整批上傳都會被拒絕
+        let states = [state("a", "2", "1", "1", true), state("b", "-", "-", "x", false)];
+        assert_eq!(plan(&states), Plan::Adopt(vec!["b".into()]));
         let states = [state("a", "2", "1", "1", true), state("b", "1", "?", "2", false)];
         assert_eq!(plan(&states), Plan::Choose(vec!["b".into()]));
         let states = [state("a", "1", "1", "2", true), state("b", "1", "?", "2", false)];
