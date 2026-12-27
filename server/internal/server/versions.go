@@ -1,6 +1,7 @@
 package server
 
 import (
+	"log/slog"
 	"net/http"
 	"strings"
 
@@ -44,4 +45,44 @@ func (s *Server) updateNote(w http.ResponseWriter, r *request) error {
 		return err
 	}
 	return s.writeSnapshot(w, r, id)
+}
+
+// archiveGame 讓遊戲唯讀並停止清理。上傳中的版本一併失敗，否則解封後仍能完成一份過時的上傳。
+func (s *Server) archiveGame(w http.ResponseWriter, r *request) error {
+	return s.changeArchive(w, r, "game_archived",
+		`UPDATE games SET archived_at = now() WHERE id = $1 AND user_id = $2 AND deleted_at IS NULL AND archived_at IS NULL`,
+		`UPDATE snapshots SET status = 'failed' WHERE game_id = $1 AND status = 'pending'`)
+}
+
+// unarchiveGame 恢復同步與清理。封存期間不計寬限期，因此重新起算，才不會一解封就清除。
+func (s *Server) unarchiveGame(w http.ResponseWriter, r *request) error {
+	return s.changeArchive(w, r, "game_unarchived",
+		`UPDATE games SET archived_at = NULL WHERE id = $1 AND user_id = $2 AND deleted_at IS NULL AND archived_at IS NOT NULL`,
+		`UPDATE snapshots SET deleted_at = now() WHERE game_id = $1 AND deleted_at IS NOT NULL`)
+}
+
+// changeArchive 先更新遊戲（同時取得與 lockGame 相同的列鎖），確實改變狀態時才更新 snapshot，因此可安全重送。
+func (s *Server) changeArchive(w http.ResponseWriter, r *request, event, gameSQL, snapshotSQL string) error {
+	id, err := r.pathID("gameId", errGameNotFound)
+	if err != nil {
+		return err
+	}
+	ctx := r.Context()
+	changed := false
+	err = s.tx(ctx, func(tx pgx.Tx) error {
+		tag, err := tx.Exec(ctx, gameSQL, id, r.userID)
+		if err != nil || tag.RowsAffected() == 0 {
+			return err // 不存在或已是目標狀態，由 writeGame 分辨
+		}
+		changed = true
+		_, err = tx.Exec(ctx, snapshotSQL, id)
+		return err
+	})
+	if err != nil {
+		return err
+	}
+	if changed {
+		slog.Info("audit", "event", event, "user_id", r.userID, "device_id", r.deviceID, "game_id", id)
+	}
+	return s.writeGame(w, r, 200, id)
 }

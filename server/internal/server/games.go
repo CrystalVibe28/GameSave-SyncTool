@@ -13,6 +13,7 @@ import (
 
 var (
 	errGameNotFound   = fail(404, "game_not_found", "遊戲不存在")
+	errGameArchived   = fail(409, "game_archived", "遊戲已封存，請先解除封存")
 	errTargetNotFound = fail(404, "sync_target_not_found", "同步目標不存在")
 	targetKeyRE       = regexp.MustCompile(`^[a-z0-9][a-z0-9_-]{0,63}$`)
 )
@@ -25,6 +26,7 @@ type game struct {
 	CreatedAt         time.Time  `json:"createdAt"`
 	UpdatedAt         time.Time  `json:"updatedAt"`
 	DeletedAt         *time.Time `json:"deletedAt"`
+	ArchivedAt        *time.Time `json:"archivedAt"`
 	LatestID          *string    `json:"-"`
 
 	Latest *summary `json:"latest" db:"-"`
@@ -32,7 +34,7 @@ type game struct {
 
 const gameSelect = `SELECT g.id, g.name, g.config_version,
 	(SELECT count(*) FROM conflicts c WHERE c.game_id = g.id AND c.resolved_at IS NULL)::int,
-	g.created_at, g.updated_at, g.deleted_at, g.latest_snapshot_id FROM games g `
+	g.created_at, g.updated_at, g.deleted_at, g.archived_at, g.latest_snapshot_id FROM games g `
 
 func (s *Server) games(ctx context.Context, where string, args ...any) ([]game, error) {
 	list, err := collect[game](ctx, s.db, gameSelect+where, args...)
@@ -131,8 +133,15 @@ func (s *Server) updateGame(w http.ResponseWriter, r *request) error {
 	if err != nil {
 		return err
 	}
-	if _, err := s.db.Exec(r.Context(), `UPDATE games SET name = $3, updated_at = now()
-		WHERE id = $1 AND user_id = $2 AND deleted_at IS NULL`, id, r.userID, name); err != nil {
+	ctx := r.Context()
+	err = s.tx(ctx, func(tx pgx.Tx) error {
+		if _, err := lockGame(ctx, tx, r.userID, id); err != nil {
+			return err
+		}
+		_, err := tx.Exec(ctx, `UPDATE games SET name = $2, updated_at = now() WHERE id = $1`, id, name)
+		return err
+	})
+	if err != nil {
 		return err
 	}
 	return s.writeGame(w, r, 200, id)
@@ -143,12 +152,16 @@ func (s *Server) deleteGame(w http.ResponseWriter, r *request) error {
 	if err != nil {
 		return err
 	}
-	tag, err := s.db.Exec(r.Context(), `UPDATE games SET deleted_at = now() WHERE id = $1 AND user_id = $2 AND deleted_at IS NULL`, id, r.userID)
+	ctx := r.Context()
+	err = s.tx(ctx, func(tx pgx.Tx) error {
+		if _, err := lockGame(ctx, tx, r.userID, id); err != nil {
+			return err
+		}
+		_, err := tx.Exec(ctx, `UPDATE games SET deleted_at = now() WHERE id = $1`, id)
+		return err
+	})
 	if err != nil {
 		return err
-	}
-	if tag.RowsAffected() == 0 {
-		return errGameNotFound
 	}
 	slog.Info("audit", "event", "game_deleted", "user_id", r.userID, "device_id", r.deviceID, "game_id", id)
 	return noContent(w)
@@ -174,12 +187,15 @@ type gameLock struct {
 	latest        *string
 }
 
-// lockGame 鎖定遊戲列。所有會改變 snapshot 狀態的 transaction 都必須先取得此鎖。
+// lockGame 鎖定遊戲列，並拒絕已封存的遊戲。所有會改變 snapshot 狀態的 transaction 都必須先取得此鎖。
 func lockGame(ctx context.Context, tx pgx.Tx, userID, gameID string) (g gameLock, err error) {
-	err = tx.QueryRow(ctx, `SELECT config_version, latest_snapshot_id FROM games
-		WHERE id = $1 AND user_id = $2 AND deleted_at IS NULL FOR UPDATE`, gameID, userID).Scan(&g.configVersion, &g.latest)
+	var archived bool
+	err = tx.QueryRow(ctx, `SELECT config_version, latest_snapshot_id, archived_at IS NOT NULL FROM games
+		WHERE id = $1 AND user_id = $2 AND deleted_at IS NULL FOR UPDATE`, gameID, userID).Scan(&g.configVersion, &g.latest, &archived)
 	if errors.Is(err, pgx.ErrNoRows) {
 		err = errGameNotFound
+	} else if err == nil && archived {
+		err = errGameArchived
 	}
 	return g, err
 }
@@ -335,8 +351,12 @@ func (s *Server) createTarget(w http.ResponseWriter, r *request) error {
 	return s.writeTarget(w, r, 201, id)
 }
 
+// bumpConfig 遞增設定版本。遊戲已封存時失敗，讓呼叫端的 transaction 整個復原。
 func bumpConfig(ctx context.Context, tx pgx.Tx, gameID string) error {
-	_, err := tx.Exec(ctx, `UPDATE games SET config_version = config_version + 1, updated_at = now() WHERE id = $1`, gameID)
+	tag, err := tx.Exec(ctx, `UPDATE games SET config_version = config_version + 1, updated_at = now() WHERE id = $1 AND archived_at IS NULL`, gameID)
+	if err == nil && tag.RowsAffected() == 0 {
+		return errGameArchived
+	}
 	return err
 }
 
