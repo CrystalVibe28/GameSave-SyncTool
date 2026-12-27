@@ -6,6 +6,7 @@ use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use notify::event::{EventKind, ModifyKind};
 use notify::{RecommendedWatcher, RecursiveMode, Watcher};
 use savehub_core::api::Game;
 use savehub_core::engine::{Engine, Status};
@@ -33,6 +34,8 @@ pub enum Message {
     Changed(PathBuf),
     /// watcher 回報錯誤（例如緩衝區溢位或監看失效），需要重建並補掃描。
     WatchError(String),
+    /// 發生移除或改名的路徑；若包含監看根目錄本身，舊監看可能已被系統／後端解除，須強制 unwatch 後重掛。
+    PathsRemovedOrRenamed(Vec<PathBuf>),
     /// 同步設定已變更，儘快同步這款遊戲。
     Due(String),
     /// 使用者改了設定或登入狀態，立即重新輪詢。
@@ -144,7 +147,6 @@ pub fn run(
 ) {
     let mut watcher = create_watcher(&sender).ok();
     let mut watched_roots: BTreeMap<PathBuf, RecursiveMode> = BTreeMap::new();
-    let mut watcher_error: Option<String> = None;
     let mut watched: Vec<(String, PathBuf, Kind)> = engine.watch_paths().unwrap_or_default();
     let mut dirty: HashMap<String, Dirty> = HashMap::new();
     let mut last: HashMap<String, Last> = HashMap::new();
@@ -154,6 +156,7 @@ pub fn run(
     let mut rebuild_requested = false;
     let mut next_rebuild = Instant::now();
     loop {
+        let mut removed_or_renamed: Vec<PathBuf> = Vec::new();
         let mut message = messages.recv_timeout(Duration::from_secs(1));
         loop {
             match message {
@@ -166,6 +169,7 @@ pub fn run(
                             .or_insert(Dirty { first: now, last: now });
                     }
                 }
+                Ok(Message::PathsRemovedOrRenamed(paths)) => removed_or_renamed.extend(paths),
                 Ok(Message::WatchError(err)) => {
                     // 只記下需要重建，實際重建受限於 next_rebuild，避免錯誤風暴導致每秒重建與輪詢
                     rebuild_requested = true;
@@ -187,9 +191,24 @@ pub fn run(
             message = messages.recv_timeout(Duration::ZERO);
         }
         let now = Instant::now();
+        let mut roots_reconcile = false;
+        if !removed_or_renamed.is_empty() {
+            // 目錄在兩次輪詢間被刪除又重建時，root.exists() 會恢復 true；收到根目錄本身的移除或改名事件必須先卸載舊監看
+            let matched = matching_roots(&watched, &removed_or_renamed);
+            if !matched.is_empty() {
+                roots_reconcile = true;
+                if let Some(w) = &mut watcher {
+                    for root in matched {
+                        // 公開 unwatch 會同步等到後端移除監看（Windows UnwatchAck）後才回傳，避免與隨後的 watch 競態
+                        let _ = w.unwatch(&root);
+                        watched_roots.remove(&root);
+                    }
+                }
+            }
+        }
         let do_poll = now >= next_poll;
         let do_rebuild = should_rebuild(rebuild_requested, watcher.is_some(), now, next_rebuild);
-        if do_poll || do_rebuild {
+        if do_poll || do_rebuild || roots_reconcile {
             let wanted = engine.watch_paths().unwrap_or_default();
             if do_rebuild {
                 watcher = create_watcher(&sender).ok();
@@ -197,12 +216,20 @@ pub fn run(
                 rebuild_requested = false;
                 next_rebuild = now + POLL;
             }
-            watcher_error = match &mut watcher {
-                Some(w) => watch(w, &mut watched_roots, &wanted)
-                    .map(|err| format!("部分存檔位置暫時無法即時監看，將以定期掃描補上：{err}")),
-                None => Some("無法啟動檔案監看，將以每分鐘輪詢與定期掃描同步，並持續重試".into()),
+            let (reattached, mut watcher_error) = match &mut watcher {
+                Some(w) => {
+                    let report = watch(w, &mut watched_roots, &wanted);
+                    let err = report
+                        .error
+                        .map(|err| format!("部分存檔位置暫時無法即時監看，將以定期掃描補上：{err}"));
+                    (report.added, err)
+                }
+                None => (
+                    Vec::new(),
+                    Some("無法啟動檔案監看，將以每分鐘輪詢與定期掃描同步，並持續重試".into()),
+                ),
             };
-            if rebuild_requested && watcher_error.is_none() {
+            if !do_rebuild && rebuild_requested && watcher_error.is_none() {
                 // 尚未到退避時間重建前，先保留錯誤提示避免輪詢時閃爍消失
                 watcher_error = Some("檔案監看回報異常，將於下一次監看重整時重建並補掃描".into());
             }
@@ -219,8 +246,13 @@ pub fn run(
                 }
             }
             if do_rebuild {
-                // watcher 失效或可能溢位時曾漏事件，補掃描一次；頻率已限制為每 POLL 週期最多一次
-                last.clear();
+                // 完整重建只清除無失敗的基準以補掃描，保留一般失敗退避（B2）
+                clear_clean_after_rebuild(&mut last);
+            } else if !reattached.is_empty() {
+                // 根目錄重新掛上（如外接碟接回）：相關遊戲立即到期同步，補上重掛前已存在的新存檔
+                for game_id in games_for_roots(&wanted, &reattached) {
+                    last.remove(&game_id);
+                }
             }
             {
                 let mut r = remote.lock().unwrap_or_else(|e| e.into_inner());
@@ -283,6 +315,48 @@ fn should_rebuild(rebuild_requested: bool, watcher_alive: bool, now: Instant, ne
     (rebuild_requested || !watcher_alive) && now >= next_rebuild
 }
 
+/// 完整重建 watcher 後只讓原本沒有失敗的遊戲立即補掃描；失敗退避中的遊戲保留原退避。
+fn clear_clean_after_rebuild(last: &mut HashMap<String, Last>) {
+    last.retain(|_, l| l.failures > 0);
+}
+
+fn is_remove_or_rename(kind: &EventKind) -> bool {
+    matches!(kind, EventKind::Remove(_) | EventKind::Modify(ModifyKind::Name(_)))
+}
+
+/// 找出事件路徑中恰好是監看根目錄本身（不是根目錄內的子檔案）的根目錄清單。
+fn matching_roots(watched: &[(String, PathBuf, Kind)], paths: &[PathBuf]) -> Vec<PathBuf> {
+    if paths.is_empty() {
+        return Vec::new();
+    }
+    let targets: HashSet<String> = paths.iter().map(|p| fold_key(p)).collect();
+    let mut seen = HashSet::new();
+    let mut out = Vec::new();
+    for (_, path, kind) in watched {
+        let (root, _) = root_of(path, *kind);
+        if targets.contains(&fold_key(&root)) && seen.insert(root.clone()) {
+            out.push(root);
+        }
+    }
+    out
+}
+
+fn games_for_roots(wanted: &[(String, PathBuf, Kind)], roots: &[PathBuf]) -> Vec<String> {
+    if roots.is_empty() {
+        return Vec::new();
+    }
+    let root_keys: HashSet<String> = roots.iter().map(|r| fold_key(r)).collect();
+    let mut seen = HashSet::new();
+    let mut out = Vec::new();
+    for (game_id, path, kind) in wanted {
+        let (root, _) = root_of(path, *kind);
+        if root_keys.contains(&fold_key(&root)) && seen.insert(game_id.clone()) {
+            out.push(game_id.clone());
+        }
+    }
+    out
+}
+
 fn create_watcher(sender: &Sender<Message>) -> notify::Result<RecommendedWatcher> {
     let tx = sender.clone();
     notify::recommended_watcher(move |event: notify::Result<notify::Event>| match event {
@@ -294,6 +368,9 @@ fn create_watcher(sender: &Sender<Message>) -> notify::Result<RecommendedWatcher
             let _ = tx.send(Message::WatchError("檔案監看回報可能遺漏事件（rescan），需要重新掃描".into()));
         }
         Ok(event) if !event.kind.is_access() => {
+            if is_remove_or_rename(&event.kind) && !event.paths.is_empty() {
+                let _ = tx.send(Message::PathsRemovedOrRenamed(event.paths.clone()));
+            }
             for path in event.paths {
                 let _ = tx.send(Message::Changed(path));
             }
@@ -371,14 +448,21 @@ fn is_stale_root(root: &Path, desired: &BTreeMap<PathBuf, RecursiveMode>) -> boo
     !desired.contains_key(root) || !root.exists()
 }
 
+#[derive(Default)]
+struct WatchReport {
+    error: Option<String>,
+    /// 這次成功新掛上或重新掛上的根目錄。
+    added: Vec<PathBuf>,
+}
+
 /// 只新增缺少的根目錄或移除不再需要的根目錄；單一不存在的位置不影響其他已運作的監看。
 fn watch(
     watcher: &mut RecommendedWatcher,
     watched_roots: &mut BTreeMap<PathBuf, RecursiveMode>,
     wanted: &[(String, PathBuf, Kind)],
-) -> Option<String> {
+) -> WatchReport {
     let desired = desired_roots(wanted);
-    let mut error = None;
+    let mut report = WatchReport::default();
     let old_roots: Vec<PathBuf> = watched_roots.keys().cloned().collect();
     for root in old_roots {
         if is_stale_root(&root, &desired) {
@@ -392,14 +476,17 @@ fn watch(
             match watcher.watch(root, *mode) {
                 Ok(()) => {
                     watched_roots.insert(root.clone(), *mode);
+                    report.added.push(root.clone());
                 }
                 Err(e) => {
-                    error.get_or_insert_with(|| format!("{}：{e}", root.display()));
+                    if report.error.is_none() {
+                        report.error = Some(format!("{}：{e}", root.display()));
+                    }
                 }
             }
         }
     }
-    error
+    report
 }
 
 fn owner<'a>(watched: &'a [(String, PathBuf, Kind)], path: &Path) -> Option<&'a str> {
@@ -525,5 +612,68 @@ mod tests {
         let other = BTreeMap::new();
         assert!(is_stale_root(&dir, &other));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn root_removal_or_rename_matches_only_root_itself() {
+        use notify::event::{CreateKind, DataChange, RemoveKind, RenameMode};
+        assert!(is_remove_or_rename(&EventKind::Remove(RemoveKind::Folder)));
+        assert!(is_remove_or_rename(&EventKind::Modify(ModifyKind::Name(RenameMode::From))));
+        assert!(!is_remove_or_rename(&EventKind::Modify(ModifyKind::Data(DataChange::Content))));
+        assert!(!is_remove_or_rename(&EventKind::Create(CreateKind::File)));
+
+        let watched = [
+            ("g1".to_string(), PathBuf::from("/s/save"), Kind::Directory),
+            ("g2".to_string(), PathBuf::from("/s/file.cfg"), Kind::File),
+        ];
+        assert_eq!(
+            matching_roots(&watched, &[PathBuf::from("/s/save/a.sav")]),
+            Vec::<PathBuf>::new()
+        );
+        assert_eq!(
+            matching_roots(&watched, &[PathBuf::from("/s/file.cfg")]),
+            Vec::<PathBuf>::new()
+        );
+        assert_eq!(
+            matching_roots(&watched, &[PathBuf::from("/S/SAVE"), PathBuf::from("/s/save")]),
+            vec![PathBuf::from("/s/save")]
+        );
+    }
+
+    #[test]
+    fn reattached_roots_only_reset_related_games_and_rebuild_keeps_backoff() {
+        let wanted = vec![
+            ("g1".to_string(), PathBuf::from("/a"), Kind::Directory),
+            ("g2".to_string(), PathBuf::from("/b/file.cfg"), Kind::File),
+        ];
+        assert_eq!(
+            games_for_roots(&wanted, &[PathBuf::from("/b")]),
+            vec!["g2".to_string()]
+        );
+        assert!(games_for_roots(&wanted, &[]).is_empty());
+
+        let base = Instant::now();
+        let failed = Last {
+            marker: (None, 0, 0),
+            at: base,
+            failures: 3,
+            writing: false,
+            next_retry: base + Duration::from_secs(600),
+        };
+        let clean = Last {
+            failures: 0,
+            ..failed
+        };
+        let mut last = HashMap::from([("failed".to_string(), failed), ("clean".to_string(), clean)]);
+        clear_clean_after_rebuild(&mut last);
+        assert_eq!(last.len(), 1);
+        assert!(last.contains_key("failed"));
+        assert!(!due_game(
+            None,
+            last.get("failed"),
+            true,
+            &(None, 0, 0),
+            base + Duration::from_secs(60)
+        ));
     }
 }
