@@ -4,8 +4,6 @@ import (
 	"context"
 	"log/slog"
 	"time"
-
-	"github.com/jackc/pgx/v5"
 )
 
 func (s *Server) recordSnapshotCreated(r *request, gameID, snapshotID string) {
@@ -38,65 +36,35 @@ func (s *Server) recordSnapshotsExpired(n int64) {
 	slog.Info("audit", "event", "snapshot_expired", "count", n)
 }
 
-// trashSnapshots 執行將 snapshot 移入寬限期的 UPDATE ... RETURNING s.id, s.user_id 並寫入稽核日誌。
-func trashSnapshots(ctx context.Context, tx pgx.Tx, gameID, reason, sql string) error {
-	rows, err := tx.Query(ctx, sql, gameID)
-	if err != nil {
-		return err
-	}
-	type trashedSnap struct {
-		ID     string
-		UserID string
-	}
-	list, err := pgx.CollectRows(rows, pgx.RowToStructByPos[trashedSnap])
-	if err != nil {
-		return err
-	}
+// deletedSnapshot 是一筆移入寬限期或永久刪除的 snapshot；欄位順序須與 SQL 的 RETURNING 一致。
+type deletedSnapshot struct{ ID, UserID, GameID, Reason string }
+
+// recordSnapshotsDeleted 記錄稽核日誌與指標。只能在刪除已提交後呼叫，否則回滾時會留下不存在的刪除記錄。
+func (s *Server) recordSnapshotsDeleted(stage string, list []deletedSnapshot) {
+	s.metrics.addSnapshotDeleted(stage, uint64(len(list)))
 	for _, snap := range list {
 		slog.Info("audit",
 			"event", "snapshot_deleted",
-			"stage", "trashed",
-			"reason", reason,
+			"stage", stage,
+			"reason", snap.Reason,
 			"user_id", snap.UserID,
-			"game_id", gameID,
+			"game_id", snap.GameID,
 			"snapshot_id", snap.ID,
 		)
 	}
-	return nil
 }
 
 // purgeExpiredSnapshots 永久刪除已過寬限期的 snapshot，並記錄稽核日誌與維運指標。
 func (s *Server) purgeExpiredSnapshots(ctx context.Context) error {
 	qStart := time.Now()
-	rows, err := s.db.Query(ctx,
-		`DELETE FROM snapshots WHERE deleted_at < now() - make_interval(days => $1) RETURNING id, user_id, game_id`,
+	purged, err := collect[deletedSnapshot](ctx, s.db,
+		`DELETE FROM snapshots WHERE deleted_at < now() - make_interval(days => $1) RETURNING id, user_id, game_id, 'grace_expired'::text`,
 		s.cfg.GraceDays,
 	)
 	s.metrics.observeDBQuery(time.Since(qStart))
 	if err != nil {
 		return err
 	}
-	type purgedSnap struct {
-		ID     string
-		UserID string
-		GameID string
-	}
-	purged, err := pgx.CollectRows(rows, pgx.RowToStructByPos[purgedSnap])
-	if err != nil {
-		return err
-	}
-	if len(purged) > 0 {
-		s.metrics.addSnapshotDeleted("purged", uint64(len(purged)))
-		for _, snap := range purged {
-			slog.Info("audit",
-				"event", "snapshot_deleted",
-				"stage", "purged",
-				"reason", "grace_expired",
-				"user_id", snap.UserID,
-				"game_id", snap.GameID,
-				"snapshot_id", snap.ID,
-			)
-		}
-	}
+	s.recordSnapshotsDeleted("purged", purged)
 	return nil
 }

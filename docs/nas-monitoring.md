@@ -34,7 +34,7 @@
    - 取得鎖後會重新查詢 `blobs` 資料表；若已被清理程序正常移除（`pgx.ErrNoRows`），直接略過且不視為損壞。
 4. **修復與還原**：
    - 只有確認檔案不存在，或大小、SHA-256 不符時，才會標記 `missing = true`；下次仍持有該檔案的 client 同步時會依既有流程自動補傳。
-   - 其他讀取錯誤（例如暫時的 `EIO`、NFS 逾時）代表狀態未知：不變更原有標記，計入 `unreadable` 並繼續檢查下一筆，整輪結果記為 `error`，留待下次巡檢判定。
+   - 其他讀取錯誤（例如暫時的 `EIO`、NFS 逾時）代表狀態未知：不變更原有標記，計入 `unreadable` 並繼續檢查下一筆，整輪結果記為 `error`（若同時發現損壞則為 `damaged`），留待下次巡檢判定。
    - 若先前標記 `missing = true` 的 blob 經完整 SHA-256 驗證恢復正常，會自動清除 `missing` 標記。
    - 手動一次性檢查仍可使用既有 CLI 指令：`savehub-api verify [--checksum]`。它遵守相同的標記規則；有 blob 讀取失敗時，檢查完其餘項目後以非零狀態結束。
 
@@ -102,7 +102,7 @@
 | `snapshot_published` | `POST /api/v1/snapshots/{snapshotId}/publish` | `user_id`, `device_id`, `game_id`, `snapshot_id`, `source_id` |
 | `snapshot_failed` | `POST /api/v1/snapshots/{snapshotId}/fail` | `user_id`, `device_id`, `game_id`, `snapshot_id` |
 | `snapshot_expired` | 背景清理將逾時 pending snapshot 標記為 failed | `count` |
-| `snapshot_deleted` | 保留策略軟刪除（`stage: "trashed"`）或過寬限期硬刪除（`stage: "purged"`） | `stage`, `reason`, `user_id`, `game_id`, `snapshot_id` |
+| `snapshot_deleted` | 保留策略軟刪除（`stage: "trashed"`）或過寬限期硬刪除（`stage: "purged"`）；資料庫提交成功後才記錄 | `stage`, `reason`, `user_id`, `game_id`, `snapshot_id` |
 | `conflict_created` | `complete` 偵測到 base 與最新版不符 | `user_id`, `device_id`, `game_id`, `conflict_id` |
 | `conflict_resolved` | `POST /api/v1/conflicts/{conflictId}/resolve` | `user_id`, `device_id`, `conflict_id`, `resolution` |
 | `storage_low_space` | 上傳空間不足或巡檢偵測低於保留空間 | `source`, `free_bytes`, `total_bytes`（上傳時附 `user_id`） |
@@ -126,7 +126,7 @@
   - `blob_download_bytes_total`
 - **Snapshot 與同步工作**：
   - `snapshot_created_total`
-  - `snapshot_deleted_total{stage="purged"}`
+  - `snapshot_deleted_total{stage="trashed|purged"}`（移入寬限期／永久刪除；資料庫提交成功後才計數）
   - `snapshot_conflict_total`
   - `sync_job_failed_total`
 - **儲存與資料庫**（抓取時以 10 秒快取更新，避免頻繁查詢 DB 或磁碟）：

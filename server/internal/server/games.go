@@ -228,6 +228,7 @@ func (s *Server) updateRetention(w http.ResponseWriter, r *request) error {
 		return invalid("keepDailyDays 必須為 0 到 365")
 	}
 	ctx := r.Context()
+	var trashed []deletedSnapshot
 	err = s.tx(ctx, func(tx pgx.Tx) error {
 		if _, err := lockGame(ctx, tx, r.userID, id); err != nil {
 			return err
@@ -236,11 +237,13 @@ func (s *Server) updateRetention(w http.ResponseWriter, r *request) error {
 			id, *in.MaxSnapshots, *in.KeepDailyDays); err != nil {
 			return err
 		}
-		return applyRetention(ctx, tx, id)
+		trashed, err = applyRetention(ctx, tx, id)
+		return err
 	})
 	if err != nil {
 		return err
 	}
+	s.recordSnapshotsDeleted("trashed", trashed)
 	return writeJSON(w, 200, retentionSettings{id, *in.MaxSnapshots, *in.KeepDailyDays})
 }
 

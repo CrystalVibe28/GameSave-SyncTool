@@ -118,6 +118,7 @@ func (s *Server) resolveConflict(w http.ResponseWriter, r *request) error {
 	if err != nil {
 		return err
 	}
+	var trashed []deletedSnapshot
 	err = s.tx(ctx, func(tx pgx.Tx) error {
 		g, err := lockGame(ctx, tx, r.userID, c.GameID)
 		if err != nil {
@@ -149,7 +150,8 @@ func (s *Server) resolveConflict(w http.ResponseWriter, r *request) error {
 		if c, err = loadConflict(ctx, tx, r); err != nil {
 			return err
 		}
-		return applyRetention(ctx, tx, c.GameID)
+		trashed, err = applyRetention(ctx, tx, c.GameID)
+		return err
 	})
 	if errors.Is(err, errGameNotFound) {
 		return errConflictNotFound
@@ -157,6 +159,7 @@ func (s *Server) resolveConflict(w http.ResponseWriter, r *request) error {
 	if err != nil {
 		return err
 	}
+	s.recordSnapshotsDeleted("trashed", trashed)
 	slog.Info("audit", "event", "conflict_resolved", "user_id", r.userID, "device_id", r.deviceID, "conflict_id", c.ID, "resolution", in.Resolution)
 	return writeJSON(w, 200, c)
 }

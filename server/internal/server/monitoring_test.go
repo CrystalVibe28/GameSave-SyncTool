@@ -127,6 +127,7 @@ func TestAuditEventsAndMetricsIntegration(t *testing.T) {
 	for _, want := range []string{
 		`api_request_total{route="POST /api/v1/games/{gameId}/snapshots"}`,
 		`snapshot_created_total `,
+		`snapshot_deleted_total{stage="trashed"} 1`,
 		`snapshot_deleted_total{stage="purged"} 1`,
 		`snapshot_conflict_total 1`,
 		`sync_job_failed_total 1`,
@@ -144,5 +145,28 @@ func TestAuditEventsAndMetricsIntegration(t *testing.T) {
 		if strings.Contains(body, forbidden) {
 			t.Errorf("metrics output leaked sensitive value %q", forbidden)
 		}
+	}
+}
+
+// 提交失敗時資料庫已回滾，不可留下版本被淘汰的記錄。日誌與指標由同一個函式寫出，這裡檢查指標。
+func TestTrashedSnapshotsRecordedOnlyAfterCommit(t *testing.T) {
+	e := newEnv(t)
+	a, _, game, _ := pair(e) // 已有一版
+	a.sync(game, map[string]files{"save": {"f": "v2"}}).want(200)
+
+	// 延後到 COMMIT 才觸發的 constraint，讓交易內的 UPDATE 成功但提交失敗
+	e.exec(`CREATE FUNCTION refuse_commit() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'commit refused'; END $$`)
+	e.exec(`CREATE CONSTRAINT TRIGGER refuse_commit AFTER UPDATE ON snapshots DEFERRABLE INITIALLY DEFERRED
+		FOR EACH ROW WHEN (NEW.deleted_at IS NOT NULL) EXECUTE FUNCTION refuse_commit()`)
+	retention := obj{"maxSnapshots": 1, "keepDailyDays": 0}
+	a.do("PUT", "/games/"+game+"/retention", retention).want(500)
+	if out := e.metrics.render(); strings.Contains(out, `snapshot_deleted_total{stage="trashed"}`) {
+		t.Fatal("rolled back retention was recorded")
+	}
+
+	e.exec(`DROP TRIGGER refuse_commit ON snapshots`)
+	a.do("PUT", "/games/"+game+"/retention", retention).want(200)
+	if out := e.metrics.render(); !strings.Contains(out, `snapshot_deleted_total{stage="trashed"} 1`) {
+		t.Fatal("committed retention was not recorded")
 	}
 }

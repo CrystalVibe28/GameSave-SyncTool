@@ -117,15 +117,18 @@ func (s *Server) Cleanup(ctx context.Context) error {
 		return err
 	}
 	for _, g := range games {
-		err := s.tx(ctx, func(tx pgx.Tx) error {
-			if _, err := lockGame(ctx, tx, g.User, g.ID); err != nil {
+		var trashed []deletedSnapshot
+		err := s.tx(ctx, func(tx pgx.Tx) (err error) {
+			if _, err = lockGame(ctx, tx, g.User, g.ID); err != nil {
 				return err
 			}
-			return applyRetention(ctx, tx, g.ID)
+			trashed, err = applyRetention(ctx, tx, g.ID)
+			return err
 		})
 		if err != nil && !errors.Is(err, errGameNotFound) {
 			return err
 		}
+		s.recordSnapshotsDeleted("trashed", trashed)
 	}
 
 	if err := s.purgeExpiredSnapshots(ctx); err != nil {
