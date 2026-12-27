@@ -506,12 +506,17 @@ PG 大版本（例如 18 → 19）**不能用改 `POSTGRES_IMAGE` tag 後直接�
 
 3. 在 API 未運行的狀態下產生一份一致性 dump 到主機安全路徑，並另存一份 blob 複製到另一個位置（若 `BLOB_HOST_DIR` 不變且 API 未啟動，原 blob 目錄本身也不會被修改；多存一份是防操作失誤的保險）。
 
-   注意：shell 的 `>` 重導向是由**目前登入的一般使用者 shell** 開檔，不是由 root 或容器開檔；若目錄只用 `sudo mkdir` 建成 `root:root`（755），一般使用者無法在裡面建立檔案。因此先把該輸出子目錄 `chown` 給目前使用者：
+   使用**獨立的遷移目錄**，不要放在 `/volume1/savehub-backups` 底下：`backup.sh` 會把它建立的目錄設為 `0700 root:root`，一般使用者連子目錄都進不去。shell 的 `>` 重導向與後面的 `docker compose cp` 都由**目前登入的使用者**開檔，所以目錄擁有者要設成自己；權限 `0700`，因為 dump 含帳號資料：
 
    ```bash
-   MIGDIR=/volume1/savehub-backups/pg-migration
-   sudo mkdir -p "$MIGDIR"
-   sudo chown "$(id -u):$(id -g)" "$MIGDIR"
+   MIGDIR=/volume1/savehub-pg-migration     # 上層目錄須允許目前使用者進入；重新登入後要再設定一次
+   # 刻意不加 -p：目錄已存在就會失敗，避免覆寫或混入上次遷移的檔案；失敗時請停下來換一個新名稱
+   sudo mkdir -m 700 "$MIGDIR" && sudo chown "$(id -u):$(id -g)" "$MIGDIR"
+   ```
+
+   確認目錄建立成功後再產生 dump：
+
+   ```bash
    docker compose -f deploy/compose.yaml exec -T postgres pg_dump -U savehub -Fc savehub > "$MIGDIR/pg18.dump"
    test -s "$MIGDIR/pg18.dump" && ls -lh "$MIGDIR/pg18.dump"
    ```
@@ -564,8 +569,8 @@ PG 大版本（例如 18 → 19）**不能用改 `POSTGRES_IMAGE` tag 後直接�
 
    ```bash
    # 1) 把主機檔案複製到容器內，讓 pg_restore 讀一般可 seek 檔案（比 stdin pipe 更不易受格式／TTY 限制）
-   #    若 pg18.dump 所在目錄或檔案本身讀不到（例如由 root 建立），請在這條 cp 前加 sudo
-   docker compose -f deploy/compose.yaml cp /volume1/savehub-backups/pg-migration/pg18.dump postgres:/tmp/pg-restore.dump
+   #    MIGDIR 是步驟 3 建立的遷移目錄；若已重新登入，先重新設定這個變數
+   docker compose -f deploy/compose.yaml cp "$MIGDIR/pg18.dump" postgres:/tmp/pg-restore.dump
 
    # 2) 還原；--single-transaction 會自動啟用 --exit-on-error，任何錯誤都整批 rollback
    docker compose -f deploy/compose.yaml exec postgres pg_restore -U savehub -d savehub --single-transaction --no-owner --no-privileges /tmp/pg-restore.dump
