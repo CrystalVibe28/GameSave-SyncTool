@@ -391,6 +391,9 @@ fn cmd_login(
 
 fn cmd_logout(ctx: &AppContext) -> Result<(), CliError> {
     if !ui::confirm("確認登出此裝置？（本機存檔與備份會保留）", ctx.global.yes)? {
+        if ctx.global.json {
+            return ui::print_json(&json!({ "loggedOut": false, "cancelled": true }));
+        }
         println!("已取消登出。");
         return Ok(());
     }
@@ -614,6 +617,9 @@ fn cmd_device(ctx: &AppContext, sub: DeviceCommand) -> Result<(), CliError> {
                 format!("確認撤銷裝置 {device_id}？（該裝置會立即登出，本機存檔不受影響）")
             };
             if !ui::confirm(&prompt, ctx.global.yes)? {
+                if ctx.global.json {
+                    return ui::print_json(&json!({ "deviceId": device_id, "cancelled": true }));
+                }
                 println!("已取消撤銷裝置。");
                 return Ok(());
             }
@@ -731,6 +737,13 @@ fn cmd_game(ctx: &AppContext, sub: GameCommand) -> Result<(), CliError> {
                 resolved.name, resolved.id
             );
             if !ui::confirm(&prompt, ctx.global.yes)? {
+                if ctx.global.json {
+                    return ui::print_json(&json!({
+                        "gameId": resolved.id,
+                        "name": resolved.name,
+                        "cancelled": true,
+                    }));
+                }
                 println!("已取消刪除。");
                 return Ok(());
             }
@@ -925,6 +938,13 @@ fn cmd_target(ctx: &AppContext, sub: TargetCommand) -> Result<(), CliError> {
                 target.key
             );
             if !ui::confirm(&prompt, ctx.global.yes)? {
+                if ctx.global.json {
+                    return ui::print_json(&json!({
+                        "targetId": target.id,
+                        "key": target.key,
+                        "cancelled": true,
+                    }));
+                }
                 println!("已取消解除綁定。");
                 return Ok(());
             }
@@ -974,6 +994,13 @@ fn cmd_target(ctx: &AppContext, sub: TargetCommand) -> Result<(), CliError> {
                 target.key
             );
             if !ui::confirm(&prompt, ctx.global.yes)? {
+                if ctx.global.json {
+                    return ui::print_json(&json!({
+                        "targetId": target.id,
+                        "key": target.key,
+                        "cancelled": true,
+                    }));
+                }
                 println!("已取消移除目標。");
                 return Ok(());
             }
