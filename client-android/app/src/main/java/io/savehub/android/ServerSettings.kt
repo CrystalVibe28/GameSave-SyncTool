@@ -221,6 +221,10 @@ fun parseDeletedGame(data: JSONObject): DeletedGame {
   )
 }
 
+// 舊伺服器若忽略 deleted=true，會把現存遊戲一併列出；只有帶刪除時間的項目才可救回。
+internal fun recoverableDeletedGames(games: List<JSONObject>) =
+  games.map(::parseDeletedGame).filter { !it.deletedAt.isNullOrBlank() }
+
 data class RetentionInfo(
   val gameId: String,
   val maxSnapshots: Int,
@@ -345,7 +349,7 @@ class ServerSettingsClient(private val api: Api, private val account: Account) {
     var page = 1
     do {
       val data = api.json("GET", "/games?deleted=true&page=$page&perPage=100")
-      deleted += data.getJSONArray("games").objects().map(::parseDeletedGame)
+      deleted += recoverableDeletedGames(data.getJSONArray("games").objects())
       page++
     } while (page <= data.getJSONObject("meta").getInt("totalPages"))
     return deleted.distinctBy { it.id }
