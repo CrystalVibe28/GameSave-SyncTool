@@ -242,8 +242,14 @@ class LibraryStorageTest {
         HistoryCache(db, account.copy(server = "https://other.example.com"))
       )
       val versions = listOf(
-        Version("v2", "desktop", "2026-01-02T00:00:00Z", null, 1, pinned = true),
-        Version("v1", "phone", "2026-01-01T00:00:00Z", "2025-12-31T00:00:00Z", 2, "conflicted", purgeAt = "2026-01-09T00:00:00Z")
+        Version(
+          "v2", "desktop", "2026-01-02T00:00:00Z", null, 1, pinned = true,
+          note = "打王前\n記得換裝", totalBytes = 5_000_000_000
+        ),
+        Version(
+          "v1", "phone", "2026-01-01T00:00:00Z", "2025-12-31T00:00:00Z", 2, "conflicted",
+          purgeAt = "2026-01-09T00:00:00Z", note = "支線", totalBytes = 4096
+        )
       )
       db.dao().saveGames(listOf(game))
       mine.save("g1", HistoryFilter.COMPLETED, versions, syncedAt = 7)

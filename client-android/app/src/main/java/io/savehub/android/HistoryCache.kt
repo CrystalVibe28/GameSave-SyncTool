@@ -19,6 +19,8 @@ data class CachedSnapshot(
   val status: String,
   val pinned: Boolean,
   val purgeAt: String?,
+  val note: String,
+  val totalBytes: Long,
   val sortOrder: Int
 )
 
@@ -82,7 +84,7 @@ class HistoryCache(private val db: LibraryDatabase, account: Account) {
     val rows = versions.mapIndexed { index, version ->
       CachedSnapshot(
         accountKey, gameId, filter.wire, version.id, version.device, version.time, version.savedAt,
-        version.count, version.status, version.pinned, version.purgeAt, index
+        version.count, version.status, version.pinned, version.purgeAt, version.note, version.totalBytes, index
       )
     }
     db.runInTransaction {
@@ -95,7 +97,10 @@ class HistoryCache(private val db: LibraryDatabase, account: Account) {
   fun load(gameId: String, filter: HistoryFilter): CachedHistory? {
     val meta = dao.meta(accountKey, gameId, filter.wire) ?: return null
     val versions = dao.snapshots(accountKey, gameId, filter.wire).map {
-      Version(it.snapshotId, it.deviceName, it.time, it.savedAt, it.fileCount, it.status, it.pinned, it.purgeAt)
+      Version(
+        it.snapshotId, it.deviceName, it.time, it.savedAt, it.fileCount, it.status, it.pinned, it.purgeAt,
+        it.note, it.totalBytes
+      )
     }
     return CachedHistory(versions, meta.syncedAt)
   }

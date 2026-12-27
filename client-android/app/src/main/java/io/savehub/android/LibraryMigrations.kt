@@ -53,6 +53,8 @@ internal val MIGRATION_4_5 = object : Migration(4, 5) {
         `status` TEXT NOT NULL,
         `pinned` INTEGER NOT NULL,
         `purgeAt` TEXT,
+        `note` TEXT NOT NULL,
+        `totalBytes` INTEGER NOT NULL,
         `sortOrder` INTEGER NOT NULL,
         PRIMARY KEY(`accountKey`, `gameId`, `filter`, `snapshotId`)
       )
