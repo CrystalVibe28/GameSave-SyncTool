@@ -337,6 +337,47 @@ fn alert_signature(status: &Status) -> Option<String> {
     }
 }
 
+fn once_error_for_status(game_name: &str, status: &Status) -> Option<CliError> {
+    match status {
+        Status::Synced | Status::NoTargets | Status::Syncing { .. } => None,
+        Status::Offline { pending } => Some(CliError::offline(if *pending {
+            format!("遊戲「{game_name}」離線且有未上傳變更")
+        } else {
+            format!("遊戲「{game_name}」離線，無法連線至伺服器")
+        })),
+        Status::Conflict { conflict_id } => Some(CliError::action_required(format!(
+            "遊戲「{game_name}」存在未解決衝突（{conflict_id}）"
+        ))),
+        Status::Choose { keys } => Some(CliError::action_required(format!(
+            "遊戲「{game_name}」首次連結需選擇版本（{}）",
+            keys.join("、")
+        ))),
+        Status::ConfirmEmpty { keys, token } => Some(CliError::action_required(format!(
+            "遊戲「{game_name}」空目標需確認（{}，token：{token}）",
+            keys.join("、")
+        ))),
+        Status::Interrupted { backup_id } => Some(CliError::action_required(format!(
+            "遊戲「{game_name}」處於中斷復原暫停狀態（backupId：{}）",
+            backup_id.as_deref().unwrap_or("none")
+        ))),
+        Status::Held => Some(CliError::action_required(format!(
+            "遊戲「{game_name}」處於本機還原保留狀態（Held）"
+        ))),
+        Status::MissingBlobs { message } => Some(CliError::action_required(format!(
+            "遊戲「{game_name}」遠端缺檔待補：{message}"
+        ))),
+        Status::Error { message } => Some(CliError::general(format!(
+            "遊戲「{game_name}」同步失敗：{message}"
+        ))),
+    }
+}
+
+fn record_once_err(slot: &mut Option<CliError>, candidate: CliError) {
+    if slot.as_ref().is_none_or(|cur| candidate.code > cur.code) {
+        *slot = Some(candidate);
+    }
+}
+
 /// 啟動前景監看迴圈（或 `--once` 單輪同步）。
 pub fn run(ctx: &AppContext, config: WatchConfig) -> Result<(), CliError> {
     ctx.require_logged_in()?;
@@ -363,6 +404,7 @@ fn run_with_sink(ctx: &AppContext, config: WatchConfig, sink: &mut dyn WatchEven
     let mut last: HashMap<String, LastSync> = HashMap::new();
     let mut last_alerts: HashMap<String, String> = HashMap::new();
     let mut poll_error_shown = false;
+    let mut once_err: Option<CliError> = None;
 
     loop {
         if signals::requested() {
@@ -400,6 +442,9 @@ fn run_with_sink(ctx: &AppContext, config: WatchConfig, sink: &mut dyn WatchEven
                             message: e.to_string(),
                         });
                         poll_error_shown = true;
+                    }
+                    if config.once {
+                        record_once_err(&mut once_err, CliError::offline(format!("遠端輪詢失敗：{e}")));
                     }
                 }
             }
@@ -490,6 +535,11 @@ fn run_with_sink(ctx: &AppContext, config: WatchConfig, sink: &mut dyn WatchEven
                             status: status.clone(),
                         });
                     }
+                    if config.once
+                        && let Some(err) = once_error_for_status(&game.name, &status)
+                    {
+                        record_once_err(&mut once_err, err);
+                    }
                     if !failed && matches!(status, Status::Synced) {
                         next_poll = Instant::now();
                     }
@@ -516,6 +566,12 @@ fn run_with_sink(ctx: &AppContext, config: WatchConfig, sink: &mut dyn WatchEven
                         game_name: game.name.clone(),
                         message: e.to_string(),
                     });
+                    if config.once {
+                        record_once_err(
+                            &mut once_err,
+                            CliError::general(format!("遊戲「{}」同步錯誤：{e}", game.name)),
+                        );
+                    }
                     let failures = last.get(&game.id).map_or(0, |l| l.failures) + 1;
                     last.insert(
                         game.id.clone(),
@@ -530,6 +586,13 @@ fn run_with_sink(ctx: &AppContext, config: WatchConfig, sink: &mut dyn WatchEven
         }
 
         if config.once {
+            if let Some(err) = once_err {
+                return Err(if ctx.global.json {
+                    err.with_json_emitted()
+                } else {
+                    err
+                });
+            }
             return Ok(());
         }
 
@@ -749,6 +812,49 @@ mod tests {
         reset_backoff_on_reconnect(false, true, &mut last);
         assert!(!last.contains_key("failed"));
         assert!(last.contains_key("ok"));
+    }
+
+    #[test]
+    fn once_error_maps_non_synced_states_to_non_zero_exit_codes() {
+        use crate::cli::exit_code;
+
+        assert!(once_error_for_status("g", &Status::Synced).is_none());
+        assert!(once_error_for_status("g", &Status::NoTargets).is_none());
+        assert_eq!(
+            once_error_for_status("g", &Status::Offline { pending: true })
+                .unwrap()
+                .code,
+            exit_code::OFFLINE
+        );
+        assert_eq!(
+            once_error_for_status("g", &Status::Conflict { conflict_id: "c1".into() })
+                .unwrap()
+                .code,
+            exit_code::ACTION_REQUIRED
+        );
+        assert_eq!(
+            once_error_for_status(
+                "g",
+                &Status::MissingBlobs {
+                    message: "missing".into()
+                }
+            )
+            .unwrap()
+            .code,
+            exit_code::ACTION_REQUIRED
+        );
+        assert_eq!(
+            once_error_for_status("g", &Status::Interrupted { backup_id: None })
+                .unwrap()
+                .code,
+            exit_code::ACTION_REQUIRED
+        );
+        assert_eq!(
+            once_error_for_status("g", &Status::Error { message: "boom".into() })
+                .unwrap()
+                .code,
+            exit_code::GENERAL
+        );
     }
 
     #[test]

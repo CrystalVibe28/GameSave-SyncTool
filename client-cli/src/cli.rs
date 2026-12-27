@@ -22,6 +22,8 @@ pub mod exit_code {
 pub struct CliError {
     pub code: u8,
     pub message: String,
+    /// 若呼叫端已以 `--json` 印出含錯誤資訊的結構化 JSON，設為 `true` 避免重複輸出。
+    pub json_emitted: bool,
 }
 
 impl CliError {
@@ -29,6 +31,7 @@ impl CliError {
         Self {
             code: exit_code::GENERAL,
             message: message.into(),
+            json_emitted: false,
         }
     }
 
@@ -36,6 +39,7 @@ impl CliError {
         Self {
             code: exit_code::USAGE,
             message: message.into(),
+            json_emitted: false,
         }
     }
 
@@ -43,6 +47,7 @@ impl CliError {
         Self {
             code: exit_code::ACTION_REQUIRED,
             message: message.into(),
+            json_emitted: false,
         }
     }
 
@@ -50,6 +55,7 @@ impl CliError {
         Self {
             code: exit_code::OFFLINE,
             message: message.into(),
+            json_emitted: false,
         }
     }
 
@@ -57,7 +63,13 @@ impl CliError {
         Self {
             code: exit_code::AUTH,
             message: message.into(),
+            json_emitted: false,
         }
+    }
+
+    pub fn with_json_emitted(mut self) -> Self {
+        self.json_emitted = true;
+        self
     }
 }
 

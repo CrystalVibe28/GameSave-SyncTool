@@ -1101,10 +1101,14 @@ fn cmd_sync_many(
         ui::print_json(&json!({ "results": json_results }))?;
     }
     if let Some(err) = worst_err {
-        if multi && !ctx.global.json {
+        if ctx.global.json {
+            return Err(err.with_json_emitted());
+        }
+        if multi {
             return Err(CliError {
                 code: err.code,
                 message: format!("共 {failed_count} 款遊戲需要處理或同步失敗"),
+                json_emitted: false,
             });
         }
         return Err(err);
@@ -1892,6 +1896,9 @@ fn cmd_restore(
     }
 
     if !ui::confirm("確認執行本機還原？", ctx.global.yes)? {
+        if ctx.global.json {
+            return ui::print_json(&json!({ "gameId": game.id, "restored": false, "cancelled": true }));
+        }
         println!("已取消還原。");
         return Ok(());
     }
@@ -1908,6 +1915,7 @@ fn cmd_restore(
                 "error": err.message,
                 "exitCode": err.code,
             }))?;
+            return Err(err.with_json_emitted());
         }
         return Err(err);
     }
@@ -1944,6 +1952,7 @@ fn cmd_restore(
                         "error": err.message,
                         "exitCode": err.code,
                     }))?;
+                    return Err(err.with_json_emitted());
                 }
                 return Err(err);
             }
@@ -1992,6 +2001,14 @@ fn cmd_publish(
         game.name
     );
     if !ui::confirm(&prompt, ctx.global.yes)? {
+        if ctx.global.json {
+            return ui::print_json(&json!({
+                "gameId": game.id,
+                "publishedSnapshotId": snapshot_id,
+                "published": false,
+                "cancelled": true,
+            }));
+        }
         println!("已取消發布。");
         return Ok(());
     }
@@ -2007,6 +2024,7 @@ fn cmd_publish(
                 "error": err.message,
                 "exitCode": err.code,
             }))?;
+            return Err(err.with_json_emitted());
         }
         return Err(err);
     }
@@ -2164,6 +2182,14 @@ fn cmd_conflict(ctx: &AppContext, sub: ConflictCommand) -> Result<(), CliError> 
                     format!("保留伺服器最新版（{}）並套用至本機", view.latest.device_name)
                 };
                 if !ui::confirm(&format!("確認{desc}？"), ctx.global.yes)? {
+                    if ctx.global.json {
+                        return ui::print_json(&json!({
+                            "gameId": resolved.id,
+                            "conflictId": conflict.id,
+                            "resolved": false,
+                            "cancelled": true,
+                        }));
+                    }
                     println!("已取消解決衝突。");
                     return Ok(());
                 }
@@ -2187,6 +2213,7 @@ fn cmd_conflict(ctx: &AppContext, sub: ConflictCommand) -> Result<(), CliError> 
                         "error": err.message,
                         "exitCode": err.code,
                     }))?;
+                    return Err(err.with_json_emitted());
                 }
                 return Err(err);
             }
