@@ -152,6 +152,9 @@ interface LibraryDao {
   @Query("SELECT * FROM Backup WHERE gameId = :gameId ORDER BY created DESC, id DESC")
   fun backups(gameId: String): List<Backup>
 
+  @Query("UPDATE Backup SET pinned = :pinned WHERE id = :id")
+  fun pinBackup(id: String, pinned: Boolean): Int
+
   @Query("DELETE FROM Backup WHERE id = :id")
   fun forgetBackup(id: String)
 }
@@ -201,6 +204,7 @@ class Library(context: Context, val account: Account, private val api: Api) {
   private val settings = context.getSharedPreferences("library-$scope", Context.MODE_PRIVATE)
   val dao = db.dao()
   val root: String? get() = settings.getString("root", null)
+  val backupLimit: Int get() = settings.getInt("backupLimit", DEFAULT_BACKUP_LIMIT)
 
   fun close() = db.close()
 
@@ -357,6 +361,12 @@ class Library(context: Context, val account: Account, private val api: Api) {
 
   fun setRoot(uri: String) {
     check(settings.edit().putString("root", uri).commit()) { "無法保存遊戲庫位置" }
+  }
+
+  // 只記下設定。調低後到下次還原前備份完成才會清理，不會立即刪除既有備份。
+  fun setBackupLimit(limit: Int) {
+    require(limit in BACKUP_LIMITS) { "保留份數必須為 ${BACKUP_LIMITS.first} 到 ${BACKUP_LIMITS.last}" }
+    check(settings.edit().putInt("backupLimit", limit).commit()) { "無法保存備份保留份數" }
   }
 
   fun refreshGames() {

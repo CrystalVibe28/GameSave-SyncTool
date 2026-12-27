@@ -606,13 +606,14 @@ private fun Versions(model: SaveHubModel, list: VersionList, game: Game) {
           }
         }
         val subtitle = when {
-          local -> "保留最近 5 份還原前的備份，可離線使用。"
+          local -> "還原前自動建立，可離線使用。每款遊戲保留最近 ${model.screen.backupLimit} 份，釘選的備份另外保留。"
           list.filter == HistoryFilter.COMPLETED -> "選擇版本以比對差異。從這裡還原只會影響本機；釘選的版本不會被自動清理。"
           list.filter == HistoryFilter.CONFLICTED ->
             "列出尚未解決的衝突版本，僅含當時提交的目標，可還原本機或發布為最新版。"
           else -> "寬限期內的淘汰或衝突落選版本，釘選即可救回至「已完成」分頁。"
         }
         Hint(subtitle)
+        if (local) BackupLimit(model.screen.backupLimit, model::setBackupLimit)
       }
     }
     if (list.versions.isEmpty()) {
@@ -636,7 +637,7 @@ private fun Versions(model: SaveHubModel, list: VersionList, game: Game) {
             fontWeight = FontWeight.Medium
           )
         }
-        if (!local && version.pinned) {
+        if (version.pinned) {
           Text("已釘選（不自動清理）", color = MaterialTheme.colorScheme.primary)
         }
         Heading("${version.device} · ${version.count} 個檔案")
@@ -650,10 +651,10 @@ private fun Versions(model: SaveHubModel, list: VersionList, game: Game) {
           }
           if (trashed) {
             Button(onClick = { model.pin(version, true) }) { Text("釘選救回") }
-          } else if (!local) {
-            TextButton(onClick = { model.pin(version, !version.pinned) }) {
-              Text(if (version.pinned) "取消釘選" else "釘選")
-            }
+          } else {
+            TextButton(onClick = {
+              if (local) model.pinBackup(version, !version.pinned) else model.pin(version, !version.pinned)
+            }) { Text(if (version.pinned) "取消釘選" else "釘選") }
           }
         }
         if (!local && !trashed && game.latestId != null && version.id != game.latestId) {
@@ -683,6 +684,17 @@ private fun Versions(model: SaveHubModel, list: VersionList, game: Game) {
       dismissButton = { TextButton(onClick = { publishing = null }) { Text("取消") } }
     )
   }
+}
+
+@Composable
+private fun BackupLimit(limit: Int, save: (Int) -> Unit) {
+  var text by rememberSaveable(limit) { mutableStateOf(limit.toString()) }
+  val value = text.toIntOrNull()?.takeIf { it in BACKUP_LIMITS }
+  Field("保留份數（${BACKUP_LIMITS.first}–${BACKUP_LIMITS.last}，適用所有遊戲）", text, KeyboardType.Number) {
+    text = it.filter(Char::isDigit).take(2)
+  }
+  if (value != null && value < limit) Hint("調低後，下次還原時會刪除各遊戲超出份數且未釘選的舊備份。請先釘選要保留的備份。")
+  OutlinedButton(onClick = { save(checkNotNull(value)) }, enabled = value != null && value != limit) { Text("儲存保留份數") }
 }
 
 @Composable
@@ -767,8 +779,8 @@ private fun ConfirmRestore(model: SaveHubModel, plan: RestorePlan) {
               Hint("$action　${change.location.display}")
             }
           }
-          Hint(if (single) "請先關閉遊戲。套用前會自動備份此目標，保留最近 5 份。"
-            else "請先關閉遊戲。套用前會自動備份，保留最近 5 份。")
+          Hint("請先關閉遊戲。套用前會自動備份${if (single) "此目標" else ""}，" +
+            "保留最近 ${model.screen.backupLimit} 份與所有釘選的備份。")
           if (removed > 0) {
             Hint("若曾將原排除的檔案重新納入同步規則，而此版本未收錄該檔案，套用時會將其從本機移除，請先核對移除清單。")
           }

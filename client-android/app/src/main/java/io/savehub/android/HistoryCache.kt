@@ -35,18 +35,18 @@ data class HistoryCacheMeta(
 interface HistoryCacheDao {
   @Query("""
     SELECT * FROM CachedSnapshot
-    WHERE accountKey = :accountKey AND gameId = :gameId AND filter = :filter
+    WHERE accountKey = :accountKey AND gameId = :gameId AND `filter` = :filter
     ORDER BY sortOrder
   """)
   fun snapshots(accountKey: String, gameId: String, filter: String): List<CachedSnapshot>
 
   @Query("""
     SELECT * FROM HistoryCacheMeta
-    WHERE accountKey = :accountKey AND gameId = :gameId AND filter = :filter
+    WHERE accountKey = :accountKey AND gameId = :gameId AND `filter` = :filter
   """)
   fun meta(accountKey: String, gameId: String, filter: String): HistoryCacheMeta?
 
-  @Query("DELETE FROM CachedSnapshot WHERE accountKey = :accountKey AND gameId = :gameId AND filter = :filter")
+  @Query("DELETE FROM CachedSnapshot WHERE accountKey = :accountKey AND gameId = :gameId AND `filter` = :filter")
   fun clearSnapshots(accountKey: String, gameId: String, filter: String)
 
   @Insert(onConflict = REPLACE)
@@ -106,8 +106,10 @@ class HistoryCache(private val db: LibraryDatabase, account: Account) {
     dao.pruneMeta()
   }
 
-  fun clear() = db.runInTransaction {
-    dao.clearAccountSnapshots(accountKey)
-    dao.clearAccountMeta(accountKey)
+  fun clear() {
+    db.runInTransaction {
+      dao.clearAccountSnapshots(accountKey)
+      dao.clearAccountMeta(accountKey)
+    }
   }
 }

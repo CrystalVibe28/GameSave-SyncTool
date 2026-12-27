@@ -47,7 +47,8 @@ data class Screen(
   val serverSettings: ServerSettingsState? = null,
   val gameSettings: GameSettingsState? = null,
   val pendingUploadGameIds: Set<String> = emptySet(),
-  val sessionExpired: Boolean = false
+  val sessionExpired: Boolean = false,
+  val backupLimit: Int = DEFAULT_BACKUP_LIMIT
 )
 
 class SaveHubModel(application: Application) : AndroidViewModel(application) {
@@ -229,7 +230,7 @@ class SaveHubModel(application: Application) : AndroidViewModel(application) {
       account = current.account, root = current.root, rootAccess = rootAccess(current.root),
       games = games, game = selected,
       targets = selected?.let { current.dao.targets(it.id) }.orEmpty(),
-      bindings = current.dao.bindings()
+      bindings = current.dao.bindings(), backupLimit = current.backupLimit
     )
   }
 
@@ -459,12 +460,29 @@ class SaveHubModel(application: Application) : AndroidViewModel(application) {
     }
   }
 
+  private fun localBackups(gameId: String) = current.dao.backups(gameId).map {
+    Version(it.id, "本機備份", Instant.ofEpochMilli(it.created).toString(), null, it.files, pinned = it.pinned)
+  }
+
+  fun pinBackup(backup: Version, pinned: Boolean) = action(if (pinned) "釘選備份" else "取消釘選") { state ->
+    val id = checkNotNull(state.game).id
+    check(state.versions?.source == Source.BACKUP && backup in state.versions.versions)
+    check(current.dao.pinBackup(backup.id, pinned) == 1) { "找不到本機備份" }
+    cached(id).copy(
+      versions = VersionList(Source.BACKUP, localBackups(id)),
+      message = if (pinned) "已釘選，此備份不會自動清理。" else "已取消釘選，此備份會重新計入保留份數。"
+    )
+  }
+
+  fun setBackupLimit(limit: Int) = action("更新備份保留份數") {
+    current.setBackupLimit(limit)
+    it.copy(backupLimit = current.backupLimit, message = "每款遊戲會保留最近 $limit 份未釘選的備份，下次還原時生效。")
+  }
+
   fun versions(source: Source, filter: HistoryFilter = HistoryFilter.COMPLETED) = action("讀取版本清單") {
     val id = checkNotNull(it.game).id
     val items = when (source) {
-      Source.BACKUP -> current.dao.backups(id).map { backup ->
-        Version(backup.id, "本機備份", Instant.ofEpochMilli(backup.created).toString(), null, backup.files)
-      }
+      Source.BACKUP -> localBackups(id)
       Source.HISTORY -> {
         current.refreshGame(id)
         current.history(id, filter)
