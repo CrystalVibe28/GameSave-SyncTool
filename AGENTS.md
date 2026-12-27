@@ -56,3 +56,4 @@
 - `fix/blob-reliability`：修復 blob 分段續傳卡死、上下載協定對齊、pending 續期與 GC 刪檔可靠性。
 - `t3/blob-reliability-review`：依複審修正 `fix/blob-reliability` 的短寫進度、刪檔目錄同步與未登記落盤檔案。
 - `fix/missing-blob-repair`：實作跨端最新版遺失 blob 的安全補傳、輪詢標記與手動提示。
+- `t3/android-archive-history-cache`：實作 Android Room v5 遷移、遊戲封存與解封、按帳號與遊戲隔離的離線歷史摘要快取，以及本機備份保留數設定與釘選保護。
