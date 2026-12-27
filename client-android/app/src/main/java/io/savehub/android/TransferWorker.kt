@@ -86,7 +86,7 @@ class CancelTransferReceiver : BroadcastReceiver() {
 /**
  * 使用者在畫面上開始的大量傳輸仍由畫面執行；這個 worker 只在傳輸期間提供 dataSync 前景服務、進度與取消，
  * 避免離開 app 後程序被回收。程序若仍被終止，重啟後沒有進行中的傳輸，worker 會直接結束，
- * 上傳與還原分別由待確認記錄及還原 journal 接手。
+ * 上傳與還原分別由待確認記錄及還原 journal 接手；匯出不會接續，私有暫存在下次開啟時清除，使用者須重新匯出。
  */
 class TransferWorker(context: Context, params: WorkerParameters) : CoroutineWorker(context, params) {
   companion object {

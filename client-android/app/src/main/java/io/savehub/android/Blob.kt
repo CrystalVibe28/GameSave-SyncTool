@@ -15,10 +15,11 @@ data class Blob(val hash: String, val size: Long) {
     require(hash.matches(Regex("[a-f0-9]{64}")) && size >= 0) { "存檔摘要或大小無效" }
   }
 
-  fun matches(file: File) = file.isFile && file.length() == size && file.inputStream().use { it.digest() } == this
+  fun matches(file: File, hashed: (Int) -> Unit = {}) =
+    file.isFile && file.length() == size && file.inputStream().use { it.digest(hashed) } == this
 }
 
-fun InputStream.digest(): Blob {
+fun InputStream.digest(hashed: (Int) -> Unit = {}): Blob {
   val digest = MessageDigest.getInstance("SHA-256")
   val buffer = ByteArray(64 * 1024)
   var size = 0L
@@ -28,6 +29,7 @@ fun InputStream.digest(): Blob {
     check(read > 0) { "讀取存檔失敗" }
     size += read
     digest.update(buffer, 0, read)
+    hashed(read)
   }
   return Blob(digest.digest().hex(), size)
 }
