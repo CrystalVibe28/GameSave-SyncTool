@@ -18,7 +18,9 @@ export type Status =
   | { state: "syncing"; done: number; total: number }
   | { state: "offline"; pending: boolean }
   | { state: "conflict"; conflictId: string }
-  | { state: "choose" | "confirmEmpty"; keys: string[] }
+  | { state: "choose"; keys: string[] }
+  | { state: "confirmEmpty"; keys: string[]; token: string }
+  | { state: "interrupted"; backupId: string | null }
   | { state: "error"; message: string };
 
 export interface Game {
@@ -130,7 +132,9 @@ export const api = {
   updateTarget: (gameId: string, targetId: string, include: string[], exclude: string[]) =>
     invoke<void>("update_target", { gameId, targetId, include, exclude }),
   deleteTarget: (gameId: string, targetId: string) => invoke<void>("delete_target", { gameId, targetId }),
-  sync: (gameId: string, confirmEmpty = false) => invoke<Status>("sync", { gameId, confirmEmpty }),
+  /** `confirmEmpty` 是畫面上 `confirmEmpty` 狀態的 token。 */
+  sync: (gameId: string, confirmEmpty?: string) => invoke<Status>("sync", { gameId, confirmEmpty }),
+  keepInterrupted: (gameId: string, token: string) => invoke<Status>("keep_interrupted", { gameId, token }),
   uploadHeld: (gameId: string) => invoke<Status>("upload_held", { gameId }),
   setOptions: (gameId: string, autoSync: boolean, backupKeep: number) =>
     invoke<void>("set_options", { gameId, autoSync, backupKeep }),
@@ -141,6 +145,8 @@ export const api = {
   backups: (gameId: string) => invoke<Backup[]>("backups", { gameId }),
   pin: (source: Source, pinned: boolean) => invoke<void>("pin", { source, pinned }),
   preview: (gameId: string, source: Source) => invoke<Preview>("preview", { gameId, source }),
+  /** 沒有版本可比較時，列出目前的本機檔案。 */
+  previewCurrent: (gameId: string) => invoke<Preview>("preview_current", { gameId }),
   restore: (gameId: string, source: Source, token: string) =>
     invoke<Status>("restore", { gameId, source, token }),
   choose: (gameId: string, keys: string[], useRemote: boolean, snapshotId: string, token: string) =>

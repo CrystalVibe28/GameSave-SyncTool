@@ -31,6 +31,7 @@ info:
     ## 重試
 
     網路錯誤、429 與 5xx 可重試，有 `Retry-After` 時依其等待；其餘 4xx 不可原樣重試。
+    例外：blob 上傳收到 409 `upload_offset_mismatch` 或 `upload_in_progress` 時，client 應依 `Upload-Offset` 或 `HEAD /api/v1/blobs/{hash}` 查詢最新位置並做有限次續傳重試；blob 下載收到 416 時可捨棄本地部分檔案並改為不帶 `Range` 從頭下載。
     建立 snapshot 以 `operationId` 去重，complete、resolve 與 publish 可安全重送。
 
 servers:
@@ -582,6 +583,8 @@ paths:
         更新 glob 規則，未提供的欄位不變。遞增遊戲的 `configVersion`。
 
         新增排除規則只會停止同步符合的檔案；client 不得因此刪除本機檔案。
+
+        規則須符合 `GlobPattern`。例外：該欄位原本就有的舊規則可以原樣送回，讓使用者能逐步替換。
       parameters:
         - $ref: "#/components/parameters/TargetId"
       requestBody:
@@ -758,6 +761,8 @@ paths:
           description: |
             `trashed` 為已被保留策略淘汰或衝突落選、仍在寬限期內的版本，釘選即可救回。
             另兩者不含 trashed。
+
+            衝突落選的版本釘選救回後，與一般歷史版本一起列在 `completed`；`conflicted` 只列未解決衝突的本地版本。
         - $ref: "#/components/parameters/Page"
         - $ref: "#/components/parameters/PerPage"
       responses:
@@ -790,10 +795,19 @@ paths:
         未綁定的目標由 server 在 complete 時從最新版補齊。
 
         - 內容與最新版相同：回 200，`status` 為 completed，`snapshotId` 為最新版，不建立新版本。
+          例外是最新版在所提交的目標中有遺失的 blob，見下方「修復遺失的 blob」。
         - 有變更：回 201，client 上傳 `missingBlobHashes` 後呼叫 complete。
 
         **重試**：相同 `operationId` 與相同內容會回傳原本的 snapshot 與目前仍缺少的 blob；內容不同則回 409。
+        「內容與最新版相同」的結果也會記住：即使最新版之後又推進，重送仍回當時的 `snapshotId`，client 應以它作為 base。
+        因此 client 必須在送出前保存 `operationId`，未收到回應時原樣重送，不可換新 ID。
         同一裝置在同一遊戲建立新的 snapshot 時，先前未完成的會標記為 failed。
+
+        **修復遺失的 blob**：內容與最新版相同，但所提交的目標在最新版中有遺失的 blob 時，仍回 201 建立修復版本，
+        `missingBlobHashes` 為需要補傳的 blob；補傳後照常呼叫 complete，它會成為內容相同的新最新版。
+        此時 server 以目前最新版取代送來的 `baseSnapshotId`，避免 base 較舊的裝置因修復而衝突；
+        補傳期間若其他裝置推進了最新版，complete 仍會判定衝突。
+        遺失的 blob 只在未提交的目標中時，視同內容相同，回 200。
 
         **衝突偵測**：此步驟不判斷衝突，一律在 complete 時判斷，因此衝突的本地版本也會完整保存在 server。
       parameters:
@@ -889,6 +903,9 @@ paths:
         3. 一致則從原 latest 補齊未提交的目標，標記為 completed 並成為 latest；
            不一致則標記為 `conflicted`、建立 conflict record 並回傳 409，latest 不變。
 
+        成為 latest 時，只有建立 snapshot 之後沒有改變的綁定會標記為 `linked`。
+        途中新增、換路徑、解除後重綁或以 `linked: false` 重設的綁定維持原狀，下次上傳前仍須處理遠端內容。
+
         可安全重送：已 completed 回 200；已 `conflicted` 回相同的 409 與 `conflictId`。
       parameters:
         - $ref: "#/components/parameters/SnapshotId"
@@ -965,7 +982,11 @@ paths:
       operationId: updateSnapshotPin
       tags: [snapshots]
       summary: 釘選或取消釘選 snapshot
-      description: 釘選的 snapshot 不會被保留策略清理，也不計入 `maxSnapshots`。釘選寬限期內的版本即可救回。
+      description: |
+        釘選的 snapshot 不會被保留策略清理，也不計入 `maxSnapshots`。釘選寬限期內的版本即可救回。
+
+        衝突已解決的落選版本釘選後，`status` 回報為 `completed`，可列出、還原與發布；取消釘選則重新進入寬限期，`status` 回到 `conflicted`。
+        原本的衝突紀錄，以及重送 create 與 complete 的結果都不變。
       parameters:
         - $ref: "#/components/parameters/SnapshotId"
       requestBody:
@@ -1015,7 +1036,9 @@ paths:
         以指定 snapshot 的內容建立新的最新版，其他裝置會跟進。不需重傳 blob，原 snapshot 不變。
         該 snapshot 當時還沒有的同步目標沿用目前最新版的內容；已從遊戲移除的目標不會恢復。
 
-        以相同參數重送時，若前一次已成功則回傳同一個結果。
+        以相同參數重送時，若前一次發布的結果仍是最新版，任何裝置都會得到同一個結果。
+        最新版之後又推進時，只有原本發布的裝置會得到原結果，其他裝置回 `latest_changed`。
+        因此回傳的版本不一定仍是最新版，client 應重新取得 `Game.latest`。
       parameters:
         - $ref: "#/components/parameters/SnapshotId"
       requestBody:
@@ -1026,7 +1049,7 @@ paths:
               $ref: "#/components/schemas/PublishSnapshotRequest"
       responses:
         "200":
-          description: 新的最新版
+          description: 這次（或重送的前一次）發布所建立的版本
           content:
             application/json:
               schema:
@@ -1063,41 +1086,70 @@ paths:
       tags: [blobs]
       summary: 檢查 blob 是否已上傳
       description: |
-        供中斷後續傳使用。只反映目前使用者上傳過的 blob。
-        404 時 `Upload-Offset` 為已收到的位元組數，client 從該位置繼續上傳。
+        供中斷後續傳使用。只反映目前使用者上傳過的 blob，並與 `GET` 一致驗證磁碟檔案存在性與大小一致。
+        若磁碟檔案遺失或大小不符（且儲存區掛載正常），會標記為遺失並回傳 404 與 `Upload-Offset`。
+        200 時回傳與 `GET` 一致的標頭（`Content-Length`、`ETag`、`Accept-Ranges`、`Content-Type`、`Cache-Control: no-store, no-transform`）。
+        404 時 `Upload-Offset` 為已收到的位元組數（恆小於總長度），client 從該位置繼續上傳。
       parameters:
         - $ref: "#/components/parameters/BlobHash"
       responses:
         "200":
           description: Blob 已存在，`Content-Length` 為檔案大小
+          headers:
+            Content-Length:
+              schema:
+                type: integer
+                format: int64
+                minimum: 0
+              description: 檔案大小（bytes）
+            ETag:
+              schema:
+                type: string
+              description: 以雙引號包住的 SHA-256
+            Accept-Ranges:
+              schema:
+                type: string
+                const: bytes
         "401":
           description: 未授權
         "404":
-          description: 目前使用者沒有此 blob
+          description: 目前使用者沒有此 blob，或磁碟檔案遺失等待補傳
           headers:
             Upload-Offset:
               $ref: "#/components/headers/UploadOffset"
         "503":
-          description: 儲存區無法使用
+          description: 儲存區無法使用（storage_unavailable）
 
     get:
       operationId: downloadBlob
       tags: [blobs]
       summary: 下載 blob
       description: |
-        串流回傳檔案內容。支援 `Range` 請求，可用於續傳下載。
-        回應 200 表示內容從頭開始，不可附加到既有的部分檔案；完成後仍須驗證整檔 SHA-256。
+        串流回傳未經壓縮（`identity`）的原始檔案內容，並回傳 `Cache-Control: no-store, no-transform` 避免中介代理轉碼。
+        僅支援單一 `bytes` `Range` 請求（例如 `bytes=1048576-`、`bytes=0-1048575`、`bytes=-1024`），可用於續傳下載；
+        多範圍（multi-range）或非 `bytes` 單位會忽略 `Range` 並回傳 200 完整檔案，不回傳 `multipart/byteranges`。
+
+        - 回應 200 表示內容從頭開始，不可附加到既有的部分檔案。
+        - 回應 206 時，client 必須嚴格核對 `Content-Range` 與編碼（僅允許未壓縮 `identity`），不可接受不符預期範圍或經壓縮的回應。
+        - 回應 416 表示請求的 `Range` 超出檔案大小（包含對 0 位元組檔案請求 `Range`），`Content-Range` 為 `bytes */<total>`；client 可捨棄本地部分檔案並改為不帶 `Range` 從頭下載。
+        - 無論 200、206 或 416 回復下載，完成後皆須驗證整檔 SHA-256。
       parameters:
         - $ref: "#/components/parameters/BlobHash"
         - name: Range
           in: header
           schema:
             type: string
-          description: 例如 `bytes=1048576-`
+          description: 單一 `bytes` 範圍，例如 `bytes=1048576-`、`bytes=0-1048575` 或 `bytes=-1024`
       responses:
         "200":
           description: 完整檔案內容
           headers:
+            Content-Length:
+              schema:
+                type: integer
+                format: int64
+                minimum: 0
+              description: 完整檔案大小（bytes）
             ETag:
               schema:
                 type: string
@@ -1109,8 +1161,14 @@ paths:
           content:
             application/octet-stream: {}
         "206":
-          description: 指定範圍的檔案內容
+          description: 指定單一範圍的檔案內容
           headers:
+            Content-Length:
+              schema:
+                type: integer
+                format: int64
+                minimum: 0
+              description: 本次傳回範圍的位元組數
             ETag:
               schema:
                 type: string
@@ -1122,6 +1180,7 @@ paths:
             Content-Range:
               schema:
                 type: string
+              description: 格式固定為 `bytes <start>-<end>/<total>`
           content:
             application/octet-stream: {}
         "401":
@@ -1131,17 +1190,30 @@ paths:
               schema:
                 $ref: "#/components/schemas/Error"
         "404":
-          description: 目前使用者沒有此 blob
+          description: 目前使用者沒有此 blob，或磁碟檔案遺失等待補傳
           content:
             application/json:
               schema:
                 $ref: "#/components/schemas/Error"
         "416":
-          description: Range 超出檔案大小；`Content-Range` 含總長度
+          description: Range 超出檔案大小（range_not_satisfiable）；`Content-Range` 含總長度
           headers:
             Content-Range:
               schema:
                 type: string
+              description: 格式為 `bytes */<total>`
+            Accept-Ranges:
+              schema:
+                type: string
+                const: bytes
+            ETag:
+              schema:
+                type: string
+              description: 以雙引號包住的 SHA-256
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
         "503":
           description: 儲存區無法使用（storage_unavailable）
           content:
@@ -1159,9 +1231,9 @@ paths:
         - 不帶 `Content-Range`：body 為整個檔案，從頭開始。
         - 帶 `Content-Range: bytes <start>-<end>/<total>`：依序上傳其中一段，`start` 必須等於目前的 `Upload-Offset`。
 
-        收到完整檔案且 SHA-256 與路徑相符才保存並回 204；還有剩餘部分則回 202。
-        連線中斷時，已收到的部分會保留，以 `HEAD` 或回應的 `Upload-Offset` 得知續傳位置。
-        blob 已存在時直接回 204。超過 24 小時沒有進展的部分上傳會被清除。
+        收到完整檔案並落盤且 SHA-256 與路徑相符即完成保存並回 204（即使最後一段傳輸尾端伴隨連線異常，只要已收滿全部位元組且雜湊相符也會完成落盤，不會殘留 `Upload-Offset == total` 的卡死狀態）；還有剩餘部分則回 202。
+        連線中斷時，已收到的部分會保留，以 `HEAD` 或回應的 `Upload-Offset` 得知續傳位置；收到 409 `upload_offset_mismatch` 或 `upload_in_progress` 時，client 應依 `Upload-Offset` 或 `HEAD` 做有限次重試。
+        blob 已存在且磁碟檔案完整時直接回 204；只要上傳有實際進展（含傳輸途中、分段寫入、完成落盤或既有 blob 命中），server 皆會延長等待此 blob 的 pending snapshot 到期時間。超過 24 小時沒有進展的部分上傳會被清除。
       parameters:
         - $ref: "#/components/parameters/BlobHash"
         - name: Content-Range
@@ -1195,8 +1267,8 @@ paths:
                 $ref: "#/components/schemas/Error"
         "409":
           description: |
-            - `upload_offset_mismatch`：起點或總長度與已收到的部分不符，依 `Upload-Offset` 續傳。
-            - `upload_in_progress`：同一 blob 正在上傳，稍後以 HEAD 確認。
+            - `upload_offset_mismatch`：起點或總長度與已收到的部分不符，依 `Upload-Offset` 或 `HEAD` 做有限次續傳重試。
+            - `upload_in_progress`：同一 blob 正在上傳，退避後以 `HEAD` 確認並做有限次重試。
           headers:
             Upload-Offset:
               $ref: "#/components/headers/UploadOffset"
@@ -1617,6 +1689,7 @@ components:
         - upload_too_large
         - upload_offset_mismatch
         - upload_in_progress
+        - range_not_satisfiable
         # Storage
         - storage_full
         - storage_unavailable
@@ -1740,6 +1813,7 @@ components:
         - configVersion
         - latest
         - openConflictCount
+        - hasMissingBlobs
         - createdAt
         - updatedAt
         - deletedAt
@@ -1765,6 +1839,14 @@ components:
           type: integer
           minimum: 0
           description: 未解決衝突數
+        hasMissingBlobs:
+          type: boolean
+          description: |
+            最新版是否引用了 server 上已遺失或沒有紀錄的 blob；尚無版本時為 false。
+
+            為 true 時，持有相同內容的 client 應重新掃描並呼叫 createSnapshot 補傳（見該端點的「修復遺失的 blob」），
+            即使本機與最新版相同。所有 blob 補齊後立即變為 false。
+            遺失的檔案也可能屬於此裝置未綁定或已從遊戲移除的目標，此時這台裝置無法修復，不可因此反覆重試。
         createdAt:
           type: string
           format: date-time
@@ -1785,6 +1867,21 @@ components:
       pattern: "^[a-z0-9][a-z0-9_-]{0,63}$"
       description: |
         同步目標的邏輯名稱，例如 `save`、`config`。同一遊戲內唯一，建立後不可變更。
+
+    GlobPattern:
+      type: string
+      minLength: 1
+      maxLength: 256
+      pattern: '^(\*\*/)?([^*/?\[\]{}\\]+\*?[^*/?\[\]{}\\]*|\*[^*/?\[\]{}\\]*)(/([^*/?\[\]{}\\]+\*?[^*/?\[\]{}\\]*|\*[^*/?\[\]{}\\]*))*(/\*\*)?$'
+      description: |
+        各平台解讀一致的 glob 子集，對相對於同步目標根目錄的路徑比對，不分大小寫：
+
+        - 一般名稱與 `/`；開頭不可為 `/`，也不可有空片段。
+        - 每段最多一個 `*`，不跨越 `/`。
+        - `**` 只可用於開頭的 `**/`（任意層目錄，含零層）與結尾的 `/**`（目錄內的所有內容），兩者之間不可為空。
+
+        不支援 `?`、`[]`、`{}` 與反斜線；例如 `*.{sav,dat}` 請拆成 `*.sav` 與 `*.dat` 兩筆。
+        不符時回 400 `validation_error`。
 
     SyncTarget:
       type: object
@@ -1815,14 +1912,18 @@ components:
             - directory
         includePatterns:
           type: array
-          description: Glob 包含規則，由 client 套用
+          description: |
+            Glob 包含規則，由 client 套用。語法見 `GlobPattern`；舊版 server 存入的規則可能超出該範圍，
+            無法一致解讀的 client 必須停止掃描，不可略過該規則。
           items:
             type: string
             minLength: 1
             maxLength: 256
         excludePatterns:
           type: array
-          description: Glob 排除規則，由 client 套用
+          description: |
+            Glob 排除規則，由 client 套用。語法見 `GlobPattern`；舊版 server 存入的規則可能超出該範圍，
+            無法一致解讀的 client 必須停止掃描，不可略過該規則。
           items:
             type: string
             minLength: 1
@@ -1870,6 +1971,7 @@ components:
           description: |
             相對於 sync target 根目錄的路徑，使用 `/` 分隔；`kind=file` 時固定為 `.`。
             同一目標內不可重複，也不可只差大小寫，或同一路徑既是檔案又是目錄。
+            上層目錄同樣不可只差大小寫，例如 `Dir/a` 與 `dir/b`。
 
             為了跨平台還原，拒絕：空片段、`.`、`..`、控制字元、`\\ < > : " | ? *`、
             以空白或 `.` 結尾的片段、Windows 保留名稱（如 `CON`、`NUL.txt`），以及第一層為 `.savehub`。
@@ -1951,7 +2053,7 @@ components:
             - string
             - "null"
           format: uuid
-          description: 建立時所依據的版本；可能已被清除
+          description: 建立時所依據的版本；可能已被清除。修復版本為建立當時的最新版
         sourceSnapshotId:
           type:
             - string
@@ -1965,6 +2067,7 @@ components:
             - completed
             - failed
             - conflicted
+          description: 衝突已解決且被釘選保留的落選版本回報為 `completed`
         pinned:
           type: boolean
           description: 是否釘選；釘選的 snapshot 不會被自動清理
@@ -2010,7 +2113,9 @@ components:
           properties:
             targetKeys:
               type: array
-              description: 此 snapshot 涵蓋的目標；conflicted 只含該裝置提交的目標
+              description: |
+                此 snapshot 涵蓋的目標；conflicted 只含該裝置提交的目標。
+                落選版本釘選救回後雖回報為 `completed`，仍只含當時提交的目標，還原時不可把未列出的目標視為已清空。
               items:
                 $ref: "#/components/schemas/SyncTargetKey"
             manifest:
@@ -2045,7 +2150,7 @@ components:
         localSnapshotId:
           type: string
           format: uuid
-          description: 本地版本（狀態為 conflicted，內容已保存於 server）
+          description: 本地版本（內容已保存於 server；狀態為 conflicted，解決後若被釘選則為 completed）
         remoteSnapshotId:
           type: string
           format: uuid
@@ -2312,18 +2417,14 @@ components:
           default:
             - "**/*"
           items:
-            type: string
-            minLength: 1
-            maxLength: 256
+            $ref: "#/components/schemas/GlobPattern"
         excludePatterns:
           type: array
           maxItems: 100
           default:
             - ".savehub/**"
           items:
-            type: string
-            minLength: 1
-            maxLength: 256
+            $ref: "#/components/schemas/GlobPattern"
 
     UpdateSyncTargetRequest:
       type: object
@@ -2331,6 +2432,7 @@ components:
         includePatterns:
           type: array
           maxItems: 100
+          description: 每筆須符合 `GlobPattern`，或是此欄位原本就有的舊規則；其餘回 400 `validation_error`
           items:
             type: string
             minLength: 1
@@ -2338,6 +2440,7 @@ components:
         excludePatterns:
           type: array
           maxItems: 100
+          description: 每筆須符合 `GlobPattern`，或是此欄位原本就有的舊規則；其餘回 400 `validation_error`
           items:
             type: string
             minLength: 1

@@ -173,6 +173,19 @@ pub struct Api {
 }
 
 const JSON_LIMIT: u64 = 64 << 20;
+const MAX_UPLOAD_CONFLICT_RETRIES: u32 = 5;
+const MAX_UPLOAD_TOTAL_CONFLICTS: u32 = 16;
+
+fn upload_in_progress_backoff(attempt: u32) -> Duration {
+    #[cfg(test)]
+    {
+        Duration::from_millis(5 * u64::from(attempt.min(4)))
+    }
+    #[cfg(not(test))]
+    {
+        Duration::from_millis(200u64 << attempt.min(4))
+    }
+}
 
 fn network(e: ureq::Error) -> Error {
     Error::Network(e.to_string())
@@ -508,25 +521,49 @@ impl Api {
         self.call_empty(Method::POST, &format!("/conflicts/{id}/resolve"), Some(body))
     }
 
+    /// 回傳 `Ok(None)` 表示 blob 已存在（200）；`Ok(Some(offset))` 表示尚未完成（404）。
+    fn head_blob_offset(&self, hash: &str) -> Result<Option<u64>> {
+        let head = self.request(Method::HEAD, &format!("/blobs/{hash}"), None)?;
+        match head.status().as_u16() {
+            200 => Ok(None),
+            404 => Ok(Some(upload_offset(&head).unwrap_or(0))),
+            _ => match check(head) {
+                Err(e) => Err(e),
+                Ok(_) => Err(Error::Network("HEAD 回應狀態異常".into())),
+            },
+        }
+    }
+
     /// 上傳一個檔案，從 server 已收到的位置續傳。
     pub fn upload(&self, hash: &str, path: &Path, size: u64, max_chunk: u64) -> Result<()> {
-        let head = self.request(Method::HEAD, &format!("/blobs/{hash}"), None)?;
-        let mut offset = match head.status().as_u16() {
-            200 => return Ok(()),
-            404 => upload_offset(&head).unwrap_or(0),
-            _ => return check(head).map(|_| ()),
+        if size > 0 && max_chunk == 0 {
+            return Err(Error::Invalid("單次上傳大小上限不可為 0".into()));
+        }
+        let Some(mut offset) = self.head_blob_offset(hash)? else {
+            return Ok(());
         };
         if offset > size {
             return Err(Error::LocalChanged);
         }
+        if size > 0 && offset == size {
+            return Err(Error::Network(
+                "伺服器回報的續傳偏移量異常（已達檔案大小但尚未完成）".into(),
+            ));
+        }
+
+        let mut chunk_conflicts = 0u32;
+        let mut total_conflicts = 0u32;
+        let mut auth_retried = false;
+
         loop {
-            let end = size.min(offset + max_chunk);
+            let end = size.min(offset.saturating_add(max_chunk));
+            let chunk_len = end - offset;
             let (server, token) = self.access(None)?;
             let mut request = Request::builder()
                 .method(Method::PUT)
                 .uri(format!("{server}/api/v1/blobs/{hash}"))
                 .header("Authorization", format!("Bearer {token}"))
-                .header("Content-Length", end - offset);
+                .header("Content-Length", chunk_len);
             if offset > 0 || end < size {
                 request = request.header("Content-Range", format!("bytes {offset}-{}/{size}", end - 1));
             }
@@ -535,22 +572,82 @@ impl Api {
                 return Err(Error::LocalChanged);
             }
             file.seek(SeekFrom::Start(offset)).map_err(Error::io(path))?;
-            let mut body = file.take(end - offset);
+            let mut body = file.take(chunk_len);
             let request = request
                 .body(SendBody::from_reader(&mut body))
                 .map_err(|e| Error::Invalid(format!("無法建立請求：{e}")))?;
             let response = self.agent.run(request).map_err(network)?;
-            match (response.status().as_u16(), upload_offset(&response)) {
+            let status = response.status().as_u16();
+            let header_offset = upload_offset(&response);
+
+            if status == 401 && !auth_retried {
+                let _ = self.access(Some(&token))?;
+                auth_retried = true;
+                continue;
+            }
+            auth_retried = false;
+
+            match (status, header_offset) {
                 (204, _) => return Ok(()),
-                (202, Some(next)) if next > offset => offset = next,
-                _ => {
-                    // 檔案在掃描後改變時 hash 會不符
-                    return match check(response) {
-                        Err(e) if e.code() == "blob_hash_mismatch" => Err(Error::LocalChanged),
-                        Err(e) => Err(e),
-                        Ok(_) => Err(Error::Network("上傳進度異常".into())),
-                    };
+                (202, Some(next)) if next > offset && next < size => {
+                    offset = next;
+                    chunk_conflicts = 0;
+                    continue;
                 }
+                (202, _) => return Err(Error::Network("上傳進度異常".into())),
+                _ => {}
+            }
+
+            let err = match check(response) {
+                Err(e) => e,
+                Ok(_) => return Err(Error::Network("上傳回應狀態異常".into())),
+            };
+            match err.code() {
+                // 檔案在掃描後改變時 hash 會不符
+                "blob_hash_mismatch" => return Err(Error::LocalChanged),
+                "upload_offset_mismatch" | "offset_mismatch" => {
+                    chunk_conflicts += 1;
+                    total_conflicts += 1;
+                    if chunk_conflicts > MAX_UPLOAD_CONFLICT_RETRIES || total_conflicts > MAX_UPLOAD_TOTAL_CONFLICTS {
+                        return Err(err);
+                    }
+                    let next = match header_offset {
+                        Some(off) if size == 0 || off < size => off,
+                        _ => match self.head_blob_offset(hash)? {
+                            None => return Ok(()),
+                            Some(off) => off,
+                        },
+                    };
+                    if next > size {
+                        return Err(Error::LocalChanged);
+                    }
+                    if size > 0 && next == size {
+                        return Err(Error::Network(
+                            "伺服器回報的續傳偏移量異常（已達檔案大小但尚未完成）".into(),
+                        ));
+                    }
+                    offset = next;
+                }
+                "upload_in_progress" => {
+                    chunk_conflicts += 1;
+                    total_conflicts += 1;
+                    if chunk_conflicts > MAX_UPLOAD_CONFLICT_RETRIES || total_conflicts > MAX_UPLOAD_TOTAL_CONFLICTS {
+                        return Err(err);
+                    }
+                    std::thread::sleep(upload_in_progress_backoff(chunk_conflicts - 1));
+                    let Some(next) = self.head_blob_offset(hash)? else {
+                        return Ok(());
+                    };
+                    if next > size {
+                        return Err(Error::LocalChanged);
+                    }
+                    if size > 0 && next == size {
+                        // 另一端可能剛落盤中，保持目前 offset 並在有限重試內再次確認
+                        continue;
+                    }
+                    offset = next;
+                }
+                _ => return Err(err),
             }
         }
     }
@@ -562,39 +659,121 @@ impl Api {
             offset = 0;
         }
         if offset < entry.size || entry.size == 0 {
-            let (server, token) = self.access(None)?;
-            let mut request = Request::builder()
-                .uri(format!("{server}/api/v1/blobs/{}", entry.hash))
-                .header("Authorization", format!("Bearer {token}"))
-                .header("Accept-Encoding", "identity");
-            if offset > 0 {
-                request = request.header("Range", format!("bytes={offset}-"));
-            }
-            let request = request
-                .body(())
-                .map_err(|e| Error::Invalid(format!("無法建立請求：{e}")))?;
-            let mut response = check(self.agent.run(request).map_err(network)?)?;
-            let mut file = File::options()
-                .create(true)
-                .write(true)
-                .truncate(false)
-                .open(to)
-                .map_err(Error::io(to))?;
-            // 200 代表從頭開始，不可接在既有內容後面
-            if response.status() != 206 {
-                offset = 0;
-            }
-            file.set_len(offset)
-                .and_then(|()| file.seek(SeekFrom::Start(offset)))
-                .map_err(Error::io(to))?;
-            let mut body = response.body_mut().as_reader().take(entry.size - offset + 1);
-            let mut buf = vec![0; 256 * 1024];
+            let mut restarted_from_416 = false;
+            let mut auth_retried = false;
+
             loop {
-                let n = body.read(&mut buf).map_err(|e| Error::Network(e.to_string()))?;
-                if n == 0 {
-                    break;
+                let requested_range = offset > 0;
+                let (server, token) = self.access(None)?;
+                let mut request = Request::builder()
+                    .uri(format!("{server}/api/v1/blobs/{}", entry.hash))
+                    .header("Authorization", format!("Bearer {token}"))
+                    .header("Accept-Encoding", "identity");
+                if requested_range {
+                    request = request.header("Range", format!("bytes={offset}-"));
                 }
-                std::io::Write::write_all(&mut file, &buf[..n]).map_err(Error::io(to))?;
+                let request = request
+                    .body(())
+                    .map_err(|e| Error::Invalid(format!("無法建立請求：{e}")))?;
+                let mut response = self.agent.run(request).map_err(network)?;
+                let status = response.status().as_u16();
+
+                if status == 401 && !auth_retried {
+                    let _ = self.access(Some(&token))?;
+                    auth_retried = true;
+                    continue;
+                }
+                auth_retried = false;
+
+                if status == 416 {
+                    if let Some(raw_cr) = response.headers().get("Content-Range").and_then(|v| v.to_str().ok())
+                        && let Some(total) = parse_content_range_416(raw_cr)
+                        && total != entry.size
+                    {
+                        let _ = fs::remove_file(to);
+                        return Err(Error::Network(format!(
+                            "伺服器回報的檔案大小與預期不符（預期 {}，實際 {total}）",
+                            entry.size
+                        )));
+                    }
+                    if requested_range && !restarted_from_416 {
+                        restarted_from_416 = true;
+                        offset = 0;
+                        continue;
+                    }
+                    return check(response).map(|_| ());
+                }
+
+                if status != 200 && status != 206 {
+                    return match check(response) {
+                        Err(e) => Err(e),
+                        Ok(_) => Err(Error::Network(format!("下載回應非預期狀態碼：HTTP {status}"))),
+                    };
+                }
+
+                if !has_identity_encoding(&response) {
+                    return Err(Error::Network("伺服器回應了不支援的 Content-Encoding".into()));
+                }
+                if is_multipart_response(&response) {
+                    return Err(Error::Network("不支援 multipart/byteranges 下載回應".into()));
+                }
+
+                let write_offset = if status == 206 {
+                    if !requested_range || entry.size == 0 {
+                        return Err(Error::Network("未請求 Range 卻收到 206 Partial Content".into()));
+                    }
+                    let Some(raw_cr) = response.headers().get("Content-Range").and_then(|v| v.to_str().ok()) else {
+                        return Err(Error::Network("206 回應缺少有效的 Content-Range".into()));
+                    };
+                    let Some((start, end, total)) = parse_content_range_206(raw_cr) else {
+                        return Err(Error::Network(format!("206 Content-Range 格式無效：{raw_cr}")));
+                    };
+                    if start != offset || total != entry.size || end != entry.size - 1 {
+                        return Err(Error::Network(format!(
+                            "206 Content-Range 與續傳預期不符：{raw_cr}（預期 bytes {offset}-{}/{}）",
+                            entry.size - 1,
+                            entry.size
+                        )));
+                    }
+                    validate_content_length(&response, end - start + 1)?;
+                    offset
+                } else {
+                    // 200 代表從頭開始，不可接在既有內容後面
+                    validate_content_length(&response, entry.size)?;
+                    0
+                };
+
+                let expected_len = entry.size - write_offset;
+                let mut file = File::options()
+                    .create(true)
+                    .write(true)
+                    .truncate(false)
+                    .open(to)
+                    .map_err(Error::io(to))?;
+                file.set_len(write_offset)
+                    .and_then(|()| file.seek(SeekFrom::Start(write_offset)))
+                    .map_err(Error::io(to))?;
+                let mut body = response.body_mut().as_reader().take(expected_len.saturating_add(1));
+                let mut buf = vec![0; 256 * 1024];
+                let mut written = 0u64;
+                loop {
+                    let n = body.read(&mut buf).map_err(|e| Error::Network(e.to_string()))?;
+                    if n == 0 {
+                        break;
+                    }
+                    written = written.saturating_add(n as u64);
+                    if written > expected_len {
+                        drop(file);
+                        let _ = fs::remove_file(to);
+                        return Err(Error::Network("下載內容超過預期大小".into()));
+                    }
+                    std::io::Write::write_all(&mut file, &buf[..n]).map_err(Error::io(to))?;
+                }
+                std::io::Write::flush(&mut file).map_err(Error::io(to))?;
+                if written < expected_len {
+                    return Err(Error::Network("下載未完成即中斷".into()));
+                }
+                break;
             }
         }
         if hash_file(to)? == entry.hash {
@@ -606,7 +785,86 @@ impl Api {
 }
 
 fn upload_offset(response: &Response<Body>) -> Option<u64> {
-    response.headers().get("Upload-Offset")?.to_str().ok()?.parse().ok()
+    parse_u64_digits(response.headers().get("Upload-Offset")?.to_str().ok()?.trim())
+}
+
+fn parse_u64_digits(raw: &str) -> Option<u64> {
+    if raw.is_empty() || !raw.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    raw.parse().ok()
+}
+
+/// 嚴格解析 206 Partial Content 的 `Content-Range: bytes <start>-<end>/<total>`。
+fn parse_content_range_206(header: &str) -> Option<(u64, u64, u64)> {
+    let rest = header.strip_prefix("bytes ")?;
+    let (range, total) = rest.split_once('/')?;
+    let (start, end) = range.split_once('-')?;
+    let start = parse_u64_digits(start)?;
+    let end = parse_u64_digits(end)?;
+    let total = parse_u64_digits(total)?;
+    if start > end || end >= total {
+        return None;
+    }
+    Some((start, end, total))
+}
+
+/// 嚴格解析 416 Range Not Satisfiable 的 `Content-Range: bytes */<total>`。
+fn parse_content_range_416(header: &str) -> Option<u64> {
+    let total = header.strip_prefix("bytes */")?;
+    parse_u64_digits(total)
+}
+
+/// 核對 `Content-Encoding`：只允許未設定或全為 `identity`，拒絕壓縮或轉碼回應。
+fn has_identity_encoding(response: &Response<Body>) -> bool {
+    for val in response.headers().get_all("Content-Encoding") {
+        let Ok(text) = val.to_str() else {
+            return false;
+        };
+        let mut saw_token = false;
+        for token in text.split(',') {
+            let token = token.trim();
+            if token.is_empty() || !token.eq_ignore_ascii_case("identity") {
+                return false;
+            }
+            saw_token = true;
+        }
+        if !saw_token {
+            return false;
+        }
+    }
+    true
+}
+
+/// 檢查回應 `Content-Type` 是否為 `multipart/*`（例如 `multipart/byteranges`）。
+fn is_multipart_response(response: &Response<Body>) -> bool {
+    response
+        .headers()
+        .get("Content-Type")
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|ct| {
+            let media = ct.split(';').next().unwrap_or_default().trim();
+            media
+                .as_bytes()
+                .get(..10)
+                .is_some_and(|prefix| prefix.eq_ignore_ascii_case(b"multipart/"))
+        })
+}
+
+fn validate_content_length(response: &Response<Body>, expected: u64) -> Result<()> {
+    for val in response.headers().get_all("Content-Length") {
+        let raw = val
+            .to_str()
+            .map_err(|_| Error::Network("Content-Length 標頭無效".into()))?
+            .trim();
+        let len = parse_u64_digits(raw).ok_or_else(|| Error::Network(format!("Content-Length 格式無效：{raw}")))?;
+        if len != expected {
+            return Err(Error::Network(format!(
+                "Content-Length 與預期不符（{len} != {expected}）"
+            )));
+        }
+    }
+    Ok(())
 }
 
 fn check(mut response: Response<Body>) -> Result<Response<Body>> {
@@ -655,7 +913,117 @@ fn read<T: DeserializeOwned>(response: Response<Body>) -> Result<T> {
 
 #[cfg(test)]
 mod tests {
-    use super::normalize_server;
+    use std::fs;
+    use std::io::{BufRead, BufReader, Read, Write};
+    use std::net::TcpListener;
+    use std::thread;
+    use std::time::{Duration, Instant};
+
+    use jiff::Timestamp;
+
+    use super::{
+        Api, MAX_UPLOAD_CONFLICT_RETRIES, TokenStore, normalize_server, parse_content_range_206,
+        parse_content_range_416,
+    };
+    use crate::Error;
+    use crate::hashing::hash_bytes;
+    use crate::manifest::FileEntry;
+
+    struct DummyTokens;
+
+    impl TokenStore for DummyTokens {
+        fn load(&self) -> Option<String> {
+            Some("refresh-token".into())
+        }
+        fn save(&self, _token: Option<&str>) -> std::result::Result<(), String> {
+            Ok(())
+        }
+    }
+
+    struct RecordedRequest {
+        method: String,
+        headers: Vec<(String, String)>,
+        body: Vec<u8>,
+    }
+
+    impl RecordedRequest {
+        fn header(&self, name: &str) -> Option<&str> {
+            self.headers
+                .iter()
+                .find(|(k, _)| k.eq_ignore_ascii_case(name))
+                .map(|(_, v)| v.as_str())
+        }
+    }
+
+    fn spawn_mock(responses: Vec<Vec<u8>>) -> (String, thread::JoinHandle<Vec<RecordedRequest>>) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let handle = thread::spawn(move || {
+            let mut recorded = Vec::new();
+            for reply in responses {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                let mut req_line = String::new();
+                reader.read_line(&mut req_line).unwrap();
+                let method = req_line.split_whitespace().next().unwrap_or_default().to_string();
+                let mut headers = Vec::new();
+                let mut content_length = 0usize;
+                loop {
+                    let mut line = String::new();
+                    reader.read_line(&mut line).unwrap();
+                    let trimmed = line.trim_end_matches(['\r', '\n']);
+                    if trimmed.is_empty() {
+                        break;
+                    }
+                    if let Some((k, v)) = trimmed.split_once(':') {
+                        let key = k.trim().to_string();
+                        let val = v.trim().to_string();
+                        if key.eq_ignore_ascii_case("content-length") {
+                            content_length = val.parse().unwrap_or(0);
+                        }
+                        headers.push((key, val));
+                    }
+                }
+                let mut body = vec![0u8; content_length];
+                if content_length > 0 {
+                    reader.read_exact(&mut body).unwrap();
+                }
+                recorded.push(RecordedRequest { method, headers, body });
+                stream.write_all(&reply).unwrap();
+                stream.flush().unwrap();
+            }
+            recorded
+        });
+        (format!("http://{addr}"), handle)
+    }
+
+    fn http_reply(status: &str, headers: &[(&str, &str)], body: &[u8]) -> Vec<u8> {
+        let mut out = format!("HTTP/1.1 {status}\r\nConnection: close\r\n");
+        let has_cl = headers.iter().any(|(k, _)| k.eq_ignore_ascii_case("content-length"));
+        if !has_cl && !status.starts_with("204") {
+            out.push_str(&format!("Content-Length: {}\r\n", body.len()));
+        }
+        for (k, v) in headers {
+            out.push_str(&format!("{k}: {v}\r\n"));
+        }
+        out.push_str("\r\n");
+        let mut bytes = out.into_bytes();
+        bytes.extend_from_slice(body);
+        bytes
+    }
+
+    fn api_for(url: String) -> Api {
+        let api = Api::new(url, Box::new(DummyTokens));
+        api.session().access = Some(("test-token".into(), Instant::now() + Duration::from_secs(300)));
+        api
+    }
+
+    fn error_json(code: &str) -> Vec<u8> {
+        format!(
+            r#"{{"error":{{"code":"{code}","message":"{code}","requestId":"00000000-0000-0000-0000-000000000001"}}}}"#
+        )
+        .into_bytes()
+    }
 
     #[test]
     fn server_url_requires_https() {
@@ -670,5 +1038,232 @@ mod tests {
         ] {
             assert!(normalize_server(url).is_err(), "{url}");
         }
+    }
+
+    #[test]
+    fn parses_content_range_strictly() {
+        assert_eq!(parse_content_range_206("bytes 0-9/10"), Some((0, 9, 10)));
+        assert_eq!(parse_content_range_206("bytes 4-9/10"), Some((4, 9, 10)));
+        for bad in [
+            "bytes 9-4/10",
+            "bytes 0-10/10",
+            "bytes */10",
+            "items 0-9/10",
+            "bytes +0-9/10",
+            "bytes 0-9/*",
+            "bytes 0-9/10 extra",
+        ] {
+            assert_eq!(parse_content_range_206(bad), None, "{bad}");
+        }
+        assert_eq!(parse_content_range_416("bytes */10"), Some(10));
+        assert_eq!(parse_content_range_416("bytes */0"), Some(0));
+        assert_eq!(parse_content_range_416("bytes 0-9/10"), None);
+    }
+
+    #[test]
+    fn upload_retries_409_offset_mismatch_with_header_and_head() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("save.bin");
+        let data = b"01234567";
+        fs::write(&file, data).unwrap();
+        let hash = hash_bytes(data);
+
+        // 情境 1：409 帶有 Upload-Offset，直接依該位置續傳
+        let (url, handle) = spawn_mock(vec![
+            http_reply("404 Not Found", &[("Upload-Offset", "0"), ("Content-Length", "0")], b""),
+            http_reply(
+                "409 Conflict",
+                &[("Content-Type", "application/json"), ("Upload-Offset", "4")],
+                &error_json("upload_offset_mismatch"),
+            ),
+            http_reply("204 No Content", &[], b""),
+        ]);
+        api_for(url).upload(&hash, &file, data.len() as u64, 4).unwrap();
+        let reqs = handle.join().unwrap();
+        assert_eq!(reqs.len(), 3);
+        assert_eq!(reqs[1].header("Content-Range"), Some("bytes 0-3/8"));
+        assert_eq!(reqs[2].header("Content-Range"), Some("bytes 4-7/8"));
+        assert_eq!(reqs[2].body, b"4567");
+
+        // 情境 2：409 未帶 Upload-Offset，改以 HEAD 查詢續傳偏移量
+        let (url, handle) = spawn_mock(vec![
+            http_reply("404 Not Found", &[("Upload-Offset", "0"), ("Content-Length", "0")], b""),
+            http_reply(
+                "409 Conflict",
+                &[("Content-Type", "application/json")],
+                &error_json("upload_offset_mismatch"),
+            ),
+            http_reply("404 Not Found", &[("Upload-Offset", "4"), ("Content-Length", "0")], b""),
+            http_reply("204 No Content", &[], b""),
+        ]);
+        api_for(url).upload(&hash, &file, data.len() as u64, 4).unwrap();
+        let reqs = handle.join().unwrap();
+        assert_eq!(reqs.len(), 4);
+        assert_eq!(reqs[2].method, "HEAD");
+        assert_eq!(reqs[3].header("Content-Range"), Some("bytes 4-7/8"));
+    }
+
+    #[test]
+    fn upload_retries_409_in_progress_and_stops_at_limit() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("save.bin");
+        let data = b"abcdef";
+        fs::write(&file, data).unwrap();
+        let hash = hash_bytes(data);
+
+        // 對方完成後 HEAD 回 200 直接結束
+        let (url, handle) = spawn_mock(vec![
+            http_reply("404 Not Found", &[("Upload-Offset", "0"), ("Content-Length", "0")], b""),
+            http_reply(
+                "409 Conflict",
+                &[("Content-Type", "application/json")],
+                &error_json("upload_in_progress"),
+            ),
+            http_reply("200 OK", &[("Content-Length", "6")], b""),
+        ]);
+        api_for(url).upload(&hash, &file, data.len() as u64, 6).unwrap();
+        assert_eq!(handle.join().unwrap().len(), 3);
+
+        // 持續 409 upload_in_progress 時只重試有限次數
+        let mut replies = vec![http_reply(
+            "404 Not Found",
+            &[("Upload-Offset", "0"), ("Content-Length", "0")],
+            b"",
+        )];
+        for _ in 0..MAX_UPLOAD_CONFLICT_RETRIES {
+            replies.push(http_reply(
+                "409 Conflict",
+                &[("Content-Type", "application/json")],
+                &error_json("upload_in_progress"),
+            ));
+            replies.push(http_reply(
+                "404 Not Found",
+                &[("Upload-Offset", "0"), ("Content-Length", "0")],
+                b"",
+            ));
+        }
+        replies.push(http_reply(
+            "409 Conflict",
+            &[("Content-Type", "application/json")],
+            &error_json("upload_in_progress"),
+        ));
+        let (url, handle) = spawn_mock(replies);
+        let err = api_for(url).upload(&hash, &file, data.len() as u64, 6).unwrap_err();
+        assert_eq!(err.code(), "upload_in_progress");
+        assert_eq!(handle.join().unwrap().len(), (1 + 2 * MAX_UPLOAD_CONFLICT_RETRIES + 1) as usize);
+    }
+
+    #[test]
+    fn upload_rejects_stuck_offset_equal_to_size() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("save.bin");
+        let data = b"1234";
+        fs::write(&file, data).unwrap();
+        let hash = hash_bytes(data);
+        let (url, handle) = spawn_mock(vec![http_reply(
+            "404 Not Found",
+            &[("Upload-Offset", "4"), ("Content-Length", "0")],
+            b"",
+        )]);
+        let err = api_for(url).upload(&hash, &file, data.len() as u64, 4).unwrap_err();
+        assert!(matches!(err, Error::Network(_)));
+        assert_eq!(handle.join().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn download_206_validates_range_and_encoding() {
+        let dir = tempfile::tempdir().unwrap();
+        let data = b"0123456789";
+        let entry = FileEntry {
+            path: "save.bin".into(),
+            hash: hash_bytes(data),
+            size: data.len() as u64,
+            modified_at: Timestamp::UNIX_EPOCH,
+        };
+
+        // 合法 206 續傳成功並通過整檔校驗
+        let ok_path = dir.path().join("ok.bin");
+        fs::write(&ok_path, &data[..4]).unwrap();
+        let (url, handle) = spawn_mock(vec![http_reply(
+            "206 Partial Content",
+            &[
+                ("Content-Type", "application/octet-stream"),
+                ("Content-Range", "bytes 4-9/10"),
+                ("Content-Encoding", "identity"),
+            ],
+            &data[4..],
+        )]);
+        api_for(url).download(&entry, &ok_path).unwrap();
+        assert_eq!(fs::read(&ok_path).unwrap(), data);
+        assert_eq!(handle.join().unwrap()[0].header("Range"), Some("bytes=4-"));
+
+        // 錯誤 Content-Range 與非 identity 編碼與 multipart 皆須拒絕且不破壞部分檔
+        for headers in [
+            vec![("Content-Range", "bytes 0-9/10")],
+            vec![("Content-Range", "bytes 4-8/10")],
+            vec![("Content-Type", "application/octet-stream")],
+            vec![
+                ("Content-Range", "bytes 4-9/10"),
+                ("Content-Encoding", "gzip"),
+            ],
+            vec![
+                ("Content-Range", "bytes 4-9/10"),
+                ("Content-Type", "multipart/byteranges; boundary=x"),
+            ],
+        ] {
+            let bad_path = dir.path().join("bad.bin");
+            fs::write(&bad_path, &data[..4]).unwrap();
+            let (url, handle) = spawn_mock(vec![http_reply("206 Partial Content", &headers, &data[4..])]);
+            let err = api_for(url).download(&entry, &bad_path).unwrap_err();
+            assert!(matches!(err, Error::Network(_)));
+            assert_eq!(fs::read(&bad_path).unwrap(), &data[..4]);
+            handle.join().unwrap();
+        }
+    }
+
+    #[test]
+    fn download_handles_416_and_preserves_full_hash_verification() {
+        let dir = tempfile::tempdir().unwrap();
+        let data = b"0123456789";
+        let entry = FileEntry {
+            path: "save.bin".into(),
+            hash: hash_bytes(data),
+            size: data.len() as u64,
+            modified_at: Timestamp::UNIX_EPOCH,
+        };
+
+        // 416 後改從頭下載完整 200，並通過整檔校驗
+        let dst = dir.path().join("recovered.bin");
+        fs::write(&dst, b"xxxx").unwrap();
+        let (url, handle) = spawn_mock(vec![
+            http_reply(
+                "416 Range Not Satisfiable",
+                &[("Content-Type", "application/json"), ("Content-Range", "bytes */10")],
+                &error_json("range_not_satisfiable"),
+            ),
+            http_reply("200 OK", &[("Content-Type", "application/octet-stream")], data),
+        ]);
+        api_for(url).download(&entry, &dst).unwrap();
+        assert_eq!(fs::read(&dst).unwrap(), data);
+        let reqs = handle.join().unwrap();
+        assert_eq!(reqs.len(), 2);
+        assert_eq!(reqs[0].header("Range"), Some("bytes=4-"));
+        assert_eq!(reqs[1].header("Range"), None);
+
+        // 416 後重抓的完整內容若損壞，仍會因整檔校驗失敗而刪除並報錯
+        let corrupt = dir.path().join("corrupt.bin");
+        fs::write(&corrupt, b"xxxx").unwrap();
+        let (url, handle) = spawn_mock(vec![
+            http_reply(
+                "416 Range Not Satisfiable",
+                &[("Content-Type", "application/json"), ("Content-Range", "bytes */10")],
+                &error_json("range_not_satisfiable"),
+            ),
+            http_reply("200 OK", &[("Content-Type", "application/octet-stream")], b"XXXXXXXXXX"),
+        ]);
+        let err = api_for(url).download(&entry, &corrupt).unwrap_err();
+        assert!(matches!(err, Error::Network(_)));
+        assert!(!corrupt.exists());
+        handle.join().unwrap();
     }
 }
