@@ -8,7 +8,12 @@ import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Assert.fail
 import org.junit.Test
+import org.junit.runner.RunWith
+import org.robolectric.RobolectricTestRunner
+import org.robolectric.annotation.Config
 
+@RunWith(RobolectricTestRunner::class)
+@Config(sdk = [35])
 class RestorePlanTest {
   private val game = Game("game-1", "Fake RPG", 1, 0, "snap-2", "phone", "2026-01-02T00:00:00Z", 1)
   private val oldBlob = blob("old-save")
