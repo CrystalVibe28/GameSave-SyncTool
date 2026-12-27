@@ -449,7 +449,7 @@ mod tests {
     #[test]
     fn offline_failure_backoff_does_not_block_due_after_clearing() {
         let base = Instant::now();
-        let current = (Some("snap".to_string()), 1, 0);
+        let current: Marker = (Some("snap".to_string()), 1, 0);
         let l = Last {
             marker: current.clone(),
             at: base,
