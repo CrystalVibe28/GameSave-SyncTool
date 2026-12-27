@@ -44,6 +44,7 @@ class MissingRepair(private val library: Library, private val api: Api, private 
       }
     }
 
+    api.transfer.value?.begin(candidates.values.sumOf { it.size })
     var inProgress = false
     for (entry in candidates.values) {
       try {
