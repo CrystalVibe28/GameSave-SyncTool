@@ -18,6 +18,9 @@ HTTP 串流（同一個 API server）
 
 Polling
   -> GET /games 一次取得所有遊戲的最新版、設定版本與衝突數
+
+WebSocket（後期，選用）
+  -> 提示有資料變更，client 提早 polling；不帶存檔內容
 ```
 
 ## 認證

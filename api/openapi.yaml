@@ -28,6 +28,9 @@ info:
 
     Client 以 `GET /api/v1/games` 輪詢，一次取得所有遊戲的最新版、設定版本與未解決衝突數。
 
+    `GET /api/v1/events` 另以 WebSocket 提示有資料變更，讓 client 提早重讀。它只是加速，client 必須保留輪詢：
+    連線可能被拒絕或中斷，部分變更（例如 blob 遺失狀態）也不會提示。
+
     ## 重試
 
     網路錯誤、429 與 5xx 可重試，有 `Retry-After` 時依其等待；其餘 4xx 不可原樣重試。
@@ -66,6 +69,8 @@ tags:
     description: Snapshot 保留策略
   - name: conflicts
     description: 衝突偵測與解決
+  - name: events
+    description: 即時通知（WebSocket）
   - name: health
     description: 健康檢查
   - name: game-catalog
@@ -1491,6 +1496,80 @@ paths:
               schema:
                 $ref: "#/components/schemas/Error"
 
+  # ── Events ──────────────────────────────────
+  /api/v1/events:
+    get:
+      operationId: subscribeEvents
+      tags: [events]
+      summary: 以 WebSocket 接收資料變更提示
+      description: |
+        以 WebSocket（RFC 6455）握手升級，生產環境使用 `wss://`。與其他端點相同，access token 只能放在握手請求的
+        `Authorization` 標頭；不接受 URL 參數或 subprotocol。沒有 subprotocol，也不支援壓縮。
+
+        Server 只送文字訊息，每則是一個 `ChangeEvent`。Client 不可送出任何文字或二進位訊息，否則以 1008 關閉。
+
+        ## 使用方式
+
+        1. 第一則訊息固定是 `resync`，代表訂閱已生效；收到時重讀所有資料。之後任何時候都可能再收到。
+        2. 收到其他事件時重讀對應的資料。事件只含 ID，可能重複、合併或亂序，也包含自己造成的變更，
+           不可當成資料本身或同步依據。收到不認得的 `type` 時視同 `resync`。
+        3. 短時間內的多則事件應合併成一次重讀。
+        4. 保留輪詢。連線期間可降低頻率，但不可停止。
+
+        ## 心跳
+
+        Server 至少每 30 秒送一次 ping，10 秒內沒有 pong 或寫入停滯就中斷。
+        Client 應視 75 秒內沒有收到任何 frame 為斷線；無法觀察 ping 的函式庫改由 client 定期送 ping。
+
+        ## 關閉碼
+
+        | 碼 | 意義 | Client 處理 |
+        |---|---|---|
+        | 1001 | Server 正在關閉 | 退避後重連 |
+        | 1008 | Client 送出了資料訊息 | 修正 client |
+        | 1013 | 通知來源暫時中斷 | 退避後重連 |
+        | 4401 | Access token 已過期、換新、登出或裝置被撤銷 | 若 refresh 正在進行，等它完成；否則 token 仍有效就直接重連，已失效則先 refresh，失敗需重新登入 |
+        | 4409 | 同一裝置建立了較新的連線 | 不要自動重連 |
+
+        連線與握手時的 access token 同壽命（最長 15 分鐘），refresh 後必須以新 token 重連。
+        其他斷線一律以指數退避加隨機延遲重連（建議 1 秒起、上限 60 秒）。
+
+        ## 上限
+
+        每台裝置一條連線，新連線確認可用後才取代舊連線，失敗的握手不影響舊連線。
+        每位使用者 16 條，整個 server 256 條，握手中與尚未關閉完成的連線也計入。
+      responses:
+        "101":
+          description: 已升級為 WebSocket；之後的每則文字訊息都是一個 ChangeEvent
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ChangeEvent"
+        "400":
+          description: WebSocket 握手標頭無效（純文字內容）
+        "401":
+          description: 未授權
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "403":
+          description: 帶有 `Origin` 標頭且與主機不符（純文字內容）
+        "426":
+          description: 不是 WebSocket 升級請求（純文字內容）
+        "429":
+          description: 連線數已達上限（too_many_connections），依 `Retry-After` 等待並繼續輪詢
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "503":
+          description: 通知來源暫時中斷或 server 正在關閉（events_unavailable），依 `Retry-After` 等待並繼續輪詢
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+
   # ── Health ──────────────────────────────────
   /api/v1/health:
     get:
@@ -1928,6 +2007,9 @@ components:
         - game_catalog_entry_not_found
         - game_catalog_submission_not_found
         - game_catalog_duplicate_submission
+        # Events
+        - events_unavailable
+        - too_many_connections
         # General
         - validation_error
         - not_found
@@ -2875,6 +2957,36 @@ components:
           type: string
           format: uuid
           description: 使用者看到的最新版 ID；與目前不符時拒絕
+
+    # ── Events ────────────────────────────────
+    ChangeEvent:
+      type: object
+      description: 資料變更提示，只說明該重讀什麼。日後可能增加 `type` 與欄位，client 必須容忍。
+      required:
+        - type
+      properties:
+        type:
+          type: string
+          description: |
+            - `resync`：可能漏掉提示，重讀所有資料；唯一沒有 `gameId` 的事件
+            - `game.changed`：`GET /games` 中的資料已改變，含建立、改名、刪除、救回、最新版、設定版本與保留設定
+            - `target.changed`：同步目標或任一裝置的綁定已改變
+            - `snapshot.changed`：版本歷史已改變，含完成、發布、釘選、移入寬限期與清除
+            - `conflict.changed`：衝突已建立、解決或清除
+          examples:
+            - resync
+            - game.changed
+            - target.changed
+            - snapshot.changed
+            - conflict.changed
+        gameId:
+          type: string
+          format: uuid
+          description: 受影響的遊戲；重讀時可能已不存在（404）
+      examples:
+        - type: resync
+        - type: game.changed
+          gameId: 0197b2c4-5d6e-7f80-9a1b-2c3d4e5f6071
 
     # ── Health Response ───────────────────────
     HealthResponse:
