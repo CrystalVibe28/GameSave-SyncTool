@@ -46,6 +46,16 @@ pub enum Message {
     Refresh,
     /// 登入成功；先前停止的即時通知可以重新連線一次。
     LoggedIn,
+    /// 手動同步或相關操作已完成，更新排程狀態，避免剛遇到配額上限又自動重試。
+    Synced(ManualSync),
+}
+
+pub struct ManualSync {
+    pub game_id: String,
+    pub started_at: Instant,
+    pub outcome: Outcome,
+    /// 本次操作是否主動解除封存，用於對齊輪詢後預期改變的封存旗標。
+    pub unarchived: bool,
 }
 
 /// 最近一次輪詢的結果與檔案監看狀態。
@@ -134,12 +144,16 @@ struct Last {
     at: Instant,
     failures: usize,
     writing: bool,
+    /// 配額超額後暫停自動重試，直到本機存檔或遠端標記／設定有實質變更，或使用者手動同步。
+    quota_paused: bool,
     next_retry: Instant,
 }
 
-struct Outcome {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Outcome {
     failed: bool,
     writing: bool,
+    quota_paused: bool,
 }
 
 fn marker(game: &Game) -> Marker {
@@ -152,34 +166,62 @@ fn marker(game: &Game) -> Marker {
     )
 }
 
+fn is_quota_exceeded_message(message: &str) -> bool {
+    message.contains("quota_exceeded")
+}
+
+pub fn is_quota_exceeded_error(err: &Error) -> bool {
+    err.code() == "quota_exceeded" || is_quota_exceeded_message(&err.to_string())
+}
+
 fn is_unsettled(message: &str) -> bool {
     // 對應 core 的「檔案持續變動，稍後會再試」與 Error::LocalChanged 訊息
     message.contains("檔案持續變動") || message.contains("本機檔案剛被修改")
 }
 
-fn classify(result: &savehub_core::Result<Status>) -> Outcome {
+pub fn classify(result: &savehub_core::Result<Status>) -> Outcome {
     match result {
+        Ok(Status::Error { message }) if is_quota_exceeded_message(message) => Outcome {
+            failed: false,
+            writing: false,
+            quota_paused: true,
+        },
+        Err(err) if is_quota_exceeded_error(err) => Outcome {
+            failed: false,
+            writing: false,
+            quota_paused: true,
+        },
         Ok(Status::Offline { .. }) | Err(Error::Network(_)) => Outcome {
             failed: true,
             writing: false,
+            quota_paused: false,
         },
         Ok(Status::Error { message }) if is_unsettled(message) => Outcome {
             failed: true,
             writing: true,
+            quota_paused: false,
         },
         Err(Error::LocalChanged) => Outcome {
             failed: true,
             writing: true,
+            quota_paused: false,
         },
         Ok(Status::Error { .. }) | Err(_) => Outcome {
             failed: true,
             writing: false,
+            quota_paused: false,
         },
         Ok(_) => Outcome {
             failed: false,
             writing: false,
+            quota_paused: false,
         },
     }
+}
+
+/// 只有從手動模式重新開啟自動同步時，才需要立即排入同步；原本就開啟自動同步時更改備份份數或保留設定不應重試配額暫停。
+pub fn should_enqueue_due_on_options_change(was_auto_sync: bool, auto_sync: bool) -> bool {
+    !was_auto_sync && auto_sync
 }
 
 fn retry_delay(failures: usize, writing: bool) -> Duration {
@@ -197,10 +239,90 @@ fn due_game(dirty: Option<&Dirty>, last: Option<&Last>, online: bool, current: &
     let Some(l) = last else {
         return true;
     };
+    if l.quota_paused {
+        // 配額超額不走退避重試，也不因定期完整掃描再試；只等本機變動或遠端標記改變
+        return online && l.marker != *current;
+    }
     if l.failures > 0 || l.writing {
         return online && now >= l.next_retry;
     }
     online && (l.marker != *current || now.saturating_duration_since(l.at) >= FULL_SCAN)
+}
+
+fn record_outcome(
+    last: &mut HashMap<String, Last>,
+    dirty: &mut HashMap<String, Dirty>,
+    game_id: &str,
+    marker: Marker,
+    outcome: &Outcome,
+    at: Instant,
+) {
+    let prev_failures = last.get(game_id).map_or(0, |l| l.failures);
+    let failures = if outcome.writing {
+        // 檔案仍在寫入不算累積失敗，不升級到一小時退避
+        prev_failures
+    } else if outcome.failed {
+        prev_failures + 1
+    } else {
+        0
+    };
+    if outcome.writing {
+        // 重新排入短 debounce，寫入穩定後就能儘快完成同步
+        dirty.insert(game_id.to_string(), Dirty { first: at, last: at });
+    }
+    last.insert(
+        game_id.to_string(),
+        Last {
+            marker,
+            at,
+            failures,
+            writing: outcome.writing,
+            quota_paused: outcome.quota_paused,
+            next_retry: at + retry_delay(failures, outcome.writing),
+        },
+    );
+}
+
+fn markers_by_id(games: &[Game]) -> HashMap<String, Marker> {
+    games.iter().map(|g| (g.id.clone(), marker(g))).collect()
+}
+
+fn apply_manual_syncs(
+    manuals: Vec<ManualSync>,
+    prev_markers: &HashMap<String, Marker>,
+    post_markers: &HashMap<String, Marker>,
+    last: &mut HashMap<String, Last>,
+    dirty: &mut HashMap<String, Dirty>,
+    at: Instant,
+) {
+    for manual in manuals {
+        if dirty
+            .get(&manual.game_id)
+            .is_some_and(|d| d.last <= manual.started_at)
+        {
+            dirty.remove(&manual.game_id);
+        }
+        let recorded_marker = if manual.outcome.quota_paused {
+            // 配額超額沒有改動遠端版本；若操作期間其他裝置更新了遠端，保留原本標記讓下一輪重評
+            match prev_markers.get(&manual.game_id).cloned() {
+                Some(mut expected) => {
+                    if manual.unarchived {
+                        expected.4 = false;
+                    }
+                    Some(expected)
+                }
+                None => post_markers.get(&manual.game_id).cloned(),
+            }
+        } else {
+            post_markers
+                .get(&manual.game_id)
+                .cloned()
+                .or_else(|| prev_markers.get(&manual.game_id).cloned())
+        };
+        if let Some(m) = recorded_marker {
+            record_outcome(last, dirty, &manual.game_id, m, &manual.outcome, at);
+        }
+    }
 }
 
 pub fn run(
@@ -227,6 +349,7 @@ pub fn run(
     let mut next_rebuild = Instant::now();
     loop {
         let mut removed_or_renamed: Vec<PathBuf> = Vec::new();
+        let mut manual_syncs: Vec<ManualSync> = Vec::new();
         let mut message = messages.recv_timeout(Duration::from_secs(1));
         loop {
             match message {
@@ -251,12 +374,20 @@ pub fn run(
                     }
                 }
                 Ok(Message::Due(game_id)) => {
+                    manual_syncs.retain(|m| m.game_id != game_id);
                     last.remove(&game_id);
                     next_poll = Instant::now();
                 }
                 Ok(Message::Refresh) => next_poll = Instant::now(),
                 Ok(Message::LoggedIn) => {
+                    manual_syncs.clear();
+                    last.clear();
+                    dirty.clear();
                     connect_allowed = true;
+                    next_poll = Instant::now();
+                }
+                Ok(Message::Synced(manual)) => {
+                    manual_syncs.push(manual);
                     next_poll = Instant::now();
                 }
                 Err(RecvTimeoutError::Timeout) => break,
@@ -319,28 +450,52 @@ pub fn run(
             }
             watched = wanted;
 
+            let mut manual_markers = None;
             if do_poll {
-                let was_online = remote.lock().unwrap_or_else(|e| e.into_inner()).error.is_none();
+                let (was_online, prev_markers) = {
+                    let r = remote.lock().unwrap_or_else(|e| e.into_inner());
+                    let markers = if manual_syncs.is_empty() {
+                        HashMap::new()
+                    } else {
+                        markers_by_id(&r.games)
+                    };
+                    (r.error.is_none(), markers)
+                };
                 poll(&engine, &remote);
-                let online = {
+                let (online, post_markers) = {
                     let mut r = remote.lock().unwrap_or_else(|e| e.into_inner());
                     note_hints(&mut r, &hints);
-                    r.error.is_none()
+                    let markers = if manual_syncs.is_empty() {
+                        HashMap::new()
+                    } else {
+                        markers_by_id(&r.games)
+                    };
+                    (r.error.is_none(), markers)
                 };
                 next_poll = now + poll_interval(connection.as_ref(), online);
-                if !was_online && online {
-                    // 重連成功：清掉失敗退避（包含一小時的退避），下一輪立即重試
-                    last.retain(|_, l| l.failures == 0 && !l.writing);
+                clear_backoff_on_reconnect(was_online, online, &mut last);
+                if !manual_syncs.is_empty() {
+                    manual_markers = Some((prev_markers, post_markers));
                 }
             }
             if do_rebuild {
-                // 完整重建只清除無失敗的基準以補掃描，保留一般失敗退避（B2）
+                // 完整重建只清除無失敗且未因配額暫停的基準以補掃描，保留一般失敗退避與配額暫停（B2）
                 clear_clean_after_rebuild(&mut last);
             } else if !reattached.is_empty() {
                 // 根目錄重新掛上（如外接碟接回）：相關遊戲立即到期同步，補上重掛前已存在的新存檔
                 for game_id in games_for_roots(&wanted, &reattached) {
                     last.remove(&game_id);
                 }
+            }
+            if let Some((prev_markers, post_markers)) = manual_markers {
+                apply_manual_syncs(
+                    manual_syncs,
+                    &prev_markers,
+                    &post_markers,
+                    &mut last,
+                    &mut dirty,
+                    Instant::now(),
+                );
             }
             {
                 let mut r = remote.lock().unwrap_or_else(|e| e.into_inner());
@@ -368,33 +523,11 @@ pub fn run(
                 conflicted(&game);
             }
             let outcome = classify(&result);
-            let prev_failures = last.get(&game.id).map_or(0, |l| l.failures);
-            let failures = if outcome.writing {
-                // 檔案仍在寫入不算累積失敗，不升級到一小時退避
-                prev_failures
-            } else if outcome.failed {
-                prev_failures + 1
-            } else {
-                0
-            };
             let at = Instant::now();
-            if outcome.writing {
-                // 重新排入短 debounce，寫入穩定後就能儘快完成同步
-                dirty.insert(game.id.clone(), Dirty { first: at, last: at });
+            if !outcome.failed && !outcome.quota_paused {
+                next_poll = at;
             }
-            if !outcome.failed {
-                next_poll = Instant::now();
-            }
-            last.insert(
-                game.id.clone(),
-                Last {
-                    marker: marker(&game),
-                    at,
-                    failures,
-                    writing: outcome.writing,
-                    next_retry: at + retry_delay(failures, outcome.writing),
-                },
-            );
+            record_outcome(&mut last, &mut dirty, &game.id, marker(&game), &outcome, at);
         }
     }
 }
@@ -412,9 +545,16 @@ fn should_rebuild(rebuild_requested: bool, watcher_alive: bool, now: Instant, ne
     (rebuild_requested || !watcher_alive) && now >= next_rebuild
 }
 
-/// 完整重建 watcher 後只讓原本沒有失敗的遊戲立即補掃描；失敗退避中的遊戲保留原退避。
+/// 重連成功時只清除失敗退避（包含一小時退避）與寫入中重試；配額暫停不可清掉，否則會立刻再次超額。
+fn clear_backoff_on_reconnect(was_online: bool, online: bool, last: &mut HashMap<String, Last>) {
+    if !was_online && online {
+        last.retain(|_, l| l.quota_paused || (l.failures == 0 && !l.writing));
+    }
+}
+
+/// 完整重建 watcher 後只讓原本沒有失敗或配額暫停的遊戲立即補掃描；失敗退避與配額暫停中的遊戲保留原狀態。
 fn clear_clean_after_rebuild(last: &mut HashMap<String, Last>) {
-    last.retain(|_, l| l.failures > 0);
+    last.retain(|_, l| l.failures > 0 || l.quota_paused);
 }
 
 fn is_remove_or_rename(kind: &EventKind) -> bool {
@@ -677,13 +817,14 @@ mod tests {
             at: base,
             failures: 4,
             writing: false,
+            quota_paused: false,
             next_retry: base + Duration::from_secs(3600),
         };
         assert!(!due_game(None, Some(&l), true, &current, base + Duration::from_secs(30)));
         assert!(!due_game(None, Some(&l), false, &current, base + Duration::from_secs(3601)));
         // 重連清除退避後，從 map 移除即視為尚未同步過而立即到期
         let mut map = HashMap::from([("g".to_string(), l)]);
-        map.retain(|_, l| l.failures == 0 && !l.writing);
+        clear_backoff_on_reconnect(false, true, &mut map);
         assert!(!map.contains_key("g"));
     }
 
@@ -759,6 +900,7 @@ mod tests {
             at: base,
             failures: 3,
             writing: false,
+            quota_paused: false,
             next_retry: base + Duration::from_secs(600),
         };
         let clean = Last {
@@ -854,6 +996,7 @@ mod tests {
             at: now,
             failures: 0,
             writing: false,
+            quota_paused: false,
             next_retry: now,
         };
         assert!(!due_game(None, Some(&last), true, &current, now));
