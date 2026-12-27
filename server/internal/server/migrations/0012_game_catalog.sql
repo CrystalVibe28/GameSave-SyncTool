@@ -1,26 +1,29 @@
--- Phase 5 遊戲規則清單：只存 metadata（名稱、別名、平台、引擎與同步目標規則），不存腳本或真實存檔。
+-- Phase 5 遊戲規則清單：只存 metadata（與 Rust savehub-core catalog::CatalogGame 對齊的結構），不存腳本或真實存檔。
+-- data 欄位保存完整的 CatalogGame JSON；slug、name、aliases 為搜尋與去重的冗餘欄位，由程式與 data 同步寫入。
+CREATE TABLE game_catalog_state (
+    only_row boolean PRIMARY KEY DEFAULT true CHECK (only_row),
+    revision bigint NOT NULL DEFAULT 1 CHECK (revision >= 1)
+);
+INSERT INTO game_catalog_state (only_row, revision) VALUES (true, 1);
+
 CREATE TABLE game_catalog_entries (
     id         uuid PRIMARY KEY DEFAULT uuidv7(),
+    slug       text NOT NULL UNIQUE CHECK (slug ~ '^[a-z0-9][a-z0-9-]{0,63}$'),
     name       text NOT NULL CHECK (char_length(name) BETWEEN 1 AND 128),
     aliases    text[] NOT NULL DEFAULT '{}' CHECK (cardinality(aliases) <= 32),
-    platform   text NOT NULL CHECK (platform IN ('windows', 'linux', 'android')),
-    engine     text NOT NULL DEFAULT '' CHECK (char_length(engine) <= 64),
-    targets    jsonb NOT NULL CHECK (jsonb_typeof(targets) = 'array' AND jsonb_array_length(targets) BETWEEN 1 AND 32),
+    data       jsonb NOT NULL CHECK (jsonb_typeof(data) = 'object'),
     version    integer NOT NULL DEFAULT 1 CHECK (version >= 1),
     created_at timestamptz NOT NULL DEFAULT now(),
     updated_at timestamptz NOT NULL DEFAULT now()
 );
-CREATE UNIQUE INDEX game_catalog_entries_platform_name ON game_catalog_entries (platform, lower(name));
+CREATE INDEX game_catalog_entries_lower_name ON game_catalog_entries (lower(name));
 
 CREATE TABLE game_catalog_submissions (
     id               uuid PRIMARY KEY DEFAULT uuidv7(),
     user_id          uuid NOT NULL REFERENCES users ON DELETE CASCADE,
+    slug             text NOT NULL CHECK (slug ~ '^[a-z0-9][a-z0-9-]{0,63}$'),
     status           text NOT NULL DEFAULT 'pending' CHECK (status IN ('pending', 'approved', 'rejected')),
-    name             text NOT NULL CHECK (char_length(name) BETWEEN 1 AND 128),
-    aliases          text[] NOT NULL DEFAULT '{}' CHECK (cardinality(aliases) <= 32),
-    platform         text NOT NULL CHECK (platform IN ('windows', 'linux', 'android')),
-    engine           text NOT NULL DEFAULT '' CHECK (char_length(engine) <= 64),
-    targets          jsonb NOT NULL CHECK (jsonb_typeof(targets) = 'array' AND jsonb_array_length(targets) BETWEEN 1 AND 32),
+    data             jsonb NOT NULL CHECK (jsonb_typeof(data) = 'object'),
     review_note      text NOT NULL DEFAULT '' CHECK (char_length(review_note) <= 500),
     catalog_entry_id uuid REFERENCES game_catalog_entries ON DELETE SET NULL,
     created_at       timestamptz NOT NULL DEFAULT now(),
