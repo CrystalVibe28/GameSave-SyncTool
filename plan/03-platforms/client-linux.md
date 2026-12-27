@@ -24,7 +24,7 @@ savehub history
 
 已接上共用核心的版本管理功能（用法見 [`client-cli/README.md`](../../client-cli/README.md)）：儲存配額、遊戲封存／解封、版本備註、整版 ZIP 匯出，以及以 `restore --path` 還原單一檔案。整版還原在預覽沒有可套用目標時會拒絕，避免沒換任何檔案卻回報成功或進入 Held。
 
-遊戲清單、WebSocket 即時通知與 daemon 不在 CLI 第一版，由後續工作接續。
+遊戲清單不在 CLI 第一版。WebSocket 即時通知與 `savehubd` 由本分支接續：提示只提早輪詢，輪詢仍須保留。
 
 ## 同步策略
 

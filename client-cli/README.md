@@ -153,7 +153,7 @@ savehub daemon stop                      # 等目前的同步結束後停止
 - 以 inotify 監看已綁定的目錄，收到事件後重新比對檔案大小與修改時間，靜止 `--debounce` 秒後才同步。
 - inotify 事件只用來喚醒掃描。即使沒有事件，仍每 30 秒掃描一次，涵蓋網路磁碟、mmap 寫入與以符號連結綁定的檔案。
 - 無法監看任一目錄時（例如超過 `fs.inotify.max_user_watches`，或磁碟尚未掛載），改為每 `--interval` 秒掃描，`savehub daemon status` 會顯示「定期掃描」。
-- 伺服器端變更以 `--poll` 秒輪詢（ADR-016）。
+- 伺服器端變更以 `--poll` 秒輪詢（ADR-016）。前景 `watch`（不含 `--once`）與 `savehubd` 會另開一條 WebSocket；`Reload` 只提早輪詢，連線正常且上次輪詢成功時才把間隔放寬到 5 分鐘。斷線或輪詢失敗時恢復原本週期。輪詢仍是必要的 fallback。`--once` 不建立這條連線。
 
 ### 安全性
 
@@ -162,11 +162,11 @@ savehub daemon stop                      # 等目前的同步結束後停止
 - 多個資料目錄同時執行時，須以 `SAVEHUB_DAEMON_SOCKET` 指定不同的絕對路徑。要求會附上資料目錄，不符時 `savehubd` 會拒絕。
 - socket 不接受也不回傳帳密、access token 或 refresh token。
 
-### WebSocket 接線（尚未整合）
+### WebSocket
 
-即時提示在另一個分支。整合時在 `daemon::run` 建立 `EventSubscriber::start_for_engine`，由獨立執行緒讀取 receiver：
+前景 `watch` 與 `savehubd` 以 `Arc<Engine>` 呼叫 `EventSubscriber::start_for_engine`，由獨立執行緒讀取通知：
 
-- `Reload`：呼叫 `WatchControl::request_poll()`。遊戲清單的版本標記已涵蓋最新版、設定、衝突與缺檔，不需要依事件類型分別處理，也不可由該執行緒直接同步。
-- `StateChanged`：可依 `recommended_poll_interval()` 放寬輪詢。`WatchConfig::poll` 目前在啟動後固定，需在 `WatchControl` 增加一個可更新的值。
-- 結束前呼叫 `shutdown()`。`start_for_engine` 需要 `Arc<Engine>` 時，將 `AppContext::engine` 改為 `Arc<Engine>`；現有呼叫都透過解參考，不需跟著修改。
-- 封存：迴圈以輪詢得到的 `archivedAt` 暫停遊戲；WebSocket 提示只能讓輪詢提早，不可取代它。
+- `Reload`：只呼叫 `WatchControl::request_poll()`。遊戲清單的版本標記已涵蓋最新版、設定、衝突與缺檔，不依事件類型直接同步。
+- `StateChanged`：只在上次輪詢成功且狀態為已連線時，依 `recommended_poll_interval()` 放寬輪詢。
+- 結束前呼叫 `shutdown()`。`--once` 不連線。
+- 封存：迴圈以輪詢得到的 `archivedAt` 暫停遊戲；WebSocket 提示只能讓輪詢提早，不可取代它。具名 `savehub daemon sync` 遇到封存遊戲會拒絕，不會排入同步。
