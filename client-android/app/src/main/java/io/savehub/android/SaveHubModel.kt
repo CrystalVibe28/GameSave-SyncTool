@@ -30,6 +30,7 @@ data class Screen(
   val scan: Scan? = null,
   val review: Review? = null,
   val versions: VersionList? = null,
+  val stagedExport: StagedExport? = null,
   val conflicts: List<Conflict>? = null,
   val restore: RestorePlan? = null,
   val pending: RestoreJob? = null,
@@ -44,6 +45,8 @@ class SaveHubModel(application: Application) : AndroidViewModel(application) {
   }
 
   private val api = Api(SessionStore(application))
+  private val snapshotNotes = SnapshotNotes(api)
+  private val snapshotExporter = SnapshotExporter(application, api)
   private val resolver = application.contentResolver
   private var library: Library? = null
   private val current get() = checkNotNull(library)
@@ -52,8 +55,12 @@ class SaveHubModel(application: Application) : AndroidViewModel(application) {
     private set
 
   init {
-    viewModelScope.coroutineContext.job.invokeOnCompletion { library?.close() }
+    viewModelScope.coroutineContext.job.invokeOnCompletion {
+      snapshotExporter.cleanupAll()
+      library?.close()
+    }
     action("開啟遊戲庫") {
+      snapshotExporter.cleanupAll()
       api.restore()?.let { connect(it) } ?: Screen()
     }
   }
@@ -90,6 +97,7 @@ class SaveHubModel(application: Application) : AndroidViewModel(application) {
       "empty_target_unconfirmed" -> "為避免清空遠端目標，已停止上傳"
       "latest_changed" -> "伺服器最新版已變更，請重新比對後再選擇"
       "conflict_already_resolved", "conflict_not_found" -> "此衝突已處理或不存在，已重新讀取清單"
+      "game_archived" -> "這款遊戲目前已封存，僅可瀏覽、還原或匯出"
       else -> e.message ?: "伺服器無法處理請求"
     }
     is SecurityException -> "無法存取遊戲庫，請重新授權原本的資料夾"
@@ -130,6 +138,7 @@ class SaveHubModel(application: Application) : AndroidViewModel(application) {
 
   fun logout() = action("登出中") {
     val failure = runCatching { api.logout() }.exceptionOrNull()
+    snapshotExporter.cleanupAll()
     current.close()
     library = null
     Screen(message = if (failure != null) "已離開帳號，無法確認伺服器登出狀態" else null)
@@ -177,6 +186,7 @@ class SaveHubModel(application: Application) : AndroidViewModel(application) {
     if (screen.busy != null) return
     val folder = screen.folder
     when {
+      screen.stagedExport != null -> cancelExport()
       screen.restore != null -> screen = screen.copy(restore = null)
       screen.conflicts != null -> screen = screen.copy(conflicts = null, message = null)
       screen.versions != null -> screen = screen.copy(versions = null, message = null)
@@ -296,6 +306,61 @@ class SaveHubModel(application: Application) : AndroidViewModel(application) {
     }
     val updated = reload(game.id)
     updated.copy(message = listOfNotNull(message, updated.message).joinToString("\n"))
+  }
+
+  fun updateNote(version: Version, rawNote: String) = action("更新版本備註") { state ->
+    val game = checkNotNull(state.game)
+    val list = checkNotNull(state.versions)
+    check(list.source == Source.HISTORY && version in list.versions)
+    val updated = snapshotNotes.update(game.id, version.id, rawNote)
+    val success = if (updated.note.isEmpty()) "已清空版本備註。" else "已更新版本備註。"
+    try {
+      current.refreshGame(game.id)
+      val items = current.history(game.id)
+      cached(game.id).copy(versions = list.copy(versions = items), message = success)
+    } catch (e: Exception) {
+      val fallbackItems = list.versions.map { if (it.id == updated.id) updated else it }
+      state.copy(
+        versions = list.copy(versions = fallbackItems),
+        message = "$success 但重新整理歷史清單失敗，目前顯示剛儲存的內容。\n${explain(e)}"
+      )
+    }
+  }
+
+  fun prepareExport(version: Version) = action("下載並驗證版本匯出檔") { state ->
+    val game = checkNotNull(state.game)
+    val list = checkNotNull(state.versions)
+    check(list.source == Source.HISTORY && version in list.versions)
+    snapshotExporter.cleanup(state.stagedExport)
+    val targets = runCatching {
+      current.refreshGame(game.id)
+      current.dao.targets(game.id)
+    }.getOrElse { state.targets }
+    val staged = snapshotExporter.downloadAndVerify(game, version, targets)
+    state.copy(targets = targets, stagedExport = staged)
+  }
+
+  fun saveExport(uri: Uri) = action("寫入並驗證匯出 ZIP") { state ->
+    val staged = checkNotNull(state.stagedExport) { "沒有待儲存的匯出檔，請重新匯出" }
+    try {
+      val result = snapshotExporter.writeToSaf(resolver, uri, staged)
+      snapshotExporter.cleanup(staged)
+      state.copy(stagedExport = null, message = formatExportSuccessMessage(result))
+    } catch (e: ExistingDestinationException) {
+      state.copy(message = e.message)
+    } catch (e: Exception) {
+      snapshotExporter.cleanup(staged)
+      state.copy(stagedExport = null, message = explain(e))
+    }
+  }
+
+  fun cancelExport() {
+    if (screen.busy != null) return
+    val staged = screen.stagedExport ?: return
+    screen = screen.copy(stagedExport = null, message = null)
+    viewModelScope.launch(Dispatchers.IO) {
+      operations.withLock { snapshotExporter.cleanup(staged) }
+    }
   }
 
   fun restore(plan: RestorePlan) = action("驗證檔案、備份並套用版本") {

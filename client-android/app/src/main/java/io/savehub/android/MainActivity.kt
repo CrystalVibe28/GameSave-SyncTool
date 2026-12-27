@@ -10,6 +10,7 @@ import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
+import androidx.activity.result.contract.ActivityResultContracts.CreateDocument
 import androidx.activity.result.contract.ActivityResultContracts.OpenDocumentTree
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.isSystemInDarkTheme
@@ -61,6 +62,9 @@ private fun SaveHub(model: SaveHubModel) {
   val state = model.screen
   val picker = rememberLauncherForActivityResult(OpenDocumentTree()) { uri ->
     if (uri != null) model.authorize(uri)
+  }
+  val exportSaver = rememberLauncherForActivityResult(CreateDocument("application/zip")) { uri ->
+    if (uri != null) model.saveExport(uri)
   }
   BackHandler(enabled = state.game != null || state.busy != null) { model.back() }
   Surface(Modifier.fillMaxSize(), color = MaterialTheme.colorScheme.background) {
@@ -127,6 +131,16 @@ private fun SaveHub(model: SaveHubModel) {
   }
   state.review?.let { ConfirmUpload(model, it) }
   state.restore?.let { ConfirmRestore(model, it) }
+  if (state.busy == null) {
+    state.stagedExport?.let { staged ->
+      ExportReadyDialog(
+        staged = staged,
+        notice = state.message,
+        onPickDestination = { exportSaver.launch(staged.suggestedFileName) },
+        onDismiss = model::cancelExport
+      )
+    }
+  }
 }
 
 @Composable
@@ -448,6 +462,7 @@ private fun ConfirmUpload(model: SaveHubModel, review: Review) {
 private fun Versions(model: SaveHubModel, list: VersionList, game: Game) {
   val local = list.source == Source.BACKUP
   var publishing by remember(list, game.latestId) { mutableStateOf<Version?>(null) }
+  var editingNote by remember(list) { mutableStateOf<Version?>(null) }
   LazyColumn(contentPadding = insets, verticalArrangement = spacing) {
     item {
       Heading(if (local) "本機備份" else "歷史版本")
@@ -462,7 +477,15 @@ private fun Versions(model: SaveHubModel, list: VersionList, game: Game) {
         Heading("${version.device} · ${version.count} 個檔案")
         version.savedAt?.let { Hint("存檔時間　${localTime(it)}") }
         Hint("${if (local) "備份" else "上傳"}時間　${localTime(version.time)}")
+        if (!local) VersionNoteBlock(version.note)
         OutlinedButton(onClick = { model.preview(list.source, version.id) }) { Text("比對本機存檔") }
+        if (!local) {
+          VersionHistoryNoteAndExportActions(
+            version = version,
+            onEditNote = { editingNote = version },
+            onExport = { model.prepareExport(version) }
+          )
+        }
         if (!local && game.latestId != null && version.id != game.latestId) {
           TextButton(onClick = { publishing = version }) { Text("發布為最新版") }
         }
@@ -487,6 +510,17 @@ private fun Versions(model: SaveHubModel, list: VersionList, game: Game) {
         Button(onClick = { publishing = null; model.publish(version) }) { Text("確認發布") }
       },
       dismissButton = { TextButton(onClick = { publishing = null }) { Text("取消") } }
+    )
+  }
+  editingNote?.let { version ->
+    EditVersionNoteDialog(
+      game = game,
+      version = version,
+      onDismiss = { editingNote = null },
+      onSave = { note ->
+        editingNote = null
+        model.updateNote(version, note)
+      }
     )
   }
 }
