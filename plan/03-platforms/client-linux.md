@@ -27,6 +27,7 @@ savehub history
 - 預設自動同步的完整 daemon 不進第一版。
 - CLI 可支援 `savehub watch` 作為簡單前景 watcher。
 - 真正 `savehubd`、systemd user service、inotify fallback 放後期。
+- 常駐期間以 Rust core 的[即時通知 API](shared-client-core.md#即時通知-api)提早輪詢，輪詢仍須保留。
 
 ## 驗收
 

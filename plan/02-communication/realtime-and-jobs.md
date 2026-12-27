@@ -32,7 +32,7 @@ Client 串接方式：
 
 各平台：
 
-- Windows / Linux：常駐或 `watch` 期間保持一條連線。
+- Windows / Linux：常駐或 `watch` 期間保持一條連線，共用 Rust core 的 `events` 模組（見[共用客戶端核心](../03-platforms/shared-client-core.md#即時通知-api)）。
 - Android：只在前景連線，進入背景即關閉；不為它常駐背景服務。
 
 ## Client Job Queue
