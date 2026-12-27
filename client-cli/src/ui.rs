@@ -95,45 +95,70 @@ pub fn print_json<T: Serialize>(value: &T) -> Result<(), CliError> {
     Ok(())
 }
 
-/// 印出各目標的檔案差異清單（與桌面版一致，超過 200 筆時彙整剩餘數量）。
+/// 印出各目標的檔案差異清單：移除項目一律排最前且不截斷，其餘項目超過 200 筆時彙整剩餘數量。
 pub fn print_diff(targets: &BTreeMap<String, Diff>) {
     print_diff_keys(targets, None);
 }
 
 /// 僅印出指定 `only_keys` 目標的檔案差異（避免克隆未實作 `Clone` 的 `Diff`）。
 pub fn print_diff_keys(targets: &BTreeMap<String, Diff>, only_keys: Option<&[String]>) {
-    let mut shown = 0usize;
-    let mut total = 0usize;
+    for line in format_diff_lines(targets, only_keys) {
+        println!("{line}");
+    }
+}
+
+/// 產生差異顯示列：將「移除」排在最前且永不截斷，避免大量新增檔案遮住即將刪除的存檔。
+pub fn format_diff_lines(targets: &BTreeMap<String, Diff>, only_keys: Option<&[String]>) -> Vec<String> {
+    let mut lines = Vec::new();
+    let matches_filter = |key: &String| match only_keys {
+        Some(allowed) => allowed.iter().any(|k| k == key),
+        None => true,
+    };
+
+    // 第一輪：先完整輸出所有移除項目（不設上限）
     for (key, diff) in targets {
-        if let Some(allowed) = only_keys
-            && !allowed.iter().any(|k| k == key)
-        {
+        if !matches_filter(key) {
             continue;
         }
-        for (label, list) in [
-            ("新增", &diff.added),
-            ("變更", &diff.changed),
-            ("移除", &diff.removed),
-        ] {
+        for entry in &diff.removed {
+            let display_path = if entry.path == "." {
+                key.clone()
+            } else {
+                format!("{key}/{}", entry.path)
+            };
+            lines.push(format!("  [移除] {display_path} ({})", format_bytes(entry.size)));
+        }
+    }
+
+    // 第二輪：輸出變更與新增項目（超過 MAX_DIFF_LINES 時彙整）
+    let mut shown_other = 0usize;
+    let mut total_other = 0usize;
+    for (key, diff) in targets {
+        if !matches_filter(key) {
+            continue;
+        }
+        for (label, list) in [("變更", &diff.changed), ("新增", &diff.added)] {
             for entry in list {
-                total += 1;
-                if shown < MAX_DIFF_LINES {
+                total_other += 1;
+                if shown_other < MAX_DIFF_LINES {
                     let display_path = if entry.path == "." {
                         key.clone()
                     } else {
                         format!("{key}/{}", entry.path)
                     };
-                    println!("  [{label}] {display_path} ({})", format_bytes(entry.size));
-                    shown += 1;
+                    lines.push(format!("  [{label}] {display_path} ({})", format_bytes(entry.size)));
+                    shown_other += 1;
                 }
             }
         }
     }
-    if total == 0 {
-        println!("  （檔案內容完全相同）");
-    } else if total > shown {
-        println!("  … 另外還有 {} 個檔案", total - shown);
+
+    if lines.is_empty() {
+        lines.push("  （檔案內容完全相同）".into());
+    } else if total_other > shown_other {
+        lines.push(format!("  … 另外還有 {} 個新增或變更的檔案", total_other - shown_other));
     }
+    lines
 }
 
 /// 依計劃規範顯示衝突雙方資訊：最後存檔時間、上傳時間、裝置名稱，並高亮伺服器最新版。
@@ -282,5 +307,33 @@ mod tests {
     #[test]
     fn auto_yes_skips_tty_requirement() {
         assert!(confirm("測試確認", true).unwrap());
+    }
+
+    #[test]
+    fn diff_lists_all_removed_first_without_truncation() {
+        let entry = |path: String| -> savehub_core::manifest::FileEntry {
+            serde_json::from_value(serde_json::json!({
+                "path": path,
+                "hash": "0".repeat(64),
+                "size": 10,
+                "modifiedAt": "2026-01-01T00:00:00Z"
+            }))
+            .unwrap()
+        };
+        let mut diff = Diff::default();
+        for i in 0..250 {
+            diff.added.push(entry(format!("add/{i:03}.sav")));
+        }
+        for i in 0..5 {
+            diff.removed.push(entry(format!("del/{i}.sav")));
+        }
+        let targets: BTreeMap<String, Diff> = [("save".to_string(), diff)].into();
+        let lines = format_diff_lines(&targets, None);
+        // 前 5 列必須全為移除項目，其後 200 列新增 + 1 列彙整
+        assert_eq!(lines.len(), 5 + MAX_DIFF_LINES + 1);
+        for (i, line) in lines.iter().take(5).enumerate() {
+            assert!(line.contains(&format!("[移除] save/del/{i}.sav")), "{line}");
+        }
+        assert!(lines.last().unwrap().contains("另外還有 50 個新增或變更的檔案"));
     }
 }
