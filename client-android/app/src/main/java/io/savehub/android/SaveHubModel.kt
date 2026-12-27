@@ -22,7 +22,9 @@ import java.time.Instant
 data class VersionList(
   val source: Source,
   val versions: List<Version>,
-  val filter: HistoryFilter = HistoryFilter.COMPLETED
+  val filter: HistoryFilter = HistoryFilter.COMPLETED,
+  // 有值代表無法連線而顯示快取，內容是該時間讀到的，只供瀏覽。
+  val cachedAt: Long? = null
 )
 
 data class Screen(
@@ -177,7 +179,7 @@ class SaveHubModel(application: Application) : AndroidViewModel(application) {
     return before.copy(
       games = fresh.games, game = fresh.game, targets = fresh.targets, bindings = fresh.bindings,
       versions = before.versions?.let {
-        if (it.source == Source.HISTORY) it.copy(versions = library.history(id, it.filter)) else it
+        if (it.source == Source.HISTORY) it.copy(versions = library.history(id, it.filter), cachedAt = null) else it
       },
       conflicts = before.conflicts?.let { Conflicts(library, api).open(id) }
     )
@@ -289,10 +291,18 @@ class SaveHubModel(application: Application) : AndroidViewModel(application) {
     schedule.disable()
     action("登出中") {
       val failure = runCatching { api.logout() }.exceptionOrNull()
-      current.close()
-      library = null
-      Screen(message = if (failure != null) "已離開帳號，無法確認伺服器登出狀態" else null)
+      val leftover = leaveLibrary()
+      val note = if (failure != null) "已離開帳號，無法確認伺服器登出狀態" else null
+      Screen(message = listOfNotNull(note, leftover).joinToString("\n").ifEmpty { null })
     }
+  }
+
+  // 登出後不留下離線歷史。綁定、同步基準與本機備份仍保留，同一帳號在這台裝置重新登入後可繼續使用。
+  private fun leaveLibrary(): String? {
+    val failure = runCatching { current.clearHistoryCache() }.exceptionOrNull()
+    current.close()
+    library = null
+    return if (failure != null) "無法清除這台裝置的離線歷史版本。重新登入後再登出可再試一次" else null
   }
 
   fun refresh() = action("更新中") { state ->
@@ -483,9 +493,17 @@ class SaveHubModel(application: Application) : AndroidViewModel(application) {
     val id = checkNotNull(it.game).id
     val items = when (source) {
       Source.BACKUP -> localBackups(id)
-      Source.HISTORY -> {
+      Source.HISTORY -> try {
         current.refreshGame(id)
         current.history(id, filter)
+      } catch (e: Exception) {
+        // 伺服器明確回應的錯誤（例如遊戲已刪除）不可用舊資料掩蓋。
+        if (!isTransient(e) && !isSessionExpiredError(e)) throw e
+        val offline = current.cachedHistory(id, filter) ?: throw e
+        return@action cached(id).copy(
+          versions = VersionList(source, offline.versions, filter, offline.syncedAt),
+          message = explain(e), sessionExpired = isSessionExpiredError(e)
+        )
       }
       Source.LATEST -> error("請直接選擇下載最新版")
     }
@@ -637,10 +655,10 @@ class SaveHubModel(application: Application) : AndroidViewModel(application) {
     if (device.isCurrent) {
       schedule.disable()
       runCatching { api.logout() }
-      current.close()
-      library = null
+      val leftover = leaveLibrary()
       lastStorage = null
-      return@action Screen(message = "已撤銷目前裝置「${device.name}」並登出。本機存檔與備份未受影響。")
+      val note = "已撤銷目前裝置「${device.name}」並登出。本機存檔與備份未受影響。"
+      return@action Screen(message = listOfNotNull(note, leftover).joinToString("\n"))
     }
     val overview = client.loadOverview(
       pendingUploadGames = pendingUploadGames(),

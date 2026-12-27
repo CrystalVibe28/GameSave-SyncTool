@@ -589,6 +589,8 @@ private fun ConfirmUpload(model: SaveHubModel, review: Review) {
 private fun Versions(model: SaveHubModel, list: VersionList, game: Game) {
   val local = list.source == Source.BACKUP
   val trashed = !local && list.filter == HistoryFilter.TRASHED
+  // 離線快取只有摘要；還原、釘選與發布都需要伺服器確認。
+  val online = list.cachedAt == null
   var publishing by remember(list, game.latestId) { mutableStateOf<Version?>(null) }
   LazyColumn(contentPadding = insets, verticalArrangement = spacing) {
     item {
@@ -613,6 +615,12 @@ private fun Versions(model: SaveHubModel, list: VersionList, game: Game) {
           else -> "寬限期內的淘汰或衝突落選版本，釘選即可救回至「已完成」分頁。"
         }
         Hint(subtitle)
+        list.cachedAt?.let {
+          Text(
+            "目前顯示離線快取，讀取時間 ${localTime(Instant.ofEpochMilli(it).toString())}，可能不是最新狀態。連線後按「重新整理」才能還原、釘選或發布。",
+            color = MaterialTheme.colorScheme.error
+          )
+        }
         if (local) BackupLimit(model.screen.backupLimit, model::setBackupLimit)
       }
     }
@@ -627,7 +635,7 @@ private fun Versions(model: SaveHubModel, list: VersionList, game: Game) {
     }
     items(list.versions, key = { it.id }) { version ->
       Panel {
-        if (!local && version.id == game.latestId) {
+        if (online && !local && version.id == game.latestId) {
           Text("伺服器最新版", color = MaterialTheme.colorScheme.primary, fontWeight = FontWeight.Bold)
         }
         if (!local && version.status == "conflicted") {
@@ -644,7 +652,7 @@ private fun Versions(model: SaveHubModel, list: VersionList, game: Game) {
         version.savedAt?.let { Hint("存檔時間　${localTime(it)}") }
         Hint("${if (local) "備份" else "上傳"}時間　${localTime(version.time)}")
         version.purgeAt?.let { Hint("預計清理　${localTime(it)}") }
-        Row(horizontalArrangement = spacing) {
+        if (online) Row(horizontalArrangement = spacing) {
           OutlinedButton(onClick = { model.preview(list.source, version.id) }) { Text("比對本機存檔") }
           if (!local) {
             TextButton(onClick = { model.listHistoryFiles(version) }) { Text("選擇檔案還原") }
@@ -657,7 +665,7 @@ private fun Versions(model: SaveHubModel, list: VersionList, game: Game) {
             }) { Text(if (version.pinned) "取消釘選" else "釘選") }
           }
         }
-        if (!local && !trashed && game.latestId != null && version.id != game.latestId) {
+        if (online && !local && !trashed && game.latestId != null && version.id != game.latestId) {
           TextButton(onClick = { publishing = version }) { Text("發布為最新版") }
         }
       }
@@ -693,7 +701,7 @@ private fun BackupLimit(limit: Int, save: (Int) -> Unit) {
   Field("保留份數（${BACKUP_LIMITS.first}–${BACKUP_LIMITS.last}，適用所有遊戲）", text, KeyboardType.Number) {
     text = it.filter(Char::isDigit).take(2)
   }
-  if (value != null && value < limit) Hint("調低後，下次還原時會刪除各遊戲超出份數且未釘選的舊備份。請先釘選要保留的備份。")
+  if (value != null && value < limit) Hint("調低後，各遊戲下次還原時會刪除超出份數且未釘選的舊備份。請先釘選要保留的備份。")
   OutlinedButton(onClick = { save(checkNotNull(value)) }, enabled = value != null && value != limit) { Text("儲存保留份數") }
 }
 

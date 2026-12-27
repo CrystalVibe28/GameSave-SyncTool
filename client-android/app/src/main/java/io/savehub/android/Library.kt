@@ -203,6 +203,7 @@ class Library(context: Context, val account: Account, private val api: Api) {
   private val storage = File(context.noBackupFilesDir, scope)
   private val settings = context.getSharedPreferences("library-$scope", Context.MODE_PRIVATE)
   val dao = db.dao()
+  private val historyCache = HistoryCache(db, account)
   val root: String? get() = settings.getString("root", null)
   val backupLimit: Int get() = settings.getInt("backupLimit", DEFAULT_BACKUP_LIMIT)
 
@@ -324,8 +325,13 @@ class Library(context: Context, val account: Account, private val api: Api) {
       versions += data.getJSONArray("snapshots").objects().map(::versionOf)
       page++
     } while (page <= data.getJSONObject("meta").getInt("totalPages"))
-    return versions.distinctBy { it.id }
+    // 全部分頁都讀到才更新快取，離線時不會看到不完整的清單。
+    return versions.distinctBy { it.id }.also { historyCache.save(gameId, filter, it) }
   }
+
+  fun cachedHistory(gameId: String, filter: HistoryFilter) = historyCache.load(gameId, filter)
+
+  fun clearHistoryCache() = historyCache.clear()
 
   fun pin(snapshotId: String, pinned: Boolean): Version {
     val result = api.json("PUT", "/snapshots/$snapshotId/pin", JSONObject().put("pinned", pinned))
@@ -380,6 +386,7 @@ class Library(context: Context, val account: Account, private val api: Api) {
     db.runInTransaction {
       dao.clearGames()
       dao.saveGames(games)
+      historyCache.prune()
     }
   }
 
