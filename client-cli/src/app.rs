@@ -1047,6 +1047,8 @@ fn cmd_sync_many(
         }
     };
 
+    let multi = games.len() > 1;
+    let mut failed_count = 0usize;
     let mut json_results = Vec::new();
     let mut worst_err: Option<CliError> = None;
 
@@ -1062,16 +1064,18 @@ fn cmd_sync_many(
                         "error": outcome.err.as_ref().map(|e| &e.message),
                         "exitCode": outcome.err.as_ref().map(|e| e.code).unwrap_or(0),
                     }));
-                } else if let Some(ref err) = outcome.err {
+                } else if multi && let Some(ref err) = outcome.err {
                     eprintln!("[{}] {}", game.name, err.message);
                 }
-                if let Some(err) = outcome.err
-                    && worst_err.as_ref().is_none_or(|cur| err.code > cur.code)
-                {
-                    worst_err = Some(err);
+                if let Some(err) = outcome.err {
+                    failed_count += 1;
+                    if worst_err.as_ref().is_none_or(|cur| err.code > cur.code) {
+                        worst_err = Some(err);
+                    }
                 }
             }
             Err(err) => {
+                failed_count += 1;
                 if ctx.global.json {
                     json_results.push(json!({
                         "gameId": game.id,
@@ -1079,7 +1083,7 @@ fn cmd_sync_many(
                         "error": err.message,
                         "exitCode": err.code,
                     }));
-                } else {
+                } else if multi {
                     eprintln!("[{}] {}", game.name, err.message);
                 }
                 if worst_err.as_ref().is_none_or(|cur| err.code > cur.code) {
@@ -1093,6 +1097,12 @@ fn cmd_sync_many(
         ui::print_json(&json!({ "results": json_results }))?;
     }
     if let Some(err) = worst_err {
+        if multi && !ctx.global.json {
+            return Err(CliError {
+                code: err.code,
+                message: format!("共 {failed_count} 款遊戲需要處理或同步失敗"),
+            });
+        }
         return Err(err);
     }
     Ok(())
@@ -1824,12 +1834,13 @@ fn cmd_restore(
         }
     }
 
+    let published = published_status.is_some();
     if ctx.global.json {
         ui::print_json(&json!({
             "gameId": game.id,
             "restored": true,
             "status": published_status.unwrap_or(status),
-            "published": publish,
+            "published": published,
         }))
     } else {
         match published_status {

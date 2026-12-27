@@ -230,7 +230,8 @@ impl InstanceLock {
             if rc != 0 {
                 let err = io::Error::last_os_error();
                 let busy = err.kind() == io::ErrorKind::WouldBlock
-                    || matches!(err.raw_os_error(), Some(libc::EWOULDBLOCK | libc::EAGAIN));
+                    || err.raw_os_error() == Some(libc::EWOULDBLOCK)
+                    || err.raw_os_error() == Some(libc::EAGAIN);
                 if busy {
                     return Err(
                         "另一個 SaveHub 程序正在使用同一個資料目錄（例如前景 watch 或其他同步指令）。請等待其結束，或先停止 watch 後再執行。"
