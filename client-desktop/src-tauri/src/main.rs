@@ -28,9 +28,9 @@ use auto_sync::{Message, Remote};
 /// 開機自動啟動時帶入的參數，只留在通知區而不開視窗。
 const HIDDEN: &str = "--hidden";
 
-pub(crate) struct App {
-    pub(crate) engine: Arc<Engine>,
-    pub(crate) remote: Arc<Mutex<Remote>>,
+struct App {
+    engine: Arc<Engine>,
+    remote: Arc<Mutex<Remote>>,
     wake: Sender<Message>,
 }
 

@@ -2,19 +2,20 @@
 //!
 //! 只有在建置時透過 Tauri `--config` 覆寫提供受信任 `https://` 更新端點與 minisign 公鑰，
 //! 且目標平台為 Windows 時才會啟用；未配置時預設停用，不註冊 updater plugin，不做任何不安全 fallback。
-//! 檢查與安裝均由使用者主動觸發並二次確認，同步操作進行中禁止安裝與重啟。
+//! 檢查與安裝均由使用者主動觸發並二次確認。安裝時暫停同步引擎直到程序結束，不會中斷存檔寫入。
 
 use std::error::Error as StdError;
 use std::sync::{Arc, Mutex};
 
-use savehub_core::engine::{Engine, Status};
+use base64::Engine as _;
+use base64::engine::general_purpose::STANDARD;
+use minisign_verify::PublicKey;
 use serde::Serialize;
 use serde_json::Value;
 use tauri::{AppHandle, Manager, State};
 use tauri_plugin_updater::{Update, UpdaterExt};
 
 use crate::App;
-use crate::auto_sync::Remote;
 
 type Reply<T> = Result<T, String>;
 
@@ -22,8 +23,8 @@ const SUPPORTED_PLATFORM: bool = cfg!(target_os = "windows");
 
 const DISABLED_UNCONFIGURED: &str = "此建置未配置受信任 HTTPS 更新端點與簽章公鑰，已停用簽章更新。";
 const DISABLED_UNSUPPORTED_OS: &str = "目前僅在 Windows NSIS 建置提供選用簽章更新。";
-const SYNCING_BLOCK_MESSAGE: &str = "目前有遊戲正在同步，請等待同步完成後再安裝更新。";
-const SYNCING_ABORT_MESSAGE: &str = "下載期間有遊戲開始同步，已取消安裝與重啟。請等待同步完成後再試。";
+const SYNCING_BLOCK_MESSAGE: &str = "目前正在同步或變更同步設定，請等待完成後再安裝更新。";
+const SYNCING_ABORT_MESSAGE: &str = "下載期間開始了新的同步，已取消安裝與重啟。請等待同步完成後再試。";
 
 #[derive(Debug, PartialEq, Eq)]
 enum ConfigState {
@@ -125,12 +126,17 @@ fn parse_config(raw: Option<&Value>) -> ConfigState {
     let Some(obj) = raw.as_object() else {
         return ConfigState::Invalid("plugins.updater 必須是 JSON 物件".into());
     };
-    if obj
-        .get("dangerousInsecureTransportProtocol")
-        .and_then(Value::as_bool)
-        .unwrap_or(false)
-    {
-        return ConfigState::Invalid("禁止啟用不安全的傳輸協定".into());
+    // plugin 同時接受 camelCase 與 kebab-case，並且會套用到檢查與下載；日後新增的 dangerous 選項也一併拒絕
+    for (key, value) in obj {
+        let unsafe_option = key.starts_with("dangerous") || key == "allowDowngrades" || key == "allow-downgrades";
+        if unsafe_option && *value != Value::Bool(false) {
+            return ConfigState::Invalid(format!("禁止使用不安全的選項 {key}"));
+        }
+    }
+    // 更新清單本身沒有簽章；不核對簽章內的版本，舊安裝檔就能冒充新版
+    let signed_version = obj.get("requireSignedVersion").or_else(|| obj.get("require-signed-version"));
+    if signed_version != Some(&Value::Bool(true)) {
+        return ConfigState::Invalid("必須啟用 requireSignedVersion".into());
     }
     let Some(pubkey) = obj.get("pubkey").and_then(Value::as_str) else {
         return ConfigState::Invalid("缺少簽章公鑰 pubkey".into());
@@ -155,33 +161,13 @@ fn parse_config(raw: Option<&Value>) -> ConfigState {
     ConfigState::Configured
 }
 
+/// 與 plugin 驗證簽章時的解碼方式相同：Base64 內是 minisign 的 `.pub` 檔。
 fn validate_pubkey(raw: &str) -> Result<(), String> {
-    let key = raw.trim();
-    if key.is_empty() || key != raw {
-        return Err("簽章公鑰不可為空或含前後空白".into());
+    let text = STANDARD.decode(raw).ok().and_then(|bytes| String::from_utf8(bytes).ok());
+    match text.map(|text| PublicKey::decode(&text)) {
+        Some(Ok(_)) => Ok(()),
+        _ => Err("簽章公鑰不是有效的 minisign 公鑰".into()),
     }
-    if key.len() < 32 || key.len() % 4 != 0 {
-        return Err("簽章公鑰格式不正確".into());
-    }
-    let upper = key.to_ascii_uppercase();
-    for forbidden in ["YOUR_", "REPLACE", "TODO", "EXAMPLE", "DUMMY", "FAKE", "PLACEHOLDER"] {
-        if upper.contains(forbidden) {
-            return Err("簽章公鑰不可使用預設佔位字串".into());
-        }
-    }
-    let bytes = key.as_bytes();
-    let pad = bytes.iter().rev().take_while(|&&b| b == b'=').count();
-    if pad > 2 {
-        return Err("簽章公鑰 Base64 填充不正確".into());
-    }
-    let body = &bytes[..bytes.len() - pad];
-    if !body
-        .iter()
-        .all(|b| b.is_ascii_alphanumeric() || *b == b'+' || *b == b'/')
-    {
-        return Err("簽章公鑰不是有效的標準 Base64 編碼".into());
-    }
-    Ok(())
 }
 
 fn validate_https_endpoint(raw: &str) -> Result<(), String> {
@@ -263,31 +249,6 @@ fn is_disallowed_host(host: &str) -> bool {
         || trimmed.ends_with(".test")
 }
 
-fn is_syncing_status(status: Option<&Status>) -> bool {
-    matches!(status, Some(Status::Syncing { .. }))
-}
-
-fn has_active_sync(engine: &Engine, remote: &Mutex<Remote>) -> bool {
-    let remote_ids: Vec<String> = {
-        let remote = remote.lock().unwrap_or_else(|e| e.into_inner());
-        remote.games.iter().map(|g| g.id.clone()).collect()
-    };
-    if remote_ids
-        .iter()
-        .any(|id| is_syncing_status(engine.status(id).as_ref()))
-    {
-        return true;
-    }
-    if let Ok(paths) = engine.store.all_paths()
-        && paths
-            .iter()
-            .any(|(id, _)| is_syncing_status(engine.status(id).as_ref()))
-    {
-        return true;
-    }
-    false
-}
-
 fn summarize(update: &Update) -> UpdateInfo {
     let date = update
         .raw_json
@@ -321,7 +282,7 @@ pub fn updater_status(
         enabled: updater.enabled,
         current_version: handle.package_info().version.to_string(),
         reason: updater.reason.clone(),
-        syncing: has_active_sync(&app.engine, &app.remote),
+        syncing: app.engine.pause().is_none(),
         busy: pending.busy,
         available: pending.update.as_ref().map(summarize),
     }
@@ -381,7 +342,7 @@ pub async fn updater_install(
             .clone()
             .unwrap_or_else(|| DISABLED_UNCONFIGURED.into()));
     }
-    if has_active_sync(&app.engine, &app.remote) {
+    if app.engine.pause().is_none() {
         return Err(SYNCING_BLOCK_MESSAGE.into());
     }
 
@@ -415,25 +376,25 @@ pub async fn updater_install(
         }
     };
 
-    // 下載完成後再次確認沒有同步開始，避免安裝程式在寫入存檔途中關閉 SaveHub。
-    if has_active_sync(&app.engine, &app.remote) {
-        updater.pending.lock().unwrap_or_else(|e| e.into_inner()).update = Some(update);
-        return Err(SYNCING_ABORT_MESSAGE.into());
-    }
-
+    let engine = app.engine.clone();
     let (update, result) = tauri::async_runtime::spawn_blocking(move || {
-        let result = update.install(&bytes);
+        // 安裝程式啟動後 plugin 會直接結束程序，因此暫停到那時為止；安裝失敗才會放開並恢復同步
+        let Some(_paused) = engine.pause() else {
+            return (update, Err(SYNCING_ABORT_MESSAGE.to_string()));
+        };
+        // plugin 啟動安裝程式前已清掉通知區圖示等資源，失敗後需要重新啟動才會恢復
+        let result = update
+            .install(&bytes)
+            .map_err(|e| format!("安裝更新失敗，請重新啟動 SaveHub 後再試：{e}"));
         (update, result)
     })
     .await
     .map_err(|e| format!("啟動更新安裝失敗：{e}"))?;
 
-    if let Err(e) = result {
+    if result.is_err() {
         updater.pending.lock().unwrap_or_else(|e| e.into_inner()).update = Some(update);
-        return Err(format!("安裝更新失敗：{e}"));
     }
-
-    Ok(())
+    result
 }
 
 #[cfg(test)]
@@ -442,7 +403,26 @@ mod tests {
 
     use super::*;
 
-    const SAMPLE_BASE64_PUBKEY: &str = "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXkKUlc=";
+    /// minisign 文件的公開範例公鑰，不對應任何 SaveHub 金鑰。
+    const SAMPLE_PUBKEY: &str = "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXkKUldRZjZMUkNHQTlpNTNtbFllY080SXpUNTFUR1Bwdld1Y05TQ2gxQ0JNMFFUYUxuNzNZN0dGTzMK";
+
+    fn valid() -> Value {
+        json!({
+            "pubkey": SAMPLE_PUBKEY,
+            "endpoints": ["https://releases.savehub.app/windows/latest.json"],
+            "requireSignedVersion": true
+        })
+    }
+
+    /// 有效設定只改一個欄位後應被拒絕。
+    fn assert_rejected(key: &str, value: Value) {
+        let mut cfg = valid();
+        cfg[key] = value.clone();
+        assert!(
+            matches!(parse_config(Some(&cfg)), ConfigState::Invalid(_)),
+            "應拒絕 {key} = {value}"
+        );
+    }
 
     #[test]
     fn unconfigured_updater_stays_disabled() {
@@ -452,38 +432,55 @@ mod tests {
 
     #[test]
     fn valid_https_and_pubkey_enables_config() {
-        let cfg = json!({
-            "pubkey": SAMPLE_BASE64_PUBKEY,
-            "endpoints": ["https://releases.savehub.app/windows/latest.json"]
-        });
-        assert_eq!(parse_config(Some(&cfg)), ConfigState::Configured);
+        assert_eq!(parse_config(Some(&valid())), ConfigState::Configured);
     }
 
     #[test]
-    fn rejects_http_endpoint_and_insecure_flag() {
-        let http_cfg = json!({
-            "pubkey": SAMPLE_BASE64_PUBKEY,
-            "endpoints": ["http://updates.savehub.app/latest.json"]
-        });
-        assert!(matches!(parse_config(Some(&http_cfg)), ConfigState::Invalid(_)));
-
-        let insecure_cfg = json!({
-            "pubkey": SAMPLE_BASE64_PUBKEY,
-            "endpoints": ["https://updates.savehub.app/latest.json"],
-            "dangerousInsecureTransportProtocol": true
-        });
-        assert!(matches!(parse_config(Some(&insecure_cfg)), ConfigState::Invalid(_)));
+    fn rejects_every_unsafe_option_in_both_spellings() {
+        for key in [
+            "dangerousInsecureTransportProtocol",
+            "dangerous-insecure-transport-protocol",
+            "dangerousAcceptInvalidCerts",
+            "dangerous-accept-invalid-certs",
+            "dangerousAcceptInvalidHostnames",
+            "dangerous-accept-invalid-hostnames",
+            "allowDowngrades",
+            "allow-downgrades",
+        ] {
+            assert_rejected(key, json!(true));
+            // 非布林值不可被當成未啟用
+            assert_rejected(key, json!("true"));
+            let mut cfg = valid();
+            cfg[key] = json!(false);
+            assert_eq!(parse_config(Some(&cfg)), ConfigState::Configured);
+        }
     }
 
     #[test]
-    fn rejects_placeholder_pubkey_and_local_or_example_hosts() {
-        let placeholder_key = json!({
-            "pubkey": "YOUR_PUBLIC_KEY_BASE64_VALUE_HERE_00",
-            "endpoints": ["https://updates.savehub.app/latest.json"]
-        });
-        assert!(matches!(parse_config(Some(&placeholder_key)), ConfigState::Invalid(_)));
+    fn requires_signed_version() {
+        assert_rejected("requireSignedVersion", json!(false));
+        assert_rejected("requireSignedVersion", Value::Null);
+    }
 
-        for bad_url in [
+    #[test]
+    fn rejects_invalid_pubkey() {
+        for key in [
+            "",
+            "YOUR_PUBLIC_KEY_BASE64_VALUE_HERE_00",
+            // 是 Base64，但內容不是完整的 minisign 公鑰
+            "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXkKUlc=",
+        ] {
+            assert_rejected("pubkey", json!(key));
+        }
+        assert_rejected("pubkey", Value::Null);
+    }
+
+    #[test]
+    fn rejects_missing_or_untrusted_endpoints() {
+        assert_rejected("endpoints", json!([]));
+        assert_rejected("endpoints", Value::Null);
+        for url in [
+            "http://updates.savehub.app/latest.json",
             "https://localhost/latest.json",
             "https://127.0.0.1:8443/latest.json",
             "https://[::1]/latest.json",
@@ -493,17 +490,7 @@ mod tests {
             "https://host.invalid/latest.json",
             "https://user:pass@updates.savehub.app/latest.json",
         ] {
-            assert!(
-                validate_https_endpoint(bad_url).is_err(),
-                "應拒絕不安全或佔位端點：{bad_url}"
-            );
+            assert_rejected("endpoints", json!([url]));
         }
-    }
-
-    #[test]
-    fn detects_syncing_status_guard() {
-        assert!(is_syncing_status(Some(&Status::Syncing { done: 1, total: 3 })));
-        assert!(!is_syncing_status(Some(&Status::Synced)));
-        assert!(!is_syncing_status(None));
     }
 }
