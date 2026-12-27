@@ -206,6 +206,11 @@ pub enum Command {
         snapshot_id: String,
         pinned: bool,
     },
+    /// `note` 為空字串表示清除。
+    Note {
+        snapshot_id: String,
+        note: String,
+    },
     Conflict(ConflictCommand),
     Watch {
         games: Vec<String>,
@@ -412,6 +417,7 @@ where
         "restore" => parse_restore(sub)?,
         "publish" => parse_publish(sub)?,
         "pin" => parse_pin(sub)?,
+        "note" => parse_note(sub)?,
         "conflict" | "conflicts" => Command::Conflict(parse_conflict(sub)?),
         "watch" => parse_watch(sub)?,
         other => {
@@ -1349,6 +1355,52 @@ fn parse_pin(args: &[String]) -> Result<Command, CliError> {
     Ok(Command::Pin { snapshot_id, pinned })
 }
 
+fn parse_note(args: &[String]) -> Result<Command, CliError> {
+    const USAGE: &str = "用法：savehub note <Snapshot ID> (<備註文字> | --text <備註文字> | --clear)";
+    let mut snapshot_id = None;
+    let mut text = None;
+    let mut clear = false;
+    let mut i = 0;
+    while i < args.len() {
+        let (flag, inline) = split_flag(&args[i]);
+        let value = match flag {
+            "--clear" => {
+                clear = true;
+                None
+            }
+            "--text" => Some(take_val(args, &mut i, "--text", inline)?),
+            other if other.starts_with('-') => {
+                return Err(CliError::usage(format!("`savehub note` 不認識參數「{other}」")));
+            }
+            pos if snapshot_id.is_none() => {
+                snapshot_id = Some(pos.to_string());
+                None
+            }
+            pos => Some(pos),
+        };
+        if let Some(value) = value
+            && text.replace(value.trim().to_string()).is_some()
+        {
+            return Err(CliError::usage("備註只能指定一次；含空白時請加上引號"));
+        }
+        i += 1;
+    }
+    let snapshot_id = snapshot_id.ok_or_else(|| CliError::usage(USAGE))?;
+    let note = match (text, clear) {
+        (Some(text), false) if text.is_empty() => {
+            return Err(CliError::usage("備註不可為空；要清除備註請使用 --clear"));
+        }
+        (Some(text), false) => text,
+        (None, true) => String::new(),
+        _ => return Err(CliError::usage(USAGE)),
+    };
+    // 與 server 相同，以 Unicode 碼點計算
+    if note.chars().count() > 500 {
+        return Err(CliError::usage("備註不可超過 500 個字元"));
+    }
+    Ok(Command::Note { snapshot_id, note })
+}
+
 fn parse_conflict(args: &[String]) -> Result<ConflictCommand, CliError> {
     let Some((first, rest)) = args.split_first() else {
         return Ok(ConflictCommand::List { game: None });
@@ -1554,6 +1606,7 @@ pub fn help_text(topic: Option<&str>) -> &'static str {
         Some("restore") => HELP_RESTORE,
         Some("publish") => HELP_PUBLISH,
         Some("pin") => HELP_PIN,
+        Some("note") => HELP_NOTE,
         Some("conflict")
         | Some("conflict list")
         | Some("conflict show")
@@ -1599,6 +1652,7 @@ SaveHub Linux CLI — 個人自架遊戲存檔同步管理工具
   restore <遊戲> ...    還原歷史版本或本機備份（預設僅影響本機，還原前自動備份）
   publish <遊戲> <ID>   將歷史 snapshot 發布為新的伺服器最新版
   pin <Snapshot ID>     釘選或取消釘選伺服器 snapshot
+  note <Snapshot ID> .. 設定或清除伺服器 snapshot 的備註
   conflict list|show|resolve
                         檢視並解決跨裝置衝突（顯示雙方時間與裝置，高亮伺服器最新版）
   watch [<遊戲>...]     前景監看本機變更並定時輪詢伺服器自動同步（不含 daemon）
@@ -1772,6 +1826,15 @@ const HELP_PIN: &str = "\
 說明：
   釘選或取消釘選伺服器上的 snapshot；釘選版本不會被保留策略自動清除。";
 
+const HELP_NOTE: &str = "\
+用法：
+  savehub note <Snapshot ID> (<備註文字> | --text <備註文字> | --clear)
+
+說明：
+  設定伺服器上 snapshot 的備註（最多 500 字，會去除前後空白），或以 --clear 清除。
+  既有備註會被取代；備註顯示於 `savehub history`，不影響保留策略，要長期保留版本請用 `savehub pin`。
+  文字以 - 開頭時請使用 --text。";
+
 const HELP_CONFLICT: &str = "\
 用法：
   savehub conflict list [<遊戲>]
@@ -1920,6 +1983,29 @@ mod tests {
             conflict_id: None,
         });
         assert_eq!(err.code, exit_code::ACTION_REQUIRED);
+    }
+
+    #[test]
+    fn note_requires_text_or_explicit_clear() {
+        let note = |args: &[&str]| -> Result<(String, String), CliError> {
+            match parse(args)?.command {
+                Command::Note { snapshot_id, note } => Ok((snapshot_id, note)),
+                other => panic!("{other:?}"),
+            }
+        };
+        assert_eq!(note(&["note", "s1", " 通關 前 "]).unwrap(), ("s1".into(), "通關 前".into()));
+        assert_eq!(note(&["note", "s1", "--text=--x"]).unwrap().1, "--x");
+        assert_eq!(note(&["note", "--clear", "s1"]).unwrap(), ("s1".into(), String::new()));
+        assert!(note(&["note", "s1", &"字".repeat(500)]).is_ok());
+        for bad in [
+            vec!["note", "s1"],
+            vec!["note", "s1", " "],
+            vec!["note", "s1", "a", "b"],
+            vec!["note", "s1", "a", "--clear"],
+            vec!["note", "s1", &"字".repeat(501)],
+        ] {
+            assert_eq!(note(&bad).unwrap_err().code, exit_code::USAGE, "{bad:?}");
+        }
     }
 
     #[test]

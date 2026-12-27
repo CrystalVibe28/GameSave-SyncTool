@@ -308,6 +308,10 @@ pub fn execute(inv: Invocation) -> Result<(), CliError> {
             let ctx = AppContext::open(inv.global, None)?;
             cmd_pin(&ctx, &snapshot_id, pinned)
         }
+        Command::Note { snapshot_id, note } => {
+            let ctx = AppContext::open(inv.global, None)?;
+            cmd_note(&ctx, &snapshot_id, &note)
+        }
         Command::Conflict(sub) => {
             let ctx = AppContext::open(inv.global, None)?;
             cmd_conflict(&ctx, sub)
@@ -1912,6 +1916,9 @@ fn cmd_history(ctx: &AppContext, game_query: &str, start_page: u32, all_pages: b
             ui::format_bytes(s.total_bytes),
             tag_str
         );
+        if !s.note.is_empty() {
+            println!("    備註：{}", ui::single_line(&s.note));
+        }
     }
     if !all_pages && last_meta.page < last_meta.total_pages {
         println!(
@@ -2216,6 +2223,25 @@ fn cmd_pin(ctx: &AppContext, snapshot_id: &str, pinned: bool) -> Result<(), CliE
         );
         Ok(())
     }
+}
+
+fn cmd_note(ctx: &AppContext, snapshot_id: &str, note: &str) -> Result<(), CliError> {
+    ctx.require_logged_in()?;
+    let saved = ctx
+        .engine
+        .api
+        .update_snapshot_note(snapshot_id, note)
+        .map_err(|e| unsupported_or(e, "版本備註"))?
+        .summary;
+    if ctx.global.json {
+        return ui::print_json(&json!({ "snapshotId": saved.id, "note": saved.note }));
+    }
+    if saved.note.is_empty() {
+        println!("已清除 snapshot {} 的備註。", saved.id);
+    } else {
+        println!("已更新 snapshot {} 的備註：{}", saved.id, ui::single_line(&saved.note));
+    }
+    Ok(())
 }
 
 // ── 衝突檢視與解決 ────────────────────────────

@@ -36,6 +36,7 @@ fn covers_all_planned_cli_commands_and_help_topics() {
         Some("restore"),
         Some("publish"),
         Some("pin"),
+        Some("note"),
         Some("conflict"),
         Some("watch"),
     ];
