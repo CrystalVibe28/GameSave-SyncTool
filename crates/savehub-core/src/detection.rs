@@ -854,7 +854,7 @@ mod tests {
 
         let mut ctx = DetectionContext::for_platform(Platform::Windows);
         ctx.steam_roots.clear();
-        ctx.library_roots = vec![library];
+        ctx.library_roots = vec![library.clone()];
         let detector = Detector::new(Catalog::builtin().unwrap()).unwrap();
         let report = detector.detect(&ctx, &[]);
 
@@ -897,7 +897,7 @@ mod tests {
             .find(|s| s.catalog_id == "cyberpunk-2077" && s.runtime == Runtime::Proton)
             .unwrap();
         assert_eq!(cyberpunk.targets[0].matched_files, 3);
-        assert_eq!(cyberpunk.targets[0].local_path, save_dir.parent().unwrap());
+        assert_eq!(cyberpunk.targets[0].local_path, save_dir.parent().unwrap().to_path_buf());
     }
 
     #[test]
@@ -944,7 +944,7 @@ mod tests {
 
         let mut ctx = DetectionContext::for_platform(Platform::Linux);
         ctx.steam_roots.clear();
-        ctx.library_roots = vec![library];
+        ctx.library_roots = vec![library.clone()];
         let detector = Detector::new(Catalog::builtin().unwrap()).unwrap();
         let report = detector.detect(&ctx, &[]);
         assert!(report.suggestions.iter().all(|s| s.catalog_id != "rpg-maker-mv"));

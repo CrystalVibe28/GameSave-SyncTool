@@ -595,7 +595,7 @@ mod tests {
     #[test]
     fn confirm_rejects_overlap_and_plan_detects_tampering() {
         let temp = tempfile::tempdir().unwrap();
-        std::fs::create_dir_all(&temp.path()).unwrap();
+        std::fs::create_dir_all(temp.path()).unwrap();
         let suggestion_target = DraftTarget {
             key: "save".into(),
             kind: Kind::Directory,
@@ -704,19 +704,22 @@ mod tests {
         };
 
         let empty_plan = draft_with(Vec::new()).confirm(&[]).unwrap();
-        assert_eq!(empty_plan.targets()[0].exclude_patterns, vec![".savehub/**"]);
+        assert_eq!(
+            empty_plan.targets()[0].exclude_patterns,
+            vec![".savehub/**".to_string()]
+        );
         assert!(empty_plan.verify().is_ok());
 
         let custom_plan = draft_with(vec!["*.tmp".into()]).confirm(&[]).unwrap();
         assert_eq!(
             custom_plan.targets()[0].exclude_patterns,
-            vec!["*.tmp", ".savehub/**"]
+            vec!["*.tmp".to_string(), ".savehub/**".to_string()]
         );
 
         let existing_default = draft_with(vec![".SAVEHUB/**".into()]).confirm(&[]).unwrap();
         assert_eq!(
             existing_default.targets()[0].exclude_patterns,
-            vec![".SAVEHUB/**"],
+            vec![".SAVEHUB/**".to_string()],
             "已含不分大小寫相同的預設排除時不重複新增"
         );
 
@@ -724,6 +727,9 @@ mod tests {
         draft
             .update_target("save", temp.path().to_path_buf(), vec!["**/*".into()], Vec::new())
             .unwrap();
-        assert_eq!(draft.targets[0].exclude_patterns, vec![".savehub/**"]);
+        assert_eq!(
+            draft.targets[0].exclude_patterns,
+            vec![".savehub/**".to_string()]
+        );
     }
 }
