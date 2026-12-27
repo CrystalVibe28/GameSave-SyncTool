@@ -6,7 +6,6 @@ import (
 	"io/fs"
 	"log/slog"
 	"net/http"
-	"strings"
 	"time"
 
 	"github.com/jackc/pgx/v5"
@@ -26,6 +25,7 @@ type IntegrityReport struct {
 	NewlyMarked    int
 	Recovered      int
 	Skipped        int
+	Unreadable     int // 讀取失敗、狀態未知；不變更 missing 標記
 	SkippedOverlap bool
 	Duration       time.Duration
 }
@@ -116,10 +116,21 @@ func (s *Server) RunIntegrityCheck(ctx context.Context) (report IntegrityReport,
 	}
 
 	result := "ok"
+	if report.Unreadable > 0 {
+		result = "error"
+	}
 	if report.Bad > 0 {
 		result = "damaged"
 	}
 	finish(result)
+	if report.Unreadable > 0 {
+		s.alerts.notify(
+			AlertBlobUnreadable,
+			"warning",
+			"背景完整性巡檢有存檔區塊讀取失敗，尚未判定遺失，請檢查 NAS 磁碟與檔案系統",
+			map[string]any{"checkedBlobs": report.Checked, "unreadableBlobs": report.Unreadable},
+		)
+	}
 
 	if report.Bad > 0 {
 		slog.Warn("audit",
@@ -130,6 +141,7 @@ func (s *Server) RunIntegrityCheck(ctx context.Context) (report IntegrityReport,
 			"newly_marked", report.NewlyMarked,
 			"recovered", report.Recovered,
 			"skipped", report.Skipped,
+			"unreadable", report.Unreadable,
 			"duration_ms", report.Duration.Milliseconds(),
 		)
 		s.alerts.notify(
@@ -151,6 +163,7 @@ func (s *Server) RunIntegrityCheck(ctx context.Context) (report IntegrityReport,
 			"bad", 0,
 			"recovered", report.Recovered,
 			"skipped", report.Skipped,
+			"unreadable", report.Unreadable,
 			"duration_ms", report.Duration.Milliseconds(),
 		)
 	}
@@ -193,6 +206,13 @@ func (s *Server) patrolBlob(ctx context.Context, k blobstore.Key, report *Integr
 		if errors.Is(verr, fs.ErrPermission) {
 			s.reportStorageUnavailable("integrity_check")
 			return blobstore.ErrUnavailable
+		}
+		var damage *blobstore.DamageError
+		if !errors.As(verr, &damage) {
+			// 暫時的 I/O 錯誤不代表檔案遺失；保留原標記，下次巡檢再判定
+			report.Unreadable++
+			slog.Error("blob unreadable", "user_id", k.User, "hash", k.Hash, "reason", classifyBlobVerifyError(verr))
+			return nil
 		}
 
 		report.Checked++
@@ -319,7 +339,7 @@ func classifyBlobVerifyError(err error) string {
 		return "missing"
 	case errors.Is(err, blobstore.ErrHashMismatch):
 		return "hash_mismatch"
-	case strings.HasPrefix(err.Error(), "size is "):
+	case errors.Is(err, blobstore.ErrSizeMismatch):
 		return "size_mismatch"
 	default:
 		return "read_error"

@@ -108,6 +108,50 @@ func TestIntegrityCheckDetectsCorruptionAndRecovers(t *testing.T) {
 	}
 }
 
+// 讀取失敗代表狀態未知：不可標記遺失，也不可清除既有標記，且要繼續檢查其他 blob。
+func TestIntegrityCheckKeepsMarksOnReadError(t *testing.T) {
+	e := newEnv(t)
+	getAlerts, _ := attachTestAlerts(t, e.Server)
+	e.user("alice")
+	c := e.login("alice", "pc")
+	uid := e.userID("alice")
+	for _, content := range []string{"healthy", "unreadable", "already-missing"} {
+		c.put(content).want(204)
+	}
+	// 指向自己的連結讓開檔固定失敗（ELOOP），用來模擬 I/O 錯誤
+	for _, content := range []string{"unreadable", "already-missing"} {
+		path := filepath.Join(e.dir, uid, sum(content)[:2], sum(content))
+		if err := os.Remove(path); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink(path, path); err != nil {
+			t.Fatal(err)
+		}
+	}
+	e.exec(`UPDATE blobs SET missing = true WHERE hash = $1`, sum("already-missing"))
+
+	report, err := e.RunIntegrityCheck(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if report.Checked != 1 || report.Unreadable != 2 || report.Bad != 0 || report.NewlyMarked != 0 || report.Recovered != 0 {
+		t.Fatalf("unexpected report: %+v", report)
+	}
+	// 手動 verify 必須遵守相同規則，並以錯誤回報
+	if checked, bad, err := e.Verify(context.Background(), true); checked != 1 || bad != 0 || err == nil {
+		t.Fatalf("verify: checked=%d bad=%d err=%v", checked, bad, err)
+	}
+	if got := e.count(`SELECT count(*) FROM blobs WHERE missing AND hash = $1`, sum("already-missing")); got != 1 {
+		t.Fatal("read error cleared the missing mark")
+	}
+	if got := e.count(`SELECT count(*) FROM blobs WHERE missing`); got != 1 {
+		t.Fatalf("missing count = %d, want 1", got)
+	}
+	if alerts := getAlerts(); len(alerts) != 1 || alerts[0].Event != AlertBlobUnreadable {
+		t.Fatalf("expected 1 blob_unreadable alert, got %+v", alerts)
+	}
+}
+
 func TestIntegrityCheckAbortsWithoutMassMarkingOnUnmount(t *testing.T) {
 	e := newEnv(t)
 	getAlerts, _ := attachTestAlerts(t, e.Server)

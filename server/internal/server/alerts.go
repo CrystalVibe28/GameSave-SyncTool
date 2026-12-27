@@ -21,6 +21,7 @@ const (
 	AlertStorageUnavailable = "storage_unavailable"
 	AlertStorageLowSpace    = "storage_low_space"
 	AlertBlobCorruption     = "blob_corruption"
+	AlertBlobUnreadable     = "blob_unreadable"
 
 	defaultAlertCooldown = time.Hour
 	defaultAlertTimeout  = 10 * time.Second

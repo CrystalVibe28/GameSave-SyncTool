@@ -6,6 +6,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"io"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"testing"
@@ -138,8 +139,25 @@ func TestVerifyDetectsCorruption(t *testing.T) {
 	if err := s.Verify(k, 4, false); err != nil {
 		t.Fatal(err)
 	}
-	if err := s.Verify(k, 4, true); !errors.Is(err, ErrHashMismatch) {
+	var damage *DamageError
+	if err := s.Verify(k, 4, true); !errors.Is(err, ErrHashMismatch) || !errors.As(err, &damage) {
 		t.Fatal(err)
+	}
+	if err := s.Verify(k, 5, false); !errors.Is(err, ErrSizeMismatch) || !errors.As(err, &damage) {
+		t.Fatal(err)
+	}
+	if err := os.Remove(s.path(k)); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Verify(k, 4, true); !errors.Is(err, fs.ErrNotExist) || !errors.As(err, &damage) {
+		t.Fatal(err)
+	}
+	// 指向自己的連結會讓開檔失敗（ELOOP），代表檔案狀態未知的 I/O 錯誤
+	if err := os.Symlink(s.path(k), s.path(k)); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Verify(k, 4, true); err == nil || errors.As(err, &damage) {
+		t.Fatalf("I/O error treated as damage: %v", err)
 	}
 }
 

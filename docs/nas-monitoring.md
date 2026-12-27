@@ -33,9 +33,10 @@
    - 若目標 blob 正在上傳或清理中，巡檢直接略過該筆（計入 `skipped`），既不阻塞用戶上傳，也不會誤判。
    - 取得鎖後會重新查詢 `blobs` 資料表；若已被清理程序正常移除（`pgx.ErrNoRows`），直接略過且不視為損壞。
 4. **修復與還原**：
-   - 確認損壞或遺失的 blob 會標記 `missing = true`；下次仍持有該檔案的 client 同步時會依既有流程自動補傳。
+   - 只有確認檔案不存在，或大小、SHA-256 不符時，才會標記 `missing = true`；下次仍持有該檔案的 client 同步時會依既有流程自動補傳。
+   - 其他讀取錯誤（例如暫時的 `EIO`、NFS 逾時）代表狀態未知：不變更原有標記，計入 `unreadable` 並繼續檢查下一筆，整輪結果記為 `error`，留待下次巡檢判定。
    - 若先前標記 `missing = true` 的 blob 經完整 SHA-256 驗證恢復正常，會自動清除 `missing` 標記。
-   - 手動一次性檢查仍可使用既有 CLI 指令：`savehub-api verify [--checksum]`。
+   - 手動一次性檢查仍可使用既有 CLI 指令：`savehub-api verify [--checksum]`。它遵守相同的標記規則；有 blob 讀取失敗時，檢查完其餘項目後以非零狀態結束。
 
 ---
 
@@ -50,6 +51,7 @@
 | `storage_unavailable` | `critical` | 儲存區標記不符、未掛載、readiness 磁碟檢查失敗，或巡檢期間偵測到儲存區異常 / 權限錯誤。 |
 | `storage_low_space` | `warning` | 上傳遇到 `ErrNoSpace`，或背景巡檢檢查到可用空間低於 `MIN_FREE_BYTES`。 |
 | `blob_corruption` | `critical` | 背景完整性巡檢完成後發現一筆以上遺失或 SHA-256 / 大小不符的 blob。 |
+| `blob_unreadable` | `warning` | 背景完整性巡檢完成後有 blob 讀取失敗、無法判定是否損壞。 |
 
 ### Webhook Payload 格式
 
@@ -105,7 +107,7 @@
 | `conflict_resolved` | `POST /api/v1/conflicts/{conflictId}/resolve` | `user_id`, `device_id`, `conflict_id`, `resolution` |
 | `storage_low_space` | 上傳空間不足或巡檢偵測低於保留空間 | `source`, `free_bytes`, `total_bytes`（上傳時附 `user_id`） |
 | `storage_unavailable` | 儲存區標記異常、readiness 失敗或巡檢中止 | `source` |
-| `integrity_check_completed` | 背景完整性巡檢完成 | `status`, `checked`, `bad`, `newly_marked`, `recovered`, `skipped`, `duration_ms` |
+| `integrity_check_completed` | 背景完整性巡檢完成 | `status`, `checked`, `bad`, `newly_marked`, `recovered`, `skipped`, `unreadable`, `duration_ms` |
 
 ---
 

@@ -197,6 +197,7 @@ func (s *Server) removeBlob(ctx context.Context, k blobstore.Key) error {
 }
 
 // Verify 比對資料庫與磁碟，更新每個 blob 的遺失標記，回傳檢查數與問題數。
+// 讀取失敗的 blob 狀態未知：不變更標記，全部檢查完後回傳錯誤。
 func (s *Server) Verify(ctx context.Context, checksum bool) (checked, bad int, err error) {
 	if err := s.blobs.Check(); err != nil {
 		return 0, 0, err
@@ -214,8 +215,15 @@ func (s *Server) Verify(ctx context.Context, checksum bool) (checked, bad int, e
 	if err != nil {
 		return 0, 0, err
 	}
+	unreadable := 0
 	for _, b := range list {
 		verr := s.blobs.Verify(blobstore.Key{User: b.User, Hash: b.Hash}, b.Size, checksum)
+		var damage *blobstore.DamageError
+		if verr != nil && !errors.As(verr, &damage) {
+			unreadable++
+			slog.Error("blob unreadable", "user_id", b.User, "hash", b.Hash, "error", verr)
+			continue
+		}
 		checked++
 		if verr != nil {
 			bad++
@@ -227,6 +235,9 @@ func (s *Server) Verify(ctx context.Context, checksum bool) (checked, bad int, e
 				return checked, bad, err
 			}
 		}
+	}
+	if unreadable > 0 {
+		return checked, bad, fmt.Errorf("已檢查 %d 個 blob，%d 個有問題；另有 %d 個讀取失敗，未變更標記", checked, bad, unreadable)
 	}
 	return checked, bad, nil
 }
