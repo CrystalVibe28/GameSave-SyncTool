@@ -877,13 +877,9 @@ async function renderSettings() {
   };
   await Promise.all([
     load(appBox, "這台電腦與帳號", api.autostart, renderApp),
-    renderUpdater(
-      updaterBox,
-      () => state.games.some((g) => g.status?.state === "syncing"),
-      (message) => {
-        alertBox.textContent = message;
-      },
-    ),
+    renderUpdater(updaterBox, (message) => {
+      alertBox.textContent = message;
+    }),
     load(deviceBox, "裝置", api.devices, ({ devices }) => renderDevices(devices)),
     load(storageBox, "伺服器空間", api.storage, renderStorage),
     load(deletedBox, "已刪除的遊戲", api.deletedGames, renderDeleted),

@@ -32,7 +32,6 @@ function formatDate(value: string | null): string | null {
 /** 渲染設定頁的選用簽章更新區塊；未配置時預設停用，安裝一律需使用者確認且避開同步中。 */
 export async function renderUpdater(
   box: HTMLElement,
-  isSyncing: () => boolean,
   onError: (message: string) => void,
 ): Promise<void> {
   const show = (status: UpdaterStatus, notice = "") => {
@@ -50,7 +49,6 @@ export async function renderUpdater(
       return;
     }
 
-    const syncing = status.syncing || isSyncing();
     const checkButton = h("button", { type: "button", disabled: status.busy }, "檢查更新");
     checkButton.addEventListener("click", async () => {
       onError("");
@@ -76,21 +74,21 @@ export async function renderUpdater(
       const published = formatDate(available.date);
       const installButton = h(
         "button",
-        { type: "button", class: "primary", disabled: status.busy || syncing },
+        { type: "button", class: "primary", disabled: status.busy },
         `下載並安裝 v${available.version}`,
       );
       installButton.addEventListener("click", async () => {
         onError("");
         try {
           const current = await updaterApi.status();
-          if (current.syncing || isSyncing()) {
+          if (current.syncing) {
             show(current);
-            onError("目前有遊戲正在同步，請等待同步完成後再安裝更新。");
+            onError("目前正在同步或變更同步設定，請等待完成後再安裝更新。");
             return;
           }
           const body: (Node | string)[] = [
-            h("p", {}, `目前版本為 v${available.currentVersion}，即將安裝經公鑰驗證的 v${available.version}。`),
-            h("p", {}, "Windows 安裝程式啟動時會關閉 SaveHub 並套用更新；確認前請先確認沒有進行中的同步作業。"),
+            h("p", {}, `目前版本為 v${available.currentVersion}，即將下載 v${available.version}，通過公鑰驗證後才會安裝。`),
+            h("p", {}, "下載完成後會暫停同步、關閉 SaveHub 並安裝，完成後自動重新啟動。若當時正在同步，就會取消安裝，不會中斷存檔寫入。"),
           ];
           if (published) body.push(h("p", { class: "quiet" }, `發行時間：${published}`));
           if (available.notes) body.push(h("p", {}, `更新說明：${available.notes}`));
@@ -127,20 +125,11 @@ export async function renderUpdater(
       if (available.notes) {
         nodes.push(h("p", { class: "hint" }, available.notes));
       }
-      if (syncing) {
-        nodes.push(
-          h(
-            "p",
-            { class: "error" },
-            "目前有遊戲正在同步，同步完成後才可安裝更新。不會在同步期間自動安裝或重啟。",
-          ),
-        );
-      }
     }
 
     nodes.push(
       h("div", { class: "actions start" }, ...actions, note),
-      h("p", { class: "hint" }, "簽章更新僅由使用者主動檢查與確認安裝，不會在背景或同步期間自動套用。"),
+      h("p", { class: "hint" }, "簽章更新僅由使用者主動檢查與確認安裝，不會在背景自動套用，也不會中斷同步。"),
     );
     box.replaceChildren(...nodes);
   };
