@@ -160,7 +160,7 @@ impl WatchControl {
         self.wake(|s| s.stop = true);
     }
 
-    fn stopping(&self) -> bool {
+    pub(crate) fn stopping(&self) -> bool {
         signals::requested() || self.state().stop
     }
 
@@ -1311,7 +1311,7 @@ mod tests {
             open_conflict_count: 0,
             has_missing_blobs: false,
             deleted_at: None,
-            archived_at: Some(jiff::Timestamp::UNIX_EPOCH),
+            archived_at: Some("1970-01-01T00:00:00Z".parse().unwrap()),
         };
         let open = Game {
             archived_at: None,
