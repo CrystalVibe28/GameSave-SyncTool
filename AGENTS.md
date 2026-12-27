@@ -44,3 +44,4 @@
 - `feat/server-mvp`：依審查結論修正計劃與 OpenAPI 契約，並實作完整的 Go API server。
 - `feat/windows-client`：實作 Rust 共用核心（掃描、同步、備份還原）與 Windows/Tauri GUI。
 - `feat/android-client`：實作 Android/Kotlin 客戶端，支援 Winlator / mtool 遊戲庫與手動同步。
+- `fix/server-snapshot-integrity`：修正 server 的 snapshot 連結與重送、路徑與 glob 防護、衝突版本救回，以及遺失 blob 的回報。
