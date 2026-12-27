@@ -355,14 +355,18 @@ class SaveHubModel(application: Application) : AndroidViewModel(application) {
     val game = checkNotNull(state.game)
     val list = checkNotNull(state.versions)
     check(list.source == Source.HISTORY && version in list.versions)
-    val message = try {
+    val published = try {
       current.publish(game, version)
-      "已發布為最新版。本機存檔未變更，如需套用請選擇「下載最新版」。"
     } catch (e: ApiError) {
       if (e.code != "latest_changed") throw e
-      explain(e)
+      val updated = reload(game.id)
+      return@action updated.copy(message = listOfNotNull(explain(e), updated.message).joinToString("\n"))
     }
     val updated = reload(game.id)
+    // 重送取得的是原本的發布結果，之後可能又有更新。
+    val message = if (updated.message == null && updated.game?.latestId != published) {
+      "先前的發布已完成，但之後最新版又有更新。若仍要發布此版本，請核對目前的最新版後重新操作。"
+    } else "已發布為最新版。本機存檔未變更，如需套用請選擇「下載最新版」。"
     updated.copy(message = listOfNotNull(message, updated.message).joinToString("\n"))
   }
 

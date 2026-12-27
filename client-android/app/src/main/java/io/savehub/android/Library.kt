@@ -349,16 +349,28 @@ class Library(context: Context, val account: Account, private val api: Api) {
     return versionOf(result)
   }
 
-  fun publish(game: Game, source: Version) {
-    val expected = checkNotNull(game.latestId) { "尚無可取代的最新版" }
+  // 回應遺失後再次發布同一版本時沿用原本的 expectedLatest：已生效就取得原結果，未生效且最新版已變則拒絕，
+  // 不會覆寫其他裝置的新進度。回傳的版本不一定仍是最新版。發布不改變本機存檔與同步基準。
+  fun publish(game: Game, source: Version): String {
+    val state = dao.upload(game.id) ?: UploadState(game.id)
+    val expected = state.pendingPublishExpected?.takeIf { state.pendingPublishSource == source.id }
+      ?: checkNotNull(game.latestId) { "尚無可取代的最新版" }
     require(source.id != expected) { "此版本已是最新版" }
+    val settled = state.copy(pendingPublishSource = null, pendingPublishExpected = null)
+    dao.saveUpload(state.copy(pendingPublishSource = source.id, pendingPublishExpected = expected))
     val body = JSONObject().put("expectedLatestSnapshotId", expected)
-    val result = api.json("POST", "/snapshots/${source.id}/publish", body)
+    val result = try {
+      api.json("POST", "/snapshots/${source.id}/publish", body)
+    } catch (e: ApiError) {
+      if (isFinal(e)) dao.saveUpload(settled)
+      throw e
+    }
     check(result.getString("status") == "completed" && result.getString("gameId") == game.id &&
       result.getString("sourceSnapshotId") == source.id && result.getString("baseSnapshotId") == expected) {
       "發布結果與所選版本不符，請重新整理"
     }
-    // 發布只改變伺服器的最新版，本機尚未套用該版本。
+    dao.saveUpload(settled)
+    return result.getString("id")
   }
 
   fun setRoot(uri: String) {
