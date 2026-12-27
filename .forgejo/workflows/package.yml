@@ -6,11 +6,49 @@ name: package
 # 沒有 runner 或站內 artifact 儲存不可用時，無法取回產物。
 # Linux CLI 產物檔名待後續確認，目前暫用 savehub-cli / savehub-cli-linux.tar.gz。
 # Windows NSIS 由 windows-nsis job 在標籤為 windows 的 runner 上手動建置；目前沒有此 runner。
-# 該 job 需要 Node 24、Rust、MSVC 與 WebView2 等 Tauri Windows 前置需求，且不做程式碼簽章。
+# 該 job 需要 Node 24、Rust、MSVC 與 WebView2 等 Tauri Windows 前置需求。
+# Windows 簽章更新預設停用（enable_windows_updater=false）；僅在明確啟用並於 runner secrets
+# 提供 TAURI_SIGNING_PRIVATE_KEY、SAVEHUB_UPDATER_PUBKEY 與受信任 https:// 端點時，才產出 .sig 與 latest.json。
 on:
   workflow_dispatch:
+    inputs:
+      release_version:
+        description: "選填：預期發行版本號（須與 VERSION 一致，不含 v 前綴）"
+        required: false
+        default: ""
+        type: string
+      enable_windows_updater:
+        description: "啟用 Windows 簽章更新產物（預設停用；須先配置簽章密鑰與受信任 HTTPS 端點）"
+        required: false
+        default: false
+        type: boolean
+      windows_updater_endpoint:
+        description: "選填：Windows 更新 manifest 的 https:// 端點網址"
+        required: false
+        default: ""
+        type: string
+      windows_updater_download_base_url:
+        description: "選填：寫入 latest.json 安裝檔下載連結用的 https:// 基底網址"
+        required: false
+        default: ""
+        type: string
+      windows_updater_notes:
+        description: "選填：寫入 latest.json 的版本說明"
+        required: false
+        default: ""
+        type: string
 
 jobs:
+  version-check:
+    runs-on: docker
+    container:
+      image: node:24-bookworm
+    env:
+      EXPECTED_VERSION: ${{ inputs.release_version }}
+    steps:
+      - uses: https://data.forgejo.org/actions/checkout@v7
+      - run: node .forgejo/scripts/check-version.mjs
+
   server:
     runs-on: docker
     container:
@@ -94,11 +132,21 @@ jobs:
     defaults:
       run:
         working-directory: client-desktop
+    env:
+      EXPECTED_VERSION: ${{ inputs.release_version }}
+      SAVEHUB_UPDATER_ENDPOINT: ${{ inputs.windows_updater_endpoint }}
+      SAVEHUB_UPDATER_DOWNLOAD_BASE_URL: ${{ inputs.windows_updater_download_base_url }}
+      SAVEHUB_UPDATER_NOTES: ${{ inputs.windows_updater_notes }}
+      UPDATER_CONFIG_PATH: ${{ runner.temp }}/savehub-tauri-updater.conf.json
     steps:
       - uses: https://data.forgejo.org/actions/checkout@v7
       - uses: https://data.forgejo.org/actions/setup-node@v4
         with:
           node-version: 24
+      - name: 核對單一版本對齊
+        working-directory: .
+        shell: bash
+        run: node .forgejo/scripts/check-version.mjs
       - name: 確認 Windows 封裝前置需求
         working-directory: .
         shell: bash
@@ -109,8 +157,23 @@ jobs:
           rustc -V
           cargo -V
       - run: npm ci
-      - run: npm run tauri build
-      - name: 收集 NSIS 安裝檔
+      - name: 建置 Windows NSIS（未啟用簽章更新）
+        if: ${{ inputs.enable_windows_updater != true && inputs.enable_windows_updater != 'true' }}
+        run: npm run tauri build
+      - name: 建置 Windows NSIS（啟用選用簽章更新）
+        if: ${{ inputs.enable_windows_updater == true || inputs.enable_windows_updater == 'true' }}
+        env:
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+          SAVEHUB_UPDATER_PUBKEY: ${{ secrets.SAVEHUB_UPDATER_PUBKEY }}
+        shell: bash
+        run: |
+          set -eu
+          trap 'rm -f "$UPDATER_CONFIG_PATH"' EXIT
+          node ../.forgejo/scripts/windows-updater.mjs prepare-config "$UPDATER_CONFIG_PATH"
+          npm run tauri build -- --config "$UPDATER_CONFIG_PATH"
+      - name: 收集 NSIS 安裝檔（未啟用簽章更新）
+        if: ${{ inputs.enable_windows_updater != true && inputs.enable_windows_updater != 'true' }}
         working-directory: .
         shell: bash
         run: |
@@ -124,6 +187,14 @@ jobs:
             fi
           done
           test "$found" -eq 1
+          ls -l dist
+      - name: 收集 NSIS 簽章產物並產生 latest.json
+        if: ${{ inputs.enable_windows_updater == true || inputs.enable_windows_updater == 'true' }}
+        working-directory: .
+        shell: bash
+        run: |
+          set -eu
+          node .forgejo/scripts/windows-updater.mjs write-manifest client-desktop/src-tauri/target/release/bundle/nsis dist
           ls -l dist
       - uses: https://data.forgejo.org/actions/upload-artifact@v4
         with:

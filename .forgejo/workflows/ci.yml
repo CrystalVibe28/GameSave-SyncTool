@@ -5,6 +5,14 @@ on:
   workflow_dispatch:
 
 jobs:
+  version:
+    runs-on: docker
+    container:
+      image: node:24-bookworm
+    steps:
+      - uses: https://data.forgejo.org/actions/checkout@v7
+      - run: node .forgejo/scripts/check-version.mjs
+
   api:
     runs-on: docker
     container:
