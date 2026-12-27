@@ -35,11 +35,14 @@ savehub-api user create <名稱>            建立帳號，印出隨機密碼
 savehub-api user reset-password <名稱>    重設密碼並登出所有裝置
 savehub-api migrate                       只套用 migration
 savehub-api verify [--checksum]           比對資料庫與磁碟上的 blob
+savehub-api catalog <子指令>              審核、匯入與匯出遊戲規則清單
 ```
 
 ## 執行限制
 
 只支援單一 API 實例；blob 的上傳與清理以程序內的鎖互斥。
+
+即時通知（ADR-019）另佔一條資料庫連線接收 `NOTIFY`；資料庫連線不可經過 transaction pooling 的連線池。
 
 ## 不做
 
