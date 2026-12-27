@@ -132,6 +132,22 @@ class Documents(private val resolver: ContentResolver, val root: Uri) {
     }
   }
 
+  // 只採信供應者回報的階層；documentId 是不透明字串，不從中猜測路徑。無法確認時拋出例外或回傳 false。
+  fun contains(directoryId: String, documentId: String): Boolean {
+    if (Build.VERSION.SDK_INT >= 29) {
+      return DocumentsContract.isChildDocument(resolver, uri(directoryId), uri(documentId))
+    }
+    val seen = mutableSetOf(directoryId)
+    val folders = ArrayDeque(seen)
+    while (folders.isNotEmpty()) {
+      for (node in children(folders.removeLast())) {
+        if (node.id == documentId) return true
+        if (node.directory && seen.add(node.id)) folders.add(node.id)
+      }
+    }
+    return false
+  }
+
   fun resolve(path: String): Node {
     var current = stat(rootId)
     if (path.isEmpty()) return current
