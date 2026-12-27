@@ -9,13 +9,17 @@ data class Version(
   val device: String,
   val time: String,
   val savedAt: String?,
-  val count: Int
+  val count: Int,
+  val note: String = ""
 )
 
 fun versionOf(data: JSONObject) = Version(
-  data.getString("id"), data.getString("deviceName"), data.getString("completedAt"),
-  if (data.isNull("latestFileModifiedAt")) null else data.getString("latestFileModifiedAt"),
-  data.getInt("fileCount")
+  id = data.getString("id"),
+  device = data.getString("deviceName"),
+  time = if (data.isNull("completedAt")) data.getString("createdAt") else data.getString("completedAt"),
+  savedAt = if (data.isNull("latestFileModifiedAt")) null else data.getString("latestFileModifiedAt"),
+  count = data.getInt("fileCount"),
+  note = parseSnapshotNote(data)
 )
 
 data class Location(val rootPath: String, val rootId: String, val path: String, val originalMime: String? = null) {
