@@ -328,17 +328,11 @@ class SaveHubModel(application: Application) : AndroidViewModel(application) {
     check(list.source == Source.HISTORY && version in list.versions)
     val rescued = pinned && list.filter == HistoryFilter.TRASHED
     val updated = current.pin(version.id, pinned)
-    val nextFilter = when {
-      rescued && updated.status == "conflicted" -> HistoryFilter.CONFLICTED
-      rescued -> HistoryFilter.COMPLETED
-      else -> list.filter
-    }
+    val nextFilter = if (rescued) HistoryFilter.COMPLETED else list.filter
     current.refreshGame(game.id)
     val items = current.history(game.id, nextFilter)
     val note = when {
-      rescued && updated.status == "conflicted" ->
-        "已釘選救回。此為衝突版本（狀態仍為 conflicted），已移至「衝突保留」分頁，可比對還原本機或發布為最新版。"
-      rescued -> "已釘選救回，已移至「已完成」分頁。"
+      rescued -> "已釘選救回，已移至「已完成」分頁，可還原本機或發布為最新版。"
       pinned -> "已釘選，此版本不會被自動清理。"
       updated.purgeAt != null -> "已取消釘選，此版本已移入「待清理」寬限期。"
       else -> "已取消釘選。"

@@ -522,8 +522,8 @@ private fun Versions(model: SaveHubModel, list: VersionList, game: Game) {
           local -> "保留最近 5 份還原前的備份，可離線使用。"
           list.filter == HistoryFilter.COMPLETED -> "選擇版本以比對差異。從這裡還原只會影響本機；釘選的版本不會被自動清理。"
           list.filter == HistoryFilter.CONFLICTED ->
-            "列出未清理的衝突版本（含從待清理釘選救回的副本）。衝突版本狀態仍為 conflicted，僅含當時提交的目標，可還原本機或發布為最新版。"
-          else -> "寬限期內的淘汰或衝突落選版本，釘選即可救回。衝突版本救回後會顯示於「衝突保留」分頁。"
+            "列出尚未解決的衝突版本，僅含當時提交的目標，可還原本機或發布為最新版。"
+          else -> "寬限期內的淘汰或衝突落選版本，釘選即可救回至「已完成」分頁。"
         }
         Hint(subtitle)
       }
@@ -583,9 +583,7 @@ private fun Versions(model: SaveHubModel, list: VersionList, game: Game) {
           Heading("將發布的版本 · ${version.device}")
           version.savedAt?.let { Hint("存檔時間　${localTime(it)}") }
           Hint("上傳時間　${localTime(version.time)} · ${version.count} 個檔案")
-          if (version.status == "conflicted") {
-            Text("此為衝突版本，僅會覆寫當時提交的目標，其餘目標沿用目前最新版。")
-          }
+          Text("此版本未包含的同步目標會沿用目前最新版。")
           Text("其他裝置下次同步時會看到這個版本。本機存檔不會被修改。")
         }
       },
