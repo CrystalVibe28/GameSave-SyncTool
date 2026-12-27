@@ -1,10 +1,12 @@
 //! SaveHub Linux CLI 命令執行與與 `savehub-core` 整合層。
 
 use std::collections::{BTreeMap, HashSet};
+use std::path::{Path, PathBuf};
 
 use savehub_core::Error as CoreError;
-use savehub_core::api::{Api, Conflict, Game, Retention, Summary, SyncTarget, normalize_server};
-use savehub_core::engine::{ConflictView, Engine, Source, Status};
+use savehub_core::api::{Api, Conflict, Game, Retention, Snapshot, Summary, SyncTarget, normalize_server};
+use savehub_core::engine::{ConflictView, Engine, FileSource, Preview, Source, Status};
+use savehub_core::manifest::Files;
 use savehub_core::scanner::Kind;
 use savehub_core::store::Store;
 use serde::{Deserialize, Serialize};
@@ -115,6 +117,34 @@ struct StorageInfo {
     used_bytes: u64,
     free_bytes: u64,
     total_bytes: u64,
+    /// 配額上限；null 表示無限制。
+    #[serde(default)]
+    quota_bytes: Option<u64>,
+    /// 計入配額的用量；舊版 server 不提供時為 null。
+    #[serde(default)]
+    quota_used_bytes: Option<u64>,
+}
+
+impl StorageInfo {
+    fn quota_text(&self) -> String {
+        let Some(used) = self.quota_used_bytes else {
+            return "伺服器未提供（版本較舊）".into();
+        };
+        let Some(limit) = self.quota_bytes else {
+            return format!("無限制（計入配額 {}）", ui::format_bytes(used));
+        };
+        let text = format!(
+            "已用 {} / {}，剩餘 {}",
+            ui::format_bytes(used),
+            ui::format_bytes(limit),
+            ui::format_bytes(limit.saturating_sub(used))
+        );
+        if used >= limit {
+            ui::warn_badge(&format!("{text} — 已達上限，新存檔無法上傳"))
+        } else {
+            text
+        }
+    }
 }
 
 enum SyncIntent {
@@ -279,6 +309,18 @@ pub fn execute(inv: Invocation) -> Result<(), CliError> {
         Command::Pin { snapshot_id, pinned } => {
             let ctx = AppContext::open(inv.global, None)?;
             cmd_pin(&ctx, &snapshot_id, pinned)
+        }
+        Command::Note { snapshot_id, note } => {
+            let ctx = AppContext::open(inv.global, None)?;
+            cmd_note(&ctx, &snapshot_id, &note)
+        }
+        Command::Export {
+            game,
+            snapshot_id,
+            output,
+        } => {
+            let ctx = AppContext::open(inv.global, None)?;
+            cmd_export(&ctx, &game, snapshot_id, &output)
         }
         Command::Conflict(sub) => {
             let ctx = AppContext::open(inv.global, None)?;
@@ -460,6 +502,7 @@ fn cmd_status(ctx: &AppContext, game_query: Option<&str>) -> Result<(), CliError
                     "latest": g.latest,
                     "openConflictCount": g.open_conflict_count,
                     "hasMissingBlobs": g.has_missing_blobs,
+                    "archivedAt": g.archived_at,
                     "boundTargets": local_by_game.get(&g.id).copied().unwrap_or(0),
                     "autoSync": row.auto_sync,
                     "backupKeep": row.backup_keep,
@@ -516,6 +559,9 @@ fn cmd_status(ctx: &AppContext, game_query: Option<&str>) -> Result<(), CliError
                 let row = ctx.engine.store.game(&g.id)?;
                 let bound_count = local_by_game.get(&g.id).copied().unwrap_or(0);
                 let mut flags = Vec::new();
+                if g.is_archived() {
+                    flags.push("已封存".into());
+                }
                 if g.open_conflict_count > 0 || row.conflict_id.is_some() {
                     flags.push(ui::warn_badge(&format!("衝突({})", g.open_conflict_count.max(1))));
                 }
@@ -654,6 +700,7 @@ fn cmd_storage(ctx: &AppContext) -> Result<(), CliError> {
     };
     println!("伺服器儲存狀態：{status_label}");
     println!("  你的存檔占用：{}", ui::format_bytes(info.used_bytes));
+    println!("  你的配額：{}", info.quota_text());
     if info.status != "unavailable" {
         println!("  NAS 剩餘空間：{}", ui::format_bytes(info.free_bytes));
         println!("  NAS 總空間：{}", ui::format_bytes(info.total_bytes));
@@ -723,16 +770,64 @@ fn cmd_game(ctx: &AppContext, sub: GameCommand) -> Result<(), CliError> {
                         String::new()
                     };
                     println!(
-                        "  {} | {} | 自動同步: {} | 備份保留: {} | 最新: {}{}",
+                        "  {} | {} | 自動同步: {} | 備份保留: {} | 最新: {}{}{}",
                         g.id,
                         g.name,
                         if row.auto_sync { "開" } else { "關" },
                         row.backup_keep,
                         latest,
-                        conflict
+                        conflict,
+                        if g.is_archived() { " [已封存]" } else { "" }
                     );
                 }
             }
+            Ok(())
+        }
+        GameCommand::Archive { game } => {
+            let resolved = resolve_game(ctx, &game)?;
+            let prompt = format!(
+                "確認封存遊戲「{}」({})？（所有裝置停止同步並變成唯讀，進行中的上傳會作廢；本機存檔與歷史保留，可隨時解封）",
+                resolved.name, resolved.id
+            );
+            if !ui::confirm(&prompt, ctx.global.yes)? {
+                if ctx.global.json {
+                    return ui::print_json(&json!({
+                        "gameId": resolved.id,
+                        "name": resolved.name,
+                        "cancelled": true,
+                    }));
+                }
+                println!("已取消封存。");
+                return Ok(());
+            }
+            let game = ctx
+                .engine
+                .api
+                .archive_game(&resolved.id)
+                .map_err(|e| unsupported_or(e, "封存遊戲"))?;
+            if ctx.global.json {
+                return ui::print_json(&game);
+            }
+            println!(
+                "已封存遊戲「{}」。要恢復同步請執行 `savehub game unarchive {}`。",
+                game.name, game.id
+            );
+            Ok(())
+        }
+        GameCommand::Unarchive { game } => {
+            let resolved = resolve_game(ctx, &game)?;
+            let game = ctx
+                .engine
+                .api
+                .unarchive_game(&resolved.id)
+                .map_err(|e| unsupported_or(e, "解除封存"))?;
+            if ctx.global.json {
+                return ui::print_json(&game);
+            }
+            println!(
+                "已解除封存遊戲「{}」。執行 `savehub sync {}` 重新比對並同步。",
+                game.name, game.id
+            );
             Ok(())
         }
         GameCommand::Delete { game } => {
@@ -1074,7 +1169,7 @@ fn cmd_sync_many(
                 .collect();
             if bound_games.is_empty() {
                 if ctx.global.json {
-                    return ui::print_json(&json!({ "results": [] }));
+                    return ui::print_json(&json!({ "results": [], "error": null, "exitCode": 0 }));
                 }
                 println!("目前沒有已綁定本機路徑的遊戲。請先使用 `savehub target add` 或 `savehub target bind`。");
                 return Ok(());
@@ -1089,6 +1184,21 @@ fn cmd_sync_many(
     let mut worst_err: Option<CliError> = None;
 
     for game in games {
+        // 封存是使用者的決定，整批同步時略過而不算失敗；明確指定時才回報
+        if game.is_archived() && game_query.is_none() {
+            if ctx.global.json {
+                json_results.push(json!({
+                    "gameId": game.id,
+                    "name": game.name,
+                    "archived": true,
+                    "note": "已封存，略過同步",
+                    "exitCode": 0,
+                }));
+            } else {
+                println!("[{}] 已封存，略過同步。", game.name);
+            }
+            continue;
+        }
         match sync_single_game(ctx, &game, intent) {
             Ok(outcome) => {
                 if ctx.global.json {
@@ -1130,7 +1240,11 @@ fn cmd_sync_many(
     }
 
     if ctx.global.json {
-        ui::print_json(&json!({ "results": json_results }))?;
+        ui::print_json(&json!({
+            "results": json_results,
+            "error": worst_err.as_ref().map(|e| &e.message),
+            "exitCode": worst_err.as_ref().map_or(0, |e| e.code),
+        }))?;
     }
     if let Some(err) = worst_err {
         if ctx.global.json {
@@ -1153,6 +1267,9 @@ fn sync_single_game(
     game: &Game,
     intent: &SyncIntent,
 ) -> Result<SyncOutcome, CliError> {
+    if game.is_archived() {
+        return Err(archived_error(game));
+    }
     let explicit_empty_token = match intent {
         SyncIntent::Sync { confirm_empty_token, .. } | SyncIntent::Upload { confirm_empty_token, .. } => {
             confirm_empty_token.as_deref()
@@ -1272,7 +1389,7 @@ fn handle_sync_status(
             Status::Error {
                 message: message.clone(),
             },
-            CliError::general(format!("遊戲「{}」同步失敗：{message}", game.name)),
+            sync_error_cli(&game.name, message),
         )),
         Status::Syncing { done, total } => Ok(SyncOutcome::ok(Status::Syncing { done, total }, None)),
     }
@@ -1548,8 +1665,16 @@ fn finish_followup_status(
             Status::Error {
                 message: message.clone(),
             },
-            CliError::general(format!("遊戲「{}」同步失敗：{message}", game.name)),
+            sync_error_cli(&game.name, message),
         )),
+    }
+}
+
+fn sync_error_cli(game_name: &str, message: &str) -> CliError {
+    if message == "請重新登入" {
+        CliError::auth("登入狀態已失效，請重新執行 `savehub login`")
+    } else {
+        CliError::general(format!("遊戲「{game_name}」同步失敗：{message}"))
     }
 }
 
@@ -1585,8 +1710,13 @@ fn handle_first_link_choose(
 
     let side = match explicit_side {
         Some(side) => {
+            if side == ChooseSide::Remote && ctx.global.json && !ctx.global.yes {
+                return Ok(SyncOutcome::with_err(
+                    Status::Choose { keys },
+                    CliError::action_required("JSON 非互動模式改用伺服器版本時，請明確加上 --yes"),
+                ));
+            }
             if side == ChooseSide::Remote
-                && !ctx.global.json
                 && !ui::confirm("確認先備份本機存檔，並改用伺服器版本？", ctx.global.yes)?
             {
                 return Ok(SyncOutcome::with_err(
@@ -1761,18 +1891,16 @@ fn cmd_history(ctx: &AppContext, game_query: &str, start_page: u32, all_pages: b
 
     let mut page = start_page;
     let mut snapshots = Vec::new();
-    let mut last_meta: Option<PaginationMeta> = None;
-    loop {
+    let last_meta = loop {
         let value = ctx.engine.api.snapshots(&game.id, page)?;
         let parsed: SnapshotListPage = serde_json::from_value(value).map_err(CoreError::from)?;
         let total_pages = parsed.meta.total_pages;
         snapshots.extend(parsed.snapshots);
-        last_meta = Some(parsed.meta);
         if !all_pages || page >= total_pages {
-            break;
+            break parsed.meta;
         }
         page += 1;
-    }
+    };
 
     if ctx.global.json {
         return ui::print_json(&json!({
@@ -1815,17 +1943,17 @@ fn cmd_history(ctx: &AppContext, game_query: &str, start_page: u32, all_pages: b
             ui::format_bytes(s.total_bytes),
             tag_str
         );
+        if !s.note.is_empty() {
+            println!("    備註：{}", ui::single_line(&s.note));
+        }
     }
-    if let Some(meta) = last_meta
-        && !all_pages
-        && meta.page < meta.total_pages
-    {
+    if !all_pages && last_meta.page < last_meta.total_pages {
         println!(
             "（第 {}/{} 頁，共 {} 筆；使用 `--page {}` 或 `--all` 檢視更多）",
-            meta.page,
-            meta.total_pages,
-            meta.total,
-            meta.page + 1
+            last_meta.page,
+            last_meta.total_pages,
+            last_meta.total,
+            last_meta.page + 1
         );
     }
     Ok(())
@@ -1898,26 +2026,76 @@ fn cmd_restore(
 ) -> Result<(), CliError> {
     ctx.require_logged_in()?;
     let game = resolve_game(ctx, game_query)?;
+    // 發布一定會被拒絕，不可先換掉本機內容才失敗
+    if publish && game.is_archived() {
+        return Err(archived_error(&game));
+    }
+    let mut file = None;
     let (source, label, snapshot_id_for_publish) = match source_arg {
-        RestoreSource::Snapshot(id) => (
-            Source::Snapshot { id: id.clone() },
-            format!("伺服器 snapshot {id}"),
-            Some(id),
-        ),
+        RestoreSource::File { snapshot, target, path } => {
+            let target_key = match target {
+                Some(key) => key,
+                None => find_file_target(&game_snapshot(ctx, &game, &snapshot)?.files(), &path)?,
+            };
+            let label = format!("伺服器 snapshot {snapshot} 的單一檔案「{path}」（目標 {target_key}）");
+            file = Some(FileSource {
+                snapshot_id: snapshot.clone(),
+                target_key,
+                path,
+            });
+            (Source::Snapshot { id: snapshot }, label, None)
+        }
+        RestoreSource::Snapshot(id) => {
+            game_snapshot(ctx, &game, &id)?;
+            (
+                Source::Snapshot { id: id.clone() },
+                format!("伺服器 snapshot {id}"),
+                Some(id),
+            )
+        }
         RestoreSource::Backup(id) => (Source::Backup { id: id.clone() }, format!("本機備份 {id}"), None),
     };
 
-    let preview = ctx.engine.preview(&game.id, &source)?;
+    // 兩種預覽的 token 互不通用，必須與下方的還原方式成對
+    let preview = match &file {
+        Some(file) => ctx.engine.preview_file(&game.id, file)?,
+        None => ctx.engine.preview(&game.id, &source)?,
+    };
+    // 整版還原只套用「已綁定且來源版本有涵蓋」的目標。預覽是空的代表什麼都不會換，
+    // 若仍呼叫 restore，核心會把遊戲設成 Held，看起來卻像還原成功。
+    let uncovered = if file.is_none() {
+        let bound = bound_target_keys(ctx, &game.id)?;
+        refuse_empty_restore_preview(&preview, &bound)?;
+        uncovered_restore_targets(&preview, &bound)
+    } else {
+        Vec::new()
+    };
     if dry_run {
         if ctx.global.json {
             return ui::print_json(&json!({
                 "gameId": game.id,
                 "dryRun": true,
                 "preview": preview,
+                "uncoveredTargetKeys": uncovered,
             }));
         }
         println!("預覽還原 {label} 到遊戲「{}」（--dry-run，不會寫入磁碟）：", game.name);
         ui::print_diff(&preview.targets);
+        print_uncovered_restore_targets(&uncovered);
+        return Ok(());
+    }
+
+    // 單檔已相同時核心只會接著執行一般同步，可能上傳其他變更，與使用者要求的還原無關
+    if file.is_some()
+        && preview
+            .targets
+            .values()
+            .all(|d| d.added.is_empty() && d.changed.is_empty() && d.removed.is_empty())
+    {
+        if ctx.global.json {
+            return ui::print_json(&json!({ "gameId": game.id, "restored": false, "unchanged": true }));
+        }
+        println!("本機檔案已與 {label} 相同，不需要還原。");
         return Ok(());
     }
 
@@ -1925,6 +2103,7 @@ fn cmd_restore(
         println!("即將還原 {label} 到遊戲「{}」：", game.name);
         println!("（預設僅影響本機，替換前會自動備份目前本機存檔）");
         ui::print_diff(&preview.targets);
+        print_uncovered_restore_targets(&uncovered);
     }
 
     if !ui::confirm("確認執行本機還原？", ctx.global.yes)? {
@@ -1935,13 +2114,17 @@ fn cmd_restore(
         return Ok(());
     }
 
-    let status = ctx.engine.restore(&game.id, &source, &preview.token)?;
+    let status = match &file {
+        Some(file) => ctx.engine.restore_file(&game.id, file, &preview.token)?,
+        None => ctx.engine.restore(&game.id, &source, &preview.token)?,
+    };
+    let restored = restore_applied(&status);
     let restore_outcome = finish_followup_status(ctx, &game, status, "本機還原完成")?;
     if let Some(err) = restore_outcome.err {
         if ctx.global.json {
             ui::print_json(&json!({
                 "gameId": game.id,
-                "restored": false,
+                "restored": restored,
                 "published": false,
                 "status": restore_outcome.status,
                 "error": err.message,
@@ -1952,44 +2135,35 @@ fn cmd_restore(
         return Err(err);
     }
 
-    let mut published = false;
+    let mut published = Some(false);
     let mut final_status = restore_outcome.status;
-    if publish {
-        let snap_id = snapshot_id_for_publish
-            .ok_or_else(|| CliError::usage("僅伺服器 snapshot 支援 --publish"))?;
-        let refreshed = ctx.engine.api.game(&game.id)?;
-        let expected_latest = refreshed
-            .latest
-            .as_ref()
-            .ok_or_else(|| CliError::general("伺服器尚無最新版，無法發布"))?
-            .id
-            .clone();
-        if !ui::confirm(
-            "確認同時將此 snapshot 發布為新的伺服器最新版？（所有裝置都會跟進）",
-            ctx.global.yes,
-        )? {
-            if !ctx.global.json {
-                println!("已完成本機還原，但未發布至伺服器。");
-            }
-        } else {
-            let st = ctx.engine.publish(&game.id, &snap_id, &expected_latest)?;
-            let pub_outcome = finish_followup_status(ctx, &game, st, "已發布為伺服器最新版")?;
-            if let Some(err) = pub_outcome.err {
-                if ctx.global.json {
-                    ui::print_json(&json!({
-                        "gameId": game.id,
-                        "restored": true,
-                        "published": false,
-                        "status": pub_outcome.status,
-                        "error": err.message,
-                        "exitCode": err.code,
-                    }))?;
-                    return Err(err.with_json_emitted());
+    if let Some(snap_id) = snapshot_id_for_publish.filter(|_| publish) {
+        match publish_after_restore(ctx, &game, &snap_id) {
+            Ok(None) => {
+                if !ctx.global.json {
+                    println!("已完成本機還原，但未發布至伺服器。");
                 }
-                return Err(err);
             }
-            published = true;
-            final_status = pub_outcome.status;
+            Ok(Some(status)) => {
+                published = Some(true);
+                final_status = status;
+            }
+            // 本機還原已經生效，後續失敗時也必須讓呼叫端知道發布是否已生效
+            Err((status, published_result, err)) => {
+                if !ctx.global.json {
+                    println!("本機還原已完成，但發布沒有成功。");
+                    return Err(err);
+                }
+                ui::print_json(&json!({
+                    "gameId": game.id,
+                    "restored": true,
+                    "published": published_result,
+                    "status": status,
+                    "error": err.message,
+                    "exitCode": err.code,
+                }))?;
+                return Err(err.with_json_emitted());
+            }
         }
     }
 
@@ -1999,15 +2173,180 @@ fn cmd_restore(
             "restored": true,
             "published": published,
             "status": final_status,
+            "uncoveredTargetKeys": uncovered,
         }))
     } else {
-        if !published && final_status == Status::Held {
+        if published != Some(true) && final_status == Status::Held && game.is_archived() {
+            println!("提示：遊戲已封存，這份存檔只會留在本機；要上傳請先解封。");
+        } else if published != Some(true) && final_status == Status::Held {
             println!(
                 "提示：這份存檔目前只在本機。繼續遊玩並存檔後會照常上傳；若要直接上傳為新版請執行 `savehub upload {} --from-held`。",
                 game.id
             );
         }
         Ok(())
+    }
+}
+
+/// 本裝置已綁定的同步目標 key。離線時仍可從本機資料庫讀出，不必先問伺服器。
+fn bound_target_keys(ctx: &AppContext, game_id: &str) -> Result<Vec<String>, CliError> {
+    let mut keys = Vec::new();
+    for row in ctx.engine.store.paths(game_id)? {
+        let target: SyncTarget = serde_json::from_str(&row.target).map_err(CoreError::from)?;
+        keys.push(target.key);
+    }
+    keys.sort();
+    keys.dedup();
+    Ok(keys)
+}
+
+/// 預覽沒有任何可套用目標時必須拒絕，`--dry-run` 與 `--yes` 也不能當成成功。
+fn refuse_empty_restore_preview(preview: &Preview, bound: &[String]) -> Result<(), CliError> {
+    if !preview.targets.is_empty() {
+        return Ok(());
+    }
+    let reason = if bound.is_empty() {
+        "這台裝置尚未綁定任何同步目標，沒有可還原的檔案".to_string()
+    } else {
+        format!(
+            "這個版本沒有涵蓋本機已綁定的同步目標「{}」，沒有可還原的檔案",
+            bound.join("」「")
+        )
+    };
+    Err(CliError::action_required(format!(
+        "{reason}。不會寫入磁碟，也不會進入 Held"
+    )))
+}
+
+fn uncovered_restore_targets(preview: &Preview, bound: &[String]) -> Vec<String> {
+    bound
+        .iter()
+        .filter(|key| !preview.targets.contains_key(*key))
+        .cloned()
+        .collect()
+}
+
+fn print_uncovered_restore_targets(uncovered: &[String]) {
+    if uncovered.is_empty() {
+        return;
+    }
+    println!(
+        "{}",
+        ui::warn_badge(&format!(
+            "注意：這個版本不含目前的同步目標「{}」，這些位置不會被還原",
+            uncovered.join("」「")
+        ))
+    );
+}
+
+/// 取得版本並確認屬於這款遊戲；整版還原時核心不檢查，貼錯 ID 會換成別款遊戲的存檔。
+fn game_snapshot(ctx: &AppContext, game: &Game, id: &str) -> Result<Snapshot, CliError> {
+    let snapshot = ctx.engine.api.snapshot(id)?;
+    if snapshot.game_id != game.id {
+        return Err(CliError::usage(format!("snapshot {id} 不屬於遊戲「{}」", game.name)));
+    }
+    Ok(snapshot)
+}
+
+/// 找出版本中唯一含有這個檔案的目標；有多個時由使用者指定，不可猜測。
+fn find_file_target(files: &Files, path: &str) -> Result<String, CliError> {
+    let keys: Vec<&str> = files
+        .iter()
+        .filter(|(_, entries)| entries.iter().any(|e| e.path == path))
+        .map(|(key, _)| key.as_str())
+        .collect();
+    match keys[..] {
+        [key] => Ok(key.to_string()),
+        [] => Err(CliError::general(format!(
+            "這個版本沒有檔案「{path}」；路徑相對於同步目標且區分大小寫"
+        ))),
+        _ => Err(CliError::usage(format!(
+            "多個同步目標都有檔案「{path}」，請以 --target 指定：{}",
+            keys.join("、")
+        ))),
+    }
+}
+
+/// 還原指令回傳狀態時，本機內容是否已經換掉。核心在還原前的復原或還原後的同步失敗時
+/// 都會回傳離線或錯誤，無法區分，因此以 `None` 表示不確定而不謊報。
+fn restore_applied(status: &Status) -> Option<bool> {
+    match status {
+        Status::Offline { .. } | Status::Error { .. } | Status::Interrupted { .. } => None,
+        _ => Some(true),
+    }
+}
+
+/// 發布或解決衝突之後，核心會接著同步。Conflict、Choose 等狀態代表操作本身已完成；
+/// 離線或錯誤則無法區分是操作前失敗還是操作後同步失敗。
+fn mutation_applied(status: &Status) -> Option<bool> {
+    match status {
+        Status::Offline { .. } | Status::Error { .. } => None,
+        _ => Some(true),
+    }
+}
+
+/// 核心在操作本身失敗時回傳錯誤。網路中斷無法確定伺服器是否已收下；明確拒絕才是未執行。
+fn mutation_applied_err(err: &CoreError) -> Option<bool> {
+    match err {
+        CoreError::Network(_) => None,
+        CoreError::Api { status, code, .. }
+            if (400..500).contains(status)
+                && ![401, 408, 429].contains(status)
+                && (*status == 413 || !code.starts_with("http_")) =>
+        {
+            Some(false)
+        }
+        CoreError::LoggedOut | CoreError::Invalid(_) | CoreError::LocalChanged => Some(false),
+        _ => None,
+    }
+}
+
+fn emit_mutation_failure(
+    json_mode: bool,
+    payload: serde_json::Value,
+    err: CliError,
+) -> Result<(), CliError> {
+    if json_mode {
+        ui::print_json(&payload)?;
+        Err(err.with_json_emitted())
+    } else {
+        Err(err)
+    }
+}
+
+/// 回傳 `Ok(None)` 表示使用者不發布；失敗時附上已知的同步狀態與發布是否生效。
+fn publish_after_restore(
+    ctx: &AppContext,
+    game: &Game,
+    snapshot_id: &str,
+) -> Result<Option<Status>, (Option<Status>, Option<bool>, CliError)> {
+    let latest = ctx
+        .engine
+        .api
+        .game(&game.id)
+        .map_err(|e| (None, Some(false), CliError::from(e)))?
+        .latest
+        .ok_or_else(|| (None, Some(false), CliError::general("伺服器尚無最新版，無法發布")))?;
+    if !ui::confirm(
+        "確認同時將此 snapshot 發布為新的伺服器最新版？（所有裝置都會跟進）",
+        ctx.global.yes,
+    )
+    .map_err(|e| (None, Some(false), e))?
+    {
+        return Ok(None);
+    }
+    match ctx.engine.publish(&game.id, snapshot_id, &latest.id) {
+        Err(e) => Err((None, mutation_applied_err(&e), e.into())),
+        Ok(status) => {
+            let published = mutation_applied(&status);
+            match finish_followup_status(ctx, game, status, "已發布為伺服器最新版") {
+                Ok(SyncOutcome {
+                    status, err: Some(err), ..
+                }) => Err((Some(status), published, err)),
+                Ok(outcome) => Ok(Some(outcome.status)),
+                Err(err) => Err((None, published, err)),
+            }
+        }
     }
 }
 
@@ -2019,6 +2358,7 @@ fn cmd_publish(
 ) -> Result<(), CliError> {
     ctx.require_logged_in()?;
     let game = resolve_game(ctx, game_query)?;
+    game_snapshot(ctx, &game, snapshot_id)?;
     let expected = match expected_latest {
         Some(id) => id.to_string(),
         None => game
@@ -2044,21 +2384,39 @@ fn cmd_publish(
         println!("已取消發布。");
         return Ok(());
     }
-    let status = ctx.engine.publish(&game.id, snapshot_id, &expected)?;
+    let status = match ctx.engine.publish(&game.id, snapshot_id, &expected) {
+        Ok(status) => status,
+        Err(e) => {
+            let published = mutation_applied_err(&e);
+            let err = CliError::from(e);
+            return emit_mutation_failure(
+                ctx.global.json,
+                json!({
+                    "gameId": game.id,
+                    "publishedSnapshotId": snapshot_id,
+                    "published": published,
+                    "error": err.message,
+                    "exitCode": err.code,
+                }),
+                err,
+            );
+        }
+    };
+    let published = mutation_applied(&status);
     let outcome = finish_followup_status(ctx, &game, status, "已發布為伺服器最新版")?;
     if let Some(err) = outcome.err {
-        if ctx.global.json {
-            ui::print_json(&json!({
+        return emit_mutation_failure(
+            ctx.global.json,
+            json!({
                 "gameId": game.id,
                 "publishedSnapshotId": snapshot_id,
-                "published": false,
+                "published": published,
                 "status": outcome.status,
                 "error": err.message,
                 "exitCode": err.code,
-            }))?;
-            return Err(err.with_json_emitted());
-        }
-        return Err(err);
+            }),
+            err,
+        );
     }
     if ctx.global.json {
         ui::print_json(&json!({
@@ -2084,6 +2442,99 @@ fn cmd_pin(ctx: &AppContext, snapshot_id: &str, pinned: bool) -> Result<(), CliE
         );
         Ok(())
     }
+}
+
+fn cmd_note(ctx: &AppContext, snapshot_id: &str, note: &str) -> Result<(), CliError> {
+    ctx.require_logged_in()?;
+    let saved = ctx
+        .engine
+        .api
+        .update_snapshot_note(snapshot_id, note)
+        .map_err(|e| unsupported_or(e, "版本備註"))?
+        .summary;
+    if ctx.global.json {
+        return ui::print_json(&json!({ "snapshotId": saved.id, "note": saved.note }));
+    }
+    if saved.note.is_empty() {
+        println!("已清除 snapshot {} 的備註。", saved.id);
+    } else {
+        println!("已更新 snapshot {} 的備註：{}", saved.id, ui::single_line(&saved.note));
+    }
+    Ok(())
+}
+
+/// 匯出檔會落在同步中的存檔位置，之後會被當成存檔上傳。
+fn inside_target(output: &Path, targets: &[(String, PathBuf, Kind)]) -> bool {
+    let real = |p: &Path| p.canonicalize().unwrap_or_else(|_| p.to_path_buf());
+    let parent = real(output.parent().unwrap_or(output));
+    targets.iter().any(|(_, path, kind)| match kind {
+        Kind::Directory => parent.starts_with(real(path)),
+        Kind::File => output == path,
+    })
+}
+
+fn cmd_export(
+    ctx: &AppContext,
+    game_query: &str,
+    snapshot_id: Option<String>,
+    output: &str,
+) -> Result<(), CliError> {
+    ctx.require_logged_in()?;
+    let output = resolve_user_path(output).map_err(CliError::usage)?;
+    if inside_target(&output, &ctx.engine.watch_paths()?) {
+        return Err(CliError::usage(
+            "匯出檔不可放在同步中的存檔位置，否則會被當成存檔上傳；請改用其他資料夾",
+        ));
+    }
+    let game = resolve_game(ctx, game_query)?;
+    let id = match (snapshot_id, &game.latest) {
+        (Some(id), _) => id,
+        (None, Some(latest)) => latest.id.clone(),
+        (None, None) => return Err(CliError::general("此遊戲尚無任何版本可匯出")),
+    };
+    let covered = game_snapshot(ctx, &game, &id)?.files();
+    let missing: Vec<String> = ctx
+        .engine
+        .api
+        .targets(&game.id)?
+        .into_iter()
+        .map(|t| t.key)
+        .filter(|key| !covered.contains_key(key))
+        .collect();
+
+    if !ctx.global.json {
+        println!("正在下載並驗證遊戲「{}」的版本 {id}…", game.name);
+    }
+    let manifest = ctx
+        .engine
+        .api
+        .export_snapshot(&id, &output)
+        .map_err(|e| unsupported_or(e, "匯出版本"))?;
+    if ctx.global.json {
+        return ui::print_json(&json!({
+            "gameId": game.id,
+            "snapshotId": id,
+            "output": output,
+            "fileCount": manifest.snapshot.file_count,
+            "totalBytes": manifest.snapshot.total_bytes,
+            "targetKeys": manifest.target_keys,
+            "uncoveredTargetKeys": missing,
+        }));
+    }
+    println!(
+        "{}：{}（{} 檔 / {}）",
+        ui::ok_badge("匯出完成並通過驗證"),
+        output.display(),
+        manifest.snapshot.file_count,
+        ui::format_bytes(manifest.snapshot.total_bytes)
+    );
+    if !missing.is_empty() {
+        println!(
+            "{}",
+            ui::warn_badge(&format!("注意：這個版本不含目前的同步目標「{}」", missing.join("」「")))
+        );
+    }
+    Ok(())
 }
 
 // ── 衝突檢視與解決 ────────────────────────────
@@ -2228,26 +2679,47 @@ fn cmd_conflict(ctx: &AppContext, sub: ConflictCommand) -> Result<(), CliError> 
             }
 
             let expected = expected_latest.unwrap_or_else(|| view.latest.id.clone());
-            let status = ctx
-                .engine
-                .resolve(&resolved.id, &conflict.id, keep_local, &expected)?;
-            let outcome = finish_followup_status(ctx, &resolved, status, "衝突已解決")?;
             let resolution_str = if keep_local { "keep_local" } else { "keep_remote" };
+            let status = match ctx
+                .engine
+                .resolve(&resolved.id, &conflict.id, keep_local, &expected)
+            {
+                Ok(status) => status,
+                Err(e) => {
+                    let resolved_result = mutation_applied_err(&e);
+                    let err = CliError::from(e);
+                    return emit_mutation_failure(
+                        ctx.global.json,
+                        json!({
+                            "gameId": resolved.id,
+                            "conflictId": conflict.id,
+                            "resolution": resolution_str,
+                            "expectedLatestSnapshotId": expected,
+                            "resolved": resolved_result,
+                            "error": err.message,
+                            "exitCode": err.code,
+                        }),
+                        err,
+                    );
+                }
+            };
+            let resolved_result = mutation_applied(&status);
+            let outcome = finish_followup_status(ctx, &resolved, status, "衝突已解決")?;
             if let Some(err) = outcome.err {
-                if ctx.global.json {
-                    ui::print_json(&json!({
+                return emit_mutation_failure(
+                    ctx.global.json,
+                    json!({
                         "gameId": resolved.id,
                         "conflictId": conflict.id,
                         "resolution": resolution_str,
                         "expectedLatestSnapshotId": expected,
-                        "resolved": false,
+                        "resolved": resolved_result,
                         "status": outcome.status,
                         "error": err.message,
                         "exitCode": err.code,
-                    }))?;
-                    return Err(err.with_json_emitted());
-                }
-                return Err(err);
+                    }),
+                    err,
+                );
             }
             if ctx.global.json {
                 ui::print_json(&json!({
@@ -2266,6 +2738,24 @@ fn cmd_conflict(ctx: &AppContext, sub: ConflictCommand) -> Result<(), CliError> 
 }
 
 // ── 遊戲、目標與衝突查找輔助 ──────────────────
+
+/// 舊版 server 沒有版本管理端點，會以路徑不存在的 `not_found` 回應；查無資料則是其他錯誤碼。
+fn unsupported_or(err: CoreError, feature: &str) -> CliError {
+    if err.code() == "not_found" {
+        CliError::general(format!("伺服器版本較舊，不支援{feature}；請先更新伺服器"))
+    } else {
+        err.into()
+    }
+}
+
+fn archived_error(game: &Game) -> CliError {
+    CliError::action_required(format!(
+        "遊戲「{}」已封存，不會上傳或下載。\n\
+         - 恢復同步：savehub game unarchive {}\n\
+         - 只還原到本機：savehub restore {} --snapshot <ID>",
+        game.name, game.id, game.id
+    ))
+}
 
 pub fn resolve_game(ctx: &AppContext, query: &str) -> Result<Game, CliError> {
     let games = ctx.engine.api.games()?;
@@ -2409,6 +2899,145 @@ mod tests {
             exclude_patterns: vec![],
             bindings: vec![],
         }
+    }
+
+    #[test]
+    fn single_file_target_is_inferred_only_when_unambiguous() {
+        let entry = |path: &str| -> savehub_core::manifest::FileEntry {
+            serde_json::from_value(json!({
+                "path": path, "hash": "0".repeat(64), "size": 1, "modifiedAt": "2026-01-01T00:00:00Z"
+            }))
+            .unwrap()
+        };
+        let files = Files::from([
+            ("save".to_string(), vec![entry("a"), entry("sub/b")]),
+            ("extra".to_string(), vec![entry("a")]),
+            ("config".to_string(), vec![entry(".")]),
+        ]);
+        assert_eq!(find_file_target(&files, "sub/b").unwrap(), "save");
+        assert_eq!(find_file_target(&files, ".").unwrap(), "config");
+        let ambiguous = find_file_target(&files, "a").unwrap_err();
+        assert!(ambiguous.message.contains("extra、save"));
+        assert!(find_file_target(&files, "SUB/B").is_err());
+    }
+
+    #[test]
+    fn export_refuses_synced_save_locations() {
+        let dir = tempfile::tempdir().unwrap();
+        let save = dir.path().join("save");
+        std::fs::create_dir_all(save.join("sub")).unwrap();
+        let cfg = dir.path().join("game.cfg");
+        let targets = [
+            ("g1".to_string(), save.clone(), Kind::Directory),
+            ("g1".to_string(), cfg.clone(), Kind::File),
+        ];
+        assert!(inside_target(&save.join("a.zip"), &targets));
+        assert!(inside_target(&save.join("sub/a.zip"), &targets));
+        assert!(inside_target(&cfg, &targets));
+        assert!(!inside_target(&dir.path().join("a.zip"), &targets));
+        #[cfg(unix)]
+        {
+            let link = dir.path().join("link");
+            std::os::unix::fs::symlink(&save, &link).unwrap();
+            assert!(inside_target(&link.join("a.zip"), &targets), "不可藉由符號連結繞過");
+        }
+    }
+
+    #[test]
+    fn only_missing_endpoints_are_reported_as_unsupported() {
+        let api = |code: &str| CoreError::Api {
+            status: 404,
+            code: code.into(),
+            message: "x".into(),
+            conflict_id: None,
+        };
+        assert!(unsupported_or(api("not_found"), "備註").message.contains("不支援備註"));
+        assert!(!unsupported_or(api("snapshot_not_found"), "備註").message.contains("不支援"));
+    }
+
+    #[test]
+    fn storage_distinguishes_unlimited_full_and_unsupported_quota() {
+        let text = |extra: serde_json::Value| {
+            let mut value = json!({ "status": "ok", "usedBytes": 1, "freeBytes": 2, "totalBytes": 3 });
+            value.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+            serde_json::from_value::<StorageInfo>(value).unwrap().quota_text()
+        };
+        assert!(text(json!({})).contains("未提供"));
+        assert!(text(json!({ "quotaBytes": null, "quotaUsedBytes": 5 })).contains("無限制"));
+        assert!(!text(json!({ "quotaBytes": 10, "quotaUsedBytes": 5 })).contains("已達上限"));
+        assert!(text(json!({ "quotaBytes": 10, "quotaUsedBytes": 12 })).contains("已達上限"));
+    }
+
+    #[test]
+    fn uncertain_restore_results_are_not_reported_as_done_or_undone() {
+        assert_eq!(restore_applied(&Status::Held), Some(true));
+        assert_eq!(restore_applied(&Status::Conflict { conflict_id: "c1".into() }), Some(true));
+        assert_eq!(restore_applied(&Status::Offline { pending: true }), None);
+        assert_eq!(restore_applied(&Status::Error { message: "x".into() }), None);
+    }
+
+    #[test]
+    fn logged_out_sync_errors_use_auth_exit_code() {
+        assert_eq!(sync_error_cli("g", "請重新登入").code, crate::cli::exit_code::AUTH);
+        assert_eq!(sync_error_cli("g", "boom").code, crate::cli::exit_code::GENERAL);
+    }
+
+    #[test]
+    fn publish_and_resolve_results_distinguish_done_unknown_and_rejected() {
+        assert_eq!(mutation_applied(&Status::Synced), Some(true));
+        assert_eq!(
+            mutation_applied(&Status::Conflict { conflict_id: "c1".into() }),
+            Some(true)
+        );
+        assert_eq!(mutation_applied(&Status::Held), Some(true));
+        assert_eq!(mutation_applied(&Status::Offline { pending: false }), None);
+        assert_eq!(mutation_applied(&Status::Error { message: "x".into() }), None);
+
+        assert_eq!(mutation_applied_err(&CoreError::Network("timeout".into())), None);
+        assert_eq!(
+            mutation_applied_err(&CoreError::Api {
+                status: 409,
+                code: "latest_changed".into(),
+                message: "changed".into(),
+                conflict_id: None,
+            }),
+            Some(false)
+        );
+        assert_eq!(mutation_applied_err(&CoreError::LoggedOut), Some(false));
+        assert_eq!(
+            mutation_applied_err(&CoreError::Api {
+                status: 503,
+                code: "http_503".into(),
+                message: "unavailable".into(),
+                conflict_id: None,
+            }),
+            None
+        );
+    }
+
+    #[test]
+    fn empty_restore_preview_is_rejected_and_partial_versions_list_uncovered_targets() {
+        let empty = Preview {
+            token: "t".into(),
+            targets: BTreeMap::new(),
+        };
+        let unbound = refuse_empty_restore_preview(&empty, &[]).unwrap_err();
+        assert_eq!(unbound.code, crate::cli::exit_code::ACTION_REQUIRED);
+        assert!(unbound.message.contains("尚未綁定"));
+        let missing = refuse_empty_restore_preview(&empty, &["save".into()]).unwrap_err();
+        assert!(missing.message.contains("save"));
+        assert!(missing.message.contains("Held"));
+
+        let mut targets = BTreeMap::new();
+        targets.insert("save".into(), savehub_core::manifest::Diff::default());
+        let partial = Preview {
+            token: "t".into(),
+            targets,
+        };
+        let bound = vec!["config".into(), "save".into()];
+        refuse_empty_restore_preview(&partial, &bound).unwrap();
+        assert_eq!(uncovered_restore_targets(&partial, &bound), vec!["config".to_string()]);
+        assert!(uncovered_restore_targets(&partial, &["save".into()]).is_empty());
     }
 
     #[test]

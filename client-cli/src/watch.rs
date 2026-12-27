@@ -2,9 +2,11 @@
 //!
 //! 兩者共用的不變量：
 //! 1. 單實例：都透過 `AppContext` 持有 `InstanceLock`（`savehub.lock`），避免同時換發 refresh token。
-//! 2. 只有監看迴圈會同步；控制 socket、inotify 與日後的 WebSocket 提示只透過 `WatchControl` 喚醒它。
+//! 2. 只有監看迴圈會同步；控制 socket、inotify 與 WebSocket 提示只透過 `WatchControl` 喚醒它。
 //! 3. 遇到 `Conflict`、`Choose`、`ConfirmEmpty`、`Interrupted`、`Held` 時一律暫停該遊戲自動同步並僅發出
 //!    單次提示，由使用者透過 CLI 明確確認後才繼續。
+//!    配額超額（`quota_exceeded`）同樣不自動重試，直到本機檔案或遠端標記改變，或使用者手動同步。
+//!    已封存的遊戲不上傳也不下載；具名同步同樣停寫。
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
@@ -21,13 +23,15 @@ use savehub_core::{APP_DIR, Error as CoreError};
 use serde::Serialize;
 
 use crate::app::{AppContext, resolve_game_from_list};
-use crate::cli::CliError;
+use crate::cli::{CliError, exit_code};
 use crate::ui;
 
 const FULL_SCAN_INTERVAL: Duration = Duration::from_secs(600);
 /// inotify 完整生效時的備援掃描間隔；網路磁碟與 mmap 寫入不會產生 inotify 事件，因此仍須定期掃描。
 pub(crate) const IDLE_SCAN: Duration = Duration::from_secs(30);
 const SLEEP_SLICE: Duration = Duration::from_millis(200);
+/// `last_alerts` 中代表「已提示過封存」的值，與 `alert_signature` 的內容不重疊。
+const ARCHIVED: &str = "archived";
 const RETRY_BACKOFF: [Duration; 4] = [
     Duration::from_secs(30),
     Duration::from_secs(120),
@@ -202,11 +206,25 @@ pub enum WatchEvent {
         game_name: String,
         message: String,
     },
+    /// 已封存的遊戲只提示一次，解封後自動恢復監看。
+    #[serde(rename_all = "camelCase")]
+    GameArchived {
+        game_id: String,
+        game_name: String,
+    },
     #[serde(rename_all = "camelCase")]
     RemotePollFailed {
         message: String,
     },
     Stopping,
+    /// 無論成功、失敗或取消，一定是最後一個事件；`checked_games` 只在沒有錯誤時提供。
+    #[serde(rename_all = "camelCase")]
+    Finished {
+        exit_code: u8,
+        error: Option<String>,
+        cancelled: bool,
+        checked_games: Option<usize>,
+    },
 }
 
 /// 事件輸出介面，與終端機格式解耦。
@@ -310,12 +328,23 @@ impl WatchEventSink for TerminalSink {
             WatchEvent::SyncError { game_name, message, .. } => {
                 eprintln!("[{game_name}] {}：{message}", ui::warn_badge("同步錯誤"));
             }
+            WatchEvent::GameArchived { game_id, game_name } => {
+                println!("[{game_name}] 已封存，暫停同步；恢復請執行 `savehub game unarchive {game_id}`。");
+            }
             WatchEvent::RemotePollFailed { message } => {
                 eprintln!("遠端輪詢失敗（稍後重試）：{message}");
             }
             WatchEvent::Stopping => {
                 println!("收到結束要求，已安全停止監看。");
             }
+            // 錯誤由 main 統一輸出到 stderr
+            WatchEvent::Finished { checked_games, .. } => match checked_games {
+                Some(0) => println!(
+                    "沒有檢查任何遊戲：需先綁定本機路徑、開啟自動同步（或加上 --include-disabled），且遊戲未封存。"
+                ),
+                Some(n) => println!("監看結束，共檢查 {n} 款遊戲。"),
+                None => {}
+            },
         }
     }
 }
@@ -411,6 +440,16 @@ struct LastSync {
     marker: RemoteMarker,
     at: Instant,
     failures: usize,
+    /// 配額超額後暫停自動重試，直到本機檔案或遠端標記改變。
+    quota_paused: bool,
+}
+
+fn is_quota_exceeded_message(message: &str) -> bool {
+    message.contains("quota_exceeded")
+}
+
+fn is_quota_exceeded_status(status: &Status) -> bool {
+    matches!(status, Status::Error { message } if is_quota_exceeded_message(message))
 }
 
 fn remote_marker(game: &Game) -> RemoteMarker {
@@ -423,9 +462,10 @@ fn remote_marker(game: &Game) -> RemoteMarker {
 }
 
 /// 由離線恢復連線時清除失敗退避，讓先前進入長時間退避的遊戲立即重試。
+/// 配額暫停不可被重連清掉，否則會立刻再上傳並再次超額。
 fn reset_backoff_on_reconnect(was_online: bool, online: bool, last: &mut HashMap<String, LastSync>) {
     if !was_online && online {
-        last.retain(|_, l| l.failures == 0);
+        last.retain(|_, l| l.failures == 0 && !l.quota_paused);
     }
 }
 
@@ -480,6 +520,9 @@ fn once_error_for_status(game_name: &str, status: &Status) -> Option<CliError> {
         Status::MissingBlobs { message } => Some(CliError::action_required(format!(
             "遊戲「{game_name}」遠端缺檔待補：{message}"
         ))),
+        Status::Error { message } if message == "請重新登入" => Some(CliError::auth(
+            "登入狀態已失效，前景監看已停止，請重新執行 `savehub login`",
+        )),
         Status::Error { message } => Some(CliError::general(format!(
             "遊戲「{game_name}」同步失敗：{message}"
         ))),
@@ -494,22 +537,55 @@ fn record_once_err(slot: &mut Option<CliError>, candidate: CliError) {
 
 /// 啟動前景監看迴圈（或 `--once` 單輪同步）。
 pub fn run(ctx: &AppContext, config: WatchConfig) -> Result<(), CliError> {
-    ctx.require_logged_in()?;
     signals::install();
     let mut sink = TerminalSink { json: ctx.global.json };
-    run_with_sink(ctx, config, &mut sink, &WatchControl::default(), None)
+    let result = ctx
+        .require_logged_in()
+        .and_then(|()| run_with_sink(ctx, config, &mut sink, &WatchControl::default(), None));
+    sink.emit(&finished_event(&result, signals::requested()));
+    match result {
+        Ok(_) => Ok(()),
+        // 錯誤已包含在 Finished 事件，不可再輸出第二份 JSON
+        Err(err) if ctx.global.json => Err(err.with_json_emitted()),
+        Err(err) => Err(err),
+    }
+}
+
+fn finished_event(result: &Result<usize, CliError>, cancelled: bool) -> WatchEvent {
+    let err = result.as_ref().err();
+    WatchEvent::Finished {
+        exit_code: err.map_or(exit_code::OK, |e| e.code),
+        error: err.map(|e| e.message.clone()),
+        cancelled,
+        checked_games: result.as_ref().ok().copied(),
+    }
+}
+
+/// 收到結束訊號時的結果：持續監看屬正常結束；單輪同步沒有做完，不可回報成功。
+/// 若取消前已記錄衝突、離線等錯誤，保留該錯誤，避免退出碼被改成一般取消。
+fn stopped(once: bool, checked: usize, prior: Option<CliError>) -> Result<usize, CliError> {
+    if once {
+        Err(prior.unwrap_or_else(|| CliError::general("已取消單輪監看，尚有遊戲未檢查")))
+    } else {
+        Ok(checked)
+    }
+}
+
+fn is_logged_out_status(status: &Status) -> bool {
+    matches!(status, Status::Error { message } if message == "請重新登入")
 }
 
 /// 將目錄加入即時監看，回傳是否成功。重複加入同一目錄必須無副作用。
 pub(crate) type WatchDir<'a> = &'a dyn Fn(&Path) -> bool;
 
+/// 回傳已檢查過的遊戲數。
 pub(crate) fn run_with_sink(
     ctx: &AppContext,
     config: WatchConfig,
     sink: &mut dyn WatchEventSink,
     control: &WatchControl,
     watch_dir: Option<WatchDir<'_>>,
-) -> Result<(), CliError> {
+) -> Result<usize, CliError> {
     sink.emit(&WatchEvent::Started {
         data_dir: ctx.paths.root.display().to_string(),
         daemon_socket: config.daemon_socket.as_ref().map(|p| p.display().to_string()),
@@ -532,7 +608,7 @@ pub(crate) fn run_with_sink(
     loop {
         if control.stopping() {
             sink.emit(&WatchEvent::Stopping);
-            return Ok(());
+            return stopped(config.once, last.len(), once_err);
         }
         let requests = control.take_requests();
         if requests.poll {
@@ -587,6 +663,19 @@ pub(crate) fn run_with_sink(
             if !should_watch_game(ctx, game, &paths_by_game, config.include_disabled) {
                 continue;
             }
+            if game.is_archived() {
+                if last_alerts.insert(game.id.clone(), ARCHIVED.into()).as_deref() != Some(ARCHIVED) {
+                    sink.emit(&WatchEvent::GameArchived {
+                        game_id: game.id.clone(),
+                        game_name: game.name.clone(),
+                    });
+                }
+                // 清掉排程紀錄，解封後會當成第一次檢查而立即重新掃描
+                fingerprints.remove(&game.id);
+                dirty.remove(&game.id);
+                last.remove(&game.id);
+                continue;
+            }
             let targets = paths_by_game.get(&game.id).map(Vec::as_slice).unwrap_or(&[]);
             let current = fingerprint_game(targets, &mut |dir| {
                 if let Some(watch) = watch_dir {
@@ -617,7 +706,11 @@ pub(crate) fn run_with_sink(
         for game in &games {
             if control.stopping() {
                 sink.emit(&WatchEvent::Stopping);
-                return Ok(());
+                return stopped(config.once, last.len(), once_err);
+            }
+            // 具名同步可略過 auto_sync，但封存期間仍不可上傳或下載。
+            if game.is_archived() {
+                continue;
             }
             let named = requests.games.contains(&game.id);
             if !named && !should_watch_game(ctx, game, &paths_by_game, config.include_disabled) {
@@ -631,6 +724,8 @@ pub(crate) fn run_with_sink(
                 match (dirty.get(&game.id), last.get(&game.id)) {
                     (Some(at), _) => at.elapsed() >= config.debounce,
                     (None, None) => true,
+                    // 配額超額不走退避重試，也不因定期完整掃描再試；只等本機變動或遠端標記改變
+                    (None, Some(l)) if l.quota_paused => online && l.marker != marker,
                     (None, Some(l)) if l.failures > 0 => l.at.elapsed() >= retry_delay(l.failures),
                     (None, Some(l)) => {
                         online && (l.marker != marker || l.at.elapsed() >= config.full_scan)
@@ -655,8 +750,18 @@ pub(crate) fn run_with_sink(
                         }
                     }
 
-                    let failed = matches!(status, Status::Error { .. } | Status::Offline { .. });
-                    let paused_sig = alert_signature(&status);
+                    if is_logged_out_status(&status) {
+                        return Err(CliError::auth(
+                            "登入狀態已失效，前景監看已停止，請重新執行 `savehub login`",
+                        ));
+                    }
+                    let quota_paused = is_quota_exceeded_status(&status);
+                    let failed = !quota_paused && matches!(status, Status::Error { .. } | Status::Offline { .. });
+                    let paused_sig = if quota_paused {
+                        Some("quota_exceeded".into())
+                    } else {
+                        alert_signature(&status)
+                    };
                     let should_emit = match &paused_sig {
                         Some(sig) => forced || last_alerts.get(&game.id) != Some(sig),
                         None => {
@@ -693,6 +798,7 @@ pub(crate) fn run_with_sink(
                             marker,
                             at: Instant::now(),
                             failures,
+                            quota_paused,
                         },
                     );
                 }
@@ -711,13 +817,19 @@ pub(crate) fn run_with_sink(
                             CliError::general(format!("遊戲「{}」同步錯誤：{e}", game.name)),
                         );
                     }
-                    let failures = last.get(&game.id).map_or(0, |l| l.failures) + 1;
+                    let quota_paused = is_quota_exceeded_message(&e.to_string());
+                    let failures = if quota_paused {
+                        0
+                    } else {
+                        last.get(&game.id).map_or(0, |l| l.failures) + 1
+                    };
                     last.insert(
                         game.id.clone(),
                         LastSync {
                             marker,
                             at: Instant::now(),
                             failures,
+                            quota_paused,
                         },
                     );
                 }
@@ -725,14 +837,10 @@ pub(crate) fn run_with_sink(
         }
 
         if config.once {
-            if let Some(err) = once_err {
-                return Err(if ctx.global.json {
-                    err.with_json_emitted()
-                } else {
-                    err
-                });
-            }
-            return Ok(());
+            return match once_err {
+                Some(err) => Err(err),
+                None => Ok(last.len()),
+            };
         }
 
         control.wait(if realtime {
@@ -986,6 +1094,7 @@ mod tests {
                 marker: (None, 1, 0, false),
                 at: Instant::now(),
                 failures: 4,
+                quota_paused: false,
             },
         );
         last.insert(
@@ -994,17 +1103,61 @@ mod tests {
                 marker: (None, 1, 0, false),
                 at: Instant::now(),
                 failures: 0,
+                quota_paused: false,
+            },
+        );
+        last.insert(
+            "quota".into(),
+            LastSync {
+                marker: (None, 1, 0, false),
+                at: Instant::now(),
+                failures: 0,
+                quota_paused: true,
             },
         );
         reset_backoff_on_reconnect(false, true, &mut last);
         assert!(!last.contains_key("failed"));
         assert!(last.contains_key("ok"));
+        assert!(last.contains_key("quota"), "配額暫停不可被重連清掉");
+    }
+
+    #[test]
+    fn quota_exceeded_is_detected_from_core_error_text() {
+        assert!(is_quota_exceeded_status(&Status::Error {
+            message: "已超過使用者儲存配額（quota_exceeded）".into(),
+        }));
+        assert!(!is_quota_exceeded_status(&Status::Error {
+            message: "boom".into(),
+        }));
+        assert!(!is_quota_exceeded_status(&Status::Synced));
+        assert!(is_quota_exceeded_message("上傳失敗：quota_exceeded"));
+    }
+
+    #[test]
+    fn finished_event_always_reports_exit_code_error_and_cancellation() {
+        let line = |result: Result<usize, CliError>, cancelled| {
+            serde_json::to_value(finished_event(&result, cancelled)).unwrap()
+        };
+        assert_eq!(
+            line(Ok(0), false),
+            serde_json::json!({
+                "event": "finished", "exitCode": 0, "error": null, "cancelled": false, "checkedGames": 0
+            })
+        );
+        let failed = line(Err(CliError::offline("離線")), false);
+        assert_eq!(failed["exitCode"], 4);
+        assert_eq!(failed["error"], "離線");
+        let cancelled = line(stopped(true, 1, None), true);
+        assert_eq!(cancelled["exitCode"], 1);
+        assert_eq!(cancelled["cancelled"], true);
+        assert_eq!(line(stopped(false, 1, None), true)["exitCode"], 0);
+        let prior = stopped(true, 1, Some(CliError::offline("離線"))).unwrap_err();
+        assert_eq!(prior.code, exit_code::OFFLINE);
+        assert_eq!(prior.message, "離線");
     }
 
     #[test]
     fn once_error_maps_non_synced_states_to_non_zero_exit_codes() {
-        use crate::cli::exit_code;
-
         assert!(once_error_for_status("g", &Status::Synced).is_none());
         assert!(once_error_for_status("g", &Status::NoTargets).is_none());
         assert_eq!(
@@ -1041,6 +1194,12 @@ mod tests {
                 .unwrap()
                 .code,
             exit_code::GENERAL
+        );
+        assert_eq!(
+            once_error_for_status("g", &Status::Error { message: "請重新登入".into() })
+                .unwrap()
+                .code,
+            exit_code::AUTH
         );
     }
 

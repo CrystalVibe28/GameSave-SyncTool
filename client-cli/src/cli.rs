@@ -85,6 +85,11 @@ impl From<CoreError> for CliError {
         match err {
             CoreError::LoggedOut => CliError::auth("尚未登入或登入狀態已失效，請先執行 `savehub login`"),
             CoreError::Network(msg) => CliError::offline(format!("無法連線到伺服器：{msg}")),
+            // 預覽後內容又變了，沒有寫入任何東西
+            CoreError::LocalChanged => CliError::action_required(CoreError::LocalChanged.to_string()),
+            CoreError::Api { ref code, .. } if code == "game_archived" => CliError::action_required(
+                "遊戲已封存（唯讀），沒有做任何變更；要修改請先執行 `savehub game unarchive <遊戲>`（game_archived）",
+            ),
             CoreError::Api {
                 ref code,
                 ref message,
@@ -130,6 +135,12 @@ pub enum InterruptedAction {
 pub enum RestoreSource {
     Snapshot(String),
     Backup(String),
+    /// 只還原 snapshot 中的一個檔案；`target` 省略時由該版本的內容判斷，檔案目標的 `path` 是 `.`。
+    File {
+        snapshot: String,
+        target: Option<String>,
+        path: String,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -202,6 +213,17 @@ pub enum Command {
         snapshot_id: String,
         pinned: bool,
     },
+    /// `note` 為空字串表示清除。
+    Note {
+        snapshot_id: String,
+        note: String,
+    },
+    /// 未指定 `snapshot_id` 時匯出伺服器最新版。
+    Export {
+        game: String,
+        snapshot_id: Option<String>,
+        output: String,
+    },
     Conflict(ConflictCommand),
     Watch {
         games: Vec<String>,
@@ -233,6 +255,8 @@ pub enum DeviceCommand {
 pub enum GameCommand {
     Add { name: String },
     List { deleted: bool },
+    Archive { game: String },
+    Unarchive { game: String },
     Delete { game: String },
     Restore { game_id: String },
     Options {
@@ -416,6 +440,8 @@ where
         "restore" => parse_restore(sub)?,
         "publish" => parse_publish(sub)?,
         "pin" => parse_pin(sub)?,
+        "note" => parse_note(sub)?,
+        "export" => parse_export(sub)?,
         "conflict" | "conflicts" => Command::Conflict(parse_conflict(sub)?),
         "watch" => parse_watch(sub)?,
         "daemon" => Command::Daemon(parse_daemon(sub)?),
@@ -602,7 +628,7 @@ fn parse_device(args: &[String]) -> Result<DeviceCommand, CliError> {
 fn parse_game(args: &[String]) -> Result<GameCommand, CliError> {
     let Some((first, rest)) = args.split_first() else {
         return Err(CliError::usage(
-            "請指定 game 子命令：add、list、delete、restore、options、retention",
+            "請指定 game 子命令：add、list、archive、unarchive、delete、restore、options、retention",
         ));
     };
     match first.as_str() {
@@ -644,6 +670,17 @@ fn parse_game(args: &[String]) -> Result<GameCommand, CliError> {
                 }
             }
             Ok(GameCommand::List { deleted })
+        }
+        "archive" | "unarchive" => {
+            if rest.len() != 1 || rest[0].starts_with('-') {
+                return Err(CliError::usage(format!("用法：savehub game {first} <遊戲 ID 或名稱>")));
+            }
+            let game = rest[0].clone();
+            Ok(if first == "archive" {
+                GameCommand::Archive { game }
+            } else {
+                GameCommand::Unarchive { game }
+            })
         }
         "delete" | "rm" => {
             if rest.len() != 1 || rest[0].starts_with('-') {
@@ -762,7 +799,7 @@ fn parse_game(args: &[String]) -> Result<GameCommand, CliError> {
             })
         }
         other => Err(CliError::usage(format!(
-            "未知的 game 子命令「{other}」。可用：add、list、delete、restore、options、retention"
+            "未知的 game 子命令「{other}」。可用：add、list、archive、unarchive、delete、restore、options、retention"
         ))),
     }
 }
@@ -1249,6 +1286,8 @@ fn parse_restore(args: &[String]) -> Result<Command, CliError> {
     let mut game = None;
     let mut snapshot = None;
     let mut backup = None;
+    let mut target = None;
+    let mut path = None;
     let mut dry_run = false;
     let mut publish = false;
     let mut i = 0;
@@ -1257,6 +1296,8 @@ fn parse_restore(args: &[String]) -> Result<Command, CliError> {
         match flag {
             "--snapshot" => snapshot = Some(take_val(args, &mut i, "--snapshot", inline)?.to_string()),
             "--backup" => backup = Some(take_val(args, &mut i, "--backup", inline)?.to_string()),
+            "--path" => path = Some(take_val(args, &mut i, "--path", inline)?.to_string()),
+            "--target" => target = Some(take_val(args, &mut i, "--target", inline)?.to_string()),
             "--dry-run" | "--preview" => dry_run = true,
             "--publish" => publish = true,
             other if other.starts_with('-') => {
@@ -1278,10 +1319,26 @@ fn parse_restore(args: &[String]) -> Result<Command, CliError> {
     }
     let game = game.ok_or_else(|| {
         CliError::usage(
-            "用法：savehub restore <遊戲> (--snapshot <ID> | --backup <ID> | <Snapshot ID>) [--dry-run] [--publish] [--yes]",
+            "用法：savehub restore <遊戲> (--snapshot <ID> | --backup <ID> | <Snapshot ID>) [--path <檔案> [--target <key>]] [--dry-run] [--publish] [--yes]",
         )
     })?;
+    if target.is_some() && path.is_none() {
+        return Err(CliError::usage("--target 只能搭配 --path 使用"));
+    }
+    if path.is_some() && backup.is_some() {
+        return Err(CliError::usage("--path 只支援伺服器 snapshot，不支援本機備份"));
+    }
+    if path.is_some() && publish {
+        return Err(CliError::usage(
+            "單檔還原不可搭配 --publish（會發布整個舊版本）；請先還原到本機，再以 `savehub upload <遊戲> --from-held` 上傳",
+        ));
+    }
     let source = match (snapshot, backup) {
+        (Some(snapshot), None) if path.is_some() => RestoreSource::File {
+            snapshot,
+            target,
+            path: path.unwrap_or_default(),
+        },
         (Some(id), None) => RestoreSource::Snapshot(id),
         (None, Some(id)) => {
             if publish {
@@ -1366,6 +1423,85 @@ fn parse_pin(args: &[String]) -> Result<Command, CliError> {
     let snapshot_id =
         snapshot_id.ok_or_else(|| CliError::usage("用法：savehub pin <Snapshot ID> [--unpin]"))?;
     Ok(Command::Pin { snapshot_id, pinned })
+}
+
+fn parse_note(args: &[String]) -> Result<Command, CliError> {
+    const USAGE: &str = "用法：savehub note <Snapshot ID> (<備註文字> | --text <備註文字> | --clear)";
+    let mut snapshot_id = None;
+    let mut text = None;
+    let mut clear = false;
+    let mut i = 0;
+    while i < args.len() {
+        let (flag, inline) = split_flag(&args[i]);
+        let value = match flag {
+            "--clear" => {
+                clear = true;
+                None
+            }
+            "--text" => Some(take_val(args, &mut i, "--text", inline)?),
+            other if other.starts_with('-') => {
+                return Err(CliError::usage(format!("`savehub note` 不認識參數「{other}」")));
+            }
+            pos if snapshot_id.is_none() => {
+                snapshot_id = Some(pos.to_string());
+                None
+            }
+            pos => Some(pos),
+        };
+        if let Some(value) = value
+            && text.replace(value.trim().to_string()).is_some()
+        {
+            return Err(CliError::usage("備註只能指定一次；含空白時請加上引號"));
+        }
+        i += 1;
+    }
+    let snapshot_id = snapshot_id.ok_or_else(|| CliError::usage(USAGE))?;
+    let note = match (text, clear) {
+        (Some(text), false) if text.is_empty() => {
+            return Err(CliError::usage("備註不可為空；要清除備註請使用 --clear"));
+        }
+        (Some(text), false) => text,
+        (None, true) => String::new(),
+        _ => return Err(CliError::usage(USAGE)),
+    };
+    // 與 server 相同，以 Unicode 碼點計算
+    if note.chars().count() > 500 {
+        return Err(CliError::usage("備註不可超過 500 個字元"));
+    }
+    Ok(Command::Note { snapshot_id, note })
+}
+
+fn parse_export(args: &[String]) -> Result<Command, CliError> {
+    let mut game = None;
+    let mut snapshot_id = None;
+    let mut output = None;
+    let mut i = 0;
+    while i < args.len() {
+        let (flag, inline) = split_flag(&args[i]);
+        match flag {
+            "--output" | "-o" => output = Some(take_val(args, &mut i, "--output", inline)?.to_string()),
+            "--snapshot" => snapshot_id = Some(take_val(args, &mut i, "--snapshot", inline)?.to_string()),
+            other if other.starts_with('-') => {
+                return Err(CliError::usage(format!("`savehub export` 不認識參數「{other}」")));
+            }
+            pos if game.is_none() => game = Some(pos.to_string()),
+            pos if snapshot_id.is_none() => snapshot_id = Some(pos.to_string()),
+            pos => {
+                return Err(CliError::usage(format!("`savehub export` 多餘的位置參數「{pos}」")));
+            }
+        }
+        i += 1;
+    }
+    let (Some(game), Some(output)) = (game, output) else {
+        return Err(CliError::usage(
+            "用法：savehub export <遊戲> [--snapshot <ID>] --output <檔案.zip>",
+        ));
+    };
+    Ok(Command::Export {
+        game,
+        snapshot_id,
+        output,
+    })
 }
 
 fn parse_conflict(args: &[String]) -> Result<ConflictCommand, CliError> {
@@ -1565,6 +1701,8 @@ pub fn help_text(topic: Option<&str>) -> &'static str {
         Some("game")
         | Some("game add")
         | Some("game list")
+        | Some("game archive")
+        | Some("game unarchive")
         | Some("game delete")
         | Some("game restore")
         | Some("game options")
@@ -1584,6 +1722,8 @@ pub fn help_text(topic: Option<&str>) -> &'static str {
         Some("restore") => HELP_RESTORE,
         Some("publish") => HELP_PUBLISH,
         Some("pin") => HELP_PIN,
+        Some("note") => HELP_NOTE,
+        Some("export") => HELP_EXPORT,
         Some("conflict")
         | Some("conflict list")
         | Some("conflict show")
@@ -1617,7 +1757,7 @@ SaveHub Linux CLI — 個人自架遊戲存檔同步管理工具
   storage               檢視伺服器儲存空間狀態
 
 遊戲與同步目標：
-  game add|list|delete|restore|options|retention
+  game add|list|archive|unarchive|delete|restore|options|retention
                         管理遊戲、本機備份與自動同步選項、伺服器保留策略
   target add|list|bind|unbind|rules|remove
                         管理遊戲的檔案與目錄同步目標、本機綁定與過濾規則
@@ -1631,6 +1771,8 @@ SaveHub Linux CLI — 個人自架遊戲存檔同步管理工具
   restore <遊戲> ...    還原歷史版本或本機備份（預設僅影響本機，還原前自動備份）
   publish <遊戲> <ID>   將歷史 snapshot 發布為新的伺服器最新版
   pin <Snapshot ID>     釘選或取消釘選伺服器 snapshot
+  note <Snapshot ID> .. 設定或清除伺服器 snapshot 的備註
+  export <遊戲> ...     將整款遊戲的指定版本匯出成驗證過的 ZIP（不覆寫既有檔案）
   conflict list|show|resolve
                         檢視並解決跨裝置衝突（顯示雙方時間與裝置，高亮伺服器最新版）
   watch [<遊戲>...]     前景監看本機變更並定時輪詢伺服器自動同步
@@ -1694,12 +1836,16 @@ const HELP_STORAGE: &str = "\
   savehub storage
 
 說明：
-  顯示伺服器端 NAS 儲存空間使用量、剩餘空間與健康狀態（ok / low_space / unavailable）。";
+  顯示伺服器端 NAS 儲存空間使用量、剩餘空間與健康狀態（ok / low_space / unavailable），
+  以及目前帳號的儲存配額。配額只能由 NAS 管理員在本機調整；用量包含寬限期內的版本，
+  因此刪除遊戲或降低保留版數後，要等寬限期結束才會釋放。";
 
 const HELP_GAME: &str = "\
 用法：
   savehub game add <遊戲名稱>
   savehub game list [--deleted]
+  savehub game archive <遊戲> [--yes]
+  savehub game unarchive <遊戲>
   savehub game delete <遊戲> [--yes]
   savehub game restore <已刪除遊戲 ID>
   savehub game options <遊戲> [--auto-sync true|false] [--backup-keep 1..100]
@@ -1707,7 +1853,9 @@ const HELP_GAME: &str = "\
 
 說明：
   <遊戲> 可輸入完整 UUID、唯一 UUID 前綴或完整遊戲名稱。
-  刪除遊戲採軟刪除（預設 7 天寬限期內可用 game restore 救回），不會刪除本機存檔。";
+  刪除遊戲採軟刪除（預設 7 天寬限期內可用 game restore 救回），不會刪除本機存檔。
+  封存後遊戲變成唯讀，並停止自動清理版本：所有裝置都不能上傳、發布、釘選、加備註或刪除，
+  這台裝置也不會自動下載；歷史、匯出與還原到本機照常。解封後才恢復同步，CLI 不會自動解封。";
 
 const HELP_TARGET: &str = "\
 用法：
@@ -1779,10 +1927,16 @@ const HELP_RESTORE: &str = "\
 用法：
   savehub restore <遊戲> (--snapshot <ID> | --backup <ID> | <Snapshot ID>)
                   [--dry-run] [--publish] [--yes]
+  savehub restore <遊戲> --snapshot <ID> --path <檔案> [--target <key>]
+                  [--dry-run] [--yes]
 
 說明：
   先預覽檔案差異並確認本機內容未變，備份目前本機存檔後再套用目標版本。
   - 預設只還原到本機（不改動伺服器最新版與其他裝置）。
+  - --path 只還原該版本中的一個檔案，其他檔案不變；路徑相對於同步目標，區分大小寫，
+    單檔類型的目標請用 `.`。多個目標都有這個檔案時，以 --target 指定目標 key。
+  - 還原後進入保留狀態（Held），不會自動上傳，也不會被遠端新版覆蓋；
+    確認後以 `savehub upload <遊戲> --from-held` 上傳。
   - --dry-run 僅顯示差異不寫入磁碟。
   - --publish（僅限 snapshot）將指定版本同時發布為新的伺服器最新版，其他裝置會跟進。";
 
@@ -1799,6 +1953,26 @@ const HELP_PIN: &str = "\
 
 說明：
   釘選或取消釘選伺服器上的 snapshot；釘選版本不會被保留策略自動清除。";
+
+const HELP_NOTE: &str = "\
+用法：
+  savehub note <Snapshot ID> (<備註文字> | --text <備註文字> | --clear)
+
+說明：
+  設定伺服器上 snapshot 的備註（最多 500 字，會去除前後空白），或以 --clear 清除。
+  既有備註會被取代；備註顯示於 `savehub history`，不影響保留策略，要長期保留版本請用 `savehub pin`。
+  文字以 - 開頭時請使用 --text。";
+
+const HELP_EXPORT: &str = "\
+用法：
+  savehub export <遊戲> [--snapshot <ID>] --output <檔案.zip>
+
+說明：
+  將整款遊戲的一個版本匯出成 ZIP；省略 --snapshot 時匯出伺服器最新版。已封存的遊戲也可匯出。
+  先下載到目的地旁的暫存檔，逐項核對清單、大小與 SHA-256 全部通過後才產生檔案。
+  - 絕不覆寫既有檔案，也拒絕寫進同步中的存檔位置（否則 ZIP 會被當成存檔上傳）。
+  - 版本沒有涵蓋目前所有同步目標時會提出警告。
+  - 匯出不影響本機存檔、同步狀態與伺服器最新版；不支援續傳，中斷後請重新執行。";
 
 const HELP_CONFLICT: &str = "\
 用法：
@@ -1986,11 +2160,89 @@ mod tests {
     }
 
     #[test]
+    fn parses_archive_commands_and_maps_archived_errors() {
+        assert_eq!(
+            parse(&["game", "archive", "g1"]).unwrap().command,
+            Command::Game(GameCommand::Archive { game: "g1".into() })
+        );
+        assert_eq!(
+            parse(&["game", "unarchive", "g1"]).unwrap().command,
+            Command::Game(GameCommand::Unarchive { game: "g1".into() })
+        );
+        assert!(parse(&["game", "archive"]).is_err());
+        let err = CliError::from(CoreError::Api {
+            status: 409,
+            code: "game_archived".into(),
+            message: "x".into(),
+            conflict_id: None,
+        });
+        assert_eq!(err.code, exit_code::ACTION_REQUIRED);
+    }
+
+    #[test]
+    fn note_requires_text_or_explicit_clear() {
+        let note = |args: &[&str]| -> Result<(String, String), CliError> {
+            match parse(args)?.command {
+                Command::Note { snapshot_id, note } => Ok((snapshot_id, note)),
+                other => panic!("{other:?}"),
+            }
+        };
+        assert_eq!(note(&["note", "s1", " 通關 前 "]).unwrap(), ("s1".into(), "通關 前".into()));
+        assert_eq!(note(&["note", "s1", "--text=--x"]).unwrap().1, "--x");
+        assert_eq!(note(&["note", "--clear", "s1"]).unwrap(), ("s1".into(), String::new()));
+        assert!(note(&["note", "s1", &"字".repeat(500)]).is_ok());
+        for bad in [
+            vec!["note", "s1"],
+            vec!["note", "s1", " "],
+            vec!["note", "s1", "a", "b"],
+            vec!["note", "s1", "a", "--clear"],
+            vec!["note", "s1", &"字".repeat(501)],
+        ] {
+            assert_eq!(note(&bad).unwrap_err().code, exit_code::USAGE, "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn export_requires_output_and_defaults_to_latest() {
+        assert_eq!(
+            parse(&["export", "g1", "-o", "a.zip"]).unwrap().command,
+            Command::Export {
+                game: "g1".into(),
+                snapshot_id: None,
+                output: "a.zip".into(),
+            }
+        );
+        assert!(matches!(
+            parse(&["export", "g1", "s1", "--output=a.zip"]).unwrap().command,
+            Command::Export { snapshot_id: Some(_), .. }
+        ));
+        assert!(parse(&["export", "g1", "s1"]).is_err());
+        assert!(parse(&["export", "g1", "s1", "a.zip", "-o", "b.zip"]).is_err());
+    }
+
+    #[test]
     fn validates_target_keys_per_openapi() {
         assert!(validate_target_key("save").is_ok());
         assert!(validate_target_key("slot_1-a").is_ok());
         for bad in ["", "Save", "-save", "_save", "a/b", "a.b", &"a".repeat(65)] {
             assert!(validate_target_key(bad).is_err(), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn single_file_restore_needs_a_snapshot_and_never_publishes() {
+        assert!(matches!(
+            parse(&["restore", "g1", "s1", "--path", "sub/a.sav", "--target=save"]).unwrap().command,
+            Command::Restore { source: RestoreSource::File { target: Some(ref t), ref path, .. }, .. }
+                if t == "save" && path == "sub/a.sav"
+        ));
+        for bad in [
+            vec!["restore", "g1", "s1", "--path", "a", "--publish"],
+            vec!["restore", "g1", "--backup", "b1", "--path", "a"],
+            vec!["restore", "g1", "s1", "--target", "save"],
+            vec!["restore", "g1", "--path", "a"],
+        ] {
+            assert_eq!(parse(&bad).unwrap_err().code, exit_code::USAGE, "{bad:?}");
         }
     }
 

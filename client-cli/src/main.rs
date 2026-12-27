@@ -30,11 +30,8 @@ fn emit_error(err: &CliError, json_mode: bool) {
                 "error": err.message,
                 "exitCode": err.code,
             });
-            if let Ok(text) = serde_json::to_string_pretty(&payload) {
-                println!("{text}");
-            } else {
-                eprintln!("錯誤：{}", err.message);
-            }
+            // 單行輸出，`watch --json` 的逐行讀取端在啟動失敗時也能解析
+            println!("{payload}");
         }
     } else {
         eprintln!("錯誤：{}", err.message);

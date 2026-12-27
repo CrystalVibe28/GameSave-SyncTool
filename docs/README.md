@@ -13,3 +13,4 @@
 - [Android 自架遊戲清單介面](android-game-catalog.md)：搜尋、離線快取、套用預覽、投稿與舊版 server 相容行為。
 - [端對端加密（E2EE）評估](e2ee-evaluation.md)：只有評估與建議，尚未決定實作。
 - Android 單檔還原：見 [client-android/README.md](../client-android/README.md) 的「單檔還原」。
+- Linux CLI：見 [client-cli/README.md](../client-cli/README.md)，含安全確認、JSON 輸出與 daemon 交接。

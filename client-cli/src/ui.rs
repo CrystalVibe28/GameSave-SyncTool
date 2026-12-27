@@ -77,6 +77,11 @@ pub fn format_bytes(bytes: u64) -> String {
     format!("{value:.2} {}", UNITS[idx])
 }
 
+/// 備註可由其他裝置寫入，換行與控制字元（含終端機跳脫序列）一律換成空白，避免破壞版面。
+pub fn single_line(text: &str) -> String {
+    text.replace(char::is_control, " ")
+}
+
 pub fn format_time(ts: Option<&impl fmt::Display>) -> String {
     ts.map(ToString::to_string).unwrap_or_else(|| "無".into())
 }
@@ -302,6 +307,11 @@ mod tests {
         assert_eq!(format_bytes(1024), "1.00 KiB");
         assert_eq!(format_bytes(1536), "1.50 KiB");
         assert_eq!(format_bytes(1024 * 1024), "1.00 MiB");
+    }
+
+    #[test]
+    fn single_line_removes_newlines_and_escape_sequences() {
+        assert_eq!(single_line("第一行\n\x1b[31m紅"), "第一行  [31m紅");
     }
 
     #[test]

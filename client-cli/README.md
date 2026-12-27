@@ -24,7 +24,7 @@ Linux 客戶端包含命令列工具 `savehub` 與常駐同步 `savehubd`，直�
 
 - **禁止命令列傳密碼**：明確拒絕 `--password` / `-p` / `--pass` / `--passwd`，避免密碼進入 shell 歷史或程序清單；密碼只接受終端機無回顯輸入（`/dev/tty` 關閉 `ECHO`）或 `--password-stdin`，且絕不落盤、離開作用域即清零記憶體。
 - **Refresh Token 儲存**：
-  - 預設（`--token-store auto`）：使用 Freedesktop Secret Service（透過 `secret-tool` 與 stdin 傳遞，依資料目錄切分 profile）；若無可用系統金鑰圈，**拒絕靜默降級明文檔**並提示使用者。
+  - 預設（`--token-store auto`）：使用 Freedesktop Secret Service（透過 `secret-tool` 與 stdin 傳遞，依資料目錄切分 profile）；若無可用系統金鑰圈，**拒絕靜默降級明文檔**並提示使用者。金鑰圈讀取失敗會明確報錯，不會當成尚未登入。
   - 無桌面環境（headless Linux）於明確知悉風險後，可使用 `--token-store file`（或 `SAVEHUB_TOKEN_STORE=file`），以 `0600` 權限與防符號連結檢查保存 refresh token；登出時先覆寫零位元組再刪除。
 
 ## 常用命令
@@ -36,12 +36,14 @@ savehub status
 savehub password
 savehub device list
 savehub device revoke <DEVICE_ID>
-savehub storage
+savehub storage                             # NAS 空間與帳號配額
 savehub logout
 
 # 遊戲與同步目標
 savehub game add "Hollow Knight"
 savehub game list [--deleted]
+savehub game archive "Hollow Knight"        # 全裝置停止同步並變成唯讀
+savehub game unarchive "Hollow Knight"
 savehub game options "Hollow Knight" --auto-sync true --backup-keep 5
 savehub game retention "Hollow Knight" --max-snapshots 20 --keep-daily-days 7
 savehub target add "Hollow Knight" --key save --kind directory --path ~/.config/unity3d/Team\ Cherry/Hollow\ Knight
@@ -58,8 +60,11 @@ savehub backup list "Hollow Knight"
 savehub backup pin <BACKUP_ID> [--unpin]
 savehub restore "Hollow Knight" --snapshot <SNAPSHOT_ID> [--dry-run] [--publish]
 savehub restore "Hollow Knight" --backup <BACKUP_ID> [--dry-run]
+savehub restore "Hollow Knight" --snapshot <SNAPSHOT_ID> --path slot1/a.sav [--target save] [--dry-run]
 savehub publish "Hollow Knight" <SNAPSHOT_ID>
 savehub pin <SNAPSHOT_ID> [--unpin]
+savehub note <SNAPSHOT_ID> "通關前" ; savehub note <SNAPSHOT_ID> --clear
+savehub export "Hollow Knight" [--snapshot <SNAPSHOT_ID>] --output ~/hollow-knight.zip
 
 # 衝突處理（顯示雙方最後存檔時間、上傳時間、裝置名稱並高亮伺服器最新版）
 savehub conflict list ["Hollow Knight"]
@@ -79,9 +84,35 @@ savehub watch ["Hollow Knight"...] [--interval 5] [--debounce 10] [--poll 60] [-
 - **遠端缺檔補傳（`MissingBlobs`）**：`app.rs` 與 `watch.rs` 皆已相容 `Status::MissingBlobs` 與 `Game.has_missing_blobs` 輪詢標記，偵測到缺檔時會提示使用者於保有完整檔案的裝置執行同步補傳，並於前景 `watch` 避免重複洗版。
 - **退出碼**：`0` 成功、`1` 一般錯誤、`2` 參數錯誤、`3` 需使用者選擇或確認、`4` 離線／網路失敗、`5` 未登入或憑證失效。
 
+## 版本管理
+
+- **儲存配額**：`storage` 顯示配額上限與計入配額的用量。配額由 NAS 管理員設定；達上限時上傳會失敗（`quota_exceeded`），要刪除舊資料並等寬限期結束，或請管理員調高。`watch` 遇到超額後不會自動重試，也不會因重新連線或定期完整掃描而再試；要等本機存檔再變動、遠端版本標記改變，或使用者手動同步。
+- **封存**：`game archive` 需要確認。封存的遊戲不上傳也不下載：未指定遊戲的 `sync`／`upload`／`pull` 會略過它，明確指定時以退出碼 `3` 結束；`watch` 只提示一次並暫停，解封後立即重新掃描。歷史、匯出與只還原到本機照常。CLI 不會自動解封。
+- **備註**：`note` 會取代既有備註，最多 500 字；清除必須明確使用 `--clear`。
+- **匯出**：下載到目的地旁的暫存檔，由核心逐項驗證後才產生檔案，絕不覆寫既有檔案，也拒絕寫進同步中的存檔位置。以 Ctrl-C 強制中斷時，可能在該資料夾留下 `.tmp` 開頭的暫存檔，可直接刪除。
+- **整版還原**：只套用本機已綁定、且來源版本有涵蓋的目標。預覽沒有任何可套用目標時（尚未綁定，或版本不含這些目標），即使加上 `--dry-run` 或 `--yes` 也會拒絕，不會寫入磁碟，也不會進入 Held。版本只涵蓋部分目標時，會列出未涵蓋的目標；這些位置維持原樣。
+- **單檔還原**：`restore --path` 只換掉一個檔案，流程與整版還原相同：先列出差異並確認，以核心的預覽權杖核對內容沒有變動，備份後才替換，之後進入 Held。不支援本機備份來源，也不可搭配 `--publish`。檔案已與本機相同時不做任何事。
+
+連到不支援備註、封存或匯出的舊版伺服器時，會提示更新伺服器；其他功能照常。
+
+## JSON 輸出
+
+加上 `--json` 後，結果與錯誤都寫到 stdout，`exitCode` 與程序退出碼相同。
+
+- 一般指令輸出一份 JSON。失敗時至少有 `error` 與 `exitCode`；在確認提示選擇取消時有 `cancelled: true`，退出碼為 `0`。非互動環境沒有加 `--yes` 時不會提示，直接以退出碼 `3` 結束。
+- `sync`、`upload`、`pull` 的 `results` 逐款列出狀態；頂層的 `error` 與 `exitCode` 是其中最嚴重的一項，全部成功時為 `null` 與 `0`。
+- `restore` 的 `restored` 為 `null` 表示無法確定本機是否已還原（例如途中斷線），請再執行 `savehub status` 或 `--dry-run` 檢查。整版還原的 JSON 另有 `uncoveredTargetKeys`；預覽沒有可套用目標時以錯誤結束，不會回報 `restored: true`。
+- `publish`、`conflict resolve` 與 `restore --publish` 的 `published`／`resolved`：`true` 表示伺服器上的操作已生效（即使後續同步失敗），`null` 表示無法確定（例如送出後斷線），`false` 表示確定沒有執行（取消、或伺服器明確拒絕）。`publish` 會先確認 snapshot 屬於指定遊戲。本機已還原但發布結果不明時，會是 `restored: true`、`published: null`。
+- `watch` 每行輸出一個事件，最後一行一定是 `finished`，包含 `exitCode`、`error`、`cancelled`（收到結束訊號）與 `checkedGames`。`watch --once` 被中斷而沒有做完時，若取消前已有衝突、離線或登入失效等錯誤，會保留該錯誤與退出碼；否則退出碼為 `1`。同步途中登入失效時退出碼為 `5`。
+- 開始監看前就失敗（例如參數錯誤或資料目錄被占用）時，只有一行 `error` 與 `exitCode`，沒有 `event`。
+
+```json
+{"event":"finished","exitCode":0,"error":null,"cancelled":false,"checkedGames":2}
+```
+
 ## 常駐同步 `savehubd`
 
-`savehubd` 與 `savehub watch` 共用同一個監看迴圈，同步所有開啟自動同步且已綁定本機路徑的遊戲。它不會代替使用者選擇版本：遇到衝突、首次連結、空目標確認、中斷復原或只還原到本機的內容時，會暫停該遊戲並在 journal 提示一次。
+`savehubd` 與 `savehub watch` 共用同一個監看迴圈，同步所有開啟自動同步且已綁定本機路徑的遊戲。它不會代替使用者選擇版本：遇到衝突、首次連結、空目標確認、中斷復原或只還原到本機的內容時，會暫停該遊戲並在 journal 提示一次。封存的遊戲不上傳也不下載；`savehub daemon sync <遊戲>` 同樣停寫。
 
 ### 安裝與啟動
 
@@ -138,3 +169,4 @@ savehub daemon stop                      # 等目前的同步結束後停止
 - `Reload`：呼叫 `WatchControl::request_poll()`。遊戲清單的版本標記已涵蓋最新版、設定、衝突與缺檔，不需要依事件類型分別處理，也不可由該執行緒直接同步。
 - `StateChanged`：可依 `recommended_poll_interval()` 放寬輪詢。`WatchConfig::poll` 目前在啟動後固定，需在 `WatchControl` 增加一個可更新的值。
 - 結束前呼叫 `shutdown()`。`start_for_engine` 需要 `Arc<Engine>` 時，將 `AppContext::engine` 改為 `Arc<Engine>`；現有呼叫都透過解參考，不需跟著修改。
+- 封存：迴圈以輪詢得到的 `archivedAt` 暫停遊戲；WebSocket 提示只能讓輪詢提早，不可取代它。
