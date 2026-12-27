@@ -33,6 +33,7 @@ target_bindings
 - device_id
 - local_path_hint
 - linked
+- revision
 ```
 
 `key` 是跨裝置的邏輯名稱（例如 `save`、`config`），同一遊戲內唯一。manifest 以 `targetKey` + 相對路徑識別檔案，不同裝置把同一個目標綁定到各自的本地路徑。
@@ -40,6 +41,8 @@ target_bindings
 目標的任何變更都會遞增遊戲的 `config_version`。Client 建立 snapshot 時必須帶上目前的版本，過期就要先重新取得目標設定。
 
 `linked` 表示這台裝置已經處理過遠端既有內容。綁定一個遠端已有檔案的目標時，`linked` 為 false 且不能上傳，直到使用者選擇要用哪一邊；更改路徑後會重設。
+
+每個綁定有一個 `revision`，新建、換路徑或重設連結時換新。Snapshot 建立時記下當時的 `binding_revisions`，complete 只連結這些綁定，避免把上傳途中才改變的綁定誤標為已連結。
 
 `local_path_hint` 只作 client 顯示與本機映射用途，server 不使用它組 storage key。
 
@@ -55,6 +58,7 @@ target_bindings
 snapshots
 snapshot_files
 blobs
+blob_deletions   磁碟上可能有檔案、但 blobs 沒有對應列的待回收項目
 conflicts
 instance         blob 儲存區 ID
 ```
@@ -77,8 +81,10 @@ $BLOB_DIR/<user_id>/ab/abcdef...
 ## Blob 清理
 
 1. 沒有任何 snapshot 引用的 blob 先標記時間，不立即刪除。
-2. 超過寬限期後鎖定該列，重新確認仍無引用，才刪除資料列與檔案。
-3. 建立 snapshot 時先寫入引用，再鎖定並檢查 blob 是否存在。因此清理要嘛看到引用而放棄，要嘛先完成而讓 client 重新上傳。
+2. 超過寬限期後鎖定該列，重新確認仍無引用，才刪除資料列，再刪除檔案。
+3. 刪除資料列與寫入 `blob_deletions` 在同一個 transaction；檔案刪除並 fsync 上層目錄後才移除該記錄，失敗則下次清理重試。
+4. 上傳在落盤前先寫入 `blob_deletions`，登記 `blobs` 時一併移除；落盤後、登記前中斷的檔案由下次清理回收。只要 `blobs` 有對應列就不刪檔。
+5. 建立 snapshot 時先寫入引用，再鎖定並檢查 blob 是否存在。因此清理要嘛看到引用而放棄，要嘛先完成而讓 client 重新上傳。
 
 pending、未解決衝突、已淘汰但仍在寬限期內的 snapshot 都算引用。
 

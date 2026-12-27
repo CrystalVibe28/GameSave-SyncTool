@@ -45,13 +45,13 @@ impl Target {
         }
     }
 
+    pub fn covers(&self, entry: &FileEntry) -> bool {
+        self.kind == Kind::File || self.rules.allows(&entry.path)
+    }
+
     /// 只留下目前規則涵蓋的檔案；被排除的檔案不比較、不寫入也不刪除。
     pub fn covered(&self, entries: &[FileEntry]) -> Vec<FileEntry> {
-        entries
-            .iter()
-            .filter(|e| self.kind == Kind::File || self.rules.allows(&e.path))
-            .cloned()
-            .collect()
+        entries.iter().filter(|e| self.covers(e)).cloned().collect()
     }
 
     pub fn check(&self, entries: &[FileEntry]) -> Result<()> {

@@ -4,6 +4,7 @@ import (
 	"context"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -28,7 +29,7 @@ func pair(e *env) (a, b *client, game, target string) {
 
 func TestRetriesAndNoChange(t *testing.T) {
 	e := newEnv(t)
-	a, _, game, _ := pair(e)
+	a, b, game, _ := pair(e)
 	saves := map[string]files{"save": {"f": "v2", "g/h": "v2"}} // 相同內容只需上傳一次
 	in := a.snapshotBody(game, saves)
 	first := a.do("POST", "/games/"+game+"/snapshots", in).want(201)
@@ -59,8 +60,73 @@ func TestRetriesAndNoChange(t *testing.T) {
 	if n := len(a.history(game, "completed")); n != 2 {
 		t.Fatalf("%d versions, want 2", n)
 	}
+
+	// 回應遺失後最新版又推進，重送仍得到原結果，而不是拿舊 base 製造衝突
+	b.base = a.base
+	same := b.snapshotBody(game, saves)
+	b.do("POST", "/games/"+game+"/snapshots", same).want(200)
+	a.base = id
+	a.sync(game, map[string]files{"save": {"f": "v3"}}).want(200)
+	for range 2 {
+		r = b.do("POST", "/games/"+game+"/snapshots", same).want(200)
+		if r.str("snapshotId") != id || r.str("status") != "completed" || len(r.get("missingBlobHashes").([]any)) != 0 {
+			t.Fatalf("%s", r.raw)
+		}
+	}
+	changed = b.snapshotBody(game, map[string]files{"save": {"f": "v4"}})
+	changed["operationId"] = same["operationId"]
+	b.do("POST", "/games/"+game+"/snapshots", changed).want(409, "operation_id_reused")
 	if n := e.count(`SELECT count(*) FROM conflicts`); n != 0 {
 		t.Fatalf("%d conflicts", n)
+	}
+}
+
+// 同一裝置對兩款遊戲同時送出同一個 operationId，只能有一筆成立，另一筆要得到明確的錯誤。
+func TestOperationIDIsUniqueAcrossGames(t *testing.T) {
+	e := newEnv(t)
+	a, _, game, _ := pair(e)
+	base := a.base
+	other := a.game("H")
+	a.bind(a.target(other, "save", "directory"))
+	a.base = nil
+	a.sync(other, map[string]files{"save": {"f": "v1"}}).want(200)
+	otherBase := a.base
+
+	for i := range 20 {
+		content := "v1" // 內容不變，寫入 unchanged_operations
+		if i%2 == 1 {
+			content = uuid.New().String() // 兩邊都寫入 snapshots
+		}
+		a.base = base
+		first := a.snapshotBody(game, map[string]files{"save": {"f": content}})
+		a.base = otherBase
+		second := a.snapshotBody(other, map[string]files{"save": {"f": uuid.New().String()}})
+		op := first["operationId"].(string)
+		second["operationId"] = strings.ToUpper(op) // 等價的寫法也是同一個 ID
+
+		urls := []string{"/games/" + game + "/snapshots", "/games/" + other + "/snapshots"}
+		bodies := []obj{first, second}
+		replies := make([]reply, 2)
+		var wg sync.WaitGroup
+		for j := range 2 {
+			wg.Go(func() { replies[j] = a.do("POST", urls[j], bodies[j]) })
+		}
+		wg.Wait()
+		won := 0
+		if replies[0].status == 409 {
+			won = 1
+		}
+		if s := replies[won].status; s != 200 && s != 201 {
+			t.Fatalf("round %d: %s", i, replies[won].raw)
+		}
+		replies[1-won].want(409, "operation_id_reused")
+		if r := a.do("POST", urls[won], bodies[won]).want(200); r.str("snapshotId") != replies[won].str("snapshotId") {
+			t.Fatalf("round %d: retry returned %s", i, r.raw)
+		}
+		if n := e.count(`SELECT (SELECT count(*) FROM snapshots WHERE operation_id = $1)
+			+ (SELECT count(*) FROM unchanged_operations WHERE operation_id = $1)`, op); n != 1 {
+			t.Fatalf("round %d: operation recorded %d times", i, n)
+		}
 	}
 }
 
@@ -138,6 +204,113 @@ func TestUnmanagedTargetsAreKept(t *testing.T) {
 	a.sync(game, map[string]files{"save": {"f": "v3"}}).want(200)
 	_, got = a.latest(game)
 	wantFiles(t, got, map[string]string{"save/f": "v3"})
+}
+
+// 建立之後才改變的綁定，其本機內容不在這次上傳中，不可被 complete 標記為已連結。
+func TestCompleteLinksOnlySubmittedBindings(t *testing.T) {
+	e := newEnv(t)
+	a, b, game, save := pair(e)
+	config, extra := a.target(game, "config", "file"), a.target(game, "extra", "file")
+	a.bind(config)
+	a.bind(extra)
+	a.sync(game, map[string]files{"save": {"f": "v1"}, "config": {".": "cfg"}, "extra": {".": "x"}}).want(200)
+	b.base = a.base
+	linked := func(target string) (ok bool) {
+		t.Helper()
+		if err := e.db.QueryRow(context.Background(), `SELECT linked FROM target_bindings WHERE target_id = $1 AND device_id = $2`,
+			target, b.device).Scan(&ok); err != nil {
+			t.Fatal(err)
+		}
+		return ok
+	}
+
+	// 途中補綁 config、移除 extra
+	id := b.begin(game, map[string]files{"save": {"f": "v2"}})
+	b.bind(config)
+	a.do("DELETE", "/sync-targets/"+extra, nil).want(204)
+	b.base = b.do("POST", "/snapshots/"+id+"/complete", nil).want(200).str("id")
+	if linked(config) || !linked(save) {
+		t.Fatal("complete linked the wrong bindings")
+	}
+	_, got := a.latest(game)
+	wantFiles(t, got, map[string]string{"save/f": "v2", "config/.": "cfg"})
+	url := "/games/" + game + "/snapshots"
+	b.do("POST", url, b.snapshotBody(game, map[string]files{"save": {"f": "v2"}, "config": {".": "default"}})).want(409, "target_link_required")
+
+	// 途中換路徑；途中解除後以原路徑重新綁定；途中明確重設連結
+	b.bind(config, true)
+	for i, change := range []func(){
+		func() { b.do("PUT", "/sync-targets/"+save+"/binding", obj{"localPathHint": "/elsewhere"}).want(200) },
+		func() {
+			b.do("DELETE", "/sync-targets/"+save+"/binding", nil).want(204)
+			b.bind(save)
+		},
+		func() { b.bind(save, false) },
+	} {
+		b.bind(save, true)
+		id = b.begin(game, map[string]files{"save": {"f": "v" + string(rune('3'+i))}, "config": {".": "cfg"}})
+		change()
+		b.base = b.do("POST", "/snapshots/"+id+"/complete", nil).want(200).str("id")
+		if linked(save) {
+			t.Fatalf("change %d: rebound target was linked", i)
+		}
+	}
+
+	// 沒有改變的新綁定照常連結
+	c := e.login("alice", "third")
+	c.base = b.base
+	c.bind(c.target(game, "fresh", "directory"))
+	c.sync(game, map[string]files{"fresh": {"n": "1"}}).want(200)
+	if e.count(`SELECT count(*) FROM target_bindings WHERE device_id = $1 AND linked`, c.device) != 1 {
+		t.Fatal("submitted binding was not linked")
+	}
+}
+
+func TestMissingBlobsAreReportedAndRepaired(t *testing.T) {
+	e := newEnv(t)
+	a, b, game, _ := pair(e)
+	flag := func(id string) bool {
+		t.Helper()
+		return a.do("GET", "/games/"+id, nil).want(200).get("hasMissingBlobs").(bool)
+	}
+	a.sync(game, map[string]files{"save": {"f": "v2"}}).want(200)
+	if flag(game) || flag(a.game("empty")) {
+		t.Fatal("reported missing blobs too early")
+	}
+	// b 的內容已是 v2，但 base 停在舊版；修復不可因此變成衝突
+	saves := map[string]files{"save": {"f": "v2"}}
+	url := "/games/" + game + "/snapshots"
+	for _, damage := range []string{`UPDATE blobs SET missing = true WHERE hash = $1`, `DELETE FROM blobs WHERE hash = $1`} {
+		before, _ := a.latest(game)
+		e.exec(damage, sum("v2"))
+		if !flag(game) {
+			t.Fatalf("not reported after %q", damage)
+		}
+		r := b.do("POST", url, b.snapshotBody(game, saves)).want(201)
+		if n := len(r.get("missingBlobHashes").([]any)); n != 1 {
+			t.Fatalf("%d missing", n)
+		}
+		b.uploadMissing(r, saves)
+		if flag(game) {
+			t.Fatal("still reported after upload")
+		}
+		if r = b.do("POST", "/snapshots/"+r.str("snapshotId")+"/complete", nil).want(200); r.str("baseSnapshotId") != before {
+			t.Fatalf("%s", r.raw)
+		}
+	}
+
+	// b 沒有綁定的目標由其他裝置修復；b 不應為此反覆建立版本
+	config := a.target(game, "config", "file")
+	a.bind(config)
+	a.base, _ = a.latest(game)
+	a.sync(game, map[string]files{"save": {"f": "v2"}, "config": {".": "cfg"}}).want(200)
+	e.exec(`UPDATE blobs SET missing = true WHERE hash = $1`, sum("cfg"))
+	if r := b.do("POST", url, b.snapshotBody(game, saves)).want(200); r.str("snapshotId") != a.base || !flag(game) {
+		t.Fatalf("%s", r.raw)
+	}
+	if n := e.count(`SELECT count(*) FROM conflicts`); n != 0 {
+		t.Fatalf("%d conflicts", n)
+	}
 }
 
 func TestConcurrentCompleteHasOneWinner(t *testing.T) {
@@ -222,6 +395,70 @@ func TestConflictResolution(t *testing.T) {
 	}
 }
 
+// 落選的本地版本釘選後要能在預設歷史中找到並發布，但不可改變原本的衝突與上傳結果。
+func TestRescueConflictLoser(t *testing.T) {
+	e := newEnv(t)
+	a, b, game, _ := pair(e)
+	a.sync(game, map[string]files{"save": {"f": "a2"}}).want(200)
+	saves := map[string]files{"save": {"f": "b2"}}
+	in := b.snapshotBody(game, saves)
+	r := b.do("POST", "/games/"+game+"/snapshots", in).want(201)
+	b.uploadMissing(r, saves)
+	local := r.str("snapshotId")
+	id := b.do("POST", "/snapshots/"+local+"/complete", nil).want(409, "snapshot_conflict").str("error.conflictId")
+
+	// 未解決前釘選不影響衝突的呈現
+	pin := "/snapshots/" + local + "/pin"
+	if r := b.do("PUT", pin, obj{"pinned": true}).want(200); r.str("status") != "conflicted" {
+		t.Fatalf("%s", r.raw)
+	}
+	if got := a.history(game, "conflicted"); !equal(got, []string{local}) {
+		t.Fatalf("conflicted = %v", got)
+	}
+	b.do("PUT", pin, obj{"pinned": false}).want(200)
+	b.do("POST", "/conflicts/"+id+"/resolve", obj{"resolution": "keep_remote", "expectedLatestSnapshotId": a.base}).want(200)
+	if got := a.history(game, "trashed"); !equal(got, []string{local}) {
+		t.Fatalf("trashed = %v", got)
+	}
+
+	r = a.do("PUT", pin, obj{"pinned": true}).want(200)
+	if r.str("status") != "completed" || r.get("purgeAt") != nil {
+		t.Fatalf("%s", r.raw)
+	}
+	e.exec(`UPDATE snapshots SET deleted_at = now() - interval '8 days' WHERE deleted_at IS NOT NULL`)
+	e.cleanup()
+	if got := a.history(game, "completed"); len(got) != 3 || got[0] != local {
+		t.Fatalf("completed = %v", got)
+	}
+	if n := len(a.history(game, "conflicted")) + len(a.history(game, "trashed")); n != 0 {
+		t.Fatalf("listed %d times elsewhere", n)
+	}
+
+	// 衝突紀錄與上傳重試的結果不變
+	if r := b.do("GET", "/conflicts/"+id, nil).want(200); r.str("conflict.resolution") != "keep_remote" || r.str("conflict.localSnapshotId") != local {
+		t.Fatalf("%s", r.raw)
+	}
+	if r := b.do("POST", "/games/"+game+"/snapshots", in).want(200); r.str("status") != "conflicted" {
+		t.Fatalf("%s", r.raw)
+	}
+	if r := b.do("POST", "/snapshots/"+local+"/complete", nil).want(409, "snapshot_conflict"); r.str("error.conflictId") != id {
+		t.Fatalf("%s", r.raw)
+	}
+
+	// 內容可下載，也可發布
+	for _, h := range manifest(a.do("GET", "/snapshots/"+local, nil).want(200), "manifest") {
+		a.do("GET", "/blobs/"+h, nil).want(200)
+	}
+	a.do("POST", "/snapshots/"+local+"/publish", obj{"expectedLatestSnapshotId": a.base}).want(200)
+	_, got := a.latest(game)
+	wantFiles(t, got, map[string]string{"save/f": "b2"})
+
+	// 取消釘選後回到寬限期
+	if r := a.do("PUT", pin, obj{"pinned": false}).want(200); r.str("status") != "conflicted" || r.get("purgeAt") == nil {
+		t.Fatalf("%s", r.raw)
+	}
+}
+
 func (e *env) localSnapshot(conflict string) (id string) {
 	e.db.QueryRow(context.Background(), `SELECT local_snapshot_id FROM conflicts WHERE id = $1`, conflict).Scan(&id)
 	return id
@@ -260,10 +497,22 @@ func TestPublishHistory(t *testing.T) {
 	}
 	b.do("POST", "/snapshots/"+a.base.(string)+"/publish", in).want(409, "latest_changed")
 
+	// 回應遺失後最新版又推進：發布的裝置重送得到原結果，且不改變最新版
+	old := a.base
+	a.base = r.str("id")
+	a.sync(game, map[string]files{"save": {"f": "v3"}, "config": {".": "c"}}).want(200)
+	if again := b.do("POST", "/snapshots/"+v1+"/publish", in).want(200); again.str("id") != r.str("id") {
+		t.Fatal("late retry returned another version")
+	}
+	if latest, _ := a.latest(game); latest != a.base {
+		t.Fatal("late retry moved latest")
+	}
+	a.do("POST", "/snapshots/"+v1+"/publish", in).want(409, "latest_changed") // 其他裝置並未發布過
+	b.do("POST", "/snapshots/"+old.(string)+"/publish", in).want(409, "latest_changed")
+
 	// 目標以相同 key 重建成另一種 kind 後，舊內容不可混入
 	a.do("DELETE", "/sync-targets/"+save, nil).want(204)
 	a.bind(a.target(game, "save", "file"))
-	a.base = r.str("id")
 	a.sync(game, map[string]files{"save": {".": "single"}, "config": {".": "c"}}).want(200)
 	a.do("POST", "/snapshots/"+v1+"/publish", obj{"expectedLatestSnapshotId": a.base}).want(200)
 	_, got = a.latest(game)
@@ -385,14 +634,128 @@ func TestPendingExpiry(t *testing.T) {
 	a.uploadMissing(r, saves) // 有上傳進展就延長期限
 	e.cleanup()
 	a.do("POST", "/snapshots/"+id+"/complete", nil).want(200)
+	a.base = id
 
 	id = a.begin(game, map[string]files{"save": {"f": "abandoned"}})
+	e.exec(`UPDATE snapshots SET expires_at = now() - interval '1 minute' WHERE id = $1`, id)
+	// begin 已完成首次上傳，這裡重送的是既有 blob，也應延長等待它的 pending snapshot
+	if e.count(`SELECT count(*) FROM blobs WHERE hash = $1 AND NOT missing`, sum("abandoned")) != 1 ||
+		e.count(`SELECT count(*) FROM snapshots WHERE id = $1 AND status = 'pending' AND expires_at < now()`, id) != 1 {
+		t.Fatal("setup: blob must already be stored and the snapshot past its deadline")
+	}
+	a.put("abandoned").want(204)
+	e.cleanup()
+	a.do("POST", "/snapshots/"+id+"/complete", nil).want(200)
+	a.base = id
+
+	id = a.begin(game, map[string]files{"save": {"f": "truly-abandoned"}})
 	e.exec(`UPDATE snapshots SET expires_at = now() - interval '1 minute' WHERE id = $1`, id)
 	e.cleanup()
 	a.do("POST", "/snapshots/"+id+"/complete", nil).want(409, "snapshot_already_failed")
 	e.exec(`UPDATE snapshots SET expires_at = now() - interval '2 days' WHERE id = $1`, id)
 	e.cleanup()
 	a.do("GET", "/snapshots/"+id, nil).want(404)
+}
+
+func TestBlobDeletionRetryAndReuploadSafety(t *testing.T) {
+	e := newEnv(t)
+	e.user("alice")
+	c := e.login("alice", "pc")
+	uid := e.userID("alice")
+
+	// 1. 模擬已刪 blobs 列但磁碟檔尚未刪除（記錄在 blob_deletions）
+	orphan := "orphan-blob"
+	orphanHash := sum(orphan)
+	c.put(orphan).want(204)
+	orphanPath := filepath.Join(e.dir, uid, orphanHash[:2], orphanHash)
+	e.exec(`DELETE FROM blobs WHERE user_id = $1 AND hash = $2`, uid, orphanHash)
+	e.exec(`INSERT INTO blob_deletions (user_id, hash) VALUES ($1, $2)`, uid, orphanHash)
+
+	// 掛載標記遺失時，不可刪除檔案也不可清空待刪記錄
+	marker := filepath.Join(e.dir, ".savehub-storage")
+	if err := os.Rename(marker, marker+".bak"); err != nil {
+		t.Fatal(err)
+	}
+	if err := e.Cleanup(context.Background()); err == nil {
+		t.Fatal("cleanup succeeded without mount marker")
+	}
+	if e.count(`SELECT count(*) FROM blob_deletions WHERE hash = $1`, orphanHash) != 1 {
+		t.Fatal("blob_deletions cleared while storage unavailable")
+	}
+	if err := os.Rename(marker+".bak", marker); err != nil {
+		t.Fatal(err)
+	}
+
+	// 掛載恢復後，下次清理應回收殘留檔並清除佇列
+	e.cleanup()
+	if _, err := os.Stat(orphanPath); !os.IsNotExist(err) {
+		t.Fatalf("orphan file still exists: %v", err)
+	}
+	if e.count(`SELECT count(*) FROM blob_deletions WHERE hash = $1`, orphanHash) != 0 {
+		t.Fatal("blob_deletions entry left behind")
+	}
+
+	// 2. 待刪記錄尚未執行前，同一個 hash 重新上傳：必須清除待刪記錄且不可誤刪新檔案
+	reup := "reuploaded-blob"
+	reupHash := sum(reup)
+	c.put(reup).want(204)
+	reupPath := filepath.Join(e.dir, uid, reupHash[:2], reupHash)
+	e.exec(`DELETE FROM blobs WHERE user_id = $1 AND hash = $2`, uid, reupHash)
+	e.exec(`INSERT INTO blob_deletions (user_id, hash) VALUES ($1, $2)`, uid, reupHash)
+	c.put(reup).want(204)
+	if e.count(`SELECT count(*) FROM blob_deletions WHERE hash = $1`, reupHash) != 0 {
+		t.Fatal("reupload did not clear blob_deletions")
+	}
+	e.cleanup()
+	if _, err := os.Stat(reupPath); err != nil {
+		t.Fatalf("reuploaded blob was removed: %v", err)
+	}
+	c.send("GET", "/api/v1/blobs/"+reupHash, nil).want(200)
+}
+
+// 檔案已改名但登記 blobs 失敗：沒有對應列的檔案要能回收，已有對應列的檔案不可刪除。
+func TestUnregisteredBlobFileIsReclaimed(t *testing.T) {
+	e := newEnv(t)
+	e.user("alice")
+	c := e.login("alice", "pc")
+	uid := e.userID("alice")
+	path := func(content string) string {
+		return filepath.Join(e.dir, uid, sum(content)[:2], sum(content))
+	}
+
+	c.put("repaired").want(204)
+	if err := os.Remove(path("repaired")); err != nil {
+		t.Fatal(err)
+	}
+	e.exec(`UPDATE blobs SET missing = true`)
+	e.exec(`ALTER TABLE blobs ADD CONSTRAINT reject_register CHECK (missing)`)
+	for _, content := range []string{"unregistered", "repaired"} {
+		c.put(content).want(500)
+		if _, err := os.Stat(path(content)); err != nil {
+			t.Fatalf("setup: %s was not finalized: %v", content, err)
+		}
+	}
+	if n := e.count(`SELECT count(*) FROM blob_deletions`); n != 2 {
+		t.Fatalf("%d files queued, want 2", n)
+	}
+	e.exec(`ALTER TABLE blobs DROP CONSTRAINT reject_register`)
+
+	e.cleanup()
+	if _, err := os.Stat(path("unregistered")); !os.IsNotExist(err) {
+		t.Fatalf("unregistered file still exists: %v", err)
+	}
+	if _, err := os.Stat(path("repaired")); err != nil {
+		t.Fatalf("file with a blobs row was removed: %v", err)
+	}
+	for _, content := range []string{"unregistered", "repaired"} {
+		c.put(content).want(204)
+	}
+	if n := e.count(`SELECT count(*) FROM blob_deletions`); n != 0 {
+		t.Fatalf("%d queue entries left", n)
+	}
+	e.cleanup()
+	c.send("GET", "/api/v1/blobs/"+sum("unregistered"), nil).want(200)
+	c.send("GET", "/api/v1/blobs/"+sum("repaired"), nil).want(200)
 }
 
 // 清理與建立 snapshot 同時搶同一個 blob：server 說存在的 blob 就必須真的存在。
