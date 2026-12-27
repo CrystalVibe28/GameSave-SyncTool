@@ -159,9 +159,9 @@ use savehub_core::detection::{Detector, DetectionContext, local_existing_binding
 
 1. `let hits = catalog.search(&query);`
 2. 使用者選擇 `CatalogGame` 與其 `profiles` 中的一個 `RuleProfile`。
-3. 使用者透過系統資料夾選擇器選出 **anchor 目錄**：
-   - 對 `anchorPath` 非空的 profile（例如 Cyberpunk），anchor 是該存檔資料夾本身。
-   - 對 `anchorPath == ""` 且 `base == game_root` 的 profile（例如 MV / MZ / VX Ace），anchor 是遊戲根目錄。
+3. 使用者透過系統資料夾選擇器選出目錄，該選哪一層由 `base` 決定：
+   - `base == game_root`（例如 MV / MZ / VX Ace）：一律選**遊戲根目錄**，`preview_anchor` 會接上 `anchorPath`，結果與自動偵測一致。
+   - 其他 `base`（例如 Cyberpunk）：選**存檔基準資料夾本身**，也就是 `anchorPath` 所指的那一層，不會再接上 `anchorPath`。
 4. 呼叫：
 
 ```rust
@@ -169,7 +169,7 @@ let suggestion = detector.preview_anchor(
     &game.id,
     &profile.id,
     context.platform, // 必須是 profile.platforms 允許的平台
-    selected_anchor_dir,
+    selected_dir,
     &existing,
 )?;
 ```
@@ -183,7 +183,7 @@ let suggestion = detector.preview_anchor(
 - `draft.game_name`：預設為 `suggested_name`（商業遊戲為清單名稱，引擎 helper 預設為遊戲根目錄名稱）；長度限制 1..=128 字元且不可含控制字元（與 server `readGameName` 相同上限）。
 - `draft.set_target_selected(key, bool)?`：勾選或取消某個目標。
 - `draft.update_target(key, local_path, include, exclude)?`：立即驗證 glob 語法與限制並更新路徑、patterns；會自動確保 `exclude` 含有預設 `.savehub/**`。`update_target` 不因目前路徑不存在而拒絕編輯（方便使用者先貼路徑或建立資料夾），路徑存在性由 `inspect` 與 `confirm` 檢查。
-- `draft.inspect(&existing) -> Vec<TargetInspection>`：提供 UI 即時顯示每列是否可用、重疊路徑與錯誤訊息。
+- `draft.inspect(&existing) -> Vec<TargetInspection>`：提供 UI 即時顯示每列是否可用、重疊路徑與錯誤訊息（`messages`），並依草稿**目前**的路徑與規則重新統計 `matched_files`、`matched_bytes`、`scan_truncated`。`warnings` 只是提醒（例如沒有符合規則的檔案），不阻擋確認。使用者修改後不可再顯示 `SuggestedTarget` 的舊統計。
 - `draft.confirm(&existing) -> Result<ConfirmedPlan>`：
   - 只把 `selected == true` 的目標放進計劃；未勾選的目標即使路徑不存在或 patterns 尚未修好也不影響確認。
   - **保留預設排除規則**：種子的 `excludePatterns` 是 `[]`（語意為「無額外排除」，不是清掉 server 預設），因此 `from_suggestion`、`update_target` 與 `confirm` 都會在缺少 `.savehub/**`（不分大小寫判斷）時自動補上 `.savehub/**`。這確保 `apply` 呼叫 `api.update_target` 時不會把 server 預設的 `[".savehub/**"]` 覆寫成 `[]`（scanner 本身也永遠忽略 `.savehub`）。若使用者原本就有 100 筆自訂排除且未含 `.savehub/**`，補上後超過 server 100 筆上限會在驗證階段明確報錯，請先減少一筆。
@@ -228,7 +228,7 @@ let suggestion = detector.preview_anchor(
 - `created_target_ids: Vec<String>`：這次在 server 上已建立的 target ID（包含已建立但規則更新或綁定失敗的目標）。
 - `failed_target: Option<FailedTarget>`：失敗當下的 `key`、`local_path`、`remote_target_id`（`create_target` 失敗時為 `None`）。
 - `pending: Vec<String>`：尚未完整套用的 `key`（包含失敗當下那一項）。
-- `source: Error`：原始錯誤。
+- `source: Error`：原始錯誤。`create_game` 或 `create_target` 階段若是網路錯誤或 5xx，請求可能已在 server 生效，此時 `created_game`、`created_target_ids` 不會包含該項目；呼叫端必須標示「結果不明」並重新讀取，不可宣稱沒有變更。
 
 為了安全，**`apply` 不會在失敗時自動刪除已建立的遊戲或遠端目標**。呼叫端應重新載入 `api.targets(game_id)` 與本機 `store.paths(game_id)` 顯示目前真實狀態，讓使用者決定要補綁（例如針對 `remote_target_id` 呼叫 `engine.bind`）或手動刪除未使用的遠端目標後重試。特別注意 `bind_target` 階段若 `engine.bind` 回傳錯誤，有可能是遠端 `api.bind` 已成功但本機 store 寫入失敗，因此重試前務必重新讀取目標與本機綁定狀態。
 
@@ -267,7 +267,7 @@ let suggestion = detector.preview_anchor(
 
 ## 6. 已知限制與驗證狀態
 
-- 已撰寫單元測試原始碼（`catalog.rs`、`detection.rs`、`confirmation.rs` 的 `#[cfg(test)] mod tests`），涵蓋內建資料驗證、版本/未知欄位/危險路徑拒絕、跨平台 glob 子集、搜尋排序、MV/MZ/VX Ace 過濾規則、VDF 次要 Steam 庫 Proton 路徑、symlink 不跟隨、重疊阻擋、計劃竄改偵測、既有 key 不覆寫、衝突遊戲 preflight 不連網，以及確認／更新時保留 `.savehub/**` 預設排除規則。
+- 已撰寫單元測試原始碼（`catalog.rs`、`detection.rs`、`confirmation.rs` 的 `#[cfg(test)] mod tests`），涵蓋內建資料驗證、版本/未知欄位/危險路徑拒絕、跨平台 glob 子集、搜尋排序、MV/MZ/VX Ace 過濾規則、VDF 次要 Steam 庫 Proton 路徑、symlink 不跟隨、重疊阻擋、計劃竄改偵測、既有 key 不覆寫、衝突遊戲 preflight 不連網、手動選遊戲根目錄時接上 `anchorPath`、編輯後重新統計，以及確認／更新時保留 `.savehub/**` 預設排除規則。
 - 撰寫這些模組時**未執行編譯、`cargo test`、lint 或任何測試**，本文件也沒有後續的測試結果；串接 UI 前需先跑 `cargo test -p savehub-core`。
 
 ## 7. 自架伺服器清單正式契約與本機審核
