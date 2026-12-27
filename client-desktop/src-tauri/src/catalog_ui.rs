@@ -15,6 +15,7 @@ use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
+use savehub_core::Error;
 use savehub_core::catalog::{CatalogGame, LocationBase, Platform, RuleProfile};
 use savehub_core::catalog_client::{
     CatalogCache, CatalogCacheScope, CatalogEntriesQuery, CatalogFallbackReason, CatalogSource, CatalogSubmission,
@@ -154,6 +155,8 @@ pub struct ApplyFailureView {
     pub game_id: Option<String>,
     pub created_game: bool,
     pub partial: bool,
+    /// 建立請求已送出但沒有收到明確結果，伺服器可能已建立該項目。
+    pub uncertain: bool,
     pub auto_sync_paused: bool,
     pub applied: Vec<AppliedTarget>,
     pub created_target_ids: Vec<String>,
@@ -673,22 +676,27 @@ fn show_new_game(engine: &Engine, remote: &Mutex<Remote>, game_id: &str) {
     }
 }
 
+/// 寫入請求沒有得到明確的拒絕，伺服器可能已經處理。
+fn outcome_unknown(err: &Error) -> bool {
+    matches!(err, Error::Network(_) | Error::Json(_) | Error::Api { status: 500.., .. })
+}
+
 fn handle_apply_error(
     engine: &Engine,
     wake: &std::sync::mpsc::Sender<Message>,
     err: ApplyError,
 ) -> ApplyFailureView {
     let partial = err.created_game || !err.applied.is_empty() || !err.created_target_ids.is_empty();
-    let mut auto_sync_paused = false;
-    if partial {
-        // 新建遊戲在套用途中失敗時，先暫停自動同步，避免背景同步只上傳部分目標；
-        // 既有遊戲保留原本的自動同步設定，不靜默修改。
-        if err.created_game
-            && let Some(gid) = err.game_id.as_deref()
-            && engine.store.set_options(gid, false, 5).is_ok()
-        {
-            auto_sync_paused = true;
-        }
+    let uncertain =
+        matches!(err.stage, ApplyStage::CreateGame | ApplyStage::CreateTarget) && outcome_unknown(&err.source);
+    // 新建遊戲在套用途中失敗時，先暫停自動同步，避免背景同步只上傳部分目標；
+    // 既有遊戲保留原本的自動同步設定，不靜默修改。
+    let auto_sync_paused = err.created_game
+        && err
+            .game_id
+            .as_deref()
+            .is_some_and(|gid| engine.store.set_options(gid, false, 5).is_ok());
+    if partial || uncertain {
         let _ = wake.send(Message::Refresh);
     }
     ApplyFailureView {
@@ -697,6 +705,7 @@ fn handle_apply_error(
         game_id: err.game_id,
         created_game: err.created_game,
         partial,
+        uncertain,
         auto_sync_paused,
         applied: err.applied,
         created_target_ids: err.created_target_ids,
@@ -722,6 +731,10 @@ pub(crate) async fn catalog_submit_game(app: State<'_, App>, game: CatalogGame) 
         engine.api.submit_catalog_game(&game).map_err(|err| {
             if is_server_unsupported(&err) {
                 "目前連線的伺服器尚未支援遊戲規則投稿（舊版伺服器）。".into()
+            } else if outcome_unknown(&err) {
+                format!(
+                    "沒有收到伺服器的明確回應，投稿可能已經送達。請先重新整理「我的投稿紀錄」確認，再決定是否重送。（{err}）"
+                )
             } else {
                 err.to_string()
             }
@@ -851,6 +864,46 @@ mod tests {
         assert!(!engine.store.game("game-new").unwrap().auto_sync);
         assert_eq!(view.applied.len(), 1);
         assert_eq!(view.pending, vec!["config"]);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn lost_response_on_first_target_is_reported_as_uncertain() {
+        let dir = std::env::temp_dir().join(format!("savehub-catalog-ui-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let store = Store::open(&dir.join("client.db")).unwrap();
+        let api = Api::new("https://127.0.0.1:1".into(), Box::new(DummyTokens));
+        let engine = Engine::new(store, api, Box::new(|| {}));
+        let (tx, rx) = std::sync::mpsc::channel();
+        let failure = |stage, source| ApplyError {
+            stage,
+            game_id: Some("game-1".into()),
+            created_game: false,
+            applied: vec![],
+            created_target_ids: vec![],
+            failed_target: None,
+            pending: vec!["save".into()],
+            source,
+        };
+        let api_error = |status| Error::Api {
+            status,
+            code: "x".into(),
+            message: "x".into(),
+            conflict_id: None,
+        };
+
+        let view = handle_apply_error(&engine, &tx, failure(ApplyStage::CreateTarget, Error::Network("timeout".into())));
+        assert!(!view.partial);
+        assert!(view.uncertain, "請求可能已送達，不可宣稱伺服器沒有變更");
+        assert!(!view.auto_sync_paused);
+        assert!(rx.try_recv().is_ok(), "結果不明時要立即重讀伺服器狀態");
+
+        assert!(handle_apply_error(&engine, &tx, failure(ApplyStage::CreateTarget, api_error(503))).uncertain);
+        // 明確拒絕，或只是讀取階段斷線，都確定沒有建立任何東西
+        assert!(!handle_apply_error(&engine, &tx, failure(ApplyStage::CreateTarget, api_error(409))).uncertain);
+        let listing = failure(ApplyStage::ListExistingTargets, Error::Network("timeout".into()));
+        assert!(!handle_apply_error(&engine, &tx, listing).uncertain);
 
         let _ = std::fs::remove_dir_all(&dir);
     }

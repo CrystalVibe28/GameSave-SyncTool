@@ -246,6 +246,8 @@ export interface ApplyFailureView {
   gameId: string | null;
   createdGame: boolean;
   partial: boolean;
+  /** 建立請求已送出但沒有收到明確結果，伺服器可能已建立該項目。 */
+  uncertain: boolean;
   autoSyncPaused: boolean;
   applied: AppliedTarget[];
   createdTargetIds: string[];

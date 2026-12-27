@@ -589,7 +589,7 @@ function openApplyDialog(
               await hooks.refreshApp();
             } else if (outcome.failure) {
               applyFailure = outcome.failure;
-              if (outcome.failure.partial) {
+              if (outcome.failure.partial || outcome.failure.uncertain) {
                 await hooks.refreshApp();
               }
             } else {
@@ -706,7 +706,7 @@ function openApplyDialog(
               void runInspect();
             },
           },
-          "返回修改草稿",
+          failure.uncertain ? "返回草稿重新檢查" : "返回修改草稿",
         ),
       );
     } else {
@@ -754,7 +754,7 @@ function openApplyDialog(
 
     replaceKeepingFocus(
       body,
-      h("h1", { id: "catalog-apply-title" }, failure.partial ? "只套用了一部分" : "套用失敗"),
+      h("h1", { id: "catalog-apply-title" }, failure.partial ? "只套用了一部分" : failure.uncertain ? "套用結果不明" : "套用失敗"),
       h(
         "div",
         { class: "catalog-banner warn" },
@@ -766,9 +766,11 @@ function openApplyDialog(
               {},
               "系統不會自動刪除已建立的遊戲或目標，也不會覆寫任何存檔。請檢視下方已完成與未完成項目，前往該遊戲補齊或僅針對未建立的目標重新確認。",
             )
-          : failure.stage === "create_game"
-            ? h("p", {}, "本機沒有任何變更。若是連線中斷，伺服器可能已建立同名的空遊戲；重試前請先看左側清單，有的話改選「加入既有遊戲」。")
-            : h("p", {}, "檢查階段就已停止，伺服器與本機都沒有變更。"),
+          : !failure.uncertain
+            ? h("p", {}, "伺服器與本機都沒有變更。")
+            : failure.stage === "create_game"
+              ? h("p", {}, "沒有收到伺服器的明確回應，本機沒有變更，但伺服器可能已建立同名的空遊戲。重試前請先看左側清單，有的話改選「加入既有遊戲」。")
+              : h("p", {}, "沒有收到伺服器的明確回應，本機沒有變更，但伺服器可能已建立下方的目標。返回草稿會重新比對；若顯示已有同名 key，請到該遊戲的「存檔位置」設定。"),
         failure.autoSyncPaused &&
           h("p", {}, "為避免背景同步只上傳部分目標，已先暫停這個新遊戲的自動同步；補齊後可在遊戲設定重新開啟。"),
       ),
@@ -791,7 +793,13 @@ function openApplyDialog(
                 { class: "quiet" },
                 `此目標已在伺服器建立（ID：${failure.failedTarget.remoteTargetId}），但後續規則寫入或本機綁定失敗；請前往該遊戲的「存檔位置」手動設定位置與規則，勿重複建立同名 key。`,
               )
-            : h("p", { class: "quiet" }, "沒有收到伺服器建立此目標的確認。重試時若提示已有同名 key，代表它其實已建立，請到該遊戲的「存檔位置」設定。"),
+            : h(
+                "p",
+                { class: "quiet" },
+                failure.uncertain
+                  ? "沒有收到伺服器建立此目標的確認。重試時若提示已有同名 key，代表它其實已建立，請到該遊戲的「存檔位置」設定。"
+                  : "伺服器拒絕建立此目標。",
+              ),
         ),
       failure.pending.length > 0 &&
         h("p", { class: "quiet" }, `尚未完成的目標 key：${failure.pending.join("、")}`),
