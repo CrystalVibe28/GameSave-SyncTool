@@ -657,6 +657,56 @@ func TestPendingExpiry(t *testing.T) {
 	a.do("GET", "/snapshots/"+id, nil).want(404)
 }
 
+// 清理與上傳延長期限都會鎖定多列 pending，必須依相同順序才不會死結。
+func TestPendingRowsAreLockedInIDOrder(t *testing.T) {
+	e := newEnv(t)
+	a, b, game, _ := pair(e)
+	shared := map[string]files{"save": {"f": "shared"}}
+	first, second := a.begin(game, shared), b.begin(game, shared)
+	if first > second {
+		first, second = second, first
+	}
+	ctx := context.Background()
+	for name, run := range map[string]func() error{
+		"cleanup": func() error { return e.Cleanup(ctx) },
+		"extend": func() error {
+			return e.extendPendingSnapshots(ctx, blobstore.Key{User: e.userID("alice"), Hash: sum("shared")})
+		},
+	} {
+		// 較小的 id 最後更新，實體順序因此與 id 相反；沒有明確排序時會先鎖到 second
+		for _, id := range []string{second, first} {
+			e.exec(`UPDATE snapshots SET status = 'pending', expires_at = now() - interval '1 minute' WHERE id = $1`, id)
+		}
+		tx, err := e.db.Begin(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer tx.Rollback(ctx)
+		var pid int
+		if err := tx.QueryRow(ctx, `SELECT pg_backend_pid() FROM snapshots WHERE id = $1 FOR UPDATE`, first).Scan(&pid); err != nil {
+			t.Fatal(err)
+		}
+		done := make(chan error, 1)
+		go func() { done <- run() }()
+		for i := 0; e.count(`SELECT count(*) FROM pg_stat_activity WHERE $1 = ANY(pg_blocking_pids(pid))`, pid) == 0; i++ {
+			if i == 200 {
+				t.Fatalf("%s: never waited for the first row", name)
+			}
+			time.Sleep(50 * time.Millisecond)
+		}
+		if _, err := tx.Exec(ctx, `SELECT 1 FROM snapshots WHERE id = $1 FOR UPDATE NOWAIT`, second); err != nil {
+			t.Fatalf("%s: second row locked before the first: %v", name, err)
+		}
+		tx.Rollback(ctx)
+		if err := <-done; err != nil {
+			t.Fatalf("%s: %v", name, err)
+		}
+		if got := e.count(`SELECT count(*) FROM snapshots WHERE id IN ($1, $2) AND status = 'pending' AND expires_at < now()`, first, second); got != 0 {
+			t.Fatalf("%s: %d rows left unprocessed", name, got)
+		}
+	}
+}
+
 func TestBlobDeletionRetryAndReuploadSafety(t *testing.T) {
 	e := newEnv(t)
 	e.user("alice")

@@ -110,6 +110,8 @@ private fun SaveHub(model: SaveHubModel) {
           TextButton(onClick = model::cancelBrowser) { Text("取消") }
         } else if (state.conflicts != null) {
           TextButton(onClick = model::conflicts) { Text("重新整理") }
+        } else if (state.historyFiles != null) {
+          TextButton(onClick = { model.listHistoryFiles(state.historyFiles.version) }) { Text("重新整理") }
         } else if (state.versions != null) {
           TextButton(onClick = { model.versions(state.versions.source, state.versions.filter) }) { Text("重新整理") }
         } else if (state.account != null && state.pending == null) {
@@ -128,6 +130,7 @@ private fun SaveHub(model: SaveHubModel) {
           state.account == null -> Login(model)
           state.pending != null -> Recovery(model, state.pending) { picker.launch(Uri.parse(state.pending.root)) }
           state.conflicts != null -> ConflictList(model, state.conflicts)
+          state.historyFiles != null -> HistoryFiles(model, state.historyFiles)
           state.versions != null -> Versions(model, state.versions, checkNotNull(state.game))
           state.folder != null -> Browser(model, state.folder)
           state.game == null -> Games(model, state) {
@@ -573,6 +576,9 @@ private fun Versions(model: SaveHubModel, list: VersionList, game: Game) {
         version.purgeAt?.let { Hint("預計清理　${localTime(it)}") }
         Row(horizontalArrangement = spacing) {
           OutlinedButton(onClick = { model.preview(list.source, version.id) }) { Text("比對本機存檔") }
+          if (!local) {
+            TextButton(onClick = { model.listHistoryFiles(version) }) { Text("選擇檔案還原") }
+          }
           if (trashed) {
             Button(onClick = { model.pin(version, true) }) { Text("釘選救回") }
           } else if (!local) {
@@ -611,33 +617,77 @@ private fun Versions(model: SaveHubModel, list: VersionList, game: Game) {
 }
 
 @Composable
+private fun HistoryFiles(model: SaveHubModel, list: HistoryFileList) {
+  LazyColumn(contentPadding = insets, verticalArrangement = spacing) {
+    item {
+      Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+        Heading("選擇要還原的檔案")
+        Hint("${list.version.device} · ${localTime(list.version.time)}")
+        list.version.savedAt?.let { Hint("存檔時間　${localTime(it)}") }
+        Hint("只會把選定的一個檔案寫回本機。其他檔案、遠端版本和同步基準都不會改變，也不會自動發布。")
+      }
+    }
+    if (list.files.isEmpty()) {
+      item { Panel { Hint("此版本沒有可列出的檔案") } }
+    }
+    items(list.files, key = { "${it.targetKey}/${it.path}" }) { file ->
+      val blocked = snapshotFileBlockReason(list.scan, file)
+      Panel {
+        Heading(file.display)
+        file.modifiedAt?.let { Hint("存檔時間　${localTime(it)}") }
+        Hint("大小　${file.blob.size} 位元組")
+        if (blocked != null) {
+          Text(blocked, color = MaterialTheme.colorScheme.error)
+        } else {
+          Button(onClick = { model.previewFile(file) }) { Text("預覽還原此檔") }
+        }
+      }
+    }
+  }
+}
+
+@Composable
 private fun ConfirmRestore(model: SaveHubModel, plan: RestorePlan) {
   val latest = plan.source == Source.LATEST
+  val single = plan.filePick != null
   val changes = plan.changes
   val added = changes.count { it.old == null }
   val removed = changes.count { it.new == null }
   val overwritten = changes.size - added - removed
   val destructive = removed + overwritten > 0
+  val needsConfirm = if (single) changes.isNotEmpty() else destructive
   val ordered = remember(plan) { changes.sortedBy { it.new != null } }
   var confirmed by remember(plan) { mutableStateOf(false) }
   AlertDialog(
     onDismissRequest = model::back,
-    title = { Text(if (latest) "下載最新版" else "還原至本機") },
+    title = { Text(when {
+      latest -> "下載最新版"
+      single -> "還原單一檔案"
+      else -> "還原至本機"
+    }) },
     text = {
       Column(Modifier.verticalScroll(rememberScrollState()), verticalArrangement = spacing) {
         Heading(plan.scan.game.name)
         Text("${plan.version.device} · ${localTime(plan.version.time)}")
         plan.version.savedAt?.let { Hint("存檔時間　${localTime(it)}") }
         Hint("套用目標　${plan.selected.joinToString("、") { it.target.key }}")
+        plan.filePick?.let { pick ->
+          Hint("選定檔案　${if (pick.path == ".") pick.targetKey else "${pick.targetKey}/${pick.path}"}")
+          Text("只會寫入這一個檔案。其他本機檔案不會被覆寫或移除。")
+        }
         if (plan.source == Source.HISTORY && plan.version.status == "conflicted") {
           Hint("此為衝突版本，僅會套用當時提交且本機已綁定的目標。")
         }
-        if (!latest) Hint("遠端與同步基準都會維持原狀。")
+        if (!latest) Hint("遠端與同步基準都會維持原狀，也不會自動發布。")
         if (latest && !plan.advanceBase) Hint("還有其他目標尚未同步，套用後請再比對一次。")
         if (changes.isEmpty()) {
           Text(if (latest) "內容相同，確認後會記錄同步版本。" else "本機內容已相同，無需還原。")
         } else {
-          Text("新增 $added 個、覆寫 $overwritten 個、移除 $removed 個檔案")
+          Text(if (single) {
+            if (added == 1) "將新增 1 個檔案" else "將覆寫 1 個檔案"
+          } else {
+            "新增 $added 個、覆寫 $overwritten 個、移除 $removed 個檔案"
+          })
           LazyColumn(Modifier.heightIn(max = 180.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
             items(ordered) { change ->
               val action = when {
@@ -648,14 +698,18 @@ private fun ConfirmRestore(model: SaveHubModel, plan: RestorePlan) {
               Hint("$action　${change.location.display}")
             }
           }
-          Hint("請先關閉遊戲。套用前會自動備份，保留最近 5 份。")
+          Hint(if (single) "請先關閉遊戲。套用前會自動備份此目標，保留最近 5 份。"
+            else "請先關閉遊戲。套用前會自動備份，保留最近 5 份。")
           if (removed > 0) {
             Hint("若曾將原排除的檔案重新納入同步規則，而此版本未收錄該檔案，套用時會將其從本機移除，請先核對移除清單。")
           }
-          if (destructive) {
+          if (needsConfirm) {
             Row(verticalAlignment = Alignment.CenterVertically) {
               Checkbox(checked = confirmed, onCheckedChange = { confirmed = it })
-              Text("我確認要取代或移除上述本機存檔", color = MaterialTheme.colorScheme.error)
+              Text(
+                if (single) "我確認只還原上述這一個檔案" else "我確認要取代或移除上述本機存檔",
+                color = MaterialTheme.colorScheme.error
+              )
             }
           }
         }
@@ -663,7 +717,7 @@ private fun ConfirmRestore(model: SaveHubModel, plan: RestorePlan) {
     },
     confirmButton = {
       if (latest || changes.isNotEmpty()) {
-        Button(onClick = { model.restore(plan) }, enabled = !destructive || confirmed) {
+        Button(onClick = { model.restore(plan) }, enabled = !needsConfirm || confirmed) {
           Text(if (latest) "確認同步" else "確認還原")
         }
       } else {

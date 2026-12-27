@@ -9,10 +9,12 @@ x-common: &common
 services:
   caddy:
     <<: *common
-    image: caddy:2-alpine
+    # Caddyfile 的 read_body_idle／write_idle 需 2.11.5 以上；固定完整版本，避免沿用本機舊的 2-alpine 快取而無法啟動
+    image: caddy:2.11.9-alpine
     environment:
       CADDY_SITE_ADDRESS: ${CADDY_SITE_ADDRESS:-http://localhost}
       TRUSTED_PROXIES: ${TRUSTED_PROXIES:-127.0.0.1/32}
+      CLIENT_IP_HEADERS: ${CLIENT_IP_HEADERS:-CF-Connecting-IP}
     ports:
       - "${HTTP_PORT:-80}:80"
       - "${HTTPS_PORT:-443}:443"
@@ -36,6 +38,7 @@ services:
 
   savehub-api:
     <<: *common
+    image: ${SAVEHUB_API_IMAGE:-savehub-api:local}
     build:
       context: ../server
     user: "${PUID:-1000}:${PGID:-1000}"
@@ -50,6 +53,12 @@ services:
       MAX_BLOB_BYTES: ${MAX_BLOB_BYTES:-}
       MIN_FREE_BYTES: ${MIN_FREE_BYTES:-}
       PURGE_GRACE_DAYS: ${PURGE_GRACE_DAYS:-}
+      INTEGRITY_CHECK_INTERVAL: ${INTEGRITY_CHECK_INTERVAL:-}
+      ALERT_WEBHOOK_URL: ${ALERT_WEBHOOK_URL:-}
+      ALERT_WEBHOOK_TOKEN: ${ALERT_WEBHOOK_TOKEN:-}
+      ALERT_COOLDOWN: ${ALERT_COOLDOWN:-}
+      ALERT_TIMEOUT: ${ALERT_TIMEOUT:-}
+      METRICS_ADDR: ${METRICS_ADDR:-}
       BLOB_DIR: /data/blobs
     # 必須長於 API 等待傳輸結束的 30 秒
     stop_grace_period: 40s
@@ -61,7 +70,7 @@ services:
 
   postgres:
     <<: *common
-    image: postgres:18-alpine
+    image: ${POSTGRES_IMAGE:-postgres:18-alpine}
     environment:
       POSTGRES_DB: savehub
       POSTGRES_USER: savehub
@@ -78,4 +87,6 @@ services:
 volumes:
   caddy_data:
   postgres_data:
+    # 預設維持原本的 <專案名>_postgres_data；大版本升級設 POSTGRES_VOLUME 時改用完整指定的新 volume 名稱
+    name: ${POSTGRES_VOLUME:-${COMPOSE_PROJECT_NAME:-deploy}_postgres_data}
   blob_data:
