@@ -47,6 +47,7 @@ func run(ctx context.Context, args []string) error {
 		cmd, args = args[0], args[1:]
 	}
 	isUser := cmd == "user" && len(args) == 2 && (args[0] == "create" || args[0] == "reset-password")
+	isCatalog := cmd == "catalog"
 	flags := flag.NewFlagSet(cmd, flag.ContinueOnError)
 	checksum := flags.Bool("checksum", false, "重算每個檔案的 SHA-256")
 	if cmd == "verify" {
@@ -55,7 +56,7 @@ func run(ctx context.Context, args []string) error {
 		}
 		args = flags.Args()
 	}
-	if !isUser && (len(args) > 0 || (cmd != "serve" && cmd != "migrate" && cmd != "verify")) {
+	if !isUser && !isCatalog && (len(args) > 0 || (cmd != "serve" && cmd != "migrate" && cmd != "verify")) {
 		return errors.New(usage)
 	}
 
@@ -87,6 +88,9 @@ func run(ctx context.Context, args []string) error {
 			fmt.Printf("使用者：%s\n密碼：%s\n", args[1], password)
 		}
 		return err
+	}
+	if isCatalog {
+		return srv.RunCatalogAdmin(ctx, args, os.Stdin, os.Stdout)
 	}
 	if err := server.AttachStorage(ctx, db, blobs); err != nil {
 		return err

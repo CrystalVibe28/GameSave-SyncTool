@@ -157,10 +157,19 @@ func (s *Server) catalogAdminShow(ctx context.Context, args []string, out io.Wri
 		JOIN game_catalog_submissions s ON s.user_id = u.id WHERE s.id = $1`, id).Scan(&username); err != nil {
 		return err
 	}
+	var existingVersion *int
+	var v int
+	err = s.db.QueryRow(ctx, `SELECT version FROM game_catalog_entries WHERE slug = $1`, list[0].Game.ID).Scan(&v)
+	if err == nil {
+		existingVersion = &v
+	} else if !errors.Is(err, pgx.ErrNoRows) {
+		return err
+	}
 	b, err := marshalCatalogIndent(struct {
-		Username   string             `json:"username"`
-		Submission catalogSubmission `json:"submission"`
-	}{username, list[0]})
+		Username             string             `json:"username"`
+		ExistingEntryVersion *int               `json:"existingEntryVersion"`
+		Submission           catalogSubmission `json:"submission"`
+	}{username, existingVersion, list[0]})
 	if err != nil {
 		return err
 	}
@@ -208,7 +217,7 @@ func (s *Server) catalogAdminApprove(ctx context.Context, args []string, out io.
 		if err := validateCatalogGame(&game); err != nil {
 			return fmt.Errorf("投稿內容不符合規則格式，無法核准：%w", err)
 		}
-		entryID, outcome, err = upsertCatalogEntry(ctx, tx, game)
+		entryID, outcome, err = upsertCatalogEntry(ctx, tx, game, "update")
 		if err != nil {
 			return err
 		}
@@ -278,12 +287,19 @@ func (s *Server) catalogAdminReject(ctx context.Context, args []string, out io.W
 }
 
 func (s *Server) catalogAdminImport(ctx context.Context, args []string, in io.Reader, out io.Writer) error {
-	pos, _, err := parseCatalogValueFlags(args)
+	pos, flags, err := parseCatalogValueFlags(args, "on-conflict")
 	if err != nil {
 		return err
 	}
 	if len(pos) != 1 {
 		return errors.New("catalog import 需要一個 Catalog JSON 檔案路徑（或 - 表示 stdin）")
+	}
+	onConflict := "update"
+	if v, ok := flags["on-conflict"]; ok {
+		onConflict = v
+	}
+	if onConflict != "update" && onConflict != "skip" && onConflict != "error" {
+		return errors.New("--on-conflict 必須為 update、skip 或 error")
 	}
 	var data []byte
 	if pos[0] == "-" {
@@ -334,10 +350,10 @@ func (s *Server) catalogAdminImport(ctx context.Context, args []string, in io.Re
 		seenIDs[b.Games[i].ID] = true
 	}
 
-	var inserted, updated, unchanged int
+	var inserted, updated, unchanged, skipped int
 	err = s.tx(ctx, func(tx pgx.Tx) error {
 		for _, game := range b.Games {
-			_, outcome, err := upsertCatalogEntry(ctx, tx, game)
+			_, outcome, err := upsertCatalogEntry(ctx, tx, game, onConflict)
 			if err != nil {
 				return err
 			}
@@ -346,6 +362,8 @@ func (s *Server) catalogAdminImport(ctx context.Context, args []string, in io.Re
 				inserted++
 			case "updated":
 				updated++
+			case "skipped":
+				skipped++
 			default:
 				unchanged++
 			}
@@ -359,8 +377,10 @@ func (s *Server) catalogAdminImport(ctx context.Context, args []string, in io.Re
 	if err != nil {
 		return fmt.Errorf("匯入失敗（已整批回滾）：%w", err)
 	}
-	slog.Info("audit", "event", "game_catalog_imported", "inserted", inserted, "updated", updated, "unchanged", unchanged)
-	fmt.Fprintf(out, "匯入完成：新增 %d 筆、更新 %d 筆、未變更 %d 筆\n", inserted, updated, unchanged)
+	slog.Info("audit", "event", "game_catalog_imported", "on_conflict", onConflict,
+		"inserted", inserted, "updated", updated, "unchanged", unchanged, "skipped", skipped)
+	fmt.Fprintf(out, "匯入完成（on-conflict=%s）：新增 %d 筆、更新 %d 筆、未變更 %d 筆、略過衝突 %d 筆\n",
+		onConflict, inserted, updated, unchanged, skipped)
 	return nil
 }
 
@@ -418,6 +438,8 @@ func catalogOutcomeText(outcome string) string {
 		return "新增"
 	case "updated":
 		return "更新"
+	case "skipped":
+		return "略過衝突"
 	default:
 		return "未變更"
 	}
