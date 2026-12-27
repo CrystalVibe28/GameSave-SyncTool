@@ -314,7 +314,7 @@ let detector = Detector::new(&catalog)?;
 ## 8. 整合注意事項
 
 1. **種子有兩份**：`server/internal/server/seed/game-catalog.json` 必須與 `crates/savehub-core/data/game-catalog.json` 逐位元組相同（Go 無法嵌入 module 外的檔案）。`TestCatalogSeedMatchesRust` 會比對兩者；本分支還沒有 Rust 那份，因此目前會略過該比對，合入 `t3/game-catalog-detection` 後自動生效。更新種子時兩份一起改，並遞增檔內 `revision`，否則既有安裝不會補入新規則。
-2. **與 `t3/game-catalog-detection` 合併**：`AGENTS.md`、`docs/README.md`、`plan/04-domain/game-detection-rules.md`、`plan/07-decisions/confirmed-decisions.md` 兩邊都有修改，會有文字衝突。決策內容以 ADR-018 與本文件為準（匯入即審核、沒有 HTTP 管理端點）。
+2. **與 `t3/game-catalog-detection` 合併**：`docs/README.md` 與 `plan/07-decisions/confirmed-decisions.md` 會有文字衝突，兩邊都保留即可；該分支寫「匯入後先待審、再由管理員批准」的句子，請依 ADR-018 改為匯入即審核。
 3. **migration 編號**：`Migrate` 依檔名套用尚未執行的檔案，因此 `0004`–`0011` 的分支比本分支晚合入也能正常套用。已套用 `0012` 的資料庫不可再用不含它的舊版程式啟動。曾以本分支較早的 commit 建立的測試資料庫需重建，因為 `0012` 在合入前仍有修改。
 4. **Client 尚未串接**：Rust `api.rs`、Windows、CLI 與 Android 都還沒有呼叫這些端點。
 5. **尚未執行任何驗證**：依任務限制，本分支沒有編譯、執行測試或跑 OpenAPI 驗證器。合回 `master` 前需執行 `go vet ./...` 與 `go test ./...`（須設定 `TEST_DATABASE_URL`）。
