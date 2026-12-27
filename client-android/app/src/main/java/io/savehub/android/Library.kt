@@ -273,8 +273,23 @@ class Library(context: Context, val account: Account, private val api: Api) {
       }
     } catch (e: ApiError) {
       // 明確拒絕時作業記錄已清除，後續依伺服器現況重新比對。
+      // 遊戲軟刪除造成的 404 會保留 pending，必須把錯誤交回呼叫端。
       if (!isFinal(e)) throw e
+      val leftover = dao.upload(gameId)
+      if (leftover?.pendingSnapshot != null || leftover?.pendingCreateDigest != null) throw e
     }
+  }
+
+  // 404 時先確認遊戲仍在且未刪除，才可把 pending 當成已失效。軟刪除期間必須保留原請求。
+  private fun confirmLiveGameOrKeepPending(gameId: String, error: ApiError) {
+    if (error.status != 404) return
+    val game = try {
+      api.json("GET", "/games/$gameId")
+    } catch (lookup: ApiError) {
+      if (lookup.status == 404) throw error
+      throw lookup
+    }
+    if (!liveGameAllowsClearingPending(game, gameId)) throw error
   }
 
   // state 必須已記下 body 的摘要。伺服器會先依 operationId 回傳原結果，因此首次送出與重送走同一流程。
@@ -285,7 +300,7 @@ class Library(context: Context, val account: Account, private val api: Api) {
     } catch (e: ApiError) {
       if (isFinal(e)) {
         // 遊戲可能只是暫時刪除，還原後仍須確認原請求。
-        if (e.status == 404) api.json("GET", "/games/$gameId")
+        confirmLiveGameOrKeepPending(gameId, e)
         dao.saveUpload(state.settled(linkingIds = state.linkingIds))
       }
       throw e
@@ -310,7 +325,7 @@ class Library(context: Context, val account: Account, private val api: Api) {
       api.json("POST", "/snapshots/$snapshot/complete")
     } catch (e: ApiError) {
       if (isFinal(e)) {
-        if (e.status == 404) api.json("GET", "/games/${state.gameId}")
+        confirmLiveGameOrKeepPending(state.gameId, e)
         dao.saveUpload(state.settled(linkingIds = state.linkingIds.takeIf { e.code != "snapshot_conflict" }))
       }
       throw e
@@ -469,3 +484,6 @@ class Library(context: Context, val account: Account, private val api: Api) {
     }
   }
 }
+
+internal fun liveGameAllowsClearingPending(game: JSONObject, gameId: String) =
+  game.optString("id") == gameId && game.optNullableString("deletedAt") == null

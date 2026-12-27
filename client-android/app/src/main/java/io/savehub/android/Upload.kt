@@ -177,8 +177,11 @@ class Upload(private val library: Library, private val api: Api, private val doc
       "conflicted" -> throw ApiError(409, "snapshot_conflict", "兩個版本都已保存，請先處理同步衝突")
     }
     val hashes = created.getJSONArray("missingBlobHashes")
-    val missing = List(hashes.length()) { i ->
-      checkNotNull(blobs[hashes.getString(i)]) { "伺服器缺少本機未同步的檔案，無法完成上傳" }
+    val missingHashes = List(hashes.length()) { hashes.getString(it) }
+    val missing = missingLocalUploads(missingHashes, blobs)
+    if (missing == null) {
+      abandonMissingRemoteBlobs(game.id, created.getString("snapshotId"))
+      error("伺服器缺少這台裝置沒有的檔案，請讓持有這些檔案的裝置補傳")
     }
     val limit = created.getLong("maxUploadBytes").coerceAtMost(2L * 1024 * 1024)
     check(limit > 0)
@@ -190,8 +193,20 @@ class Upload(private val library: Library, private val api: Api, private val doc
     library.complete(ready)
   }
 
+  private fun abandonMissingRemoteBlobs(gameId: String, snapshotId: String) {
+    try {
+      api.json("POST", "/snapshots/$snapshotId/fail")
+    } catch (_: Exception) {
+      // 通知失敗時仍保留原基準；未確認的 complete 不可在這裡清掉。
+    }
+    val state = dao.upload(gameId) ?: return
+    if (state.pendingSnapshot != null) return
+    dao.saveUpload(state.settled(linkingIds = state.linkingIds))
+  }
+
   private fun transfer(entry: Entry, limit: Long) {
     var conflicts = 0
+    var progressed = false
     while (true) {
       var offset = api.offset(entry.hash, entry.size) ?: return
       check(offset == 0L || offset in 1 until entry.size) { "伺服器續傳位置異常" }
@@ -210,10 +225,16 @@ class Upload(private val library: Library, private val api: Api, private val doc
             stream.readFully(chunk)
             if (api.putBlob(entry.hash, chunk, offset, entry.size)) return
             offset += chunk.size
+            progressed = true
+            conflicts = 0
           } while (offset < entry.size)
         }
         error("伺服器未確認檔案上傳完成")
       } catch (e: ApiError) {
+        if (progressed) {
+          conflicts = 0
+          progressed = false
+        }
         val retryable = e.status == 409 &&
           (e.code == "upload_offset_mismatch" || e.code == "upload_in_progress")
         if (!retryable || ++conflicts > MAX_UPLOAD_CONFLICT_RETRIES) throw e
@@ -229,3 +250,11 @@ class Upload(private val library: Library, private val api: Api, private val doc
     }
   }
 }
+
+internal fun missingLocalUploads(missingHashes: List<String>, blobs: Map<String, Entry>): List<Entry>? {
+  val missing = missingHashes.map { blobs[it] }
+  return if (missing.any { it == null }) null else missing.filterNotNull()
+}
+
+internal fun uploadConflictRetriesAfterProgress(conflicts: Int, progressed: Boolean) =
+  if (progressed) 0 else conflicts
