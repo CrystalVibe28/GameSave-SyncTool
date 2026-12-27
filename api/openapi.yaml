@@ -1035,7 +1035,8 @@ paths:
         以指定 snapshot 的內容建立新的最新版，其他裝置會跟進。不需重傳 blob，原 snapshot 不變。
         該 snapshot 當時還沒有的同步目標沿用目前最新版的內容；已從遊戲移除的目標不會恢復。
 
-        同一裝置以相同參數重送時，若前一次已成功則回傳同一個結果，即使最新版之後又推進。
+        以相同參數重送時，若前一次發布的結果仍是最新版，任何裝置都會得到同一個結果。
+        最新版之後又推進時，只有原本發布的裝置會得到原結果，其他裝置回 `latest_changed`。
         因此回傳的版本不一定仍是最新版，client 應重新取得 `Game.latest`。
       parameters:
         - $ref: "#/components/parameters/SnapshotId"
@@ -2061,7 +2062,9 @@ components:
           properties:
             targetKeys:
               type: array
-              description: 此 snapshot 涵蓋的目標；conflicted 只含該裝置提交的目標
+              description: |
+                此 snapshot 涵蓋的目標；conflicted 只含該裝置提交的目標。
+                落選版本釘選救回後雖回報為 `completed`，仍只含當時提交的目標，還原時不可把未列出的目標視為已清空。
               items:
                 $ref: "#/components/schemas/SyncTargetKey"
             manifest:
