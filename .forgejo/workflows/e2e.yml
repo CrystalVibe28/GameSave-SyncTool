@@ -57,6 +57,7 @@ jobs:
       - name: 執行 Rust 同步 E2E
         run: |
           set -eu
+          set -o pipefail
           test -n "${SAVEHUB_TEST_URL}"
           ~/.cargo/bin/cargo test -p savehub-core --locked -- --nocapture 2>&1 | tee /tmp/savehub-e2e.log
           if grep -F "未設定 SAVEHUB_TEST_URL，略過" /tmp/savehub-e2e.log; then
