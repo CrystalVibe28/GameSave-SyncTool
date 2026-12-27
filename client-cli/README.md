@@ -75,7 +75,8 @@ savehub watch ["Hollow Knight"...] [--interval 5] [--debounce 10] [--poll 60] [-
 ## 安全確認與退出碼
 
 - **清空保護**：本機目標為空而遠端仍有檔案時，核心回傳綁定當下本機與遠端狀態的確認 `token`；禁止無條件布林 `--confirm-empty`，須改用 `--recover-remote` 安全取回或明確提供 `--confirm-empty-token <TOKEN>`。
-- **中斷復原（`Interrupted`）**：替換存檔途中中斷且事後又有檔案變動時，核心會暫停該遊戲同步並回報 `backup_id`；CLI 會顯示差異並要求明確選擇 `--interrupted restore`（改回中斷前備份／伺服器最新版）或 `--interrupted keep`（確認沿用目前存檔繼續同步）。
+- **中斷復原（`Interrupted`）**：替換存檔途中中斷且事後又有檔案變動時，核心會暫停該遊戲同步並回報 `backup_id`；CLI 會顯示差異並要求明確選擇 `--interrupted restore`（改回中斷前備份／伺服器最新版）或 `--interrupted keep`（確認沿用目前存檔繼續同步）。若同時沒有中斷前備份與伺服器最新版，CLI 會以 `Engine::preview_current` 列出目前本機檔案供使用者確認後再呼叫 `keep_interrupted`。
+- **遠端缺檔補傳（`MissingBlobs`）**：`app.rs` 與 `watch.rs` 皆已相容 `Status::MissingBlobs` 與 `Game.has_missing_blobs` 輪詢標記，偵測到缺檔時會提示使用者於保有完整檔案的裝置執行同步補傳，並於前景 `watch` 避免重複洗版。
 - **退出碼**：`0` 成功、`1` 一般錯誤、`2` 參數錯誤、`3` 需使用者選擇或確認、`4` 離線／網路失敗、`5` 未登入或憑證失效。
 
 ## 後期 Linux Daemon（`savehubd`）交界
