@@ -103,6 +103,8 @@ function statusText(g: Game): string {
       return "需要選擇存檔";
     case "confirmEmpty":
       return "需要確認";
+    case "missingBlobs":
+      return "遠端缺檔待補";
     case "error":
       return "同步失敗";
   }
@@ -151,6 +153,8 @@ function statusPanel(g: Game, s: Status | null): (Node | string)[] {
         button("清空伺服器上的存檔", () => confirmEmpty(g)),
         button("從伺服器取回", () => backToLatest(g, s.keys), { class: "primary" }),
       );
+    case "missingBlobs":
+      return line("伺服器缺少部分存檔", s.message, button("重新檢查並補傳", () => api.sync(g.id), { class: "primary" }));
     case "error":
       return line("同步失敗", s.message, button("再試一次", () => api.sync(g.id), { class: "primary" }));
     default: {

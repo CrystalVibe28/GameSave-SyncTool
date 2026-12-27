@@ -19,6 +19,7 @@ export type Status =
   | { state: "offline"; pending: boolean }
   | { state: "conflict"; conflictId: string }
   | { state: "choose" | "confirmEmpty"; keys: string[] }
+  | { state: "missingBlobs"; message: string }
   | { state: "error"; message: string };
 
 export interface Game {
@@ -27,6 +28,7 @@ export interface Game {
   configVersion: number;
   latest: Summary | null;
   openConflictCount: number;
+  hasMissingBlobs?: boolean;
   status: Status | null;
   autoSync: boolean;
   backupKeep: number;

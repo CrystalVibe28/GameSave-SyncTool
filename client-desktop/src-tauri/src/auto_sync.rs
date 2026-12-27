@@ -39,7 +39,8 @@ pub struct Remote {
     pub error: Option<String>,
 }
 
-type Marker = (Option<String>, i64, i64);
+/// 缺檔旗標也放進標記：最新版 id 不變但開始或停止缺檔時都要重新觸發檢查。
+type Marker = (Option<String>, i64, i64, bool);
 
 struct Last {
     marker: Marker,
@@ -52,6 +53,7 @@ fn marker(game: &Game) -> Marker {
         game.latest.as_ref().map(|s| s.id.clone()),
         game.config_version,
         game.open_conflict_count,
+        game.has_missing_blobs,
     )
 }
 
@@ -229,5 +231,20 @@ mod tests {
         assert_eq!(owner("/s/a.cfg"), Some("file"));
         assert_eq!(owner("/s/b.cfg"), None);
         assert_eq!(owner("/s/save/.savehub/staging/x"), None);
+    }
+
+    #[test]
+    fn missing_blob_flag_change_updates_marker() {
+        let game = |missing: bool| Game {
+            id: "g1".into(),
+            name: "game".into(),
+            config_version: 1,
+            latest: None,
+            open_conflict_count: 0,
+            has_missing_blobs: missing,
+            deleted_at: None,
+        };
+        assert_ne!(marker(&game(false)), marker(&game(true)));
+        assert_eq!(marker(&game(true)), marker(&game(true)));
     }
 }
