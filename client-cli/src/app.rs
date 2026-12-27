@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 
 use savehub_core::Error as CoreError;
 use savehub_core::api::{Api, Conflict, Game, Retention, Snapshot, Summary, SyncTarget, normalize_server};
-use savehub_core::engine::{ConflictView, Engine, FileSource, Source, Status};
+use savehub_core::engine::{ConflictView, Engine, FileSource, Preview, Source, Status};
 use savehub_core::manifest::Files;
 use savehub_core::scanner::Kind;
 use savehub_core::store::Store;
@@ -2048,16 +2048,27 @@ fn cmd_restore(
         Some(file) => ctx.engine.preview_file(&game.id, file)?,
         None => ctx.engine.preview(&game.id, &source)?,
     };
+    // 整版還原只套用「已綁定且來源版本有涵蓋」的目標。預覽是空的代表什麼都不會換，
+    // 若仍呼叫 restore，核心會把遊戲設成 Held，看起來卻像還原成功。
+    let uncovered = if file.is_none() {
+        let bound = bound_target_keys(ctx, &game.id)?;
+        refuse_empty_restore_preview(&preview, &bound)?;
+        uncovered_restore_targets(&preview, &bound)
+    } else {
+        Vec::new()
+    };
     if dry_run {
         if ctx.global.json {
             return ui::print_json(&json!({
                 "gameId": game.id,
                 "dryRun": true,
                 "preview": preview,
+                "uncoveredTargetKeys": uncovered,
             }));
         }
         println!("預覽還原 {label} 到遊戲「{}」（--dry-run，不會寫入磁碟）：", game.name);
         ui::print_diff(&preview.targets);
+        print_uncovered_restore_targets(&uncovered);
         return Ok(());
     }
 
@@ -2079,6 +2090,7 @@ fn cmd_restore(
         println!("即將還原 {label} 到遊戲「{}」：", game.name);
         println!("（預設僅影響本機，替換前會自動備份目前本機存檔）");
         ui::print_diff(&preview.targets);
+        print_uncovered_restore_targets(&uncovered);
     }
 
     if !ui::confirm("確認執行本機還原？", ctx.global.yes)? {
@@ -2148,6 +2160,7 @@ fn cmd_restore(
             "restored": true,
             "published": published,
             "status": final_status,
+            "uncoveredTargetKeys": uncovered,
         }))
     } else {
         if !published && final_status == Status::Held && game.is_archived() {
@@ -2160,6 +2173,57 @@ fn cmd_restore(
         }
         Ok(())
     }
+}
+
+/// 本裝置已綁定的同步目標 key。離線時仍可從本機資料庫讀出，不必先問伺服器。
+fn bound_target_keys(ctx: &AppContext, game_id: &str) -> Result<Vec<String>, CliError> {
+    let mut keys = Vec::new();
+    for row in ctx.engine.store.paths(game_id)? {
+        let target: SyncTarget = serde_json::from_str(&row.target).map_err(CoreError::from)?;
+        keys.push(target.key);
+    }
+    keys.sort();
+    keys.dedup();
+    Ok(keys)
+}
+
+/// 預覽沒有任何可套用目標時必須拒絕，`--dry-run` 與 `--yes` 也不能當成成功。
+fn refuse_empty_restore_preview(preview: &Preview, bound: &[String]) -> Result<(), CliError> {
+    if !preview.targets.is_empty() {
+        return Ok(());
+    }
+    let reason = if bound.is_empty() {
+        "這台裝置尚未綁定任何同步目標，沒有可還原的檔案".to_string()
+    } else {
+        format!(
+            "這個版本沒有涵蓋本機已綁定的同步目標「{}」，沒有可還原的檔案",
+            bound.join("」「")
+        )
+    };
+    Err(CliError::action_required(format!(
+        "{reason}。不會寫入磁碟，也不會進入 Held"
+    )))
+}
+
+fn uncovered_restore_targets(preview: &Preview, bound: &[String]) -> Vec<String> {
+    bound
+        .iter()
+        .filter(|key| !preview.targets.contains_key(*key))
+        .cloned()
+        .collect()
+}
+
+fn print_uncovered_restore_targets(uncovered: &[String]) {
+    if uncovered.is_empty() {
+        return;
+    }
+    println!(
+        "{}",
+        ui::warn_badge(&format!(
+            "注意：這個版本不含目前的同步目標「{}」，這些位置不會被還原",
+            uncovered.join("」「")
+        ))
+    );
 }
 
 /// 取得版本並確認屬於這款遊戲；整版還原時核心不檢查，貼錯 ID 會換成別款遊戲的存檔。
@@ -2814,6 +2878,31 @@ mod tests {
         assert_eq!(restore_applied(&Status::Conflict { conflict_id: "c1".into() }), Some(true));
         assert_eq!(restore_applied(&Status::Offline { pending: true }), None);
         assert_eq!(restore_applied(&Status::Error { message: "x".into() }), None);
+    }
+
+    #[test]
+    fn empty_restore_preview_is_rejected_and_partial_versions_list_uncovered_targets() {
+        let empty = Preview {
+            token: "t".into(),
+            targets: BTreeMap::new(),
+        };
+        let unbound = refuse_empty_restore_preview(&empty, &[]).unwrap_err();
+        assert_eq!(unbound.code, crate::cli::exit_code::ACTION_REQUIRED);
+        assert!(unbound.message.contains("尚未綁定"));
+        let missing = refuse_empty_restore_preview(&empty, &["save".into()]).unwrap_err();
+        assert!(missing.message.contains("save"));
+        assert!(missing.message.contains("Held"));
+
+        let mut targets = BTreeMap::new();
+        targets.insert("save".into(), savehub_core::manifest::Diff::default());
+        let partial = Preview {
+            token: "t".into(),
+            targets,
+        };
+        let bound = vec!["config".into(), "save".into()];
+        refuse_empty_restore_preview(&partial, &bound).unwrap();
+        assert_eq!(uncovered_restore_targets(&partial, &bound), vec!["config".to_string()]);
+        assert!(uncovered_restore_targets(&partial, &["save".into()]).is_empty());
     }
 
     #[test]
