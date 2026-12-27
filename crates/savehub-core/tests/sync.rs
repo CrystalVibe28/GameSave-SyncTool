@@ -966,10 +966,11 @@ fn old_database_gains_new_columns() {
         .unwrap()
         .execute_batch(
             "INSERT INTO games (id) VALUES ('g'); ALTER TABLE games DROP COLUMN config_version;
-            ALTER TABLE games DROP COLUMN publishing",
+            ALTER TABLE games DROP COLUMN publishing; ALTER TABLE games DROP COLUMN awaiting_start",
         )
         .unwrap();
     let store = Store::open(&path).unwrap();
+    assert!(!store.game("g").unwrap().awaiting_start, "既有遊戲不可因升級而停止同步");
     assert_eq!(store.game("g").unwrap().config_version, None);
     store.set_config_version("g", 2).unwrap();
     assert_eq!(store.game("g").unwrap().config_version, Some(2));
