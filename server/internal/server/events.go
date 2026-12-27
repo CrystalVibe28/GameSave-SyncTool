@@ -18,7 +18,7 @@ const (
 	maxSubscribers     = 256
 	maxUserSubscribers = 16
 	maxPendingEvents   = 64               // 每條連線尚未送出的提示數；超過就合併成一次 resync
-	eventHeartbeat     = 30 * time.Second // 須短於 Cloudflare 中斷閒置連線的 100 秒
+	eventHeartbeat     = 30 * time.Second // 避免 Cloudflare 等代理中斷閒置連線
 	eventTimeout       = 10 * time.Second // 每次 ping 或寫入的上限，跟不上的 client 會被斷線
 	relistenDelay      = 5 * time.Second
 )
