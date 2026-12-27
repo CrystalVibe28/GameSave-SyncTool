@@ -638,7 +638,11 @@ func TestPendingExpiry(t *testing.T) {
 
 	id = a.begin(game, map[string]files{"save": {"f": "abandoned"}})
 	e.exec(`UPDATE snapshots SET expires_at = now() - interval '1 minute' WHERE id = $1`, id)
-	// 重送已存在的 blob 也應延長等待它的 pending snapshot
+	// begin 已完成首次上傳，這裡重送的是既有 blob，也應延長等待它的 pending snapshot
+	if e.count(`SELECT count(*) FROM blobs WHERE hash = $1 AND NOT missing`, sum("abandoned")) != 1 ||
+		e.count(`SELECT count(*) FROM snapshots WHERE id = $1 AND status = 'pending' AND expires_at < now()`, id) != 1 {
+		t.Fatal("setup: blob must already be stored and the snapshot past its deadline")
+	}
 	a.put("abandoned").want(204)
 	e.cleanup()
 	a.do("POST", "/snapshots/"+id+"/complete", nil).want(200)
