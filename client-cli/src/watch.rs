@@ -867,6 +867,7 @@ mod tests {
             open_conflict_count: 0,
             has_missing_blobs,
             deleted_at: None,
+            archived_at: None,
         };
         assert_ne!(remote_marker(&make(false)), remote_marker(&make(true)));
         assert_eq!(remote_marker(&make(true)), remote_marker(&make(true)));

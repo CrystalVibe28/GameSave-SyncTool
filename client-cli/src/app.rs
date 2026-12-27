@@ -1756,18 +1756,16 @@ fn cmd_history(ctx: &AppContext, game_query: &str, start_page: u32, all_pages: b
 
     let mut page = start_page;
     let mut snapshots = Vec::new();
-    let mut last_meta: Option<PaginationMeta> = None;
-    loop {
+    let last_meta = loop {
         let value = ctx.engine.api.snapshots(&game.id, page)?;
         let parsed: SnapshotListPage = serde_json::from_value(value).map_err(CoreError::from)?;
         let total_pages = parsed.meta.total_pages;
         snapshots.extend(parsed.snapshots);
-        last_meta = Some(parsed.meta);
         if !all_pages || page >= total_pages {
-            break;
+            break parsed.meta;
         }
         page += 1;
-    }
+    };
 
     if ctx.global.json {
         return ui::print_json(&json!({
@@ -1811,16 +1809,13 @@ fn cmd_history(ctx: &AppContext, game_query: &str, start_page: u32, all_pages: b
             tag_str
         );
     }
-    if let Some(meta) = last_meta
-        && !all_pages
-        && meta.page < meta.total_pages
-    {
+    if !all_pages && last_meta.page < last_meta.total_pages {
         println!(
             "（第 {}/{} 頁，共 {} 筆；使用 `--page {}` 或 `--all` 檢視更多）",
-            meta.page,
-            meta.total_pages,
-            meta.total,
-            meta.page + 1
+            last_meta.page,
+            last_meta.total_pages,
+            last_meta.total,
+            last_meta.page + 1
         );
     }
     Ok(())
@@ -2391,6 +2386,7 @@ mod tests {
             open_conflict_count: 0,
             has_missing_blobs: false,
             deleted_at: None,
+            archived_at: None,
         }
     }
 
