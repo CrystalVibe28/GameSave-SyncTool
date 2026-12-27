@@ -262,6 +262,8 @@ savehub-api catalog export [Catalog JSON 路徑或 -]
    dc exec -T savehub-api savehub-api catalog export - > "catalog-$(date +%Y%m%d-%H%M%S).json"
    ```
 
+   確認結束代碼為 0 且檔案不是空的，再繼續。指令在容器內執行，看不到 NAS 上的路徑，所以匯入與匯出都用 `-` 搭配重導向。
+
 4. **匯入**，依需要選擇衝突處理方式：
 
    ```bash
