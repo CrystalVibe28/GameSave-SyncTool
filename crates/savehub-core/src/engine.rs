@@ -13,7 +13,7 @@ use uuid::Uuid;
 use crate::api::{Api, Game, Summary, SyncTarget, normalize_server};
 use crate::backup_restore::{self as restore, Change};
 use crate::hashing::hash_bytes;
-use crate::manifest::{Diff, FileEntry, Files, diff, same, token};
+use crate::manifest::{Diff, FileEntry, Files, diff, fold, same, token};
 use crate::scanner::{HashCache, Kind, Rules, Target, scan};
 use crate::store::{Backup, BackupTarget, PathRow, Pending, Store};
 use crate::sync_planner::{Plan, State, plan};
@@ -413,10 +413,12 @@ impl Engine {
         let local = self.scan_all(&bound)?;
         let latest = game.latest.as_ref().map(|s| s.id.as_str());
         let settled = row.config_version == Some(game.config_version);
+        // base 只含當時規則涵蓋的檔案，規則改變後或尚未連結時不能代替最新版
+        let from_base =
+            settled && row.base_id.as_deref() == latest && bound.iter().all(|b| b.linked && b.base.is_some());
         let remote: Files = match latest {
             None => Files::new(),
-            // base 只含當時規則涵蓋的檔案，規則改變後不能代替最新版
-            Some(id) if settled && row.base_id.as_deref() == Some(id) && bound.iter().all(|b| b.base.is_some()) => bound
+            Some(_) if from_base => bound
                 .iter()
                 .map(|b| (b.target.key.clone(), b.base.clone().unwrap_or_default()))
                 .collect(),
@@ -448,6 +450,7 @@ impl Engine {
                 local: local[&b.target.key].clone(),
                 base: b.base.as_deref().map(|e| b.target.covered(e)),
                 remote: covered(&b.target, &remote),
+                remote_exists: remote.get(&b.target.key).is_some_and(|r| !r.is_empty()),
                 linked: b.linked,
             })
             .collect();
@@ -512,7 +515,12 @@ impl Engine {
                 });
                 // 兩邊都改過時只能建立衝突。base 若等於最新版，server 會直接接受而蓋掉遠端變更
                 let base = row.base_id.filter(|id| !remote_changed || Some(id.as_str()) != latest);
-                self.upload(&game, &bound, &local, base)?;
+                // 上傳需要遠端的完整清單，base 不含被排除的檔案
+                let remote = match latest {
+                    Some(id) if from_base => self.api.snapshot(id)?.files(),
+                    _ => remote,
+                };
+                self.upload(&game, &bound, &local, &remote, base)?;
                 Ok(None)
             }
         }
@@ -549,7 +557,17 @@ impl Engine {
         }
         // 使用者已就這份內容做出選擇，因此以它作為 base：
         // 選本機時它就是結果；選遠端時本機沒再改過就會下載，改過則重新比對。
-        let files = detail.local_snapshot.files();
+        let mut files = detail.local_snapshot.files();
+        // 衝突版本也帶有上傳時被排除的遠端檔案，它們不是本機內容。之後改過設定就分不出是哪些，
+        // 只保留本機仍有的檔案，否則會誤認為本機刪除了它們
+        let settled = row.config_version == Some(game.config_version);
+        for b in bound {
+            let Some(entries) = files.get_mut(&b.target.key) else {
+                continue;
+            };
+            let here: HashSet<_> = self.scan(&b.target)?.iter().map(|e| fold(&e.path)).collect();
+            entries.retain(|e| b.target.covers(e) && (settled || here.contains(&fold(&e.path))));
+        }
         for b in bound.iter().filter(|b| !b.linked && files.contains_key(&b.target.key)) {
             self.link(&b.target)?;
         }
@@ -698,8 +716,24 @@ impl Engine {
 
     /// 呼叫端必須已確認清空。其餘的空目標一律帶 `confirmEmpty`：遠端在 base 之後新增的檔案
     /// 只會讓這次上傳成為衝突而不會被清除，不帶的話 server 會先拒絕，衝突就無法建立。
-    fn upload(&self, game: &Game, bound: &[Bound], local: &Files, base_id: Option<String>) -> Result<()> {
-        let targets: Vec<_> = local
+    ///
+    /// Server 把沒列出的檔案當成刪除，因此原樣帶上 `remote` 中被排除的檔案，使排除只停止同步而不清除遠端內容。
+    fn upload(
+        &self,
+        game: &Game,
+        bound: &[Bound],
+        local: &Files,
+        remote: &Files,
+        base_id: Option<String>,
+    ) -> Result<()> {
+        let mut full = local.clone();
+        for b in bound {
+            let theirs = remote.get(&b.target.key).into_iter().flatten();
+            full.entry(b.target.key.clone())
+                .or_default()
+                .extend(theirs.filter(|e| !b.target.covers(e)).cloned());
+        }
+        let targets: Vec<_> = full
             .iter()
             .map(|(key, entries)| json!({ "key": key, "entries": entries, "confirmEmpty": entries.is_empty() }))
             .collect();

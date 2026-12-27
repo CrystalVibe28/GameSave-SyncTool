@@ -112,6 +112,14 @@ impl Device {
             .unwrap();
     }
 
+    /// 最新版的完整清單，包含被排除的檔案。
+    fn remote_paths(&self) -> Vec<String> {
+        let files = self.engine.api.snapshot(&self.latest()).unwrap().files();
+        let mut paths: Vec<_> = files["save"].iter().map(|e| e.path.clone()).collect();
+        paths.sort();
+        paths
+    }
+
     fn versions(&self) -> usize {
         self.engine.api.snapshots(&self.game, 1).unwrap()["snapshots"]
             .as_array()
@@ -476,6 +484,78 @@ fn new_exclude_rule_never_deletes_files() {
         ),
         ("2", "two", "one")
     );
+    assert_eq!(two.remote_paths(), ["a", "log.txt"], "遠端被排除的檔案也要保留");
+}
+
+#[test]
+fn rebinding_keeps_remote_files_that_are_all_excluded() {
+    for local_first in [true, false] {
+        let Some((one, two)) = pair() else { return };
+        one.write("log.txt", "one");
+        assert_eq!((one.sync(), two.sync()), (Status::Synced, Status::Synced));
+        one.exclude(&["*.txt"]);
+        fs::remove_file(one.path("a")).unwrap();
+        let token = one.confirm_empty(&["save"]);
+        assert_eq!(one.engine.sync_confirm_empty(&one.game, &token).unwrap(), Status::Synced);
+        assert_eq!(one.remote_paths(), ["log.txt"]);
+
+        let moved = two.dir.path().join("moved");
+        fs::create_dir(&moved).unwrap();
+        if local_first {
+            fs::write(moved.join("b"), "two").unwrap();
+        }
+        let target = two.engine.api.targets(&two.game).unwrap().remove(0);
+        two.engine
+            .bind(&two.game, &target, moved.to_str().unwrap())
+            .unwrap();
+        if local_first {
+            // 兩邊都有檔案，不可自行連結
+            let (keys, versions) = (vec!["save".to_string()], two.versions());
+            assert_eq!(two.sync(), Status::Choose { keys: keys.clone() });
+            assert_eq!(two.versions(), versions);
+            let latest = two.latest();
+            let source = Source::Snapshot { id: latest.clone() };
+            let token = two.engine.preview(&two.game, &source).unwrap().token;
+            let status = two.engine.choose(&two.game, &keys, false, &latest, &token).unwrap();
+            assert_eq!(status, Status::Synced);
+        } else {
+            assert_eq!(two.sync(), Status::Synced);
+            fs::write(moved.join("b"), "two").unwrap();
+            assert_eq!(two.sync(), Status::Synced);
+        }
+        assert_eq!(two.remote_paths(), ["b", "log.txt"]);
+        // 之後的一般上傳與放寬規則也不會移除它
+        fs::write(moved.join("b"), "more").unwrap();
+        assert_eq!(two.sync(), Status::Synced);
+        assert_eq!(two.remote_paths(), ["b", "log.txt"]);
+        assert_eq!(one.sync(), Status::Synced);
+        two.exclude(&[]);
+        assert_eq!((two.sync(), one.sync()), (Status::Synced, Status::Synced));
+        assert_eq!(fs::read_to_string(moved.join("log.txt")).unwrap(), "one");
+        assert_eq!((one.read("log.txt").as_str(), one.read("b").as_str()), ("one", "more"));
+    }
+}
+
+#[test]
+fn excluded_files_in_a_conflict_are_not_taken_as_local_deletions() {
+    let Some((one, two)) = pair() else { return };
+    one.write("log.txt", "one");
+    assert_eq!((one.sync(), two.sync()), (Status::Synced, Status::Synced));
+    one.exclude(&["*.txt"]);
+    assert_eq!((one.sync(), two.sync()), (Status::Synced, Status::Synced));
+    fs::remove_file(two.path("log.txt")).unwrap();
+    one.write("a", "2");
+    assert_eq!(one.sync(), Status::Synced);
+    two.write("a", "3");
+    let Status::Conflict { conflict_id } = two.sync() else {
+        panic!("應為衝突")
+    };
+    one.exclude(&[]);
+    let latest = two.latest();
+    let status = two.engine.resolve(&two.game, &conflict_id, true, &latest).unwrap();
+    assert_eq!(status, Status::Synced);
+    assert_eq!((two.read("a").as_str(), two.read("log.txt").as_str()), ("3", "one"));
+    assert_eq!(two.remote_paths(), ["a", "log.txt"]);
 }
 
 #[test]
@@ -505,9 +585,28 @@ fn file_dropped_while_excluded_is_not_deleted_without_asking() {
     let Some((one, two)) = pair() else { return };
     one.write("log.txt", "one");
     assert_eq!((one.sync(), two.sync()), (Status::Synced, Status::Synced));
-    // two 離線期間：排除後上傳了不含 log.txt 的版本，再放寬
+    // two 離線期間：不保留被排除檔案的 client 上傳了不含 log.txt 的版本，再放寬
     one.exclude(&["*.txt"]);
     one.write("a", "2");
+    let target = Target {
+        id: String::new(),
+        key: "save".into(),
+        kind: Kind::Directory,
+        path: one.path(""),
+        rules: Rules::new(&[], &["*.txt".into()]).unwrap(),
+    };
+    let entries = scan(&target, &mut HashCache::new()).unwrap();
+    let game = one.engine.api.game(&one.game).unwrap();
+    let body = json!({
+        "operationId": Uuid::new_v4().to_string(), "baseSnapshotId": game.latest.unwrap().id,
+        "configVersion": game.config_version, "targets": [{ "key": "save", "entries": entries }],
+    });
+    let created = one.engine.api.create_snapshot(&one.game, body).unwrap();
+    one.engine
+        .api
+        .upload(&entries[0].hash, &one.path("a"), 1, created.max_upload_bytes)
+        .unwrap();
+    one.engine.api.complete(&created.snapshot_id).unwrap();
     assert_eq!(one.sync(), Status::Synced);
     one.exclude(&[]);
     let keys = vec!["save".to_string()];
