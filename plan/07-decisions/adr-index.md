@@ -98,6 +98,8 @@
 
 ## ADR-016：WebSocket 延後
 
+> 後期已由 ADR-018 補上 WebSocket 提示；「輪詢是唯一的正確性來源」仍然有效。
+
 決策：MVP 只用 polling，契約先移除 WebSocket 與相關事件。`GET /games` 一次回傳所有遊戲的最新版與衝突數。
 
 代價：其他裝置的更新會晚一個 polling 週期才出現。
@@ -107,3 +109,17 @@
 決策：以 `savehub-api user create <名稱>` 建立帳號。HTTP 註冊預設關閉，沒有「第一個帳號例外」。
 
 理由：服務直接公開外網，部署後、擁有者註冊前，任何人都能搶先註冊。
+
+## ADR-018：WebSocket 只作重讀提示，來源是 PostgreSQL 觸發器
+
+決策：後期新增 `GET /api/v1/events`（WebSocket）。訊息只有事件類型與遊戲 ID，client 收到後照常以 REST 重讀；ADR-016 的輪詢保留，未使用 WebSocket 的 client 不受影響。
+
+- 事件由資料表的觸發器以 `NOTIFY` 送出，API 以一條獨立的資料庫連線 `LISTEN`，不在各 handler 發送。
+- 連線與握手時的 access token 同壽命；session 換新、登出、撤銷或到期都會關閉連線。
+- 每條連線的第一則訊息是 `resync`，通知來源中斷時關閉所有連線，因此不需要事件編號、保存或補送。
+- 慢速 client 的提示會去重，超過 64 則就合併成一次 `resync`；寫入停滯 10 秒即斷線。
+- 使用 `github.com/coder/websocket`，不自行實作協議。
+
+理由：`NOTIFY` 只在 commit 後送達、同一 transaction 內自動去重，並涵蓋清理程序與 `savehub-api user reset-password` 等其他程序的寫入；日後新增的 handler 不會漏發。
+
+代價：多佔一條資料庫連線；新增會影響 client 畫面的資料表時，要在 migration 加上觸發器；`LISTEN` 不能經過 transaction pooling 的連線池。
