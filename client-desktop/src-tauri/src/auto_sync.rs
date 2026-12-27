@@ -151,8 +151,9 @@ pub fn run(
     // 同一個衝突只通知一次，未解決前每次完整掃描都會再遇到它
     let mut notified: HashSet<String> = HashSet::new();
     let mut next_poll = Instant::now();
+    let mut rebuild_requested = false;
+    let mut next_rebuild = Instant::now();
     loop {
-        let mut rebuild = false;
         let mut message = messages.recv_timeout(Duration::from_secs(1));
         loop {
             match message {
@@ -166,8 +167,14 @@ pub fn run(
                     }
                 }
                 Ok(Message::WatchError(err)) => {
-                    rebuild = true;
-                    watcher_error = Some(format!("檔案監看異常（{err}），正在重建"));
+                    // 只記下需要重建，實際重建受限於 next_rebuild，避免錯誤風暴導致每秒重建與輪詢
+                    rebuild_requested = true;
+                    let mut r = remote.lock().unwrap_or_else(|e| e.into_inner());
+                    if r.watcher_error.is_none() {
+                        r.watcher_error = Some(format!("檔案監看異常（{err}），將自動重建並補掃描"));
+                        drop(r);
+                        changed();
+                    }
                 }
                 Ok(Message::Due(game_id)) => {
                     last.remove(&game_id);
@@ -180,13 +187,16 @@ pub fn run(
             message = messages.recv_timeout(Duration::ZERO);
         }
         let now = Instant::now();
-        if rebuild || now >= next_poll {
-            next_poll = now + POLL;
-            if rebuild || watcher.is_none() {
+        let do_poll = now >= next_poll;
+        let do_rebuild = should_rebuild(rebuild_requested, watcher.is_some(), now, next_rebuild);
+        if do_poll || do_rebuild {
+            let wanted = engine.watch_paths().unwrap_or_default();
+            if do_rebuild {
                 watcher = create_watcher(&sender).ok();
                 watched_roots.clear();
+                rebuild_requested = false;
+                next_rebuild = now + POLL;
             }
-            let wanted = engine.watch_paths().unwrap_or_default();
             watcher_error = match &mut watcher {
                 Some(w) => watch(w, &mut watched_roots, &wanted)
                     .map(|err| format!("部分存檔位置暫時無法即時監看，將以定期掃描補上：{err}")),
@@ -194,15 +204,18 @@ pub fn run(
             };
             watched = wanted;
 
-            let was_online = remote.lock().unwrap_or_else(|e| e.into_inner()).error.is_none();
-            poll(&engine, &remote);
-            let online = remote.lock().unwrap_or_else(|e| e.into_inner()).error.is_none();
-            if !was_online && online {
-                // 重連成功：清掉失敗退避（包含一小時的退避），下一輪立即重試
-                last.retain(|_, l| l.failures == 0 && !l.writing);
+            if do_poll {
+                next_poll = now + POLL;
+                let was_online = remote.lock().unwrap_or_else(|e| e.into_inner()).error.is_none();
+                poll(&engine, &remote);
+                let online = remote.lock().unwrap_or_else(|e| e.into_inner()).error.is_none();
+                if !was_online && online {
+                    // 重連成功：清掉失敗退避（包含一小時的退避），下一輪立即重試
+                    last.retain(|_, l| l.failures == 0 && !l.writing);
+                }
             }
-            if rebuild {
-                // watcher 失效期間可能漏了事件，清掉基準讓所有自動同步遊戲立即掃描一次
+            if do_rebuild {
+                // watcher 失效或可能溢位時曾漏事件，補掃描一次；頻率已限制為每 POLL 週期最多一次
                 last.clear();
             }
             {
@@ -262,9 +275,20 @@ pub fn run(
     }
 }
 
+fn should_rebuild(rebuild_requested: bool, watcher_alive: bool, now: Instant, next_rebuild: Instant) -> bool {
+    (rebuild_requested || !watcher_alive) && now >= next_rebuild
+}
+
 fn create_watcher(sender: &Sender<Message>) -> notify::Result<RecommendedWatcher> {
     let tx = sender.clone();
     notify::recommended_watcher(move |event: notify::Result<notify::Event>| match event {
+        Ok(event) if event.need_rescan() => {
+            // 緩衝區溢位等情況可能以不帶路徑的 rescan 事件回報；不能只看 paths，必須補掃描
+            for path in event.paths {
+                let _ = tx.send(Message::Changed(path));
+            }
+            let _ = tx.send(Message::WatchError("檔案監看回報可能遺漏事件（rescan），需要重新掃描".into()));
+        }
         Ok(event) if !event.kind.is_access() => {
             for path in event.paths {
                 let _ = tx.send(Message::Changed(path));
@@ -338,6 +362,11 @@ fn desired_roots(wanted: &[(String, PathBuf, Kind)]) -> BTreeMap<PathBuf, Recurs
     roots
 }
 
+/// 不再需要或已從磁碟消失（例如目錄被刪除）的監看根目錄都應先移除，後續才會重新 watch。
+fn is_stale_root(root: &Path, desired: &BTreeMap<PathBuf, RecursiveMode>) -> bool {
+    !desired.contains_key(root) || !root.exists()
+}
+
 /// 只新增缺少的根目錄或移除不再需要的根目錄；單一不存在的位置不影響其他已運作的監看。
 fn watch(
     watcher: &mut RecommendedWatcher,
@@ -348,7 +377,8 @@ fn watch(
     let mut error = None;
     let old_roots: Vec<PathBuf> = watched_roots.keys().cloned().collect();
     for root in old_roots {
-        if !desired.contains_key(&root) {
+        if is_stale_root(&root, &desired) {
+            // 根目錄被刪除後若仍留在 watched_roots，之後重建就會漏掉它
             let _ = watcher.unwatch(&root);
             watched_roots.remove(&root);
         }
@@ -463,5 +493,33 @@ mod tests {
         let mut map = HashMap::from([("g".to_string(), l)]);
         map.retain(|_, l| l.failures == 0 && !l.writing);
         assert!(!map.contains_key("g"));
+    }
+
+    #[test]
+    fn watcher_rebuild_is_throttled() {
+        let base = Instant::now();
+        assert!(should_rebuild(true, true, base, base));
+        assert!(should_rebuild(false, false, base, base));
+        // 退避時間內即使持續報錯或 watcher 不存在也不重建
+        assert!(!should_rebuild(true, true, base + Duration::from_secs(30), base + POLL));
+        assert!(!should_rebuild(false, false, base + Duration::from_secs(30), base + POLL));
+        assert!(should_rebuild(true, true, base + POLL, base + POLL));
+        assert!(should_rebuild(false, false, base + POLL, base + POLL));
+    }
+
+    #[test]
+    fn deleted_root_is_pruned_until_recreated() {
+        let dir = std::env::temp_dir().join(format!("savehub-watch-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut desired = BTreeMap::new();
+        desired.insert(dir.clone(), RecursiveMode::Recursive);
+        assert!(!is_stale_root(&dir, &desired));
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert!(is_stale_root(&dir, &desired));
+        std::fs::create_dir_all(&dir).unwrap();
+        assert!(!is_stale_root(&dir, &desired));
+        let other = BTreeMap::new();
+        assert!(is_stale_root(&dir, &other));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
