@@ -16,22 +16,30 @@ func checkEntries(kind string, entries []fileEntry) error {
 		}
 		return nil
 	}
-	const dir, file = 1, 2
-	seen := make(map[string]int, len(entries))
+	type node struct {
+		path string
+		dir  bool
+	}
+	seen := make(map[string]node, len(entries))
 	for _, e := range entries {
 		if err := checkPath(e.Path); err != nil {
 			return err
 		}
 		folded := strings.ToLower(e.Path)
-		if seen[folded] != 0 {
+		if _, ok := seen[folded]; ok {
 			return invalid("路徑 %q 與另一個項目重複，或只差大小寫", e.Path)
 		}
-		seen[folded] = file
-		for i := strings.LastIndexByte(folded, '/'); i > 0; i = strings.LastIndexByte(folded[:i], '/') {
-			if seen[folded[:i]] == file {
+		seen[folded] = node{path: e.Path}
+		// 轉小寫可能改變位元組長度，原路徑與 folded 要各自找分隔位置
+		dir := e.Path
+		for i := strings.LastIndexByte(folded, '/'); i > 0; i = strings.LastIndexByte(folded, '/') {
+			folded, dir = folded[:i], dir[:strings.LastIndexByte(dir, '/')]
+			if old, ok := seen[folded]; ok && !old.dir {
 				return invalid("路徑 %q 的上層同時是一個檔案", e.Path)
+			} else if ok && old.path != dir {
+				return invalid("目錄 %q 與 %q 只差大小寫，在 Windows 上會合併", dir, old.path)
 			}
-			seen[folded[:i]] = dir
+			seen[folded] = node{dir, true}
 		}
 	}
 	return nil
