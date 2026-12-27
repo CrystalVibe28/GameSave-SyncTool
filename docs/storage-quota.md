@@ -34,7 +34,7 @@ SELECT coalesce(sum(size), 0)::bigint FROM blobs WHERE user_id = $1
    - **軟刪除遊戲**與**保留策略淘汰（`trashed`）snapshot** 在 `PURGE_GRACE_DAYS`（預設 7 天）寬限期內所引用的 blob。
    - 失去所有 snapshot 引用後、尚未超過 `PURGE_GRACE_DAYS` 寬限期而尚未被清理的無引用 blob（`unreferenced_since` 尚未到期）。
 3. **包含待修復的 `missing = true` 記錄**：磁碟遺失或 `verify` 偵測損壞後標記為 `missing = true` 的 blob 仍保留於 `blobs` 表中，因此持續計入 `quotaUsedBytes`，直到由裝置補傳修復，或因不再被引用並經清理刪除該資料列。
-4. **未提交部分檔受配額保護**：`GET /api/v1/storage` 的 `quotaUsedBytes` 僅統計已入庫 `blobs`（即使儲存區暫時 `unavailable` 仍可由 PostgreSQL 回報）；實際上傳預留（`reserveBlobQuota`）時會額外計入同一使用者於 `.tmp/` 下其他 hash 的 `.part` 檔案實際大小（進行中者取預留量與 `.part` 大小的較大值，不重複扣算），確保即使多次中斷或重啟後，`.tmp/` 與 `blobs` 總磁碟用量也不會突破配額。若因舊的閒置部分檔造成超額，系統會先以 `TryLock` 清除該使用者閒置的部分檔後再重算，避免殘檔鎖死正常上傳。
+4. **未提交部分檔受配額保護**：`GET /api/v1/storage` 的 `quotaUsedBytes` 僅統計已入庫 `blobs`（即使儲存區暫時 `unavailable` 仍可由 PostgreSQL 回報）；實際上傳預留（`reserveBlobQuota`）時會額外計入同一使用者於 `.tmp/` 下其他 hash 的 `.part` 檔案實際額外大小（若該 hash 已登記於 `blobs`，例如正在修復 `missing = true` 的檔案，僅計 `max(0, part - 已登記大小)`，避免重複計費；進行中者取預留量與額外 `.part` 大小的較大值），確保即使多次中斷或重啟後，`.tmp/` 與 `blobs` 總磁碟用量也不會突破配額。若因舊的閒置部分檔造成超額，系統會先以 `TryLock` 僅清除實際產生額外佔用的閒置部分檔再重算，既避免殘檔鎖死正常上傳，也不會誤刪修復中的部分檔。
 
 ### `GET /api/v1/storage` 欄位對照
 
@@ -82,16 +82,16 @@ docker compose -f deploy/compose.yaml exec savehub-api savehub-api user clear-qu
 
 ### 1. Snapshot 預檢（`POST /api/v1/games/{gameId}/snapshots`）
 
-- 進入 DB 交易前先讀取該使用者目前其他進行中上傳的預留量（排除本次 manifest 自身 hash），避免已佔用 DB 連線時再等待 per-user 配額鎖而造成連線池互等。
 - 交易內建立 `pending` snapshot 前，統計本次 manifest 中所有去重後的 `hash` 並比對 `blobs` 表，計算真正新增的位元組數（已存在或 `missing = true` 待修復且大小未增加者不重複扣算）。
-- 若 `quotaUsedBytes + inFlightOther + needed > quotaBytes`，立即回傳 `403 quota_exceeded`，**不建立 `pending` snapshot**，也不會提前修改既有的 `pending` 狀態或 `blobs.unreferenced_since`，避免產生殘留資料與半套已上傳檔案。
+- 預檢僅依交易內一致的已入庫 `quotaUsedBytes` 檢查（`quotaUsedBytes + needed > quotaBytes`），不加計可能過期的記憶體 `inFlight` 也不取得 per-user 配額鎖，既杜絕連線池互等，也避免其他並發上傳於等待遊戲鎖期間完成而被重複計費誤回 `403`；並發上傳的實際配額上限由 `PUT /api/v1/blobs/{hash}` 的預留與提交複驗嚴格把關。
+- 若超額則立即回傳 `403 quota_exceeded`，**不建立 `pending` snapshot**，也不會提前修改既有的 `pending` 狀態或 `blobs.unreferenced_since`，避免產生殘留資料與半套已上傳檔案。
 - 若新增容量為 `0`（例如內容完全去重、發布歷史版本、解決衝突、或僅修復既有的 `missing` blob），即使已達上限或高於上限仍放行。
 
 ### 2. 並行上傳與分段上傳（`PUT /api/v1/blobs/{hash}`）
 
 - **寫前預留與部分檔控管（`reserveBlobQuota`）**：
-  - 於持有 `s.blobs.TryLock(k)` 後，鎖定該使用者的程序內 `quotaTracker` 狀態，查詢 DB 配額與 `quotaUsedBytes`，並加計同一使用者**其他 hash** 的暫時佔用：進行中的 hash 取「預留量與磁碟 `.part` 實際大小」的較大值（避免重複扣算），其餘閒置 `.part` 計入實際大小（重啟後同樣生效）。
-  - 若因閒置 `.part` 造成超額且扣除閒置部分檔後可容納此次上傳，會先以 `EvictIdlePartials`（逐一 `TryLock`）清除該使用者閒置的部分檔再重算；正在上傳中（持有 `TryLock`）的其他 hash 不會被誤清。
+  - 於持有 `s.blobs.TryLock(k)` 後，鎖定該使用者的程序內 `quotaTracker` 狀態，查詢 DB 配額與 `quotaUsedBytes`，並加計同一使用者**其他 hash** 的暫時額外佔用：對 `.tmp/` 中各 `.part` 先扣除 `blobs` 已登記大小（`max(0, part - 已登記大小)`，避免修復 `missing` blob 時與 `quotaUsedBytes` 重複計費），進行中的 hash 再取「預留量與額外 `.part` 大小」的較大值（避免重複扣算），其餘閒置 `.part` 計入額外大小（重啟後同樣生效）。
+  - 若因閒置 `.part` 造成超額且扣除後可容納此次上傳，會先以 `EvictIdlePartialHashes`（逐一 `TryLock`）僅清除實際產生額外佔用的閒置部分檔再重算；正在上傳中（持有 `TryLock`）的其他 hash 與已涵蓋於 `blobs` 的修復部分檔皆不會被誤清。
   - 分段上傳每一段皆以同一個完整 `total` 評估且排除自身 `hash`，不會因多段傳輸而重複扣算；若第一段即宣告超額，在寫入任何暫存資料前即回 `403 quota_exceeded`。
   - 若分段中途因其他檔案先提交或管理員調降配額導致後續分段超額，回傳 `403 quota_exceeded` 並立即呼叫 `s.blobs.Discard(k)`（先驗證儲存區掛載）清除 `.part`、`.state` 與 `.state.new`，避免殘留。
 - **傳輸續期與落盤前待刪意圖**：
