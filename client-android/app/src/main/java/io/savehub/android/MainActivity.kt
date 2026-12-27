@@ -229,6 +229,7 @@ private fun Games(model: SaveHubModel, state: Screen, pickRoot: () -> Unit) {
           Text("目前僅有讀取權限，下載或還原前請重新授權並允許寫入。", color = MaterialTheme.colorScheme.error)
         }
         OutlinedButton(onClick = pickRoot) { Text(if (state.root == null) "選擇資料夾" else "重新授權或更換") }
+        SavePathGuide()
       }
     }
     item {
