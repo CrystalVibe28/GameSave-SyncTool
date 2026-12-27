@@ -8,7 +8,6 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
-	"io/fs"
 	"log/slog"
 	"net/http"
 	"time"
@@ -102,14 +101,16 @@ func (s *Server) exportSnapshot(w http.ResponseWriter, r *request) error {
 	_ = http.NewResponseController(w).SetReadDeadline(time.Time{})
 	for _, f := range m.Files {
 		k := blobstore.Key{User: r.userID, Hash: f.Hash}
-		if err := s.blobs.Verify(k, f.Size, false); err != nil {
-			return s.markDamaged(ctx, k, err)
+		if s.blobs.Verify(k, f.Size, false) != nil {
+			if err := s.recheckBlob(ctx, k, f.Size, false); err != nil {
+				return err
+			}
 		}
 	}
 
 	w.Header().Set("Content-Type", "application/zip")
 	w.Header().Set("Content-Disposition", `attachment; filename="savehub-`+id+`.zip"`)
-	if err := s.writeExport(ctx, slowWriter{w}, r.userID, m); err != nil {
+	if err := s.writeExport(ctx, slowWriter{ResponseWriter: w}, r.userID, m); err != nil {
 		slog.Error("export aborted", "request_id", r.id, "user_id", r.userID, "snapshot_id", id, "error", err)
 		// 正常返回會讓 client 收到完整結束的 200，必須中斷連線
 		panic(http.ErrAbortHandler)
@@ -139,7 +140,7 @@ func (s *Server) writeExport(ctx context.Context, w io.Writer, userID string, m 
 func (s *Server) exportBlob(ctx context.Context, zw *zip.Writer, k blobstore.Key, f exportFile) error {
 	src, err := s.blobs.Open(k)
 	if err != nil {
-		return s.markDamaged(ctx, k, err)
+		return errors.Join(err, s.recheckBlob(ctx, k, f.Size, false))
 	}
 	defer src.Close()
 	// Deflate 而非 Store：長度寫在內容之後時，Java 的 ZipInputStream 只接受 Deflate
@@ -157,20 +158,36 @@ func (s *Server) exportBlob(ctx context.Context, zw *zip.Writer, k blobstore.Key
 		return err
 	}
 	if hex.EncodeToString(h.Sum(nil)) != f.Hash {
-		return s.markDamaged(ctx, k, blobstore.ErrHashMismatch)
+		// 壞內容已經送出，即使現行檔案完好也必須中斷
+		return errors.Join(blobstore.ErrHashMismatch, s.recheckBlob(ctx, k, f.Size, true))
 	}
 	return nil
 }
 
-// markDamaged 標記遺失或損壞的 blob，讓仍持有相同檔案的 client 補傳；儲存區離線或暫時的讀取錯誤不標記。
-func (s *Server) markDamaged(ctx context.Context, k blobstore.Key, cause error) error {
-	if !errors.Is(cause, fs.ErrNotExist) && !errors.Is(cause, blobstore.ErrHashMismatch) {
-		return cause
+// recheckBlob 在讀取失敗後重驗磁碟上現行的檔案，確認遺失或損壞才標記，讓仍持有相同檔案的 client 補傳。
+// 回傳 nil 代表現行檔案完好：匯出讀到的可能是已被補傳取代的舊檔，不可據此標記。
+// 必須持有 TryLock，否則會把上傳剛修好的 blob 又標成遺失。
+func (s *Server) recheckBlob(ctx context.Context, k blobstore.Key, size int64, checksum bool) error {
+	unlock, ok := s.blobs.TryLock(k)
+	if !ok {
+		return errBlobsMissing // 正在補傳、清理或重驗，由對方決定標記
 	}
-	if err := s.checkStorage(); err != nil {
-		return err
+	defer unlock()
+	err := s.blobs.Verify(k, size, checksum)
+	if err == nil {
+		return nil
 	}
-	slog.Error("blob damaged", "user_id", k.User, "hash", k.Hash, "error", cause)
+	if cerr := s.checkStorage(); cerr != nil {
+		return cerr
+	}
+	var damage *blobstore.DamageError
+	if !errors.As(err, &damage) {
+		return err // 暫時的讀取錯誤不代表檔案遺失
+	}
+	slog.Error("blob damaged", "user_id", k.User, "hash", k.Hash, "error", err)
+	// client 可能已斷線；已確認的損壞仍要記錄
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
+	defer cancel()
 	if _, err := s.db.Exec(ctx, `UPDATE blobs SET missing = true WHERE user_id = $1 AND hash = $2`, k.User, k.Hash); err != nil {
 		return err
 	}

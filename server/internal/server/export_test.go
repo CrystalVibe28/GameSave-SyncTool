@@ -3,12 +3,16 @@ package server
 import (
 	"archive/zip"
 	"bytes"
+	"context"
 	"encoding/json"
+	"errors"
 	"io"
 	"net/http"
 	"os"
 	"path/filepath"
 	"testing"
+
+	"savehub/server/internal/blobstore"
 )
 
 func TestExportFiles(t *testing.T) {
@@ -166,4 +170,34 @@ func TestExportNeverFakesSuccess(t *testing.T) {
 	a.do("GET", url, nil).want(503, "storage_unavailable")
 	os.Rename(marker+".bak", marker)
 	unzip(t, a.do("GET", url, nil))
+}
+
+// 匯出讀到壞內容時，檔案可能已被補傳修好；只能依現行檔案標記。
+func TestRecheckBlobTrustsCurrentFile(t *testing.T) {
+	e := newEnv(t)
+	a, _, _, _ := pair(e)
+	k := blobstore.Key{User: e.userID("alice"), Hash: sum("v1")}
+	missing := func() int { return e.count(`SELECT count(*) FROM blobs WHERE hash = $1 AND missing`, k.Hash) }
+	// client 斷線不可影響標記
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+
+	if err := e.recheckBlob(ctx, k, 2, true); err != nil || missing() != 0 {
+		t.Fatalf("healthy blob: %v, missing = %d", err, missing())
+	}
+	if err := os.WriteFile(filepath.Join(e.dir, k.User, k.Hash[:2], k.Hash), []byte("V1"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	unlock, _ := e.blobs.TryLock(k) // 正在補傳
+	if err := e.recheckBlob(ctx, k, 2, true); !errors.Is(err, errBlobsMissing) || missing() != 0 {
+		t.Fatalf("busy blob: %v, missing = %d", err, missing())
+	}
+	unlock()
+	if err := e.recheckBlob(ctx, k, 2, true); !errors.Is(err, errBlobsMissing) || missing() != 1 {
+		t.Fatalf("damaged blob: %v, missing = %d", err, missing())
+	}
+	a.put("v1").want(204)
+	if err := e.recheckBlob(ctx, k, 2, true); err != nil || missing() != 0 {
+		t.Fatalf("repaired blob: %v, missing = %d", err, missing())
+	}
 }
