@@ -18,7 +18,7 @@ class FakeDocumentsProvider : DocumentsProvider() {
   }
 
   override fun queryRoots(projection: Array<out String>?): Cursor {
-    throw UnsupportedOperationException("測試供應者不提供 root 列表")
+    return MatrixCursor(projection ?: emptyArray())
   }
 
   override fun queryDocument(documentId: String, projection: Array<out String>?): Cursor {

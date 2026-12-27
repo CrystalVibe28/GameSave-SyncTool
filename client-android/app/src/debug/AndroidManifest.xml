@@ -5,10 +5,7 @@
       android:name="io.savehub.android.FakeDocumentsProvider"
       android:authorities="io.savehub.android.test.documents"
       android:exported="true"
-      android:grantUriPermissions="true">
-      <intent-filter>
-        <action android:name="android.content.action.DOCUMENTS_PROVIDER" />
-      </intent-filter>
-    </provider>
+      android:grantUriPermissions="true"
+      android:permission="android.permission.MANAGE_DOCUMENTS" />
   </application>
 </manifest>
