@@ -277,8 +277,10 @@ class Library(context: Context, val account: Account, private val api: Api) {
           val body = pendingCreateFile(gameId).takeIf { it.isFile }?.readText()
             ?.takeIf { it.sha256() == state.pendingCreateDigest }
           // 請求檔損毀就無法原樣重送。保留舊基準，最壞只會成為衝突，不會覆寫其他裝置的進度。
-          if (body == null) dao.saveUpload(state.settled(linkingIds = state.linkingIds))
-          else create(state, JSONObject(body))
+          if (body == null) {
+            dao.saveUpload(state.settled(linkingIds = state.linkingIds))
+            pendingCreateFile(gameId).delete()
+          } else create(state, JSONObject(body))
         }
         state.pendingSnapshot != null -> complete(state)
       }
@@ -311,10 +313,12 @@ class Library(context: Context, val account: Account, private val api: Api) {
     val created = try {
       api.json("POST", "/games/$gameId/snapshots", body)
     } catch (e: ApiError) {
-      if (outcomeKnown(e)) {
-        // 遊戲可能只是暫時刪除，還原後仍須確認原請求。封存拒絕不可當成原請求未生效。
+      if (isFinal(e)) {
+        // 遊戲可能只是暫時刪除，還原後仍須確認原請求。
+        // 封存會使未完成建立請求失效，因此 game_archived 亦清除建立請求與暫存檔，避免解封後誤重送。
         confirmLiveGameOrKeepPending(gameId, e)
         dao.saveUpload(state.settled(linkingIds = state.linkingIds))
+        pendingCreateFile(gameId).delete()
       }
       throw e
     }
