@@ -35,6 +35,7 @@ data class Screen(
   val scan: Scan? = null,
   val review: Review? = null,
   val versions: VersionList? = null,
+  val historyFiles: HistoryFileList? = null,
   val conflicts: List<Conflict>? = null,
   val restore: RestorePlan? = null,
   val pending: RestoreJob? = null,
@@ -220,6 +221,7 @@ class SaveHubModel(application: Application) : AndroidViewModel(application) {
     val folder = screen.folder
     when {
       screen.restore != null -> screen = screen.copy(restore = null)
+      screen.historyFiles != null -> screen = screen.copy(historyFiles = null, message = null)
       screen.conflicts != null -> screen = screen.copy(conflicts = null, message = null)
       screen.versions != null -> screen = screen.copy(versions = null, message = null)
       screen.review != null -> screen = screen.copy(review = null)
@@ -355,6 +357,22 @@ class SaveHubModel(application: Application) : AndroidViewModel(application) {
   fun preview(source: Source, id: String? = null) = action("掃描並比對本機存檔") {
     val plan = Restore(current, api, documents()).preview(checkNotNull(it.game), source, id)
     cached(plan.scan.game.id).copy(versions = it.versions, restore = plan)
+  }
+
+  fun listHistoryFiles(version: Version) = action("讀取版本檔案清單") { state ->
+    val game = checkNotNull(state.game)
+    val list = checkNotNull(state.versions)
+    check(list.source == Source.HISTORY && version in list.versions)
+    val files = Restore(current, api, documents()).listHistoryFiles(game, version.id)
+    cached(game.id).copy(versions = list, historyFiles = files)
+  }
+
+  fun previewFile(file: SnapshotFile) = action("掃描並比對選定檔案") { state ->
+    val game = checkNotNull(state.game)
+    val files = checkNotNull(state.historyFiles)
+    val pick = FilePick(files.version.id, file.targetKey, file.path)
+    val plan = Restore(current, api, documents()).previewFile(game, pick)
+    cached(game.id).copy(versions = state.versions, historyFiles = files, restore = plan)
   }
 
   fun publish(version: Version) = action("發布歷史版本") { state ->
