@@ -426,6 +426,15 @@ private fun ChooseDirection(model: SaveHubModel, review: Review, chooseLocal: ()
           Hint(if (review.first.isNotEmpty()) "本機目標是空的，請先下載存檔，避免清空遠端進度。"
             else "本機沒有其他變更，建議下載遠端的新進度。")
         }
+        if (review.downloadRemoved.isNotEmpty()) {
+          Text(
+            "採用遠端將移除本機 ${review.downloadRemoved.size} 個檔案（含重新納入規則但遠端尚未收錄的檔案）：",
+            color = MaterialTheme.colorScheme.error
+          )
+          LazyColumn(Modifier.heightIn(max = 140.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+            items(review.downloadRemoved) { path -> Hint("本機移除　$path") }
+          }
+        }
         Button(onClick = { model.chooseRemote(review) }, modifier = Modifier.fillMaxWidth()) {
           Text("採用遠端 · 預覽下載")
         }
@@ -451,6 +460,7 @@ private fun ConfirmUpload(model: SaveHubModel, review: Review) {
     return
   }
   var confirmed by remember(review) { mutableStateOf(false) }
+  val needsConfirm = review.removed.isNotEmpty() || review.emptied.isNotEmpty()
   AlertDialog(
     onDismissRequest = model::back, title = { Text("確認上傳「${review.scan.game.name}」") },
     text = {
@@ -466,17 +476,22 @@ private fun ConfirmUpload(model: SaveHubModel, review: Review) {
             items(review.removed) { path -> Hint("移除　$path") }
           }
         }
-        if (review.emptied.isNotEmpty()) {
+        if (needsConfirm) {
+          val confirmLabel = if (review.emptied.isNotEmpty()) {
+            "我確認上傳的版本會清空目標「${review.emptied.joinToString("、")}」，並從遠端移除上述檔案"
+          } else {
+            "我確認上傳的版本要從遠端移除上述 ${review.removed.size} 個檔案（含因排除規則停同步的路徑）"
+          }
           Row(verticalAlignment = Alignment.CenterVertically) {
             Checkbox(checked = confirmed, onCheckedChange = { confirmed = it })
-            Text("我確認上傳的版本會清空目標「${review.emptied.joinToString("、")}」", color = MaterialTheme.colorScheme.error)
+            Text(confirmLabel, color = MaterialTheme.colorScheme.error)
           }
         }
         Hint("請先關閉遊戲。上傳前會再次檢查本機存檔。")
       }
     },
     confirmButton = {
-      Button(onClick = { model.upload(review) }, enabled = review.emptied.isEmpty() || confirmed) { Text("確認上傳") }
+      Button(onClick = { model.upload(review) }, enabled = !needsConfirm || confirmed) { Text("確認上傳") }
     },
     dismissButton = { TextButton(onClick = model::back) { Text("取消") } }
   )
@@ -620,6 +635,9 @@ private fun ConfirmRestore(model: SaveHubModel, plan: RestorePlan) {
             }
           }
           Hint("請先關閉遊戲。套用前會自動備份，保留最近 5 份。")
+          if (removed > 0) {
+            Hint("若曾將原排除的檔案重新納入同步規則，而此版本未收錄該檔案，套用時會將其從本機移除，請先核對移除清單。")
+          }
           if (destructive) {
             Row(verticalAlignment = Alignment.CenterVertically) {
               Checkbox(checked = confirmed, onCheckedChange = { confirmed = it })

@@ -17,13 +17,16 @@ data class Review(
   val unlinked: Set<String>,
   val first: Set<String>,
   val remoteChanges: Set<String>,
-  val downloadOnly: Boolean
+  val downloadOnly: Boolean,
+  val remoteRemoved: Map<String, List<String>> = emptyMap()
 ) {
   val willConflict get() = remoteChanges.isNotEmpty() && !downloadOnly
   val downloadKeys: Set<String> get() {
     val emptyFirst = first.intersect(emptied)
     return emptyFirst.ifEmpty { first.ifEmpty { remoteChanges } }
   }
+  val downloadRemoved: List<String> get() =
+    downloadKeys.flatMap { remoteRemoved[it].orEmpty() }.sorted()
 }
 
 class Upload(private val library: Library, private val api: Api, private val documents: Documents) {
@@ -68,6 +71,7 @@ class Upload(private val library: Library, private val api: Api, private val doc
     val remoteChanges = mutableSetOf<String>()
     val emptied = mutableSetOf<String>()
     val removed = mutableListOf<String>()
+    val remoteRemoved = mutableMapOf<String, List<String>>()
     var changed = 0
     var localChanges = false
     for (part in scan.targets) {
@@ -77,6 +81,8 @@ class Upload(private val library: Library, private val api: Api, private val doc
       val rows = remote[key].orEmpty()
       val raw = rows.associate { it.getString("path") to it.getString("hash") }
       val theirs = remoteFiles(part.target, rows).mapValues { it.value.hash }
+      val localOnly = (ours.keys - theirs.keys).sorted().map { "$key/$it" }
+      if (localOnly.isNotEmpty()) remoteRemoved[key] = localOnly
       if (ours == raw) continue
       changed += ours.count { (path, hash) -> raw[path] != hash }
       removed += (raw.keys - ours.keys).map { "$key/$it" }
@@ -95,10 +101,12 @@ class Upload(private val library: Library, private val api: Api, private val doc
       if (previous == null || old != ours) localChanges = true
       if (previous == null || old != theirs) remoteChanges += key
     }
+    // 遠端缺少本機現有檔案（例如先前排除、現已重新納入同步規則的檔案）時，不強制僅下載，保留上傳選擇。
+    val downloadWillRemove = remoteChanges.any { it in remoteRemoved }
     val downloadOnly = first.any { it in emptied } ||
-      (first.isEmpty() && remoteChanges.isNotEmpty() && !localChanges)
+      (first.isEmpty() && remoteChanges.isNotEmpty() && !localChanges && !downloadWillRemove)
     return Review(scan.copy(game = game), removed.sorted(), changed, emptied, latest?.let(::versionOf),
-      base, unlinked, first, remoteChanges, downloadOnly)
+      base, unlinked, first, remoteChanges, downloadOnly, remoteRemoved)
   }
 
   fun submit(review: Review) {
