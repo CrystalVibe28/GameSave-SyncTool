@@ -41,7 +41,19 @@ Game A
 
 即使 MVP 不依賴自動偵測，也可內建少量 helper：
 
-- RPG Maker MV / MZ：`www/save`、`*.rpgsave`。
+- RPG Maker MV：`www/save`、`*.rpgsave`。
+- RPG Maker MZ：遊戲根目錄下的 `save`、`*.rmmzsave`（MZ 桌面版 `package.json` 的 `main` 是根目錄 `index.html`，存檔副檔名為 `.rmmzsave`；不含 `*.rmmzsave_` 寫入暫存檔）。
 - RPG Maker VX Ace：`Save*.rvdata2`。
 
-這些只作提示，不自動套用。
+這些只作提示，不自動套用。先前文件把 MZ 與 MV 合併寫成 `www/save` / `*.rpgsave`，已依公開 `rmmz_managers.js` 的 `StorageManager` 路徑與副檔名更正。
+
+## 後期核心實作與確認流程（Phase 5 前置）
+
+Rust `savehub-core` 先提供新模組（`catalog`、`detection`、`confirmation`），詳見 [對接文件](../../docs/game-catalog.md)：
+
+- 版本化 JSON（`schemaVersion`、`revision`）、`deny_unknown_fields`、glob / 相對路徑 / target key / server 長度上限驗證，以及公開來源 URL 與查證日期。
+- 內建少量經公開官方支援、官方 wiki 或核心腳本核對的引擎與遊戲規則；不臆造未確認商業遊戲資料。Android 原生遊戲路徑與 Steam Cloud `userdata/<userID>` 路徑不納入自動建議。
+- 支援 Windows、Linux 原生與 Linux Steam Proton（含 `libraryfolders.vdf` 次要遊戲庫）路徑偵測，以及按名稱 / 別名搜尋後指定位置預覽。
+- 流程固定為：`偵測 / 搜尋` → `顯示建議、來源與警告` → `使用者編輯並勾選目標` → `confirm` 產生帶完整性 token 的計劃 → 使用者明確觸發 `apply`。
+- `apply` 只建立遊戲、更新目標 patterns 並以 `linked = false` 綁定路徑，不觸發同步、不改寫遊戲檔；後續必須由使用者完成既有首次連結流程才開始同步。
+- 公開 metadata service、使用者提交與審核、UI / CLI 與 Android Kotlin 串接由後續工作完成。
