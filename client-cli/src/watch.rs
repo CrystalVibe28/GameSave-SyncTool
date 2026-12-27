@@ -786,11 +786,8 @@ pub(crate) fn run_with_sink(
                 return stopped(config.once, last.len(), once_err);
             }
             let named = requests.games.contains(&game.id);
-            if !may_sync_game(
-                game,
-                named,
-                should_watch_game(ctx, game, &paths_by_game, config.include_disabled),
-            ) {
+            let watched = should_watch_game(ctx, game, &paths_by_game, config.include_disabled);
+            if !may_sync_game(game, named, watched) {
                 continue;
             }
             let forced = named || requests.sync_all;
@@ -820,9 +817,9 @@ pub(crate) fn run_with_sink(
                 Ok(status) => {
                     if let Some(targets) = paths_by_game.get(&game.id) {
                         let after_sync = fingerprint_game(targets, &mut |_| {});
-                        let changed_during_sync = before_sync.as_ref().is_some_and(|prev| *prev != after_sync);
+                        let recheck = needs_recheck(watched, before_sync.as_ref(), &after_sync);
                         fingerprints.insert(game.id.clone(), after_sync);
-                        if changed_during_sync {
+                        if recheck {
                             dirty.insert(game.id.clone(), Instant::now());
                         }
                     }
@@ -980,6 +977,12 @@ fn should_watch_game(
 /// 具名同步可略過 `auto_sync`，但封存期間一般與具名同步都不可上傳或下載。
 fn may_sync_game(game: &Game, named: bool, watched: bool) -> bool {
     !game.is_archived() && (named || watched)
+}
+
+/// 同步期間檔案改變時是否要再檢查一次。只具名同步一次的遊戲之後不會再檢查，
+/// 若留下 dirty 標記就永遠不會清除，讓監看迴圈每秒空轉。
+fn needs_recheck(watched: bool, before: Option<&GameFingerprint>, after: &GameFingerprint) -> bool {
+    watched && before.is_some_and(|prev| prev != after)
 }
 
 #[cfg(unix)]
@@ -1322,6 +1325,21 @@ mod tests {
         assert!(may_sync_game(&open, true, false), "未封存的具名同步可略過 auto_sync");
         assert!(may_sync_game(&open, false, true));
         assert!(!may_sync_game(&open, false, false));
+    }
+
+    #[test]
+    fn only_watched_games_are_rechecked_after_changing_during_sync() {
+        let before = GameFingerprint::from([(PathBuf::from("/saves/g1"), Some(TargetFingerprint::new()))]);
+        let after = GameFingerprint::from([(
+            PathBuf::from("/saves/g1"),
+            Some(TargetFingerprint::from([("slot.sav".into(), (4, None))])),
+        )]);
+        assert!(needs_recheck(true, Some(&before), &after));
+        assert!(!needs_recheck(true, Some(&after), &after));
+        assert!(
+            !needs_recheck(false, Some(&before), &after),
+            "關閉自動同步的遊戲具名同步後不可留下標記"
+        );
     }
 
     #[test]
