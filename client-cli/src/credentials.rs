@@ -165,10 +165,15 @@ impl LinuxTokenStore {
         *self.backend.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    /// 讀取前檢查設定檔案安全性（避免 symlink 或權限過寬時靜默忽略）。
+    /// 讀取前檢查憑證儲存是否可用。金鑰圈讀取失敗不可當成未登入。
     pub fn verify_storage(&self) -> Result<(), String> {
-        if self.backend() == TokenBackend::File {
-            let _ = load_token_file(&self.token_file)?;
+        match self.backend() {
+            TokenBackend::File => {
+                let _ = load_token_file(&self.token_file)?;
+            }
+            TokenBackend::SecretService => {
+                let _ = load_secret_service_checked(&self.profile_id)?;
+            }
         }
         Ok(())
     }
@@ -182,7 +187,7 @@ impl LinuxTokenStore {
 impl TokenStore for LinuxTokenStore {
     fn load(&self) -> Option<String> {
         match self.backend() {
-            TokenBackend::SecretService => load_secret_service(&self.profile_id),
+            TokenBackend::SecretService => load_secret_service_checked(&self.profile_id).ok().flatten(),
             TokenBackend::File => match load_token_file(&self.token_file) {
                 Ok(token) => token,
                 Err(err) => {
@@ -242,7 +247,7 @@ fn probe_secret_service() -> Result<(), String> {
     Ok(())
 }
 
-fn load_secret_service(profile_id: &str) -> Option<String> {
+fn load_secret_service_checked(profile_id: &str) -> Result<Option<String>, String> {
     let output = Command::new("secret-tool")
         .args([
             "lookup",
@@ -255,19 +260,34 @@ fn load_secret_service(profile_id: &str) -> Option<String> {
         ])
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
-        .stderr(Stdio::null())
+        .stderr(Stdio::piped())
         .output()
-        .ok()?;
-    if !output.status.success() {
-        return None;
+        .map_err(|e| {
+            if e.kind() == io::ErrorKind::NotFound {
+                "系統未安裝 secret-tool（libsecret-tools），無法讀取系統金鑰圈".into()
+            } else {
+                format!("無法執行 secret-tool 讀取登入狀態：{e}")
+            }
+        })?;
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    classify_secret_lookup(output.status.success(), &stdout, &stderr)
+}
+
+/// `secret-tool lookup` 找不到項目時通常結束碼非 0 且沒有輸出；其餘失敗代表金鑰圈本身不可用。
+fn classify_secret_lookup(success: bool, stdout: &str, stderr: &str) -> Result<Option<String>, String> {
+    let token = stdout.trim_end_matches(['\r', '\n']);
+    if success {
+        return Ok((!token.is_empty()).then(|| token.to_string()));
     }
-    let text = String::from_utf8(output.stdout).ok()?;
-    let trimmed = text.trim_end_matches(['\r', '\n']);
-    if trimmed.is_empty() {
-        None
+    if token.is_empty() && stderr.trim().is_empty() {
+        return Ok(None);
+    }
+    Err(if stderr.trim().is_empty() {
+        "無法從系統金鑰圈讀取登入狀態".into()
     } else {
-        Some(trimmed.to_string())
-    }
+        format!("無法從系統金鑰圈讀取登入狀態：{}", stderr.trim())
+    })
 }
 
 fn save_secret_service(profile_id: &str, token: Option<&str>) -> Result<(), String> {
@@ -591,6 +611,16 @@ mod tests {
         );
         assert_eq!(TokenStorePreference::parse("file").unwrap(), TokenStorePreference::File);
         assert!(TokenStorePreference::parse("plaintext").is_err());
+    }
+
+    #[test]
+    fn secret_lookup_distinguishes_missing_token_from_keyring_failure() {
+        assert_eq!(classify_secret_lookup(true, "refresh\n", "").unwrap().as_deref(), Some("refresh"));
+        assert_eq!(classify_secret_lookup(true, "", "").unwrap(), None);
+        assert_eq!(classify_secret_lookup(false, "", "").unwrap(), None);
+        let err = classify_secret_lookup(false, "", "Cannot autolaunch D-Bus without X11 $DISPLAY").unwrap_err();
+        assert!(err.contains("金鑰圈"));
+        assert!(err.contains("D-Bus"));
     }
 
     #[test]

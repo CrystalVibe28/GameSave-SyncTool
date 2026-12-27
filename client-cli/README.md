@@ -24,7 +24,7 @@ Linux 第一版為純命令列工具，直接共用 [`crates/savehub-core`](../c
 
 - **禁止命令列傳密碼**：明確拒絕 `--password` / `-p` / `--pass` / `--passwd`，避免密碼進入 shell 歷史或程序清單；密碼只接受終端機無回顯輸入（`/dev/tty` 關閉 `ECHO`）或 `--password-stdin`，且絕不落盤、離開作用域即清零記憶體。
 - **Refresh Token 儲存**：
-  - 預設（`--token-store auto`）：使用 Freedesktop Secret Service（透過 `secret-tool` 與 stdin 傳遞，依資料目錄切分 profile）；若無可用系統金鑰圈，**拒絕靜默降級明文檔**並提示使用者。
+  - 預設（`--token-store auto`）：使用 Freedesktop Secret Service（透過 `secret-tool` 與 stdin 傳遞，依資料目錄切分 profile）；若無可用系統金鑰圈，**拒絕靜默降級明文檔**並提示使用者。金鑰圈讀取失敗會明確報錯，不會當成尚未登入。
   - 無桌面環境（headless Linux）於明確知悉風險後，可使用 `--token-store file`（或 `SAVEHUB_TOKEN_STORE=file`），以 `0600` 權限與防符號連結檢查保存 refresh token；登出時先覆寫零位元組再刪除。
 
 ## 常用命令
@@ -103,7 +103,7 @@ savehub watch ["Hollow Knight"...] [--interval 5] [--debounce 10] [--poll 60] [-
 - `sync`、`upload`、`pull` 的 `results` 逐款列出狀態；頂層的 `error` 與 `exitCode` 是其中最嚴重的一項，全部成功時為 `null` 與 `0`。
 - `restore` 的 `restored` 為 `null` 表示無法確定本機是否已還原（例如途中斷線），請再執行 `savehub status` 或 `--dry-run` 檢查。整版還原的 JSON 另有 `uncoveredTargetKeys`；預覽沒有可套用目標時以錯誤結束，不會回報 `restored: true`。
 - `publish`、`conflict resolve` 與 `restore --publish` 的 `published`／`resolved`：`true` 表示伺服器上的操作已生效（即使後續同步失敗），`null` 表示無法確定（例如送出後斷線），`false` 表示確定沒有執行（取消、或伺服器明確拒絕）。`publish` 會先確認 snapshot 屬於指定遊戲。本機已還原但發布結果不明時，會是 `restored: true`、`published: null`。
-- `watch` 每行輸出一個事件，最後一行一定是 `finished`，包含 `exitCode`、`error`、`cancelled`（收到結束訊號）與 `checkedGames`。`watch --once` 被中斷而沒有做完時，退出碼為 `1`。
+- `watch` 每行輸出一個事件，最後一行一定是 `finished`，包含 `exitCode`、`error`、`cancelled`（收到結束訊號）與 `checkedGames`。`watch --once` 被中斷而沒有做完時，若取消前已有衝突、離線或登入失效等錯誤，會保留該錯誤與退出碼；否則退出碼為 `1`。同步途中登入失效時退出碼為 `5`。
 - 開始監看前就失敗（例如參數錯誤或資料目錄被占用）時，只有一行 `error` 與 `exitCode`，沒有 `event`。
 
 ```json

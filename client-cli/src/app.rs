@@ -1384,7 +1384,7 @@ fn handle_sync_status(
             Status::Error {
                 message: message.clone(),
             },
-            CliError::general(format!("遊戲「{}」同步失敗：{message}", game.name)),
+            sync_error_cli(&game.name, message),
         )),
         Status::Syncing { done, total } => Ok(SyncOutcome::ok(Status::Syncing { done, total }, None)),
     }
@@ -1660,8 +1660,16 @@ fn finish_followup_status(
             Status::Error {
                 message: message.clone(),
             },
-            CliError::general(format!("遊戲「{}」同步失敗：{message}", game.name)),
+            sync_error_cli(&game.name, message),
         )),
+    }
+}
+
+fn sync_error_cli(game_name: &str, message: &str) -> CliError {
+    if message == "請重新登入" {
+        CliError::auth("登入狀態已失效，請重新執行 `savehub login`")
+    } else {
+        CliError::general(format!("遊戲「{game_name}」同步失敗：{message}"))
     }
 }
 
@@ -2961,6 +2969,12 @@ mod tests {
         assert_eq!(restore_applied(&Status::Conflict { conflict_id: "c1".into() }), Some(true));
         assert_eq!(restore_applied(&Status::Offline { pending: true }), None);
         assert_eq!(restore_applied(&Status::Error { message: "x".into() }), None);
+    }
+
+    #[test]
+    fn logged_out_sync_errors_use_auth_exit_code() {
+        assert_eq!(sync_error_cli("g", "請重新登入").code, crate::cli::exit_code::AUTH);
+        assert_eq!(sync_error_cli("g", "boom").code, crate::cli::exit_code::GENERAL);
     }
 
     #[test]

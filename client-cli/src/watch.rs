@@ -405,6 +405,9 @@ fn once_error_for_status(game_name: &str, status: &Status) -> Option<CliError> {
         Status::MissingBlobs { message } => Some(CliError::action_required(format!(
             "遊戲「{game_name}」遠端缺檔待補：{message}"
         ))),
+        Status::Error { message } if message == "請重新登入" => Some(CliError::auth(
+            "登入狀態已失效，前景監看已停止，請重新執行 `savehub login`",
+        )),
         Status::Error { message } => Some(CliError::general(format!(
             "遊戲「{game_name}」同步失敗：{message}"
         ))),
@@ -444,12 +447,17 @@ fn finished_event(result: &Result<usize, CliError>, cancelled: bool) -> WatchEve
 }
 
 /// 收到結束訊號時的結果：持續監看屬正常結束；單輪同步沒有做完，不可回報成功。
-fn stopped(once: bool, checked: usize) -> Result<usize, CliError> {
+/// 若取消前已記錄衝突、離線等錯誤，保留該錯誤，避免退出碼被改成一般取消。
+fn stopped(once: bool, checked: usize, prior: Option<CliError>) -> Result<usize, CliError> {
     if once {
-        Err(CliError::general("已取消單輪監看，尚有遊戲未檢查"))
+        Err(prior.unwrap_or_else(|| CliError::general("已取消單輪監看，尚有遊戲未檢查")))
     } else {
         Ok(checked)
     }
+}
+
+fn is_logged_out_status(status: &Status) -> bool {
+    matches!(status, Status::Error { message } if message == "請重新登入")
 }
 
 /// 回傳已檢查過的遊戲數。
@@ -476,7 +484,7 @@ fn run_with_sink(ctx: &AppContext, config: WatchConfig, sink: &mut dyn WatchEven
     loop {
         if signals::requested() {
             sink.emit(&WatchEvent::Stopping);
-            return stopped(config.once, last.len());
+            return stopped(config.once, last.len(), once_err);
         }
 
         // 1. 定期輪詢伺服器遊戲清單與版本標記
@@ -561,7 +569,7 @@ fn run_with_sink(ctx: &AppContext, config: WatchConfig, sink: &mut dyn WatchEven
         for game in &games {
             if signals::requested() {
                 sink.emit(&WatchEvent::Stopping);
-                return stopped(config.once, last.len());
+                return stopped(config.once, last.len(), once_err);
             }
             if game.is_archived() || !should_watch_game(ctx, game, &paths_by_game, config.include_disabled) {
                 continue;
@@ -599,6 +607,11 @@ fn run_with_sink(ctx: &AppContext, config: WatchConfig, sink: &mut dyn WatchEven
                         }
                     }
 
+                    if is_logged_out_status(&status) {
+                        return Err(CliError::auth(
+                            "登入狀態已失效，前景監看已停止，請重新執行 `savehub login`",
+                        ));
+                    }
                     let quota_paused = is_quota_exceeded_status(&status);
                     let failed = !quota_paused && matches!(status, Status::Error { .. } | Status::Offline { .. });
                     let paused_sig = if quota_paused {
@@ -943,10 +956,13 @@ mod tests {
         let failed = line(Err(CliError::offline("離線")), false);
         assert_eq!(failed["exitCode"], 4);
         assert_eq!(failed["error"], "離線");
-        let cancelled = line(stopped(true, 1), true);
+        let cancelled = line(stopped(true, 1, None), true);
         assert_eq!(cancelled["exitCode"], 1);
         assert_eq!(cancelled["cancelled"], true);
-        assert_eq!(line(stopped(false, 1), true)["exitCode"], 0);
+        assert_eq!(line(stopped(false, 1, None), true)["exitCode"], 0);
+        let prior = stopped(true, 1, Some(CliError::offline("離線"))).unwrap_err();
+        assert_eq!(prior.code, exit_code::OFFLINE);
+        assert_eq!(prior.message, "離線");
     }
 
     #[test]
@@ -987,6 +1003,12 @@ mod tests {
                 .unwrap()
                 .code,
             exit_code::GENERAL
+        );
+        assert_eq!(
+            once_error_for_status("g", &Status::Error { message: "請重新登入".into() })
+                .unwrap()
+                .code,
+            exit_code::AUTH
         );
     }
 
