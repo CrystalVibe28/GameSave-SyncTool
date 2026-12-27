@@ -320,10 +320,14 @@ impl Engine {
                 bindings: vec![],
                 ..target.clone()
             };
-            self.store.set_target(&target.id, &serde_json::to_string(&config)?)?;
+            let local = local_target(row, &target)?;
+            // 被排除的檔案不再追蹤；之後放寬規則時當成新檔案，不會誤認為任何一邊刪除了它
+            let base = row.base.as_deref().map(|b| local.covered(b));
+            self.store
+                .set_target(&target.id, &serde_json::to_string(&config)?, base.as_deref())?;
             out.push(Bound {
-                target: local_target(row, &target)?,
-                base: row.base.clone(),
+                target: local,
+                base,
                 linked: binding.linked,
             });
         }
@@ -408,9 +412,11 @@ impl Engine {
         let mut row = self.store.game(game_id)?;
         let local = self.scan_all(&bound)?;
         let latest = game.latest.as_ref().map(|s| s.id.as_str());
+        let settled = row.config_version == Some(game.config_version);
         let remote: Files = match latest {
             None => Files::new(),
-            Some(id) if row.base_id.as_deref() == Some(id) && bound.iter().all(|b| b.base.is_some()) => bound
+            // base 只含當時規則涵蓋的檔案，規則改變後不能代替最新版
+            Some(id) if settled && row.base_id.as_deref() == Some(id) && bound.iter().all(|b| b.base.is_some()) => bound
                 .iter()
                 .map(|b| (b.target.key.clone(), b.base.clone().unwrap_or_default()))
                 .collect(),
@@ -418,9 +424,14 @@ impl Engine {
         };
 
         if let Some(held) = &row.held {
-            let unchanged = bound
-                .iter()
-                .all(|b| covered(&b.target, held).is_none_or(|h| same(&h, &local[&b.target.key])));
+            let unchanged = bound.iter().all(|b| {
+                covered(&b.target, held).is_none_or(|h| {
+                    let d = diff(&h, &local[&b.target.key]);
+                    // 放寬規則會讓原有的檔案看起來像新增，不代表使用者有新進度
+                    // shortcut: 此時真正新增的檔案也不會自動上傳，需要時改為記錄還原當下的規則
+                    d.changed.is_empty() && d.removed.is_empty() && (d.added.is_empty() || !settled)
+                })
+            });
             let is_latest = bound
                 .iter()
                 .all(|b| covered(&b.target, &remote).is_some_and(|r| same(&r, &local[&b.target.key])));
@@ -440,7 +451,27 @@ impl Engine {
                 linked: b.linked,
             })
             .collect();
-        let action = plan(&states);
+        let mut action = plan(&states);
+        if !settled && let Plan::Download(keys) = &action {
+            // 曾被排除的檔案也會從遠端消失，無法與刪除區分時由使用者看過差異再決定
+            let unsure = states.iter().filter(|s| {
+                let removes = |r| !diff(&s.local, r).removed.is_empty();
+                keys.contains(&s.key) && s.remote.as_deref().is_some_and(removes)
+            });
+            let unsure: Vec<_> = unsure.map(|s| s.key.clone()).collect();
+            if !unsure.is_empty() {
+                action = Plan::Choose(unsure);
+            }
+        }
+        if !settled
+            && states.iter().all(|s| match (&s.base, &s.remote) {
+                (Some(base), Some(remote)) => same(base, remote),
+                (None, Some(_)) => false,
+                (_, None) => true,
+            })
+        {
+            self.store.set_config_version(game_id, game.config_version)?;
+        }
         if let Plan::ConfirmEmpty(keys) = &action {
             let now = json!([latest, game.config_version, keys, token(&local)]).to_string();
             let now = hash_bytes(now.as_bytes());
@@ -551,7 +582,7 @@ impl Engine {
         let chosen: Vec<_> = bound.iter().filter(|b| keys.contains(&b.target.key)).collect();
         let bases: Vec<_> = chosen
             .iter()
-            .filter_map(|b| Some((b.target.id.clone(), remote.get(&b.target.key)?.clone())))
+            .filter_map(|b| Some((b.target.id.clone(), covered(&b.target, remote)?)))
             .collect();
         let taken = chosen.iter().map(|b| b.target.key.as_str()).collect();
         let base_id = latest.filter(|_| advances(bound, remote, &taken));
@@ -988,8 +1019,8 @@ fn advances(bound: &[Bound], remote: &Files, taken: &HashSet<&str>) -> bool {
     bound
         .iter()
         .filter(|b| !taken.contains(b.target.key.as_str()))
-        .all(|b| match (&b.base, remote.get(&b.target.key)) {
-            (Some(base), Some(remote)) => same(base, remote),
+        .all(|b| match (&b.base, covered(&b.target, remote)) {
+            (Some(base), Some(remote)) => same(base, &remote),
             _ => true,
         })
 }

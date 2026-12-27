@@ -23,7 +23,8 @@ CREATE TABLE IF NOT EXISTS games (
   held TEXT,
   conflict_id TEXT,
   pending TEXT,
-  journal TEXT
+  journal TEXT,
+  config_version INTEGER
 );
 CREATE TABLE IF NOT EXISTS game_paths (
   target_id TEXT PRIMARY KEY,
@@ -67,6 +68,9 @@ pub struct GameRow {
     /// 已建立但不確定是否完成的上傳。
     pub pending: Option<Pending>,
     pub journal: Option<Journal>,
+    /// 最近一次確認所有 base 都與最新版相同時的設定版本。與目前不同時，
+    /// 遠端少掉的檔案可能只是曾被排除，不能直接當成刪除。
+    pub config_version: Option<i64>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -117,6 +121,10 @@ impl Store {
         // journal 必須在替換存檔前真正寫入磁碟
         db.pragma_update(None, "synchronous", "FULL")?;
         db.execute_batch(SCHEMA)?;
+        // 較早建立的資料庫沒有這個欄位
+        if db.prepare("SELECT config_version FROM games").is_err() {
+            db.execute_batch("ALTER TABLE games ADD COLUMN config_version INTEGER")?;
+        }
         Ok(Store(Mutex::new(db)))
     }
 
@@ -140,7 +148,8 @@ impl Store {
     pub fn game(&self, id: &str) -> Result<GameRow> {
         let db = self.db();
         db.execute("INSERT OR IGNORE INTO games (id) VALUES (?)", [id])?;
-        let sql = "SELECT auto_sync, backup_keep, base_id, held, conflict_id, pending, journal FROM games WHERE id = ?";
+        let sql = "SELECT auto_sync, backup_keep, base_id, held, conflict_id, pending, journal, config_version
+            FROM games WHERE id = ?";
         type Row = (
             bool,
             u32,
@@ -149,6 +158,7 @@ impl Store {
             Option<String>,
             Option<String>,
             Option<String>,
+            Option<i64>,
         );
         let row: Row = db.query_row(sql, [id], |r| {
             Ok((
@@ -159,6 +169,7 @@ impl Store {
                 r.get(4)?,
                 r.get(5)?,
                 r.get(6)?,
+                r.get(7)?,
             ))
         })?;
         Ok(GameRow {
@@ -169,6 +180,7 @@ impl Store {
             conflict_id: row.4,
             pending: from_json(row.5)?,
             journal: from_json(row.6)?,
+            config_version: row.7,
         })
     }
 
@@ -198,6 +210,12 @@ impl Store {
 
     pub fn set_base_id(&self, id: &str, base: &str) -> Result<()> {
         self.set_game(id, "base_id", Some(base.into()))
+    }
+
+    pub fn set_config_version(&self, id: &str, version: i64) -> Result<()> {
+        self.db()
+            .execute("UPDATE games SET config_version = ? WHERE id = ?", params![version, id])?;
+        Ok(())
     }
 
     pub fn set_held(&self, id: &str, held: Option<&Files>) -> Result<()> {
@@ -275,10 +293,11 @@ impl Store {
         Ok(tx.commit()?)
     }
 
-    pub fn set_target(&self, target_id: &str, target: &str) -> Result<()> {
+    /// 記錄最新的目標設定，以及依此設定過濾後的 base。
+    pub fn set_target(&self, target_id: &str, target: &str, base: Option<&[FileEntry]>) -> Result<()> {
         self.db().execute(
-            "UPDATE game_paths SET target = ?1 WHERE target_id = ?2 AND target <> ?1",
-            [target, target_id],
+            "UPDATE game_paths SET target = ?1, base = ?2 WHERE target_id = ?3 AND (target <> ?1 OR base IS NOT ?2)",
+            params![target, base.map(serde_json::to_string).transpose()?, target_id],
         )?;
         Ok(())
     }

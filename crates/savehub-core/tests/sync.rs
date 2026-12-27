@@ -104,6 +104,14 @@ impl Device {
         self.engine.bind(&self.game, &target, &self.save_dir()).unwrap();
     }
 
+    fn exclude(&self, patterns: &[&str]) {
+        let target = self.engine.api.targets(&self.game).unwrap().remove(0);
+        let patterns: Vec<_> = patterns.iter().map(|p| p.to_string()).collect();
+        self.engine
+            .update_target(&self.game, &target.id, &["**/*".into()], &patterns)
+            .unwrap();
+    }
+
     fn versions(&self) -> usize {
         self.engine.api.snapshots(&self.game, 1).unwrap()["snapshots"]
             .as_array()
@@ -468,6 +476,107 @@ fn new_exclude_rule_never_deletes_files() {
         ),
         ("2", "two", "one")
     );
+}
+
+#[test]
+fn file_skipped_by_an_old_rule_is_downloaded_not_deleted() {
+    let Some(user) = user() else { return };
+    let mut one = Device::new(&user, "one");
+    one.game = one.engine.api.create_game("game").unwrap().id;
+    one.write("a", "1");
+    one.write("log.txt", "one");
+    one.engine
+        .add_target(&one.game, "save", Kind::Directory, &one.save_dir())
+        .unwrap();
+    assert_eq!(one.sync(), Status::Synced);
+    one.exclude(&["*.txt"]);
+    let mut two = Device::new(&user, "two");
+    two.game = one.game.clone();
+    two.bind();
+    assert_eq!(two.sync(), Status::Synced);
+    assert!(!two.path("log.txt").exists());
+    one.exclude(&[]);
+    assert_eq!((two.sync(), one.sync()), (Status::Synced, Status::Synced));
+    assert_eq!((one.read("log.txt").as_str(), two.read("log.txt").as_str()), ("one", "one"));
+}
+
+#[test]
+fn file_dropped_while_excluded_is_not_deleted_without_asking() {
+    let Some((one, two)) = pair() else { return };
+    one.write("log.txt", "one");
+    assert_eq!((one.sync(), two.sync()), (Status::Synced, Status::Synced));
+    // two 離線期間：排除後上傳了不含 log.txt 的版本，再放寬
+    one.exclude(&["*.txt"]);
+    one.write("a", "2");
+    assert_eq!(one.sync(), Status::Synced);
+    one.exclude(&[]);
+    let keys = vec!["save".to_string()];
+    assert_eq!(two.sync(), Status::Choose { keys: keys.clone() });
+    assert_eq!((two.read("a").as_str(), two.read("log.txt").as_str()), ("1", "one"));
+    let latest = two.latest();
+    let source = Source::Snapshot { id: latest.clone() };
+    let preview = two.engine.preview(&two.game, &source).unwrap();
+    assert_eq!(preview.targets["save"].removed[0].path, "log.txt");
+    let status = two
+        .engine
+        .choose(&two.game, &keys, true, &latest, &preview.token)
+        .unwrap();
+    assert_eq!(status, Status::Synced);
+    assert!(!two.path("log.txt").exists());
+
+    // one 的檔案還在，重新納入同步；之後沒有設定變更，刪除照常同步
+    assert_eq!((one.sync(), two.sync()), (Status::Synced, Status::Synced));
+    assert_eq!(two.read("log.txt"), "one");
+    fs::remove_file(one.path("log.txt")).unwrap();
+    assert_eq!((one.sync(), two.sync()), (Status::Synced, Status::Synced));
+    assert!(!two.path("log.txt").exists());
+}
+
+#[test]
+fn restoring_after_a_rule_is_relaxed_needs_a_new_preview() {
+    let Some((one, _two)) = pair() else { return };
+    let source = Source::Snapshot { id: one.latest() };
+    one.exclude(&["*.txt"]);
+    one.write("log.txt", "one");
+    one.write("a", "2");
+    assert_eq!(one.sync(), Status::Synced);
+    let newest = Source::Snapshot { id: one.latest() };
+    let token = one.engine.preview(&one.game, &source).unwrap().token;
+    assert_eq!(one.engine.restore(&one.game, &source, &token).unwrap(), Status::Held);
+    let token = one.engine.preview(&one.game, &newest).unwrap().token;
+
+    // 放寬規則不是新進度，還原的舊版本不可因此自動上傳
+    one.exclude(&[]);
+    assert_eq!((one.sync(), one.versions()), (Status::Held, 2));
+    assert!(matches!(
+        one.engine.restore(&one.game, &newest, &token),
+        Err(Error::LocalChanged)
+    ));
+    assert_eq!(one.read("log.txt"), "one");
+    let preview = one.engine.preview(&one.game, &newest).unwrap();
+    assert_eq!(preview.targets["save"].removed[0].path, "log.txt");
+    assert_eq!(
+        one.engine.restore(&one.game, &newest, &preview.token).unwrap(),
+        Status::Synced
+    );
+    assert!(!one.path("log.txt").exists());
+    let backup = one.engine.store.backups(&one.game).unwrap().remove(0);
+    assert_eq!(fs::read_to_string(backup.targets[0].dir.join("log.txt")).unwrap(), "one");
+}
+
+#[test]
+fn old_database_gains_the_config_version_column() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("client.db");
+    drop(Store::open(&path).unwrap());
+    rusqlite::Connection::open(&path)
+        .unwrap()
+        .execute_batch("INSERT INTO games (id) VALUES ('g'); ALTER TABLE games DROP COLUMN config_version")
+        .unwrap();
+    let store = Store::open(&path).unwrap();
+    assert_eq!(store.game("g").unwrap().config_version, None);
+    store.set_config_version("g", 2).unwrap();
+    assert_eq!(store.game("g").unwrap().config_version, Some(2));
 }
 
 #[test]
