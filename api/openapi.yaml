@@ -533,7 +533,8 @@ paths:
       summary: 封存遊戲
       description: |
         讓遊戲唯讀並停止清理，現存版本全部保留，包括寬限期內的版本。與刪除無關：已刪除的遊戲不能封存，封存的遊戲要先解封才能刪除。
-        所有裝置上傳中的 snapshot 會標記為 failed；未解決的衝突維持原狀，解封後再處理。
+        所有裝置上傳中的 snapshot 會標記為 failed，並在期限過後照常刪除；未解決的衝突維持原狀，解封後再處理。
+        解封後 client 必須重新掃描並使用新的 `operationId`，不可重送封存前未完成的請求。
 
         可安全重送：已封存時回 200，`archivedAt` 不變。
       parameters:
@@ -998,7 +999,8 @@ paths:
       summary: 匯出指定版本的整款遊戲
       description: |
         把此版本涵蓋的所有目標串流成一個 ZIP。唯讀：不改變最新版、綁定或裝置的 base，封存的遊戲也可匯出。
-        可匯出 completed 與 conflicted；conflicted 只含該裝置提交的目標（見 `targetKeys`）。
+        可匯出 completed 與 conflicted，涵蓋範圍一律以 `targetKeys` 為準，不可由 `status` 推斷：
+        衝突的本地版本只含該裝置提交的目標，釘選救回後 `status` 雖為 `completed`，仍只含這些目標，不一定是整款遊戲。
 
         ZIP 內容：
 
@@ -2378,6 +2380,7 @@ components:
             為 true 時，持有相同內容的 client 應重新掃描並呼叫 createSnapshot 補傳（見該端點的「修復遺失的 blob」），
             即使本機與最新版相同。所有 blob 補齊後立即變為 false。
             遺失的檔案也可能屬於此裝置未綁定或已從遊戲移除的目標，此時這台裝置無法修復，不可因此反覆重試。
+            遊戲已封存時 createSnapshot 會回 `game_archived`：client 不可自動修復，應提示使用者先解除封存。
         createdAt:
           type: string
           format: date-time
@@ -2695,7 +2698,9 @@ components:
           $ref: "#/components/schemas/SnapshotSummary"
         targetKeys:
           type: array
-          description: 此版本涵蓋的目標，包括沒有任何檔案的目標
+          description: |
+            此版本涵蓋的目標，包括沒有任何檔案的目標。未列出的目標不代表已清空；
+            `snapshot.status` 為 `completed` 也可能只含部分目標（釘選救回的衝突版本）。
           items:
             $ref: "#/components/schemas/SyncTargetKey"
         files:
