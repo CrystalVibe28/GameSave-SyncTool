@@ -1,0 +1,427 @@
+{
+  "schemaVersion": 1,
+  "revision": 1,
+  "games": [
+    {
+      "id": "rpg-maker-mv",
+      "name": "RPG Maker MV",
+      "kind": "engine",
+      "engine": "RPG Maker MV",
+      "aliases": ["RPGMV"],
+      "sources": [
+        {
+          "url": "https://github.com/gzqyl/rpgemu/blob/ba9c760aa453a237fdba2ac1dd3030666254e1a5/www/js/rpg_managers.js",
+          "title": "RPG Maker MV StorageManager（公開遊戲專案核心腳本，www/save 與 .rpgsave）",
+          "kind": "runtime_source",
+          "verifiedAt": "2026-12-27"
+        },
+        {
+          "url": "https://github.com/gzqyl/rpgemu/blob/ba9c760aa453a237fdba2ac1dd3030666254e1a5/package.json",
+          "title": "RPG Maker MV NW.js package.json（main 指向 www/index.html）",
+          "kind": "runtime_source",
+          "verifiedAt": "2026-12-27"
+        },
+        {
+          "url": "https://forums.rpgmakerweb.com/threads/determine-what-ide-was-used-to-develop-a-game.158600/",
+          "title": "官方 RPG Maker 論壇：以 www/js/rpg_core.js 辨識 MV 遊戲",
+          "kind": "official_forum",
+          "verifiedAt": "2026-12-27"
+        }
+      ],
+      "profiles": [
+        {
+          "id": "local-game-dir",
+          "platforms": ["windows", "linux"],
+          "runtime": "native",
+          "base": "game_root",
+          "anchorPath": "",
+          "markers": ["www/js/rpg_core.js"],
+          "targets": [
+            {
+              "key": "save",
+              "kind": "directory",
+              "relativePath": "www/save",
+              "includePatterns": ["*.rpgsave"],
+              "excludePatterns": []
+            }
+          ],
+          "note": "只提示遊戲目錄內的 www/save；若瀏覽器或網頁封裝使用 localStorage，則沒有本地 .rpgsave 檔案。"
+        }
+      ]
+    },
+    {
+      "id": "rpg-maker-mz",
+      "name": "RPG Maker MZ",
+      "kind": "engine",
+      "engine": "RPG Maker MZ",
+      "aliases": ["RPGMZ"],
+      "sources": [
+        {
+          "url": "https://github.com/ImaginaryVillain/community_lights/blob/697b02a6083c4e5a641ee628a9fa74c110af2ef0/CommunityLightingMZDemo/js/rmmz_managers.js",
+          "title": "RPG Maker MZ StorageManager（公開遊戲專案核心腳本，根目錄 save/、.rmmzsave 與寫入備份 _）",
+          "kind": "runtime_source",
+          "verifiedAt": "2026-12-27"
+        },
+        {
+          "url": "https://github.com/ImaginaryVillain/community_lights/blob/697b02a6083c4e5a641ee628a9fa74c110af2ef0/CommunityLightingMZDemo/package.json",
+          "title": "RPG Maker MZ NW.js package.json（main 指向 index.html）",
+          "kind": "runtime_source",
+          "verifiedAt": "2026-12-27"
+        },
+        {
+          "url": "https://github.com/paramonos/RPG-Maker-MV-MZ-Cheat-UI-Plugin/blob/main/README.md",
+          "title": "MV 與 MZ 核心檔位置對照（www/js/rpg_core.js 與 js/rmmz_core.js）",
+          "kind": "community_reference",
+          "verifiedAt": "2026-12-27"
+        }
+      ],
+      "profiles": [
+        {
+          "id": "local-game-dir",
+          "platforms": ["windows", "linux"],
+          "runtime": "native",
+          "base": "game_root",
+          "anchorPath": "",
+          "markers": ["js/rmmz_core.js"],
+          "targets": [
+            {
+              "key": "save",
+              "kind": "directory",
+              "relativePath": "save",
+              "includePatterns": ["*.rmmzsave"],
+              "excludePatterns": []
+            }
+          ],
+          "note": "MZ 桌面版本存於根目錄 save/*.rmmzsave；include 不含 .rmmzsave_，自動略過引擎寫入失敗時殘留的暫時備份。計劃早期的 *.rpgsave / www/save 僅適用 MV。"
+        }
+      ]
+    },
+    {
+      "id": "rpg-maker-vx-ace",
+      "name": "RPG Maker VX Ace",
+      "kind": "engine",
+      "engine": "RPG Maker VX Ace",
+      "aliases": ["VX Ace", "RPGMVXAce"],
+      "sources": [
+        {
+          "url": "https://rpg.blue/thread-398047-1-1.html",
+          "title": "RGSS3 / VX Ace 公開教學（Data/System.rvdata2 與遊戲根目錄 Save01.rvdata2）",
+          "kind": "community_reference",
+          "verifiedAt": "2026-12-27"
+        }
+      ],
+      "profiles": [
+        {
+          "id": "local-game-dir",
+          "platforms": ["windows", "linux"],
+          "runtime": "native",
+          "base": "game_root",
+          "anchorPath": "",
+          "markers": ["Data/System.rvdata2"],
+          "targets": [
+            {
+              "key": "save",
+              "kind": "directory",
+              "relativePath": "",
+              "includePatterns": ["Save*.rvdata2"],
+              "excludePatterns": []
+            }
+          ],
+          "note": "VX Ace 預設把 Save*.rvdata2 放在遊戲根目錄；目標根目錄為遊戲目錄但 glob 不跨子目錄，只涵蓋根層 Save*.rvdata2。"
+        }
+      ]
+    },
+    {
+      "id": "cyberpunk-2077",
+      "name": "Cyberpunk 2077",
+      "kind": "game",
+      "engine": "REDengine 4",
+      "steamAppId": 1091500,
+      "aliases": ["Cyberpunk"],
+      "sources": [
+        {
+          "url": "https://support.cdprojektred.com/en/cyberpunk/pc/sp-technical/issue/1706/where-are-my-game-saves-located",
+          "title": "CD PROJEKT RED 官方技術支援：Cyberpunk 2077 存檔位置",
+          "kind": "official_support",
+          "verifiedAt": "2026-12-27"
+        },
+        {
+          "url": "https://store.steampowered.com/app/1091500/Cyberpunk_2077/",
+          "title": "Steam 商店頁面：Cyberpunk 2077（App ID 1091500）",
+          "kind": "official_store",
+          "verifiedAt": "2026-12-27"
+        },
+        {
+          "url": "https://github.com/ValveSoftware/Proton/blob/master/proton",
+          "title": "Valve Proton 原始碼（compatdata/<appid>/pfx 與 drive_c/users/steamuser）",
+          "kind": "runtime_source",
+          "verifiedAt": "2026-12-27"
+        }
+      ],
+      "profiles": [
+        {
+          "id": "windows-native",
+          "platforms": ["windows"],
+          "runtime": "native",
+          "base": "user_profile",
+          "anchorPath": "Saved Games/CD Projekt Red/Cyberpunk 2077",
+          "targets": [
+            {
+              "key": "save",
+              "kind": "directory",
+              "relativePath": "",
+              "includePatterns": ["**/*"],
+              "excludePatterns": []
+            }
+          ],
+          "note": "每個存檔是子目錄（含 sav.dat、metadata.9.json、screenshot.png），必須保留整個存檔資料夾結構。"
+        },
+        {
+          "id": "linux-proton",
+          "platforms": ["linux"],
+          "runtime": "proton",
+          "base": "proton_user",
+          "anchorPath": "Saved Games/CD Projekt Red/Cyberpunk 2077",
+          "targets": [
+            {
+              "key": "save",
+              "kind": "directory",
+              "relativePath": "",
+              "includePatterns": ["**/*"],
+              "excludePatterns": []
+            }
+          ],
+          "note": "依官方 Windows 路徑對應 Proton prefix 內 steamuser 的 Saved Games；非 Steam 版 Wine / Lutris 需由使用者另行指定路徑。"
+        }
+      ]
+    },
+    {
+      "id": "the-witcher-3",
+      "name": "The Witcher 3: Wild Hunt",
+      "kind": "game",
+      "engine": "REDengine 3",
+      "steamAppId": 292030,
+      "aliases": ["The Witcher 3", "The Witcher 3: Wild Hunt — Remastered"],
+      "sources": [
+        {
+          "url": "https://support.cdprojektred.com/en/witcher-3/pc/gameplay/issue/2979/contact-to-support",
+          "title": "CD PROJEKT RED 官方技術支援：gamesaves 位置與 .sav / .png / .json 組成",
+          "kind": "official_support",
+          "verifiedAt": "2026-12-27"
+        },
+        {
+          "url": "https://store.steampowered.com/app/292030/The_Witcher_3_Wild_Hunt_Remastered/",
+          "title": "Steam 商店頁面：The Witcher 3（App ID 292030）",
+          "kind": "official_store",
+          "verifiedAt": "2026-12-27"
+        },
+        {
+          "url": "https://github.com/ValveSoftware/Proton/blob/master/proton",
+          "title": "Valve Proton 原始碼（steamuser/Documents 真實目錄與 My Documents 連結）",
+          "kind": "runtime_source",
+          "verifiedAt": "2026-12-27"
+        }
+      ],
+      "profiles": [
+        {
+          "id": "windows-native",
+          "platforms": ["windows"],
+          "runtime": "native",
+          "base": "documents",
+          "anchorPath": "The Witcher 3/gamesaves",
+          "targets": [
+            {
+              "key": "save",
+              "kind": "directory",
+              "relativePath": "",
+              "includePatterns": ["*.sav", "*.png", "*.json"],
+              "excludePatterns": []
+            }
+          ],
+          "note": "官方說明每份存檔由同名 .sav、.png、.json 三個檔案組成，缺少任一檔案可能無法正確顯示或載入。"
+        },
+        {
+          "id": "linux-proton",
+          "platforms": ["linux"],
+          "runtime": "proton",
+          "base": "proton_user",
+          "anchorPath": "Documents/The Witcher 3/gamesaves",
+          "targets": [
+            {
+              "key": "save",
+              "kind": "directory",
+              "relativePath": "",
+              "includePatterns": ["*.sav", "*.png", "*.json"],
+              "excludePatterns": []
+            }
+          ],
+          "note": "依官方 Windows Documents 路徑對應 Proton prefix 的 drive_c/users/steamuser/Documents。"
+        }
+      ]
+    },
+    {
+      "id": "factorio",
+      "name": "Factorio",
+      "kind": "game",
+      "engine": "自訂 C++ 引擎",
+      "steamAppId": 427520,
+      "aliases": [],
+      "sources": [
+        {
+          "url": "https://wiki.factorio.com/Application_directory",
+          "title": "Factorio 官方 Wiki：Application directory 與 saves/*.zip 位置",
+          "kind": "official_wiki",
+          "verifiedAt": "2026-12-27"
+        },
+        {
+          "url": "https://store.steampowered.com/app/427520/Factorio/",
+          "title": "Steam 商店頁面：Factorio（App ID 427520）",
+          "kind": "official_store",
+          "verifiedAt": "2026-12-27"
+        }
+      ],
+      "profiles": [
+        {
+          "id": "windows-native",
+          "platforms": ["windows"],
+          "runtime": "native",
+          "base": "app_data",
+          "anchorPath": "Factorio/saves",
+          "targets": [
+            {
+              "key": "saves",
+              "kind": "directory",
+              "relativePath": "",
+              "includePatterns": ["*.zip"],
+              "excludePatterns": []
+            }
+          ],
+          "note": "預設 user data 目錄；若 config-path.cfg 或 config.ini 自訂 write-data，請由使用者手動指定。"
+        },
+        {
+          "id": "linux-native",
+          "platforms": ["linux"],
+          "runtime": "native",
+          "base": "home",
+          "anchorPath": ".factorio/saves",
+          "targets": [
+            {
+              "key": "saves",
+              "kind": "directory",
+              "relativePath": "",
+              "includePatterns": ["*.zip"],
+              "excludePatterns": []
+            }
+          ],
+          "note": "原生 Linux 預設 ~/.factorio/saves；ZIP 格式存檔。"
+        },
+        {
+          "id": "linux-flatpak-steam",
+          "platforms": ["linux"],
+          "runtime": "native",
+          "base": "home",
+          "anchorPath": ".var/app/com.valvesoftware.Steam/.factorio/saves",
+          "targets": [
+            {
+              "key": "saves",
+              "kind": "directory",
+              "relativePath": "",
+              "includePatterns": ["*.zip"],
+              "excludePatterns": []
+            }
+          ],
+          "note": "Factorio 官方 Wiki 記載 Flatpak Steam 會加上 ~/.var/app/com.valvesoftware.Steam/ 前綴；不包含 Steam userdata 的 blueprint 雲端目錄。"
+        }
+      ]
+    },
+    {
+      "id": "terraria",
+      "name": "Terraria",
+      "kind": "game",
+      "steamAppId": 105600,
+      "aliases": [],
+      "sources": [
+        {
+          "url": "https://terraria.wiki.gg/wiki/World",
+          "title": "Terraria 官方 Wiki：World（.wld 與 Windows Worlds 路徑）",
+          "kind": "official_wiki",
+          "verifiedAt": "2026-12-27"
+        },
+        {
+          "url": "https://terraria.wiki.gg/wiki/Character",
+          "title": "Terraria 官方 Wiki：Character（.plr、Windows Players 路徑與小地圖資料夾）",
+          "kind": "official_wiki",
+          "verifiedAt": "2026-12-27"
+        },
+        {
+          "url": "https://terraria.wiki.gg/wiki/Guide:Setting_up_a_Terraria_server",
+          "title": "Terraria 官方 Wiki：Linux ~/.local/share/Terraria/Worlds",
+          "kind": "official_wiki",
+          "verifiedAt": "2026-12-27"
+        },
+        {
+          "url": "https://www.pcgamingwiki.com/wiki/Terraria",
+          "title": "PCGamingWiki：Linux $XDG_DATA_HOME/Terraria 下 Players 與 Worlds 交叉核對",
+          "kind": "community_reference",
+          "verifiedAt": "2026-12-27"
+        },
+        {
+          "url": "https://store.steampowered.com/app/105600/Terraria/",
+          "title": "Steam 商店頁面：Terraria（App ID 105600）",
+          "kind": "official_store",
+          "verifiedAt": "2026-12-27"
+        }
+      ],
+      "profiles": [
+        {
+          "id": "windows-native",
+          "platforms": ["windows"],
+          "runtime": "native",
+          "base": "documents",
+          "anchorPath": "My Games/Terraria",
+          "targets": [
+            {
+              "key": "players",
+              "kind": "directory",
+              "relativePath": "Players",
+              "includePatterns": ["*.plr"],
+              "excludePatterns": []
+            },
+            {
+              "key": "worlds",
+              "kind": "directory",
+              "relativePath": "Worlds",
+              "includePatterns": ["*.wld"],
+              "excludePatterns": []
+            }
+          ],
+          "note": "Players 只含 .plr 角色檔，排除同名小地圖資訊資料夾；Worlds 只含 .wld。Steam Cloud userdata/<userID> 路徑不納入自動建議。"
+        },
+        {
+          "id": "linux-native",
+          "platforms": ["linux"],
+          "runtime": "native",
+          "base": "xdg_data_home",
+          "anchorPath": "Terraria",
+          "targets": [
+            {
+              "key": "players",
+              "kind": "directory",
+              "relativePath": "Players",
+              "includePatterns": ["*.plr"],
+              "excludePatterns": []
+            },
+            {
+              "key": "worlds",
+              "kind": "directory",
+              "relativePath": "Worlds",
+              "includePatterns": ["*.wld"],
+              "excludePatterns": []
+            }
+          ],
+          "note": "預設 XDG_DATA_HOME（~/.local/share）/Terraria；若啟動參數自訂路徑則由使用者手動選擇。"
+        }
+      ]
+    }
+  ]
+}

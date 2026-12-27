@@ -86,7 +86,7 @@ private fun SaveHub(model: SaveHubModel) {
   val picker = rememberLauncherForActivityResult(PickLibraryTree()) { uri ->
     if (uri != null) model.authorize(uri)
   }
-  BackHandler(enabled = state.game != null || state.busy != null) { model.back() }
+  BackHandler(enabled = state.game != null || state.serverSettings != null || state.busy != null) { model.back() }
   Surface(Modifier.fillMaxSize(), color = MaterialTheme.colorScheme.background) {
     Column(
       Modifier.safeDrawingPadding().imePadding().padding(horizontal = 18.dp),
@@ -96,18 +96,27 @@ private fun SaveHub(model: SaveHubModel) {
         Modifier.widthIn(max = 640.dp).fillMaxWidth().padding(vertical = 8.dp),
         verticalAlignment = Alignment.CenterVertically
       ) {
-        if (state.game != null) {
+        if (state.game != null || state.serverSettings != null) {
           TextButton(onClick = model::back) { Text("返回") }
         } else {
           Image(painterResource(R.drawable.savehub), contentDescription = null, modifier = Modifier.size(36.dp))
           Spacer(Modifier.width(10.dp))
         }
         Text(
-          if (state.folder != null) "選取存檔" else state.game?.name ?: "SaveHub",
+          when {
+            state.folder != null -> "選取存檔"
+            state.serverSettings != null -> "伺服器與帳號管理"
+            state.gameSettings != null -> "${state.game?.name ?: "遊戲"} · 設定"
+            else -> state.game?.name ?: "SaveHub"
+          },
           Modifier.weight(1f), style = MaterialTheme.typography.headlineSmall, fontWeight = FontWeight.Bold
         )
         if (state.folder != null) {
           TextButton(onClick = model::cancelBrowser) { Text("取消") }
+        } else if (state.serverSettings != null) {
+          TextButton(onClick = model::refreshServerSettings) { Text("重新整理") }
+        } else if (state.gameSettings != null) {
+          TextButton(onClick = model::refreshGameSettings) { Text("重新整理") }
         } else if (state.conflicts != null) {
           TextButton(onClick = model::conflicts) { Text("重新整理") }
         } else if (state.historyFiles != null) {
@@ -123,12 +132,22 @@ private fun SaveHub(model: SaveHubModel) {
         Surface(
           Modifier.widthIn(max = 640.dp).fillMaxWidth().padding(bottom = 10.dp),
           shape = MaterialTheme.shapes.medium, color = MaterialTheme.colorScheme.secondaryContainer
-        ) { Text(it, Modifier.padding(14.dp)) }
+        ) {
+          Column(Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            Text(it)
+            if (state.sessionExpired && state.account != null && state.pending == null &&
+              state.serverSettings == null && state.gameSettings == null) {
+              Button(onClick = model::logout) { Text("登出並重新登入") }
+            }
+          }
+        }
       }
       Box(Modifier.widthIn(max = 640.dp).fillMaxWidth().weight(1f)) {
         when {
           state.account == null -> Login(model)
           state.pending != null -> Recovery(model, state.pending) { picker.launch(Uri.parse(state.pending.root)) }
+          state.serverSettings != null -> ServerSettingsScreen(model, state, state.serverSettings)
+          state.gameSettings != null && state.game != null -> GameManagementScreen(model, state, state.game, state.gameSettings)
           state.conflicts != null -> ConflictList(model, state.conflicts)
           state.historyFiles != null -> HistoryFiles(model, state.historyFiles)
           state.versions != null -> Versions(model, state.versions, checkNotNull(state.game))
@@ -217,11 +236,14 @@ private val insets = PaddingValues(bottom = 30.dp)
 private fun Games(model: SaveHubModel, state: Screen, pickRoot: () -> Unit) {
   val account = checkNotNull(state.account)
   var adding by rememberSaveable { mutableStateOf(false) }
+  var catalogOpen by rememberSaveable { mutableStateOf(false) }
   LazyColumn(contentPadding = insets, verticalArrangement = spacing) {
     item {
       Panel {
         Heading(account.user)
         Hint(account.server)
+        state.storage?.let { StorageCompactSummary(it) }
+        OutlinedButton(onClick = model::openServerSettings) { Text("伺服器與帳號管理") }
         HorizontalDivider()
         Heading("本機遊戲庫")
         Hint(state.root?.let(::treeDisplay)
@@ -239,6 +261,8 @@ private fun Games(model: SaveHubModel, state: Screen, pickRoot: () -> Unit) {
       Row(verticalAlignment = Alignment.CenterVertically) {
         Heading("我的遊戲 · ${state.games.size}")
         Spacer(Modifier.weight(1f))
+        TextButton(onClick = { catalogOpen = true }) { Text("遊戲清單") }
+        Spacer(Modifier.width(4.dp))
         Button(onClick = { adding = true }) { Text("新增遊戲") }
       }
     }
@@ -255,6 +279,9 @@ private fun Games(model: SaveHubModel, state: Screen, pickRoot: () -> Unit) {
   if (adding) AddDialog(null, { adding = false }) { name, _ ->
     adding = false
     model.createGame(name)
+  }
+  if (catalogOpen) {
+    GameCatalogScreen(model, state) { catalogOpen = false }
   }
 }
 
@@ -303,6 +330,7 @@ private fun AddDialog(game: Game?, dismiss: () -> Unit, submit: (String, Boolean
 private fun GameDetail(model: SaveHubModel, state: Screen, game: Game, pickRoot: () -> Unit) {
   var adding by rememberSaveable(game.id) { mutableStateOf(false) }
   var unbind by remember { mutableStateOf<Target?>(null) }
+  var editingTarget by remember { mutableStateOf<Target?>(null) }
   LazyColumn(contentPadding = insets, verticalArrangement = spacing) {
     item {
       Panel {
@@ -352,6 +380,9 @@ private fun GameDetail(model: SaveHubModel, state: Screen, game: Game, pickRoot:
           TextButton(onClick = { model.versions(Source.HISTORY) }) { Text("歷史版本") }
           TextButton(onClick = { model.versions(Source.BACKUP) }) { Text("本機備份") }
         }
+        OutlinedButton(onClick = model::openGameSettings, modifier = Modifier.fillMaxWidth()) {
+          Text("遊戲設定與保留策略")
+        }
       }
     }
     item {
@@ -366,9 +397,13 @@ private fun GameDetail(model: SaveHubModel, state: Screen, game: Game, pickRoot:
       Panel {
         Heading("${target.key} · ${if (target.directory) "資料夾" else "檔案"}")
         Hint(binding?.relativePath ?: if (target.hint == null) "尚未指定本機位置" else "請重新指定本機位置")
+        TargetRuleSummary(target)
         Row(horizontalArrangement = spacing) {
           OutlinedButton(onClick = { model.browse(target) }, enabled = state.root != null) { Text("指定位置") }
           if (target.hint != null) TextButton(onClick = { unbind = target }) { Text("解除綁定") }
+        }
+        if (target.directory) {
+          TextButton(onClick = { editingTarget = target }) { Text("編輯篩選規則") }
         }
       }
     }
@@ -383,6 +418,17 @@ private fun GameDetail(model: SaveHubModel, state: Screen, game: Game, pickRoot:
       text = { Text("這台裝置會停止同步此目標。現有存檔和遠端歷史都會保留。") },
       confirmButton = { Button(onClick = { unbind = null; model.unbind(target) }) { Text("解除綁定") } },
       dismissButton = { TextButton(onClick = { unbind = null }) { Text("取消") } }
+    )
+  }
+  editingTarget?.let { target ->
+    TargetRulesDialog(
+      target = target,
+      hasPendingUpload = game.id in state.pendingUploadGameIds,
+      onDismiss = { editingTarget = null },
+      onSave = { includes, excludes ->
+        editingTarget = null
+        model.updateTargetPatterns(target, includes, excludes)
+      }
     )
   }
 }

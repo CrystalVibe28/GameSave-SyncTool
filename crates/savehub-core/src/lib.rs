@@ -10,6 +10,7 @@ pub mod manifest;
 pub mod scanner;
 pub mod store;
 pub mod sync_planner;
+pub mod versioning;
 
 pub use error::{Error, Result};
 

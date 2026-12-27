@@ -689,6 +689,7 @@ mod tests {
             open_conflict_count: 0,
             has_missing_blobs: missing,
             deleted_at: None,
+            archived_at: None,
         };
         assert_ne!(marker(&game(false)), marker(&game(true)));
         assert_eq!(marker(&game(true)), marker(&game(true)));
