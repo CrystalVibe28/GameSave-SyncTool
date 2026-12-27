@@ -50,6 +50,7 @@
 - `.savehub` excluded。
 - offline change creates pending job。
 - restore creates backup。
+- restoring one file changes only that file, keeps the base, and waits for the user before uploading。
 - lost create / complete / publish response is resent as is, also after restart, without overwriting newer remote progress。
 - conflict shows both versions.
 
