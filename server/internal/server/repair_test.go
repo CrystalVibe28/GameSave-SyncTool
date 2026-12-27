@@ -32,8 +32,8 @@ func TestTwoDevicesRepairMissingBlobsByHashWithoutFalseConflict(t *testing.T) {
 	if !flag(a) || !flag(b) {
 		t.Fatal("missing flag should be true on both devices")
 	}
-	if id, _ := b.do("GET", "/games/"+game+"/latest", nil).str("id"); false || id != latestBefore {
-		t.Fatalf("latest changed before repair: %s", id)
+	if r := b.do("GET", "/games/"+game+"/latest", nil).want(200); r.str("id") != latestBefore {
+		t.Fatalf("latest changed before repair: %s", r.raw)
 	}
 	v1Hash := sum("v1")
 	if a.send("HEAD", "/api/v1/blobs/"+v1Hash, nil).status != 404 || b.send("HEAD", "/api/v1/blobs/"+v1Hash, nil).status != 404 {
