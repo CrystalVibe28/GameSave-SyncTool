@@ -17,16 +17,24 @@ data class Review(
   val unlinked: Set<String>,
   val first: Set<String>,
   val remoteChanges: Set<String>,
-  val downloadOnly: Boolean
+  val downloadOnly: Boolean,
+  val remoteRemoved: Map<String, List<String>> = emptyMap(),
+  val excluded: Map<String, List<JSONObject>> = emptyMap()
 ) {
   val willConflict get() = remoteChanges.isNotEmpty() && !downloadOnly
   val downloadKeys: Set<String> get() {
     val emptyFirst = first.intersect(emptied)
     return emptyFirst.ifEmpty { first.ifEmpty { remoteChanges } }
   }
+  val downloadRemoved: List<String> get() =
+    downloadKeys.flatMap { remoteRemoved[it].orEmpty() }.sorted()
 }
 
 class Upload(private val library: Library, private val api: Api, private val documents: Documents) {
+  private companion object {
+    const val MAX_UPLOAD_CONFLICT_RETRIES = 5
+  }
+
   private val dao = library.dao
 
   fun scan(game: Game) = Scan(game, Scanner(documents).scan(dao.targets(game.id), dao.bindings()))
@@ -44,6 +52,7 @@ class Upload(private val library: Library, private val api: Api, private val doc
   }
 
   fun review(scan: Scan): Review {
+    library.reconcilePendingUpload(scan.game.id)
     val (game, unlinked) = verify(scan)
     val upload = dao.upload(game.id)
     val base = upload?.base
@@ -67,24 +76,28 @@ class Upload(private val library: Library, private val api: Api, private val doc
     val remoteChanges = mutableSetOf<String>()
     val emptied = mutableSetOf<String>()
     val removed = mutableListOf<String>()
+    val remoteRemoved = mutableMapOf<String, List<String>>()
+    val excluded = mutableMapOf<String, List<JSONObject>>()
     var changed = 0
     var localChanges = false
     for (part in scan.targets) {
       val key = part.target.key
       val ours = part.entries.associate { it.path to it.hash }
-      // 上傳差異使用完整清單（含因新規則停止同步的路徑），三方比對則套用目前的篩選規則。
       val rows = remote[key].orEmpty()
-      val raw = rows.associate { it.getString("path") to it.getString("hash") }
       val theirs = remoteFiles(part.target, rows).mapValues { it.value.hash }
-      if (ours == raw) continue
-      changed += ours.count { (path, hash) -> raw[path] != hash }
-      removed += (raw.keys - ours.keys).map { "$key/$it" }
+      // 遠端被規則排除的檔案不參與比較，上傳時原樣帶入，否則伺服器會當成刪除。
+      excluded[key] = rows.filter { it.getString("path") !in theirs }
+      // 可比較的內容相同就會送出與遠端一致的清單；只剩被排除檔案的未連結目標也由伺服器直接連結。
+      if (ours == theirs) continue
+      val localOnly = (ours.keys - theirs.keys).sorted().map { "$key/$it" }
+      if (localOnly.isNotEmpty()) remoteRemoved[key] = localOnly
+      changed += ours.count { (path, hash) -> theirs[path] != hash }
+      removed += (theirs.keys - ours.keys).map { "$key/$it" }
       if (ours.isEmpty()) emptied += key
-      if (raw.isNotEmpty() && (key in unlinked || base == null || part.target.id in linking)) {
+      if (rows.isNotEmpty() && (key in unlinked || base == null || part.target.id in linking)) {
         first += key
         continue
       }
-      if (ours == theirs) continue
       if (key !in remote) {
         localChanges = true
         continue
@@ -94,10 +107,12 @@ class Upload(private val library: Library, private val api: Api, private val doc
       if (previous == null || old != ours) localChanges = true
       if (previous == null || old != theirs) remoteChanges += key
     }
+    // 遠端缺少本機現有檔案（例如先前排除、現已重新納入同步規則的檔案）時，不強制僅下載，保留上傳選擇。
+    val downloadWillRemove = remoteChanges.any { it in remoteRemoved }
     val downloadOnly = first.any { it in emptied } ||
-      (first.isEmpty() && remoteChanges.isNotEmpty() && !localChanges)
+      (first.isEmpty() && remoteChanges.isNotEmpty() && !localChanges && !downloadWillRemove)
     return Review(scan.copy(game = game), removed.sorted(), changed, emptied, latest?.let(::versionOf),
-      base, unlinked, first, remoteChanges, downloadOnly)
+      base, unlinked, first, remoteChanges, downloadOnly, remoteRemoved, excluded)
   }
 
   fun submit(review: Review) {
@@ -111,7 +126,9 @@ class Upload(private val library: Library, private val api: Api, private val doc
     check(current.targets == expected.targets) { "本機存檔已變更，請重新掃描" }
 
     val state = dao.upload(game.id) ?: UploadState(game.id)
-    check(state.base == review.previousBase) { "同步基準已變更，請重新比對" }
+    check(state.pendingSnapshot == null && state.pendingCreateDigest == null && state.base == review.previousBase) {
+      "同步基準已變更，請重新比對"
+    }
     // 首次選本機，或其他已連結目標的遠端內容沒變，才可採用已確認的最新版。
     // 任一舊目標有未同步進度就保留原基準，讓伺服器保存兩個版本。
     val base = if (review.willConflict) state.base else expected.game.latestId
@@ -120,11 +137,17 @@ class Upload(private val library: Library, private val api: Api, private val doc
     val targets = JSONArray()
     val blobs = mutableMapOf<String, Entry>()
     for (part in current.targets) {
+      val carried = review.excluded[part.target.key].orEmpty()
+      val paths = alignDirectories(part.entries.map { it.path } + carried.map { it.getString("path") })
       val entries = JSONArray()
-      for (entry in part.entries) {
-        entries.put(JSONObject().put("path", entry.path).put("hash", entry.hash)
+      for ((path, entry) in paths.zip(part.entries)) {
+        entries.put(JSONObject().put("path", path).put("hash", entry.hash)
           .put("size", entry.size).put("modifiedAt", entry.modifiedAt))
         blobs[entry.hash] = entry
+      }
+      for ((path, item) in paths.drop(part.entries.size).zip(carried)) {
+        entries.put(JSONObject().put("path", path).put("hash", item.getString("hash"))
+          .put("size", item.getLong("size")).put("modifiedAt", item.getString("modifiedAt")))
       }
       val target = JSONObject().put("key", part.target.key).put("entries", entries)
       if (part.target.key in review.emptied) target.put("confirmEmpty", true)
@@ -135,61 +158,75 @@ class Upload(private val library: Library, private val api: Api, private val doc
     val digest = body.toString().sha256()
     val operation = state.operation?.takeIf { state.digest == digest } ?: UUID.randomUUID().toString()
     body.put("operationId", operation)
-    require(body.toString().toByteArray().size <= 16 * 1024 * 1024) { "存檔清單超過 16 MiB" }
+    val payload = body.toString()
+    require(payload.toByteArray().size <= 16 * 1024 * 1024) { "存檔清單超過 16 MiB" }
     // PUT linked=true 和建立版本不是同一筆交易。斷線後仍要讓使用者重新確認這些目標。
     val linking = current.targets.filter { it.target.key in review.first }
     val linkingIds = linking.takeIf { it.isNotEmpty() }?.joinToString(",") { it.target.id }
-    dao.saveUpload(state.copy(operation = operation, digest = digest, linkingIds = linkingIds))
+    val prepared = state.copy(operation = operation, digest = digest, linkingIds = linkingIds)
+    dao.saveUpload(prepared)
     if (linking.isNotEmpty()) library.link(linking)
 
-    val created = api.json("POST", "/games/${game.id}/snapshots", body)
-    val snapshot = created.getString("snapshotId")
+    // 送出前先保存完整請求。即使內容無變更而回應遺失，且其他裝置已推進最新版，也能原樣重送。
+    val pending = prepared.copy(pendingCreateDigest = library.savePendingCreate(game.id, payload))
+    dao.saveUpload(pending)
+    val created = library.create(pending, body)
     when (created.getString("status")) {
-      "completed" -> Unit
-      "pending" -> {
-        val missing = created.getJSONArray("missingBlobHashes")
-        val limit = created.getLong("maxUploadBytes").coerceAtMost(2L * 1024 * 1024)
-        check(limit > 0)
-        for (i in 0 until missing.length()) {
-          val entry = checkNotNull(blobs[missing.getString(i)]) { "伺服器要求了清單以外的檔案" }
-          transfer(entry, limit)
-        }
-        check(scan(game).targets == current.targets) { "上傳期間存檔已變更，請重新掃描" }
-        val completed = api.json("POST", "/snapshots/$snapshot/complete")
-        check(completed.getString("status") == "completed" && completed.getString("id") == snapshot)
-      }
-      "failed" -> {
-        dao.saveUpload(UploadState(game.id, state.base, linkingIds = linkingIds))
-        error("上傳已逾時，請重新比較後再上傳")
-      }
-      "conflicted" -> {
-        dao.saveUpload(UploadState(game.id, state.base))
-        throw ApiError(409, "snapshot_conflict", "兩個版本都已保存，請先處理同步衝突")
-      }
-      else -> error("無法辨識上傳狀態")
+      "completed" -> return
+      "failed" -> error("上傳已逾時，請重新比較後再上傳")
+      "conflicted" -> throw ApiError(409, "snapshot_conflict", "兩個版本都已保存，請先處理同步衝突")
     }
-    dao.saveUpload(UploadState(game.id, snapshot))
+    val hashes = created.getJSONArray("missingBlobHashes")
+    val missing = List(hashes.length()) { i ->
+      checkNotNull(blobs[hashes.getString(i)]) { "伺服器缺少本機未同步的檔案，無法完成上傳" }
+    }
+    val limit = created.getLong("maxUploadBytes").coerceAtMost(2L * 1024 * 1024)
+    check(limit > 0)
+    api.transfer.value?.begin(missing.sumOf { it.size })
+    for (entry in missing) transfer(entry, limit)
+    check(scan(game).targets == current.targets) { "上傳期間存檔已變更，請重新掃描" }
+    // 送出 complete 前先保存 snapshotId，回應遺失時才能確認結果。
+    val ready = prepared.copy(pendingSnapshot = created.getString("snapshotId"))
+    dao.saveUpload(ready)
+    library.complete(ready)
   }
 
   private fun transfer(entry: Entry, limit: Long) {
-    var offset = api.offset(entry.hash) ?: return
-    check(offset == 0L || offset in 1 until entry.size) { "伺服器續傳位置異常" }
-    DataInputStream(documents.open(entry.documentId)).use { stream ->
-      var remaining = offset
-      while (remaining > 0) {
-        val skipped = stream.skip(remaining)
-        if (skipped > 0) remaining -= skipped else {
-          stream.readByte()
-          remaining--
+    var conflicts = 0
+    while (true) {
+      var offset = api.offset(entry.hash, entry.size) ?: return
+      check(offset == 0L || offset in 1 until entry.size) { "伺服器續傳位置異常" }
+      try {
+        DataInputStream(documents.open(entry.documentId)).use { stream ->
+          var remaining = offset
+          while (remaining > 0) {
+            val skipped = stream.skip(remaining)
+            if (skipped > 0) remaining -= skipped else {
+              stream.readByte()
+              remaining--
+            }
+          }
+          do {
+            val chunk = ByteArray(minOf(limit, entry.size - offset).toInt())
+            stream.readFully(chunk)
+            if (api.putBlob(entry.hash, chunk, offset, entry.size)) return
+            offset += chunk.size
+          } while (offset < entry.size)
+        }
+        error("伺服器未確認檔案上傳完成")
+      } catch (e: ApiError) {
+        val retryable = e.status == 409 &&
+          (e.code == "upload_offset_mismatch" || e.code == "upload_in_progress")
+        if (!retryable || ++conflicts > MAX_UPLOAD_CONFLICT_RETRIES) throw e
+        if (e.code == "upload_in_progress") {
+          try {
+            Thread.sleep(minOf(500L * conflicts, 2_000L))
+          } catch (interrupted: InterruptedException) {
+            Thread.currentThread().interrupt()
+            throw e
+          }
         }
       }
-      do {
-        val chunk = ByteArray(minOf(limit, entry.size - offset).toInt())
-        stream.readFully(chunk)
-        if (api.putBlob(entry.hash, chunk, offset, entry.size)) return
-        offset += chunk.size
-      } while (offset < entry.size)
     }
-    error("伺服器未確認檔案上傳完成")
   }
 }

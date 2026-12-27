@@ -37,6 +37,13 @@ info:
     例外：blob 上傳收到 409 `upload_offset_mismatch` 或 `upload_in_progress` 時，client 應依 `Upload-Offset` 或 `HEAD /api/v1/blobs/{hash}` 查詢最新位置並做有限次續傳重試；blob 下載收到 416 時可捨棄本地部分檔案並改為不帶 `Range` 從頭下載。
     建立 snapshot 以 `operationId` 去重，complete、resolve 與 publish 可安全重送。
 
+    ## 封存
+
+    `archivedAt` 不為 null 的遊戲為唯讀，且不清理任何版本。瀏覽歷史、下載 blob、匯出照常；
+    裝置綁定（binding）屬於各裝置的本機設定，也照常可改，因此仍可還原到本機。
+    其他會改變此遊戲的請求一律回 409 `game_archived`，包括刪除遊戲、建立 snapshot（上傳）、釘選、備註、發布、解決衝突、同步目標與保留設定。
+    Client 收到後應暫停該遊戲的同步並保留本機變更，不可自動重試或自動解除封存。
+
 servers:
   - url: http://localhost:8080
     description: 本地開發
@@ -311,7 +318,8 @@ paths:
       tags: [storage]
       summary: 取得儲存空間狀態
       description: |
-        供 client 在 NAS 快滿或儲存區異常時提醒使用者。
+        回傳 NAS 磁碟空間狀態，以及目前使用者的儲存配額（`quotaBytes`，無限制時為 null）與計入配額的實際去重容量（`quotaUsedBytes`，包含寬限期內版本）。
+        供 client 在接近配額、NAS 快滿或儲存區異常時提醒使用者。
       responses:
         "200":
           description: 儲存空間狀態
@@ -453,6 +461,12 @@ paths:
             application/json:
               schema:
                 $ref: "#/components/schemas/Error"
+        "409":
+          description: 遊戲已封存（game_archived）
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
 
     delete:
       operationId: deleteGame
@@ -473,6 +487,12 @@ paths:
                 $ref: "#/components/schemas/Error"
         "404":
           description: 遊戲不存在
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "409":
+          description: 遊戲已封存（game_archived）
           content:
             application/json:
               schema:
@@ -502,6 +522,70 @@ paths:
                 $ref: "#/components/schemas/Error"
         "404":
           description: 遊戲不存在或未被刪除
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+
+  /api/v1/games/{gameId}/archive:
+    post:
+      operationId: archiveGame
+      tags: [games]
+      summary: 封存遊戲
+      description: |
+        讓遊戲唯讀並停止清理，現存版本全部保留，包括寬限期內的版本。與刪除無關：已刪除的遊戲不能封存，封存的遊戲要先解封才能刪除。
+        所有裝置上傳中的 snapshot 會標記為 failed，並在期限過後照常刪除；未解決的衝突維持原狀，解封後再處理。
+        解封後 client 必須重新掃描並使用新的 `operationId`，不可重送封存前未完成的請求。
+
+        可安全重送：已封存時回 200，`archivedAt` 不變。
+      parameters:
+        - $ref: "#/components/parameters/GameId"
+      responses:
+        "200":
+          description: 遊戲已封存
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Game"
+        "401":
+          description: 未授權
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "404":
+          description: 遊戲不存在或已刪除
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+
+  /api/v1/games/{gameId}/unarchive:
+    post:
+      operationId: unarchiveGame
+      tags: [games]
+      summary: 解除封存
+      description: |
+        恢復同步、變更與保留策略。封存前已在寬限期內的版本重新計算完整的寬限期。
+
+        可安全重送：未封存時回 200，不改變任何內容。
+      parameters:
+        - $ref: "#/components/parameters/GameId"
+      responses:
+        "200":
+          description: 遊戲已解除封存
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Game"
+        "401":
+          description: 未授權
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "404":
+          description: 遊戲不存在或已刪除
           content:
             application/json:
               schema:
@@ -548,7 +632,7 @@ paths:
               schema:
                 $ref: "#/components/schemas/Error"
         "409":
-          description: 此遊戲已有相同 `key` 的同步目標
+          description: 此遊戲已有相同 `key` 的同步目標（duplicate_sync_target），或遊戲已封存（game_archived）
           content:
             application/json:
               schema:
@@ -625,6 +709,12 @@ paths:
             application/json:
               schema:
                 $ref: "#/components/schemas/Error"
+        "409":
+          description: 遊戲已封存（game_archived）
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
 
     delete:
       operationId: deleteSyncTarget
@@ -645,6 +735,12 @@ paths:
                 $ref: "#/components/schemas/Error"
         "404":
           description: 同步目標不存在
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "409":
+          description: 遊戲已封存（game_archived）
           content:
             application/json:
               schema:
@@ -802,7 +898,7 @@ paths:
         未綁定的目標由 server 在 complete 時從最新版補齊。
 
         - 內容與最新版相同：回 200，`status` 為 completed，`snapshotId` 為最新版，不建立新版本。
-          例外是最新版在所提交的目標中有遺失的 blob，見下方「修復遺失的 blob」。
+          例外是最新版在所提交的目標中有遺失的 blob，見下方「遺失 blob 的相容行為與建議補傳方式」。
         - 有變更：回 201，client 上傳 `missingBlobHashes` 後呼叫 complete。
 
         **重試**：相同 `operationId` 與相同內容會回傳原本的 snapshot 與目前仍缺少的 blob；內容不同則回 409。
@@ -810,11 +906,16 @@ paths:
         因此 client 必須在送出前保存 `operationId`，未收到回應時原樣重送，不可換新 ID。
         同一裝置在同一遊戲建立新的 snapshot 時，先前未完成的會標記為 failed。
 
-        **修復遺失的 blob**：內容與最新版相同，但所提交的目標在最新版中有遺失的 blob 時，仍回 201 建立修復版本，
-        `missingBlobHashes` 為需要補傳的 blob；補傳後照常呼叫 complete，它會成為內容相同的新最新版。
-        此時 server 以目前最新版取代送來的 `baseSnapshotId`，避免 base 較舊的裝置因修復而衝突；
-        補傳期間若其他裝置推進了最新版，complete 仍會判定衝突。
-        遺失的 blob 只在未提交的目標中時，視同內容相同，回 200。
+        **遺失 blob 的相容行為與建議補傳方式**：server 仍保留對舊 client 或一般上傳流程的相容支援——內容與最新版相同、
+        但所提交的目標在最新版中有遺失 blob 時回 201 建立修復版本，並以目前最新版作為其 `baseSnapshotId`，
+        補傳後 complete 成為內容相同的新最新版；遺失 blob 只在未提交目標中時則回 200。
+
+        不過本系統 client 在「只缺 blob、本機內容與遠端相同」時，**不呼叫 create / complete 修復 snapshot**，
+        而是對最新版 manifest 中本機持有相同 hash 的檔案直接按 hash `HEAD` / `PUT /blobs/{hash}` 補傳（見該端點說明）。
+        原因：blob 上傳完成即修復所有引用它的既有 snapshot 並立即清除 `hasMissingBlobs`，不需新最新版；
+        可完全避免多台裝置同時補傳時 complete 比對 base 造成的假衝突、重複推進版本與占用保留版數。
+        遊戲封存期間上述相容修復路徑同樣停用（回 409 `game_archived`），不可在封存期間建立修復版本。
+        正常使用者上傳（本機有實際變更）仍走 create → 上傳 `missingBlobHashes` → complete 的原流程，不受影響。
 
         **衝突偵測**：此步驟不判斷衝突，一律在 complete 時判斷，因此衝突的本地版本也會完整保存在 server。
       parameters:
@@ -850,6 +951,12 @@ paths:
             application/json:
               schema:
                 $ref: "#/components/schemas/Error"
+        "403":
+          description: 超過使用者儲存配額（quota_exceeded），不應自動重試
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
         "404":
           description: 遊戲不存在
           content:
@@ -863,6 +970,7 @@ paths:
             - `empty_target_unconfirmed`：遠端有檔案但提交空清單，需使用者確認後帶 `confirmEmpty`。
             - `conflict_open`：此裝置在此遊戲有未解決衝突（含 conflictId）。
             - `operation_id_reused`：相同 `operationId` 但內容不同。
+            - `game_archived`：遊戲已封存。重送先前的請求也回此錯誤，解封後才會回傳原本的結果。
           content:
             application/json:
               schema:
@@ -891,6 +999,74 @@ paths:
                 $ref: "#/components/schemas/Error"
         "404":
           description: Snapshot 不存在
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+
+  /api/v1/snapshots/{snapshotId}/export:
+    get:
+      operationId: exportSnapshot
+      tags: [snapshots]
+      summary: 匯出指定版本的整款遊戲
+      description: |
+        把此版本涵蓋的所有目標串流成一個 ZIP。唯讀：不改變最新版、綁定或裝置的 base，封存的遊戲也可匯出。
+        可匯出 completed 與 conflicted，涵蓋範圍一律以 `targetKeys` 為準，不可由 `status` 推斷：
+        衝突的本地版本只含該裝置提交的目標，釘選救回後 `status` 雖為 `completed`，仍只含這些目標，不一定是整款遊戲。
+
+        ZIP 內容：
+
+        - `manifest.json`：第一個項目，格式見 `ExportManifest`。
+        - `dir-<targetKey>/<path>`：`kind=directory` 目標的檔案。
+        - `file-<targetKey>`：`kind=file` 目標的檔案；server 不知道原始檔名。
+
+        **沒有 `Content-Length`，也不支援 `Range`**，失敗時需從頭下載。
+        開始傳送前能預知的問題會以下列錯誤碼回報；傳送途中才發現的損壞或讀取失敗，server 會中斷連線且不寫入 ZIP 的中央目錄。
+
+        Client 必須先寫入暫存檔，以下全部通過後才可當作成功：
+
+        1. HTTP 回應正常結束，沒有傳輸錯誤。
+        2. 能以中央目錄開啟 ZIP，且支援此 `formatVersion`。
+        3. 除了 `manifest.json`，項目名稱與 `files[].archivePath` 完全相同，沒有缺少、多餘或重複。
+        4. 每個項目解壓後的長度與 SHA-256 符合 `size` 與 `hash`。
+      parameters:
+        - $ref: "#/components/parameters/SnapshotId"
+      responses:
+        "200":
+          description: ZIP 串流
+          headers:
+            Content-Disposition:
+              schema:
+                type: string
+              description: 建議檔名 `savehub-<snapshotId>.zip`
+          content:
+            application/zip: {}
+        "400":
+          description: 引用的 blob 已遺失或損壞（snapshot_blobs_missing），或版本含有無法安全解壓縮的路徑（validation_error）
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "401":
+          description: 未授權
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "404":
+          description: Snapshot 不存在
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "409":
+          description: Snapshot 尚未完成或已失敗（snapshot_not_completed）
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "503":
+          description: 儲存區無法使用（storage_unavailable）
           content:
             application/json:
               schema:
@@ -942,7 +1118,7 @@ paths:
               schema:
                 $ref: "#/components/schemas/Error"
         "409":
-          description: 發生衝突（snapshot_conflict，含 conflictId），或 snapshot 已失敗
+          description: 發生衝突（snapshot_conflict，含 conflictId）、snapshot 已失敗，或遊戲已封存（game_archived）
           content:
             application/json:
               schema:
@@ -978,7 +1154,7 @@ paths:
               schema:
                 $ref: "#/components/schemas/Error"
         "409":
-          description: Snapshot 已完成或已衝突
+          description: Snapshot 已完成或已衝突，或遊戲已封存（game_archived）
           content:
             application/json:
               schema:
@@ -1028,7 +1204,55 @@ paths:
               schema:
                 $ref: "#/components/schemas/Error"
         "409":
-          description: Snapshot 尚未完成或已失敗（snapshot_not_completed）
+          description: Snapshot 尚未完成或已失敗（snapshot_not_completed），或遊戲已封存（game_archived）
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+
+  /api/v1/snapshots/{snapshotId}/note:
+    put:
+      operationId: updateSnapshotNote
+      tags: [snapshots]
+      summary: 設定或清空 snapshot 備註
+      description: |
+        備註只供使用者辨識版本，不影響內容、最新版或保留策略；寬限期內的版本加上備註不會救回。
+        發布歷史版本產生的新 snapshot 不沿用來源的備註。
+      parameters:
+        - $ref: "#/components/parameters/SnapshotId"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/UpdateSnapshotNoteRequest"
+      responses:
+        "200":
+          description: 備註已更新
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Snapshot"
+        "400":
+          description: 驗證失敗，包括缺少 `note` 或超過長度
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "401":
+          description: 未授權
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "404":
+          description: Snapshot 不存在
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "409":
+          description: Snapshot 尚未完成或已失敗（snapshot_not_completed），或遊戲已封存（game_archived）
           content:
             application/json:
               schema:
@@ -1080,7 +1304,7 @@ paths:
               schema:
                 $ref: "#/components/schemas/Error"
         "409":
-          description: 最新版已改變（latest_changed），或 snapshot 尚未完成（snapshot_not_completed）
+          description: 最新版已改變（latest_changed）、snapshot 尚未完成（snapshot_not_completed），或遊戲已封存（game_archived）
           content:
             application/json:
               schema:
@@ -1093,10 +1317,10 @@ paths:
       tags: [blobs]
       summary: 檢查 blob 是否已上傳
       description: |
-        供中斷後續傳使用。只反映目前使用者上傳過的 blob，並與 `GET` 一致驗證磁碟檔案存在性與大小一致。
-        若磁碟檔案遺失或大小不符（且儲存區掛載正常），會標記為遺失並回傳 404 與 `Upload-Offset`。
+        供中斷後續傳使用。只反映目前使用者上傳過且未標記遺失的 blob，並與 `GET` 一致驗證磁碟檔案存在性與大小一致。
+        若磁碟檔案遺失、大小不符（且儲存區掛載正常）或已被標記遺失，會標記為遺失並回傳 404 與 `Upload-Offset`，可由持有相同內容的 client 重新補傳。
         200 時回傳與 `GET` 一致的標頭（`Content-Length`、`ETag`、`Accept-Ranges`、`Content-Type`、`Cache-Control: no-store, no-transform`）。
-        404 時 `Upload-Offset` 為已收到的位元組數（恆小於總長度），client 從該位置繼續上傳。
+        404 時 `Upload-Offset` 為已收到的位元組數（恆小於總長度），client 從該位置繼續上傳（按 hash 補傳前先核對本機內容 hash 與遠端清單相同）。
       parameters:
         - $ref: "#/components/parameters/BlobHash"
       responses:
@@ -1120,7 +1344,7 @@ paths:
         "401":
           description: 未授權
         "404":
-          description: 目前使用者沒有此 blob，或磁碟檔案遺失等待補傳
+          description: 目前使用者沒有此 blob，或磁碟檔案遺失／已標記遺失等待補傳
           headers:
             Upload-Offset:
               $ref: "#/components/headers/UploadOffset"
@@ -1241,6 +1465,12 @@ paths:
         收到完整檔案並落盤且 SHA-256 與路徑相符即完成保存並回 204（即使最後一段傳輸尾端伴隨連線異常，只要已收滿全部位元組且雜湊相符也會完成落盤，不會殘留 `Upload-Offset == total` 的卡死狀態）；還有剩餘部分則回 202。
         連線中斷時，已收到的部分會保留，以 `HEAD` 或回應的 `Upload-Offset` 得知續傳位置；收到 409 `upload_offset_mismatch` 或 `upload_in_progress` 時，client 應依 `Upload-Offset` 或 `HEAD` 做有限次重試。
         blob 已存在且磁碟檔案完整時直接回 204；只要上傳有實際進展（含傳輸途中、分段寫入、完成落盤或既有 blob 命中），server 皆會延長等待此 blob 的 pending snapshot 到期時間。超過 24 小時沒有進展的部分上傳會被清除。
+
+        **按 hash 補傳遺失 blob**：同一使用者的 blob 以 hash 去重共用。把遺失的 blob 直接補回後，所有引用該 hash 的既有
+        snapshot（含目前最新版）立即恢復可讀，`Game.hasMissingBlobs` 在所有缺檔都補上後即變為 false；
+        **不需建立或 complete snapshot，不會推進 `latest` 或產生衝突**。純缺檔修復應先以最新版 manifest 核對本機檔案
+        hash 相同再呼叫此端點，且先 `HEAD` 略過已存在的 blob。若兩台裝置同時上傳同一 blob 而收到 409 `upload_in_progress`，
+        代表對方正在傳同一份內容，依上述有限次重試或稍後以 `HEAD` 確認結果即可，不視為同步衝突。
       parameters:
         - $ref: "#/components/parameters/BlobHash"
         - name: Content-Range
@@ -1268,6 +1498,12 @@ paths:
                 $ref: "#/components/schemas/Error"
         "401":
           description: 未授權
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "403":
+          description: 超過使用者儲存配額（quota_exceeded），部分暫存會清除，不應自動重試
           content:
             application/json:
               schema:
@@ -1371,6 +1607,12 @@ paths:
                 $ref: "#/components/schemas/Error"
         "404":
           description: 遊戲不存在
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "409":
+          description: 遊戲已封存（game_archived）
           content:
             application/json:
               schema:
@@ -1490,7 +1732,7 @@ paths:
               schema:
                 $ref: "#/components/schemas/Error"
         "409":
-          description: 最新版已改變（latest_changed），或已用另一種方式解決（conflict_already_resolved）
+          description: 最新版已改變（latest_changed）、已用另一種方式解決（conflict_already_resolved），或遊戲已封存（game_archived）
           content:
             application/json:
               schema:
@@ -1972,6 +2214,7 @@ components:
         - device_not_found
         # Game
         - game_not_found
+        - game_archived
         # Sync Target
         - sync_target_not_found
         - duplicate_sync_target
@@ -1999,6 +2242,7 @@ components:
         # Storage
         - storage_full
         - storage_unavailable
+        - quota_exceeded
         # Conflict
         - conflict_not_found
         - conflict_already_resolved
@@ -2130,6 +2374,7 @@ components:
         - createdAt
         - updatedAt
         - deletedAt
+        - archivedAt
       properties:
         id:
           type: string
@@ -2157,9 +2402,13 @@ components:
           description: |
             最新版是否引用了 server 上已遺失或沒有紀錄的 blob；尚無版本時為 false。
 
-            為 true 時，持有相同內容的 client 應重新掃描並呼叫 createSnapshot 補傳（見該端點的「修復遺失的 blob」），
-            即使本機與最新版相同。所有 blob 補齊後立即變為 false。
-            遺失的檔案也可能屬於此裝置未綁定或已從遊戲移除的目標，此時這台裝置無法修復，不可因此反覆重試。
+            為 true 時，持有相同內容的 client 應重新掃描，並對「已綁定目標、符合目前篩選規則、且路徑與 hash／size
+            都與最新版 manifest 相同」的本機檔案，直接以 `HEAD` / `PUT /blobs/{hash}` 按 hash 補傳 blob，
+            **不需建立或 complete snapshot**，也不改動本機 base 或遠端 manifest。所有最新版引用的 blob 補齊後立即變為 false。
+            遺失的檔案也可能屬於未綁定、已排除或已從遊戲移除的目標，或本機沒有相同內容；此時這台裝置無法完整修復，
+            不可因此反覆重試或建立版本，應明確提示由其他裝置補傳或從備份還原。
+            遊戲已封存時不可呼叫 createSnapshot 建立修復版本（會回 `game_archived`）：client 不可自動修復，
+            應提示使用者先解除封存，解封後再依上述按 hash 補傳流程處理。
         createdAt:
           type: string
           format: date-time
@@ -2174,6 +2423,12 @@ components:
             - "null"
           format: date-time
           description: 刪除時間；未刪除時為 null
+        archivedAt:
+          type:
+            - string
+            - "null"
+          format: date-time
+          description: 封存時間；未封存時為 null，且不會與 `deletedAt` 同時有值。較舊的 server 不提供此欄位，client 應視為未封存
 
     SyncTargetKey:
       type: string
@@ -2345,6 +2600,7 @@ components:
         - createdAt
         - completedAt
         - purgeAt
+        - note
       properties:
         id:
           type: string
@@ -2414,7 +2670,11 @@ components:
             - string
             - "null"
           format: date-time
-          description: 預定永久刪除的時間；不在 trashed 時為 null
+          description: 預定永久刪除的時間；不在 trashed 或遊戲已封存時為 null
+        note:
+          type: string
+          maxLength: 500
+          description: 使用者備註；空字串表示沒有備註。較舊的 server 不提供此欄位，client 應視為空字串
 
     Snapshot:
       allOf:
@@ -2433,6 +2693,56 @@ components:
                 $ref: "#/components/schemas/SyncTargetKey"
             manifest:
               $ref: "#/components/schemas/Manifest"
+
+    ExportManifest:
+      type: object
+      description: 匯出 ZIP 內 `manifest.json` 的內容。遇到不認得的 `formatVersion` 應拒絕，不認得的欄位應忽略
+      required:
+        - formatVersion
+        - exportedAt
+        - game
+        - snapshot
+        - targetKeys
+        - files
+      properties:
+        formatVersion:
+          type: integer
+          const: 1
+        exportedAt:
+          type: string
+          format: date-time
+        game:
+          type: object
+          required:
+            - id
+            - name
+          properties:
+            id:
+              type: string
+              format: uuid
+            name:
+              type: string
+        snapshot:
+          $ref: "#/components/schemas/SnapshotSummary"
+        targetKeys:
+          type: array
+          description: |
+            此版本涵蓋的目標，包括沒有任何檔案的目標。未列出的目標不代表已清空；
+            `snapshot.status` 為 `completed` 也可能只含部分目標（釘選救回的衝突版本）。
+          items:
+            $ref: "#/components/schemas/SyncTargetKey"
+        files:
+          type: array
+          items:
+            allOf:
+              - type: object
+                required:
+                  - archivePath
+                properties:
+                  archivePath:
+                    type: string
+                    description: 檔案在 ZIP 內的路徑，使用 `/` 分隔
+              - $ref: "#/components/schemas/ManifestEntry"
 
     Conflict:
       type: object
@@ -2529,6 +2839,8 @@ components:
         - usedBytes
         - freeBytes
         - totalBytes
+        - quotaBytes
+        - quotaUsedBytes
       properties:
         status:
           type: string
@@ -2541,7 +2853,7 @@ components:
           type: integer
           minimum: 0
           format: int64
-          description: 目前使用者的 blob 總大小（去重後）
+          description: 目前使用者的健康 blob 總大小（去重後，不含 missing 檔案）
         freeBytes:
           type: integer
           minimum: 0
@@ -2552,6 +2864,18 @@ components:
           minimum: 0
           format: int64
           description: NAS 總空間；unavailable 時為 0
+        quotaBytes:
+          type:
+            - integer
+            - "null"
+          minimum: 0
+          format: int64
+          description: 目前使用者的儲存配額上限（bytes）；無限制時為 null
+        quotaUsedBytes:
+          type: integer
+          minimum: 0
+          format: int64
+          description: 目前使用者計入配額的實際去重容量（bytes），包含寬限期內的軟刪除遊戲、trashed snapshot、未過寬限期的無引用 blob，以及待修復的 missing blob 記錄
 
     # ── Auth Request/Response ─────────────────
     RegisterRequest:
@@ -2883,6 +3207,16 @@ components:
       properties:
         pinned:
           type: boolean
+
+    UpdateSnapshotNoteRequest:
+      type: object
+      required:
+        - note
+      properties:
+        note:
+          type: string
+          description: |
+            前後空白會先移除，剩餘最多 500 個 Unicode 碼點，可含換行。空字串表示清空；不可省略或傳入 null。
 
     PublishSnapshotRequest:
       type: object

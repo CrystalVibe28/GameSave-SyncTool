@@ -50,7 +50,8 @@ pub struct Remote {
     pub watcher_error: Option<String>,
 }
 
-type Marker = (Option<String>, i64, i64);
+/// 缺檔旗標也放進標記：最新版 id 不變但開始或停止缺檔時都要重新觸發檢查。
+type Marker = (Option<String>, i64, i64, bool);
 
 struct Dirty {
     first: Instant,
@@ -83,6 +84,7 @@ fn marker(game: &Game) -> Marker {
         game.latest.as_ref().map(|s| s.id.clone()),
         game.config_version,
         game.open_conflict_count,
+        game.has_missing_blobs,
     )
 }
 
@@ -570,7 +572,7 @@ mod tests {
     #[test]
     fn offline_failure_backoff_does_not_block_due_after_clearing() {
         let base = Instant::now();
-        let current: Marker = (Some("snap".to_string()), 1, 0);
+        let current: Marker = (Some("snap".to_string()), 1, 0, false);
         let l = Last {
             marker: current.clone(),
             at: base,
@@ -654,7 +656,7 @@ mod tests {
 
         let base = Instant::now();
         let failed = Last {
-            marker: (None, 0, 0),
+            marker: (None, 0, 0, false),
             at: base,
             failures: 3,
             writing: false,
@@ -672,8 +674,24 @@ mod tests {
             None,
             last.get("failed"),
             true,
-            &(None, 0, 0),
+            &(None, 0, 0, false),
             base + Duration::from_secs(60)
         ));
+    }
+
+    #[test]
+    fn missing_blob_flag_change_updates_marker() {
+        let game = |missing: bool| Game {
+            id: "g1".into(),
+            name: "game".into(),
+            config_version: 1,
+            latest: None,
+            open_conflict_count: 0,
+            has_missing_blobs: missing,
+            deleted_at: None,
+            archived_at: None,
+        };
+        assert_ne!(marker(&game(false)), marker(&game(true)));
+        assert_eq!(marker(&game(true)), marker(&game(true)));
     }
 }
