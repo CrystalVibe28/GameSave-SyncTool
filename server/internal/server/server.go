@@ -57,6 +57,7 @@ type Server struct {
 
 	integrityRunning   atomic.Bool
 	onPatrolBeforeBlob func(blobstore.Key) // 僅供測試注入巡檢與 verify 中途狀態
+	onVerifyBeforeMark func(blobstore.Key) // 僅供測試在 verify 讀檔後、寫入標記前插入其他程序的操作
 
 	readyMu   sync.Mutex
 	readyAt   time.Time
