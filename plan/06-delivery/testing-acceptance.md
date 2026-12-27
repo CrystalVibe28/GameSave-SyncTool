@@ -61,6 +61,8 @@
 - manual upload / download works。
 - app does not require `/Android/data`。
 - restoring one historical file changes only that `(targetKey, path)`, keeps the base, and does not publish。
+- 版本備註可新增、修改與清空；連到舊版伺服器或遊戲已封存時顯示原因，不誤報成功。
+- 匯出 ZIP 在截斷、雜湊不符、路徑不安全、取消或空間不足時不留下可誤認為完整的檔案，也不覆寫既有檔案；救回的衝突版本會提示未包含的目標。
 - 未開啟背景同步時沒有排程；開啟、重開、改條件後仍只有一個；登出或換帳號後為零。
 - 背景作業遇到封存、衝突、首次連結、移除、清空或覆寫時不寫入，且相同事項只通知一次。
 - 背景與前景同時需要換發 token 時，不會重複使用同一枚 refresh token。
