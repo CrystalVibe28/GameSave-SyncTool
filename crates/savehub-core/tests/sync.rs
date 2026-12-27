@@ -858,6 +858,32 @@ fn interrupted_content_is_uploaded_only_after_the_user_decides() {
 }
 
 #[test]
+fn old_journal_without_any_other_version_can_be_resolved() {
+    let Some(user) = user() else { return };
+    let mut one = Device::new(&user, "one");
+    one.game = one.engine.api.create_game("game").unwrap().id;
+    one.write("a", "1");
+    one.engine
+        .add_target(&one.game, "save", Kind::Directory, &one.save_dir())
+        .unwrap();
+    let store = &one.engine.store;
+    crash_after_swap(store, &one.game, &one.path(""), &[("a", "2")]);
+    // 舊版 journal 沒有替換前的清單與備份 ID，無法確認內容是否混合
+    let mut old = serde_json::to_value(store.game(&one.game).unwrap().journal).unwrap();
+    old.as_object_mut().unwrap().remove("backup_id");
+    old["targets"][0].as_object_mut().unwrap().remove("before");
+    let old = serde_json::from_value(old).unwrap();
+    store.set_journal(&one.game, Some(&old)).unwrap();
+    assert_eq!(one.sync(), Status::Interrupted { backup_id: None });
+    assert!(one.engine.api.game(&one.game).unwrap().latest.is_none());
+    let preview = one.engine.preview_current(&one.game).unwrap();
+    assert_eq!(preview.targets["save"].added[0].path, "a");
+    let status = one.engine.keep_interrupted(&one.game, &preview.token).unwrap();
+    assert_eq!((status, one.versions()), (Status::Synced, 1));
+    assert_eq!(one.read("a"), "1");
+}
+
+#[test]
 fn replacing_and_recovering_forget_cached_hashes() {
     let dir = tempfile::tempdir().unwrap();
     let store = Store::open(&dir.path().join("client.db")).unwrap();

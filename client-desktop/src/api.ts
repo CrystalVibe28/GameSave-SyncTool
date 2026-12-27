@@ -145,6 +145,8 @@ export const api = {
   backups: (gameId: string) => invoke<Backup[]>("backups", { gameId }),
   pin: (source: Source, pinned: boolean) => invoke<void>("pin", { source, pinned }),
   preview: (gameId: string, source: Source) => invoke<Preview>("preview", { gameId, source }),
+  /** 沒有版本可比較時，列出目前的本機檔案。 */
+  previewCurrent: (gameId: string) => invoke<Preview>("preview_current", { gameId }),
   restore: (gameId: string, source: Source, token: string) =>
     invoke<Status>("restore", { gameId, source, token }),
   choose: (gameId: string, keys: string[], useRemote: boolean, snapshotId: string, token: string) =>

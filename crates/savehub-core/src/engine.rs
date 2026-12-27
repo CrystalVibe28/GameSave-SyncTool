@@ -836,6 +836,17 @@ impl Engine {
         })
     }
 
+    /// 列出目前的本機內容（全部視為新增）。沒有備份也沒有遠端版本可比較時，供 `keep_interrupted` 確認。
+    pub fn preview_current(&self, game_id: &str) -> Result<Preview> {
+        let game_lock = self.game_lock(game_id);
+        let _guard = lock(&game_lock);
+        let local = self.scan_all(&self.bound(game_id)?)?;
+        Ok(Preview {
+            token: token(&local),
+            targets: local.iter().map(|(key, files)| (key.clone(), diff(&[], files))).collect(),
+        })
+    }
+
     /// 首次連結的選擇，或放棄本機內容改回指定的遠端版本。
     pub fn choose(
         &self,

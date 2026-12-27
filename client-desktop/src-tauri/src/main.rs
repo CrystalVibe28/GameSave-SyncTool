@@ -367,6 +367,12 @@ async fn preview(app: State<'_, App>, game_id: String, source: Source) -> Reply<
 }
 
 #[tauri::command]
+async fn preview_current(app: State<'_, App>, game_id: String) -> Reply<Preview> {
+    let engine = app.engine.clone();
+    read(move || engine.preview_current(&game_id)).await
+}
+
+#[tauri::command]
 async fn restore(app: State<'_, App>, game_id: String, source: Source, token: String) -> Reply<Status> {
     blocking(&app, move |e| e.restore(&game_id, &source, &token)).await
 }
@@ -541,6 +547,7 @@ fn main() {
             backups,
             pin,
             preview,
+            preview_current,
             restore,
             choose,
             publish,

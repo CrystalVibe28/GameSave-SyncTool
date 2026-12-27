@@ -157,12 +157,11 @@ function statusPanel(g: Game, s: Status | null): (Node | string)[] {
       const [source, when]: [Source | undefined, string] = s.backupId
         ? [{ type: "backup", id: s.backupId }, "中斷前"]
         : [g.latest ? { type: "snapshot", id: g.latest.id } : undefined, "伺服器最新版"];
-      if (!source) return line("更新存檔時中斷", "請重新連線後再試一次。", syncNow);
       return line(
-        "更新存檔時中斷，之後檔案又有變動",
+        "更新存檔時中斷，檔案可能又有變動",
         "目前的存檔可能新舊混合。選擇要使用哪一份之前，這款遊戲會暫停同步。請先關閉遊戲。",
         button("使用目前的存檔", () => keepInterrupted(g, source, when)),
-        button(`改回${when}的存檔`, () => restore(g, source, when), { class: "primary" }),
+        ...(source ? [button(`改回${when}的存檔`, () => restore(g, source, when), { class: "primary" })] : []),
       );
     }
     case "error":
@@ -207,13 +206,13 @@ async function restore(g: Game, source: Source, when: string) {
 }
 
 /** 更新中斷後，以目前可能新舊混合的內容繼續同步。 */
-async function keepInterrupted(g: Game, source: Source, when: string) {
-  const preview = await api.preview(g.id, source);
+async function keepInterrupted(g: Game, source: Source | undefined, when: string) {
+  const preview = source ? await api.preview(g.id, source) : await api.previewCurrent(g.id);
   const answer = await ask(
     "使用目前的存檔繼續同步？",
     [
       h("p", {}, "目前的內容會當成這台電腦的新存檔。請先在遊戲中確認它可以正常讀取。"),
-      h("p", {}, `與${when}的存檔不同的檔案，標示為改回去時的變動：`),
+      h("p", {}, source ? `與${when}的存檔不同的檔案，標示為改回去時的變動：` : "沒有備份或伺服器版本可比較。這台電腦目前的檔案："),
       diffView(preview.targets),
     ],
     [{ value: "yes", label: "使用目前的存檔" }],
