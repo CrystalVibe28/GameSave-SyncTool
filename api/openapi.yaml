@@ -793,6 +793,8 @@ paths:
         - 有變更：回 201，client 上傳 `missingBlobHashes` 後呼叫 complete。
 
         **重試**：相同 `operationId` 與相同內容會回傳原本的 snapshot 與目前仍缺少的 blob；內容不同則回 409。
+        「內容與最新版相同」的結果也會記住：即使最新版之後又推進，重送仍回當時的 `snapshotId`，client 應以它作為 base。
+        因此 client 必須在送出前保存 `operationId`，未收到回應時原樣重送，不可換新 ID。
         同一裝置在同一遊戲建立新的 snapshot 時，先前未完成的會標記為 failed。
 
         **衝突偵測**：此步驟不判斷衝突，一律在 complete 時判斷，因此衝突的本地版本也會完整保存在 server。
@@ -1018,7 +1020,8 @@ paths:
         以指定 snapshot 的內容建立新的最新版，其他裝置會跟進。不需重傳 blob，原 snapshot 不變。
         該 snapshot 當時還沒有的同步目標沿用目前最新版的內容；已從遊戲移除的目標不會恢復。
 
-        以相同參數重送時，若前一次已成功則回傳同一個結果。
+        同一裝置以相同參數重送時，若前一次已成功則回傳同一個結果，即使最新版之後又推進。
+        因此回傳的版本不一定仍是最新版，client 應重新取得 `Game.latest`。
       parameters:
         - $ref: "#/components/parameters/SnapshotId"
       requestBody:
@@ -1029,7 +1032,7 @@ paths:
               $ref: "#/components/schemas/PublishSnapshotRequest"
       responses:
         "200":
-          description: 新的最新版
+          description: 這次（或重送的前一次）發布所建立的版本
           content:
             application/json:
               schema:

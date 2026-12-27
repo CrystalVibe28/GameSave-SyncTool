@@ -28,7 +28,7 @@ func pair(e *env) (a, b *client, game, target string) {
 
 func TestRetriesAndNoChange(t *testing.T) {
 	e := newEnv(t)
-	a, _, game, _ := pair(e)
+	a, b, game, _ := pair(e)
 	saves := map[string]files{"save": {"f": "v2", "g/h": "v2"}} // 相同內容只需上傳一次
 	in := a.snapshotBody(game, saves)
 	first := a.do("POST", "/games/"+game+"/snapshots", in).want(201)
@@ -59,6 +59,22 @@ func TestRetriesAndNoChange(t *testing.T) {
 	if n := len(a.history(game, "completed")); n != 2 {
 		t.Fatalf("%d versions, want 2", n)
 	}
+
+	// 回應遺失後最新版又推進，重送仍得到原結果，而不是拿舊 base 製造衝突
+	b.base = a.base
+	same := b.snapshotBody(game, saves)
+	b.do("POST", "/games/"+game+"/snapshots", same).want(200)
+	a.base = id
+	a.sync(game, map[string]files{"save": {"f": "v3"}}).want(200)
+	for range 2 {
+		r = b.do("POST", "/games/"+game+"/snapshots", same).want(200)
+		if r.str("snapshotId") != id || r.str("status") != "completed" || len(r.get("missingBlobHashes").([]any)) != 0 {
+			t.Fatalf("%s", r.raw)
+		}
+	}
+	changed = b.snapshotBody(game, map[string]files{"save": {"f": "v4"}})
+	changed["operationId"] = same["operationId"]
+	b.do("POST", "/games/"+game+"/snapshots", changed).want(409, "operation_id_reused")
 	if n := e.count(`SELECT count(*) FROM conflicts`); n != 0 {
 		t.Fatalf("%d conflicts", n)
 	}
@@ -320,10 +336,22 @@ func TestPublishHistory(t *testing.T) {
 	}
 	b.do("POST", "/snapshots/"+a.base.(string)+"/publish", in).want(409, "latest_changed")
 
+	// 回應遺失後最新版又推進：發布的裝置重送得到原結果，且不改變最新版
+	old := a.base
+	a.base = r.str("id")
+	a.sync(game, map[string]files{"save": {"f": "v3"}, "config": {".": "c"}}).want(200)
+	if again := b.do("POST", "/snapshots/"+v1+"/publish", in).want(200); again.str("id") != r.str("id") {
+		t.Fatal("late retry returned another version")
+	}
+	if latest, _ := a.latest(game); latest != a.base {
+		t.Fatal("late retry moved latest")
+	}
+	a.do("POST", "/snapshots/"+v1+"/publish", in).want(409, "latest_changed") // 其他裝置並未發布過
+	b.do("POST", "/snapshots/"+old.(string)+"/publish", in).want(409, "latest_changed")
+
 	// 目標以相同 key 重建成另一種 kind 後，舊內容不可混入
 	a.do("DELETE", "/sync-targets/"+save, nil).want(204)
 	a.bind(a.target(game, "save", "file"))
-	a.base = r.str("id")
 	a.sync(game, map[string]files{"save": {".": "single"}, "config": {".": "c"}}).want(200)
 	a.do("POST", "/snapshots/"+v1+"/publish", obj{"expectedLatestSnapshotId": a.base}).want(200)
 	_, got = a.latest(game)

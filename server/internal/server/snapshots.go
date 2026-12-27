@@ -271,10 +271,11 @@ func (s *Server) createSnapshot(w http.ResponseWriter, r *request) error {
 			return err
 		}
 
-		// 重送：回傳原本的 snapshot
+		// 重送：回傳原本的結果，即使最新版之後又推進
 		var prevHash []byte
 		var prevGame string
-		err = tx.QueryRow(ctx, `SELECT id, game_id, status, request_hash FROM snapshots WHERE device_id = $1 AND operation_id = $2`,
+		err = tx.QueryRow(ctx, `SELECT id, game_id, status, request_hash FROM snapshots WHERE device_id = $1 AND operation_id = $2
+			UNION ALL SELECT snapshot_id, game_id, 'completed', request_hash FROM unchanged_operations WHERE device_id = $1 AND operation_id = $2`,
 			r.deviceID, in.OperationID).Scan(&out.SnapshotID, &prevGame, &out.Status, &prevHash)
 		if err == nil {
 			if prevGame != gameID || !slices.Equal(prevHash, digest[:]) {
@@ -311,6 +312,10 @@ func (s *Server) createSnapshot(w http.ResponseWriter, r *request) error {
 		}
 		if unchanged {
 			out.SnapshotID, out.Status = *g.latest, "completed"
+			if _, err := tx.Exec(ctx, `INSERT INTO unchanged_operations (device_id, operation_id, game_id, request_hash, snapshot_id)
+				VALUES ($1, $2, $3, $4, $5)`, r.deviceID, in.OperationID, gameID, digest[:], *g.latest); err != nil {
+				return err
+			}
 			return linkBindings(ctx, tx, gameID, r.deviceID)
 		}
 
@@ -689,8 +694,9 @@ func (s *Server) publishSnapshot(w http.ResponseWriter, r *request) error {
 			return err
 		}
 		if g.latest == nil || *g.latest != expected {
-			// 重送：前一次已成功，最新版就是它的結果
-			err := tx.QueryRow(ctx, `SELECT id FROM snapshots WHERE id = $1 AND source_snapshot_id = $2 AND base_snapshot_id = $3`, g.latest, id, expected).Scan(&result)
+			// 重送：前一次已成功。同一個 base 只會有一個後繼版本；最新版又推進後，只有原本發布的裝置算重送
+			err := tx.QueryRow(ctx, `SELECT id FROM snapshots WHERE game_id = $1 AND source_snapshot_id = $2 AND base_snapshot_id = $3
+				AND status = 'completed' AND (id = $4 OR device_id = $5)`, gameID, id, expected, g.latest, r.deviceID).Scan(&result)
 			if errors.Is(err, pgx.ErrNoRows) {
 				return errLatestChanged
 			}
