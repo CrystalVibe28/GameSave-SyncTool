@@ -34,7 +34,7 @@ const FULL_SCAN_INTERVAL: Duration = Duration::from_secs(600);
 /// inotify 完整生效時的備援掃描間隔；網路磁碟與 mmap 寫入不會產生 inotify 事件，因此仍須定期掃描。
 pub(crate) const IDLE_SCAN: Duration = Duration::from_secs(30);
 const SLEEP_SLICE: Duration = Duration::from_millis(200);
-/// `last_alerts` 中代表「已提示過封存」的值，與 `alert_signature` 的內容不重疊。
+/// `last_alerts` 中代表「已提示過封存」的值，輪詢得知與同步途中得知時共用。
 const ARCHIVED: &str = "archived";
 const RETRY_BACKOFF: [Duration; 4] = [
     Duration::from_secs(30),
@@ -350,13 +350,12 @@ impl WatchEventSink for TerminalSink {
                     eprintln!("[{game_name}] {}：{message}", ui::warn_badge("同步失敗"));
                 }
                 Status::Syncing { .. } => {}
+                Status::Archived { .. } => print_archived(game_id, game_name),
             },
             WatchEvent::SyncError { game_name, message, .. } => {
                 eprintln!("[{game_name}] {}：{message}", ui::warn_badge("同步錯誤"));
             }
-            WatchEvent::GameArchived { game_id, game_name } => {
-                println!("[{game_name}] 已封存，暫停同步；恢復請執行 `savehub game unarchive {game_id}`。");
-            }
+            WatchEvent::GameArchived { game_id, game_name } => print_archived(game_id, game_name),
             WatchEvent::RemotePollFailed { message } => {
                 eprintln!("遠端輪詢失敗（稍後重試）：{message}");
             }
@@ -372,6 +371,20 @@ impl WatchEventSink for TerminalSink {
                 None => {}
             },
         }
+    }
+}
+
+fn print_archived(game_id: &str, game_name: &str) {
+    println!("[{game_name}] 已封存，暫停同步；恢復請執行 `savehub game unarchive {game_id}`。");
+}
+
+/// 封存期間只提示一次；重複呼叫不再輸出。
+fn alert_archived(last_alerts: &mut HashMap<String, String>, sink: &mut dyn WatchEventSink, game: &Game) {
+    if last_alerts.insert(game.id.clone(), ARCHIVED.into()).as_deref() != Some(ARCHIVED) {
+        sink.emit(&WatchEvent::GameArchived {
+            game_id: game.id.clone(),
+            game_name: game.name.clone(),
+        });
     }
 }
 
@@ -511,6 +524,7 @@ fn alert_signature(status: &Status) -> Option<String> {
         }
         Status::Held => Some("held".into()),
         Status::MissingBlobs { message } => Some(format!("missing_blobs:{message}")),
+        Status::Archived { .. } => Some(ARCHIVED.into()),
         Status::NoTargets | Status::Synced | Status::Syncing { .. } | Status::Offline { .. } | Status::Error { .. } => {
             None
         }
@@ -519,7 +533,8 @@ fn alert_signature(status: &Status) -> Option<String> {
 
 fn once_error_for_status(game_name: &str, status: &Status) -> Option<CliError> {
     match status {
-        Status::Synced | Status::NoTargets | Status::Syncing { .. } => None,
+        // 封存是使用者的決定，不算失敗
+        Status::Synced | Status::NoTargets | Status::Syncing { .. } | Status::Archived { .. } => None,
         Status::Offline { pending } => Some(CliError::offline(if *pending {
             format!("遊戲「{game_name}」離線且有未上傳變更")
         } else {
@@ -758,12 +773,7 @@ pub(crate) fn run_with_sink(
                 continue;
             }
             if game.is_archived() {
-                if last_alerts.insert(game.id.clone(), ARCHIVED.into()).as_deref() != Some(ARCHIVED) {
-                    sink.emit(&WatchEvent::GameArchived {
-                        game_id: game.id.clone(),
-                        game_name: game.name.clone(),
-                    });
-                }
+                alert_archived(&mut last_alerts, sink, game);
                 // 清掉排程紀錄，解封後會當成第一次檢查而立即重新掃描
                 fingerprints.remove(&game.id);
                 dirty.remove(&game.id);
@@ -831,6 +841,12 @@ pub(crate) fn run_with_sink(
             dirty.remove(&game.id);
             let before_sync = fingerprints.get(&game.id).cloned();
             match ctx.engine.sync(&game.id) {
+                // 輪詢之後才被封存：不算檢查過，立即重新輪詢，之後由上方的封存處理接手
+                Ok(Status::Archived { .. }) => {
+                    alert_archived(&mut last_alerts, sink, game);
+                    last.remove(&game.id);
+                    next_poll = Instant::now();
+                }
                 Ok(status) => {
                     if let Some(targets) = paths_by_game.get(&game.id) {
                         let after_sync = fingerprint_game(targets, &mut |_| {});
@@ -1285,6 +1301,7 @@ mod tests {
     fn once_error_maps_non_synced_states_to_non_zero_exit_codes() {
         assert!(once_error_for_status("g", &Status::Synced).is_none());
         assert!(once_error_for_status("g", &Status::NoTargets).is_none());
+        assert!(once_error_for_status("g", &Status::Archived { pending: true }).is_none());
         assert_eq!(
             once_error_for_status("g", &Status::Offline { pending: true })
                 .unwrap()
@@ -1326,6 +1343,37 @@ mod tests {
                 .code,
             exit_code::AUTH
         );
+    }
+
+    #[test]
+    fn archived_game_is_announced_once_until_another_status() {
+        #[derive(Default)]
+        struct Count(usize);
+        impl WatchEventSink for Count {
+            fn emit(&mut self, event: &WatchEvent) {
+                assert!(matches!(event, WatchEvent::GameArchived { .. }));
+                self.0 += 1;
+            }
+        }
+        let game = Game {
+            id: "g1".into(),
+            name: "game".into(),
+            config_version: 1,
+            latest: None,
+            open_conflict_count: 0,
+            has_missing_blobs: false,
+            deleted_at: None,
+            archived_at: None,
+        };
+        let (mut alerts, mut sink) = (HashMap::new(), Count::default());
+        alert_archived(&mut alerts, &mut sink, &game);
+        alert_archived(&mut alerts, &mut sink, &game);
+        assert_eq!(sink.0, 1);
+        // 解封並同步後清除，再次封存時重新提示
+        alerts.remove(&game.id);
+        alert_archived(&mut alerts, &mut sink, &game);
+        assert_eq!(sink.0, 2);
+        assert_eq!(alert_signature(&Status::Archived { pending: true }).as_deref(), Some(ARCHIVED));
     }
 
     #[test]

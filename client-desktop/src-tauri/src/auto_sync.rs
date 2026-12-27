@@ -112,8 +112,9 @@ fn poll_interval(realtime: Option<&ConnectionState>, online: bool) -> Duration {
     }
 }
 
-/// 缺檔旗標也放進標記：最新版 id 不變但開始或停止缺檔時都要重新觸發檢查。
-type Marker = (Option<String>, i64, i64, bool);
+/// 缺檔與封存也放進標記：最新版 id 不變，但開始或停止缺檔、封存或解封時都要重新觸發檢查。
+/// 封存的遊戲仍會呼叫 `sync`，由 core 停在封存狀態，不會傳輸任何檔案。
+type Marker = (Option<String>, i64, i64, bool, bool);
 
 struct Dirty {
     first: Instant,
@@ -147,6 +148,7 @@ fn marker(game: &Game) -> Marker {
         game.config_version,
         game.open_conflict_count,
         game.has_missing_blobs,
+        game.is_archived(),
     )
 }
 
@@ -479,6 +481,10 @@ fn create_watcher(sender: &Sender<Message>) -> notify::Result<RecommendedWatcher
 
 fn poll(engine: &Engine, remote: &Mutex<Remote>) {
     let result = engine.api.games();
+    // 關閉自動同步的遊戲不會自行同步，被解封後由這裡清除過期的封存狀態
+    for game in result.iter().flatten().filter(|g| !g.is_archived()) {
+        engine.clear_archived_status(&game.id);
+    }
     let mut remote = remote.lock().unwrap_or_else(|e| e.into_inner());
     match result {
         Ok(games) => {
@@ -665,7 +671,7 @@ mod tests {
     #[test]
     fn offline_failure_backoff_does_not_block_due_after_clearing() {
         let base = Instant::now();
-        let current: Marker = (Some("snap".to_string()), 1, 0, false);
+        let current: Marker = (Some("snap".to_string()), 1, 0, false, false);
         let l = Last {
             marker: current.clone(),
             at: base,
@@ -749,7 +755,7 @@ mod tests {
 
         let base = Instant::now();
         let failed = Last {
-            marker: (None, 0, 0, false),
+            marker: (None, 0, 0, false, false),
             at: base,
             failures: 3,
             writing: false,
@@ -767,12 +773,12 @@ mod tests {
             None,
             last.get("failed"),
             true,
-            &(None, 0, 0, false),
+            &(None, 0, 0, false, false),
             base + Duration::from_secs(60)
         ));
     }
 
-    fn game(id: &str, missing: bool) -> Game {
+    fn game(id: &str, missing: bool, archived: bool) -> Game {
         Game {
             id: id.into(),
             name: "game".into(),
@@ -781,15 +787,22 @@ mod tests {
             open_conflict_count: 0,
             has_missing_blobs: missing,
             deleted_at: None,
-            archived_at: None,
+            archived_at: archived.then(|| "2026-12-27T00:00:00Z".parse().unwrap()),
         }
     }
 
     #[test]
-    fn missing_blob_flag_change_updates_marker() {
-        let game = |missing| game("g1", missing);
-        assert_ne!(marker(&game(false)), marker(&game(true)));
-        assert_eq!(marker(&game(true)), marker(&game(true)));
+    fn missing_blob_or_archive_change_updates_marker() {
+        let game = |missing, archived| game("g1", missing, archived);
+        assert_ne!(marker(&game(false, false)), marker(&game(true, false)));
+        assert_ne!(marker(&game(false, false)), marker(&game(false, true)));
+        assert_eq!(marker(&game(true, true)), marker(&game(true, true)));
+    }
+
+    #[test]
+    fn archived_status_is_not_a_failure_to_retry() {
+        let outcome = classify(&Ok(Status::Archived { pending: true }));
+        assert!(!outcome.failed && !outcome.writing);
     }
 
     #[test]
@@ -819,7 +832,7 @@ mod tests {
     fn hints_only_refresh_views_and_never_make_a_game_due() {
         use savehub_core::events::ChangeEvent;
         let mut remote = Remote {
-            games: vec![game("g1", false), game("g2", false)],
+            games: vec![game("g1", false, false), game("g2", false, false)],
             ..Remote::default()
         };
         let mut hints = ReloadPlan::default();

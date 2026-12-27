@@ -62,6 +62,7 @@ pub fn report(engine: &Engine, remote: &Mutex<Remote>, version: &str) -> Result<
             "latestSnapshotId": game.latest.map(|s| s.id),
             "openConflictCount": game.open_conflict_count,
             "hasMissingBlobs": game.has_missing_blobs,
+            "archived": game.archived_at.is_some(),
             "status": status,
             "autoSync": row.auto_sync,
             "baseSnapshotId": row.base_id,

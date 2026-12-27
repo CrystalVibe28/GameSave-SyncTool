@@ -30,8 +30,8 @@ const CHECK_TIMEOUT: Duration = Duration::from_secs(60);
 
 const DISABLED_UNCONFIGURED: &str = "此建置未配置受信任 HTTPS 更新端點與簽章公鑰，已停用簽章更新。";
 const DISABLED_UNSUPPORTED_OS: &str = "目前僅在 Windows NSIS 建置提供選用簽章更新。";
-const SYNCING_BLOCK_MESSAGE: &str = "目前正在同步或變更同步設定，請等待完成後再安裝更新。";
-const SYNCING_ABORT_MESSAGE: &str = "下載期間開始了新的同步，已取消安裝與重啟。請等待同步完成後再試。";
+const SYNCING_BLOCK_MESSAGE: &str = "目前正在同步、匯出或變更同步設定，請等待完成後再安裝更新。";
+const SYNCING_ABORT_MESSAGE: &str = "下載期間開始了新的同步或匯出，已取消安裝與重啟。請等待完成後再試。";
 
 #[derive(Debug, PartialEq, Eq)]
 enum ConfigState {

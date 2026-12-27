@@ -10,13 +10,14 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use uuid::Uuid;
 
-use crate::api::{Api, Game, Summary, SyncTarget, normalize_server};
+use crate::api::{Api, Game, Snapshot, Summary, SyncTarget, normalize_server};
 use crate::backup_restore::{self as restore, Change};
 use crate::hashing::hash_bytes;
 use crate::manifest::{Diff, FileEntry, Files, align_dirs, diff, fold, same, token};
 use crate::scanner::{HashCache, Kind, Rules, Target, scan};
 use crate::store::{Backup, BackupTarget, PathRow, Pending, Store};
 use crate::sync_planner::{Plan, State, plan};
+use crate::versioning::ExportManifest;
 use crate::{Error, Result};
 
 #[derive(Clone, Debug, PartialEq, Serialize)]
@@ -61,6 +62,10 @@ pub enum Status {
     /// 伺服器最新版仍有遺失的 blob，且這台裝置無法全部補齊。
     MissingBlobs {
         message: String,
+    },
+    /// 遊戲已封存：不上傳、下載、發布或補傳，解封後重新掃描。`pending` 表示本機有還沒同步的內容。
+    Archived {
+        pending: bool,
     },
 }
 
@@ -135,7 +140,41 @@ fn rejected(e: &Error) -> bool {
     matches!(e, Error::Api { status, code, .. }
         if (400..500).contains(status)
             && ![401, 408, 429].contains(status)
-            && (*status == 413 || !code.starts_with("http_")))
+            && (*status == 413 || !code.starts_with("http_"))
+            && !paused(e))
+}
+
+/// 遊戲已封存。只是暫停，不代表先前結果不明的請求沒有生效，因此不算 `rejected`。
+fn paused(e: &Error) -> bool {
+    e.code() == "game_archived"
+}
+
+/// 與 server 拒絕寫入封存遊戲時相同，呼叫端只需處理一種。
+fn archived_error() -> Error {
+    Error::Api {
+        status: 409,
+        code: "game_archived".into(),
+        message: "遊戲已封存，請先解除封存".into(),
+        conflict_id: None,
+    }
+}
+
+/// 解開相對路徑與連結並忽略大小寫後的位置，供判斷是否在另一個位置之內。檔案不存在時以所在目錄為準。
+fn located(path: &Path) -> PathBuf {
+    let path = std::path::absolute(path).unwrap_or_else(|_| path.into());
+    let real = fs::canonicalize(&path).ok().or_else(|| {
+        let dir = fs::canonicalize(path.parent()?).ok()?;
+        Some(dir.join(path.file_name()?))
+    });
+    PathBuf::from(fold(&real.unwrap_or(path).to_string_lossy()))
+}
+
+/// 版本 ID 由呼叫端指定，寫入本機或伺服器前必須先確認它屬於這款遊戲。
+fn owned(game_id: &str, snapshot: Snapshot) -> Result<Snapshot> {
+    if snapshot.game_id != game_id {
+        return Err(Error::Invalid("這個版本不屬於這款遊戲".into()));
+    }
+    Ok(snapshot)
 }
 
 fn covered(target: &Target, files: &Files) -> Option<Vec<FileEntry>> {
@@ -205,7 +244,8 @@ impl Engine {
             Ok(()) => {
                 if let Err(e) = action() {
                     // 操作本身失敗時由呼叫端顯示錯誤，同步狀態不變；除非替換到一半而需要使用者處理
-                    let status = self.interrupted(game_id).ok().flatten().or(before);
+                    let archived = paused(&e).then(|| self.archived_status(game_id));
+                    let status = self.interrupted(game_id).ok().flatten().or(archived).or(before);
                     self.set_status(game_id, status.unwrap_or(Status::Error { message: e.to_string() }));
                     return Err(e);
                 }
@@ -222,6 +262,22 @@ impl Engine {
         Ok(status)
     }
 
+    /// 執行使用者指定的操作後接著同步。上次的結果無法先確認時不會執行，必須回傳錯誤，否則呼叫端會以為已完成。
+    fn act(&self, game_id: &str, action: impl FnOnce() -> Result<()>) -> Result<Status> {
+        let mut ran = false;
+        let status = self.run(game_id, None, || {
+            ran = true;
+            action()
+        })?;
+        match status {
+            Status::Offline { .. } if !ran => {
+                Err(Error::Network("上次上傳的結果還沒確認，這項操作沒有執行".into()))
+            }
+            Status::Error { message } if !ran => Err(Error::Invalid(message)),
+            status => Ok(status),
+        }
+    }
+
     pub fn sync(&self, game_id: &str) -> Result<Status> {
         self.run(game_id, None, || Ok(()))
     }
@@ -233,7 +289,53 @@ impl Engine {
 
     /// 把只還原到本機的內容當成新變更上傳。
     pub fn upload_held(&self, game_id: &str) -> Result<Status> {
-        self.run(game_id, None, || self.store.set_held(game_id, None))
+        self.act(game_id, || {
+            // 離線時仍記住這個選擇
+            if self.api.game(game_id).is_ok_and(|g| g.is_archived()) {
+                return Err(archived_error());
+            }
+            self.store.set_held(game_id, None)
+        })
+    }
+
+    /// 封存或解除封存。等進行中的同步結束才送出，封存前也先確認上次結果不明的上傳；解封後接著重新掃描同步。
+    /// 關閉自動同步的遊戲只解封，不代替使用者同步，此時回傳 None。
+    pub fn set_archived(&self, game_id: &str, archived: bool) -> Result<Option<Status>> {
+        if !archived && !self.store.game(game_id)?.auto_sync {
+            let _running = self.running();
+            let game_lock = self.game_lock(game_id);
+            let _guard = lock(&game_lock);
+            self.api.unarchive_game(game_id)?;
+            self.clear_archived_status(game_id);
+            return Ok(None);
+        }
+        let status = self.act(game_id, || {
+            let game = if archived {
+                self.api.archive_game(game_id)
+            } else {
+                self.api.unarchive_game(game_id)
+            };
+            game.map(|_| ())
+        })?;
+        Ok(Some(status))
+    }
+
+    /// 得知遊戲已解封但還沒重新同步時，清除過期的封存狀態；其他狀態不受影響。
+    pub fn clear_archived_status(&self, game_id: &str) {
+        let cleared = {
+            let mut statuses = lock(&self.statuses);
+            let archived = matches!(statuses.get(game_id), Some(Status::Archived { .. }));
+            archived && statuses.remove(game_id).is_some()
+        };
+        if cleared {
+            (self.changed)();
+        }
+    }
+
+    fn archived_status(&self, game_id: &str) -> Status {
+        Status::Archived {
+            pending: self.has_local_changes(game_id).unwrap_or(false),
+        }
     }
 
     /// 上次替換存檔中斷時先回復，否則半新半舊的內容會被當成本機變更上傳。
@@ -275,7 +377,7 @@ impl Engine {
 
     /// 使用者確認以中斷後的目前內容繼續同步。要改用其他內容時使用 `restore`。
     pub fn keep_interrupted(&self, game_id: &str, seen: &str) -> Result<Status> {
-        self.run(game_id, None, || {
+        self.act(game_id, || {
             self.confirmed(game_id, seen)?;
             self.store.set_journal(game_id, None)
         })
@@ -388,7 +490,8 @@ impl Engine {
             match self.step(game_id, confirm_empty) {
                 Ok(Some(status)) => return Ok(status),
                 Ok(None) | Err(Error::LocalChanged) => {}
-                Err(e) if e.code() == "config_outdated" => {}
+                // 同步途中被封存：重新讀取遊戲後停在封存狀態
+                Err(e) if e.code() == "config_outdated" || paused(&e) => {}
                 Err(e) => return Err(e),
             }
         }
@@ -397,15 +500,24 @@ impl Engine {
 
     /// 上次的上傳沒有收到回應時，先原樣重送以確認結果。否則自己的上傳會被當成別人的變更而衝突；
     /// 換路徑之後才確認，還會把舊位置的內容記成新位置的 base。
+    ///
+    /// 封存期間無法確認，保留到解封後。封存會讓未完成的上傳失敗，屆時不採用它，改以新的 `operationId` 重新掃描上傳。
     fn finish_pending(&self, game_id: &str) -> Result<()> {
-        let result = match self.store.game(game_id)?.pending {
-            None => return Ok(()),
-            Some(Pending::Create { request, files }) => self.resend_create(game_id, request, &files),
-            Some(Pending::Complete { snapshot_id, files }) => self.complete(game_id, &snapshot_id, &files),
+        let Some(pending) = self.store.game(game_id)?.pending else {
+            return Ok(());
+        };
+        match self.api.game(game_id) {
+            Ok(game) if game.is_archived() => return Ok(()),
+            Err(e @ Error::Network(_)) => return Err(e),
+            _ => {}
+        }
+        let result = match pending {
+            Pending::Create { request, files } => self.resend_create(game_id, request, &files),
+            Pending::Complete { snapshot_id, files } => self.complete(game_id, &snapshot_id, &files),
         };
         match result {
-            // 那次上傳沒有生效，已不再保存；接著依目前狀態重新判斷
-            Err(e) if rejected(&e) => Ok(()),
+            // 那次上傳沒有生效，已不再保存；接著依目前狀態重新判斷。剛好在這時封存則仍保留
+            Err(e) if rejected(&e) || paused(&e) => Ok(()),
             result => result,
         }
     }
@@ -428,10 +540,11 @@ impl Engine {
         self.store.set_pending(game_id, None)
     }
 
-    /// 上傳已成立：以當時的本機內容作為 base，並清除 pending。
+    /// 上傳已成立：以當時的本機內容作為 base，並清除 pending。封存期間還原的內容仍等待使用者決定。
     fn uploaded(&self, game_id: &str, snapshot_id: &str, files: &Files) -> Result<()> {
+        let held = self.store.game(game_id)?.held;
         self.store
-            .finish(game_id, &self.bases(game_id, files)?, Some(snapshot_id), None)
+            .finish(game_id, &self.bases(game_id, files)?, Some(snapshot_id), held.as_ref())
     }
 
     fn complete(&self, game_id: &str, snapshot_id: &str, files: &Files) -> Result<()> {
@@ -480,6 +593,16 @@ impl Engine {
             return Ok(Some(status));
         }
         let game = self.api.game(game_id)?;
+        if game.is_archived() {
+            // 封存期間可能又遺失檔案，解封後要重新嘗試補傳
+            lock(&self.repair_misses).remove(game_id);
+            return Ok(Some(self.archived_status(game_id)));
+        }
+        if self.store.game(game_id)?.pending.is_some() {
+            // 剛解封，封存期間保留的上傳還沒確認
+            self.finish_pending(game_id)?;
+            return Ok(None);
+        }
         let bound = self.bound(game_id)?;
         if bound.is_empty() {
             return Ok(Some(Status::NoTargets));
@@ -733,6 +856,10 @@ impl Engine {
             done += 1;
             fetch(target, entry, to)
         })?;
+        // 下載可能很久，期間封存就不再覆寫本機。Server 封存時仍允許下載，只有這裡擋得住
+        if reason == "download" && self.api.game(game_id)?.is_archived() {
+            return Err(archived_error());
+        }
         for c in &changes {
             if !same(&self.scan(&c.target)?, &c.local) {
                 return Err(Error::LocalChanged);
@@ -832,7 +959,12 @@ impl Engine {
             files: local.clone(),
         };
         self.store.set_pending(&game.id, Some(&pending))?;
-        let created = self.drop_rejected(&game.id, self.api.create_snapshot(&game.id, request))?;
+        let result = self.api.create_snapshot(&game.id, request);
+        if result.as_ref().is_err_and(paused) {
+            // 第一次送出就被拒絕，確定沒有生效；解封後重新掃描，不重送這一筆
+            self.store.set_pending(&game.id, None)?;
+        }
+        let created = self.drop_rejected(&game.id, result)?;
         if created.status == "completed" {
             return self.uploaded(&game.id, &created.snapshot_id, local);
         }
@@ -902,6 +1034,10 @@ impl Engine {
         let total = sources.len();
         let mut in_progress = false;
         for (done, (hash, (target, entry))) in sources.into_iter().enumerate() {
+            // blob 上傳不屬於任何遊戲，server 不會因封存而拒絕；補傳可能很久，每個檔案前都要重查
+            if self.api.game(&game.id)?.is_archived() {
+                return Ok(self.archived_status(&game.id));
+            }
             self.set_status(&game.id, Status::Syncing { done, total });
             if let Err(e) = self.api.upload(hash, &target.resolve(&entry.path), entry.size, REPAIR_CHUNK) {
                 // 另一台裝置正在補同一個 blob 不算同步失敗；不進錯誤退避，交給最後的旗標重讀判斷
@@ -917,6 +1053,9 @@ impl Engine {
         }
 
         let fresh = self.api.game(&game.id)?;
+        if fresh.is_archived() {
+            return Ok(self.archived_status(&game.id));
+        }
         if !fresh.has_missing_blobs {
             lock(&self.repair_misses).remove(&game.id);
             return Ok(Status::Synced);
@@ -939,7 +1078,7 @@ impl Engine {
 
     fn source_files(&self, game_id: &str, source: &Source) -> Result<(Files, Option<Backup>)> {
         match source {
-            Source::Snapshot { id } => Ok((self.api.snapshot(id)?.files(), None)),
+            Source::Snapshot { id } => Ok((owned(game_id, self.api.snapshot(id)?)?.files(), None)),
             Source::Backup { id } => {
                 let backup = self.store.backups(game_id)?.into_iter().find(|b| b.id == *id);
                 let backup = backup.ok_or_else(|| Error::Invalid("備份已不存在".into()))?;
@@ -957,9 +1096,9 @@ impl Engine {
     pub fn preview(&self, game_id: &str, source: &Source) -> Result<Preview> {
         let game_lock = self.game_lock(game_id);
         let _guard = lock(&game_lock);
+        let (files, _) = self.source_files(game_id, source)?;
         let bound = self.bound(game_id)?;
         let local = self.scan_all(&bound)?;
-        let (files, _) = self.source_files(game_id, source)?;
         let targets = bound
             .iter()
             .filter_map(|b| {
@@ -993,22 +1132,25 @@ impl Engine {
         snapshot_id: &str,
         seen: &str,
     ) -> Result<Status> {
-        self.run(game_id, None, || {
+        self.act(game_id, || {
             if self.interrupted(game_id)?.is_some() {
                 return Err(Error::Invalid("請先選擇中斷後要使用的存檔".into()));
             }
+            if self.api.game(game_id)?.is_archived() {
+                return Err(archived_error());
+            }
+            let snapshot = owned(game_id, self.api.snapshot(snapshot_id)?)?;
             let (bound, local) = self.confirmed(game_id, seen)?;
-            let snapshot = self.api.snapshot(snapshot_id)?;
             let local = use_remote.then_some(&local);
             self.take(game_id, &bound, keys, &snapshot.files(), Some(snapshot_id), local)
         })
     }
 
-    /// 只還原到本機，不改動 base。
+    /// 只還原到本機，不改動 base。封存的遊戲也可以還原，解封後仍等待使用者決定是否上傳。
     pub fn restore(&self, game_id: &str, source: &Source, seen: &str) -> Result<Status> {
-        self.run(game_id, None, || {
-            let (bound, mut local) = self.confirmed(game_id, seen)?;
+        self.act(game_id, || {
             let (files, backup) = self.source_files(game_id, source)?;
+            let (bound, mut local) = self.confirmed(game_id, seen)?;
             let changes: Vec<_> = bound
                 .iter()
                 .filter_map(|b| {
@@ -1049,14 +1191,23 @@ impl Engine {
         })
     }
 
-    /// 記錄只還原到本機之後的內容，不改動 base。內容與 base 相同時不需要等待使用者上傳。
+    /// 記錄只還原到本機之後的內容，不改動 base。內容與 base 相同時不需要等待使用者上傳；
+    /// 但封存期間還有未確認的上傳，或 base 已不是最新版時，解封後會被換掉，一律等待。
     fn hold(&self, game_id: &str, bound: &[Bound], local: &Files) -> Result<()> {
+        let row = self.store.game(game_id)?;
         let at_base = bound.iter().all(|b| {
             b.base
                 .as_deref()
                 .is_some_and(|base| same(&b.target.covered(base), &local[&b.target.key]))
         });
-        self.store.finish(game_id, &[], None, (!at_base).then_some(local))?;
+        // 檔案已經換掉，查詢失敗不可中止記錄；寧可多等使用者決定一次
+        let settled = row.pending.is_none()
+            && self
+                .api
+                .game(game_id)
+                .is_ok_and(|g| !g.is_archived() || g.latest.map(|s| s.id) == row.base_id);
+        self.store
+            .finish_restore(game_id, (!(settled && at_base)).then_some(local))?;
         self.prune(game_id)
     }
 
@@ -1122,7 +1273,7 @@ impl Engine {
     /// 之後與還原整個版本相同：所有目前的內容（包含其他尚未上傳的變更）等到檔案再次改變，
     /// 或使用者以 `upload_held` 確認後才上傳，也不會被遠端新版覆蓋。
     pub fn restore_file(&self, game_id: &str, source: &FileSource, seen: &str) -> Result<Status> {
-        self.run(game_id, None, || {
+        self.act(game_id, || {
             let (bound, mut local, change, token) = self.pick(game_id, source)?;
             if token != seen {
                 return Err(Error::LocalChanged);
@@ -1142,18 +1293,37 @@ impl Engine {
     /// 結果不明時記住第一次的 `expected_latest`，使用者再次發布同一版本時沿用：那次已成功就得到原結果，
     /// 沒成功而最新版已改變就被拒絕，不會蓋掉之後的新進度。使用者看到的是失敗，因此不自行重送。
     pub fn publish(&self, game_id: &str, snapshot_id: &str, expected_latest: &str) -> Result<Status> {
-        self.run(game_id, None, || {
-            let expected = match self.store.game(game_id)?.publishing {
-                Some((id, expected)) if id == snapshot_id => expected,
-                _ => expected_latest.into(),
+        self.act(game_id, || {
+            let (expected, retried) = match self.store.game(game_id)?.publishing {
+                Some((id, expected)) if id == snapshot_id => (expected, true),
+                _ => (expected_latest.into(), false),
             };
+            if let Err(e) = self.api.snapshot(snapshot_id).and_then(|s| owned(game_id, s)) {
+                // 來源版本已不存在，重送也只會被拒絕，不必再等待先前的結果
+                if retried && rejected(&e) {
+                    self.store.set_publishing(game_id, None)?;
+                }
+                return Err(e);
+            }
             self.store.set_publishing(game_id, Some((snapshot_id, expected.as_str())))?;
             let result = self.api.publish(snapshot_id, &expected);
-            if result.is_ok() || result.as_ref().is_err_and(rejected) {
+            // 封存時的拒絕只說明這一次沒有生效，先前結果不明的那次仍要保留
+            let settled = match &result {
+                Ok(()) => true,
+                Err(e) => rejected(e) || (paused(e) && !retried),
+            };
+            if settled {
                 self.store.set_publishing(game_id, None)?;
             }
             result
         })
+    }
+
+    /// `publish` 失敗後，這個版本是否仍可能已經發布（這次或先前送出而結果不明）。介面不可把它顯示成確定失敗。
+    pub fn publish_unsettled(&self, game_id: &str, snapshot_id: &str) -> bool {
+        self.store
+            .game(game_id)
+            .map_or(true, |g| g.publishing.is_some_and(|(id, _)| id == snapshot_id))
     }
 
     pub fn conflict(&self, id: &str) -> Result<ConflictView> {
@@ -1178,9 +1348,23 @@ impl Engine {
 
     pub fn resolve(&self, game_id: &str, conflict_id: &str, keep_local: bool, expected_latest: &str) -> Result<Status> {
         let resolution = if keep_local { "keep_local" } else { "keep_remote" };
-        self.run(game_id, None, || {
+        self.act(game_id, || {
+            owned(game_id, self.api.conflict(conflict_id)?.local_snapshot)?;
             self.api.resolve(conflict_id, resolution, expected_latest)
         })
+    }
+
+    /// 匯出並驗證整個版本。拒絕寫入任何遊戲的存檔位置，否則 ZIP 會被當成存檔上傳。
+    pub fn export_snapshot(&self, snapshot_id: &str, to: &Path) -> Result<ExportManifest> {
+        // 匯出途中結束程序會留下暫存檔
+        let _running = self.running();
+        let dest = located(to);
+        if self.store.all_paths()?.iter().any(|(_, row)| dest.starts_with(located(&row.path))) {
+            return Err(Error::Invalid(
+                "不能匯出到同步中的存檔位置，否則會被當成存檔上傳。請選擇其他資料夾".into(),
+            ));
+        }
+        self.api.export_snapshot(snapshot_id, to)
     }
 
     /// 變更目標或路徑，不接著同步；首次同步可能很久，由呼叫端安排。上傳結果未確認或衝突未解決時不可進行，否則會套用到錯的路徑。
@@ -1190,7 +1374,13 @@ impl Engine {
         let _guard = lock(&game_lock);
         self.recover(game_id)?;
         self.finish_pending(game_id)?;
-        if self.store.game(game_id)?.conflict_id.is_some() {
+        let row = self.store.game(game_id)?;
+        if row.pending.is_some() {
+            return Err(Error::Invalid(
+                "遊戲已封存，且上次上傳的結果還沒確認。請先解除封存並同步，再變更同步設定".into(),
+            ));
+        }
+        if row.conflict_id.is_some() {
             return Err(Error::Invalid("請先解決衝突，再變更同步設定".into()));
         }
         action()
@@ -1405,15 +1595,35 @@ mod tests {
         assert!(engine.pause().is_none(), "操作進行中不可暫停");
         drop(running);
 
+        engine.store.set_options("manual", false, 5).unwrap();
         let paused = engine.pause().expect("沒有操作時可以暫停");
         std::thread::scope(|s| {
             let sync = s.spawn(|| engine.sync("game"));
+            let unarchive = s.spawn(|| engine.set_archived("manual", false));
+            let export = s.spawn(|| engine.export_snapshot("s1", &dir.path().join("s1.zip")));
             std::thread::sleep(std::time::Duration::from_millis(100));
             assert_eq!(engine.status("game"), None, "暫停期間不可開始同步");
+            assert!(!unarchive.is_finished(), "暫停期間不可解封");
+            assert!(!export.is_finished(), "暫停期間不可匯出");
             drop(paused);
             sync.join().unwrap().unwrap();
+            assert!(unarchive.join().unwrap().is_err(), "沒有登入時不可回報已解封");
+            assert!(export.join().unwrap().is_err());
         });
         assert!(engine.status("game").is_some(), "放開後要繼續同步");
+    }
+
+    #[test]
+    fn archived_refusal_does_not_settle_unanswered_requests() {
+        assert!(paused(&archived_error()));
+        assert!(!rejected(&archived_error()));
+        let failed = Error::Api {
+            status: 409,
+            code: "snapshot_already_failed".into(),
+            message: String::new(),
+            conflict_id: None,
+        };
+        assert!(rejected(&failed) && !paused(&failed));
     }
 
     #[test]
