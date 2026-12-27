@@ -63,4 +63,7 @@
 - `feat/storage-quota`：實作 Phase 6 使用者儲存配額（獨立 migration、去重容量與並行預留控管、本機管理命令、OpenAPI 契約、回歸測試與維運文件）。
 - `t3/game-catalog-detection`：實作公共遊戲清單資料格式、平台存檔偵測、規則建議與使用者確認核心（不含自動綁定）。
 - `t3/android-single-file-restore`：在 Android 歷史快照中選擇單一 `(targetKey, path)`，只還原該檔到本機。
+- `t3/android-regression-tests`：補齊 Android 單元與裝置端回歸測試原始碼、測試來源設定，以及手動 CI 對單元與測試程式碼建置的涵蓋。
+- `t3/android-server-settings`：實作 Android 伺服器設定與管理（目標規則編輯、保留策略、遊戲與遠端目標管理、救回、修改密碼、裝置管理與撤銷、配額顯示與錯誤處理）。
+- `t3/android-self-hosted-catalog`：實作 Android 自架遊戲清單介面，串接 NAS 已核准清單查詢與離線快取、SAF 規則預覽與確認套用（不覆寫、不自動連結）、規則投稿預覽與待審狀態查詢，並相容未支援清單 API 的舊版伺服器。
 - `t3/rust-version-export-api`：實作 Rust 共用核心的版本管理 API 模型與安全 ZIP 串流匯出及回歸測試。
