@@ -64,3 +64,4 @@
 - `t3/game-catalog-detection`：實作公共遊戲清單資料格式、平台存檔偵測、規則建議與使用者確認核心（不含自動綁定）。
 - `t3/android-single-file-restore`：在 Android 歷史快照中選擇單一 `(targetKey, path)`，只還原該檔到本機。
 - `t3/android-regression-tests`：補齊 Android 單元與裝置端回歸測試原始碼、測試來源設定，以及手動 CI 對單元與測試程式碼建置的涵蓋。
+- `t3/android-server-settings`：實作 Android 伺服器設定與管理（目標規則編輯、保留策略、遊戲與遠端目標管理、救回、修改密碼、裝置管理與撤銷、配額顯示與錯誤處理）。
