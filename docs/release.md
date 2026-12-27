@@ -88,7 +88,7 @@ SaveHub Windows 桌面端整合官方 Tauri v2 updater（`tauri-plugin-updater`�
 - 啟用後，檢查更新須由使用者在「SaveHub 設定」主動點擊；安裝前一定跳出確認對話框，不在背景自動安裝或重啟。
 - 檢查與下載只使用 HTTPS；端點或安裝檔網址若轉址到 `http://`，該次檢查或下載會失敗，因此託管主機的每一段轉址都必須是 HTTPS。
 - 連線逾時為 15 秒，超過 30 秒沒有收到資料就中止；每個端點的檢查總共最多 60 秒。下載不設總時間上限，只要持續收到資料就不會中斷。逾時後可在設定頁重試，下載會從頭開始。
-- 正在同步、還原或變更同步設定時不能開始更新。下載完成後會先暫停同步引擎，暫停後不會有新的操作開始，直到安裝程式啟動、SaveHub 結束；下載期間若已開始同步，就取消這次安裝。因此更新不會中斷存檔寫入。
+- 正在同步、還原、匯出或變更同步設定時不能開始更新。下載完成後會先暫停同步引擎，暫停後不會有新的操作開始，直到安裝程式啟動、SaveHub 結束；下載期間若已開始同步或匯出，就取消這次安裝。因此更新不會中斷存檔寫入。
 - 安裝程式啟動失敗時會恢復同步，但通知區圖示可能已經消失，需要重新啟動 SaveHub。
 - 依官方 Tauri v2 行為，Windows 安裝程式啟動後 SaveHub 會立即結束以便覆寫執行檔，安裝完成後自動重新啟動。
 
@@ -157,7 +157,7 @@ cd client-android
 
 ## Linux CLI
 
-計劃中的 Linux 第一版是 CLI，Cargo 套件名稱為 `savehub-cli`，執行檔名稱為 `savehub`。
+Cargo 套件名稱為 `savehub-cli`，執行檔為 CLI `savehub` 與常駐同步 `savehubd`。
 
 預定建置：
 
@@ -165,16 +165,16 @@ cd client-android
 cargo build --release -p savehub-cli --locked
 ```
 
-預期執行檔為 `target/release/savehub`。`package.yml` 會將 `savehub` 打包成 `savehub-cli-linux.tar.gz`。在實際跑過建置與驗證前，不要把它當成可交付的 Linux 發行版。
+預期執行檔為 `target/release/savehub` 與 `target/release/savehubd`。`package.yml` 會將兩者與 [`savehubd.service`](../client-cli/systemd/savehubd.service) 打包成 `savehub-cli-linux.tar.gz`。在實際跑過建置與驗證前，不要把它當成可交付的 Linux 發行版。
 
-Linux 第一版不做 daemon、systemd service 或自動更新。
+安裝與啟動步驟見 [client-cli/README.md](../client-cli/README.md) 的「常駐同步」。更新時先停止 `savehubd`，替換兩個執行檔後再啟動。Linux 不做自動更新。
 
 ## 手動封裝 workflow
 
 有 runner 之後，可手動觸發 [`package.yml`](../.forgejo/workflows/package.yml)。各 job 工作區獨立，完成後到該次 Actions 執行頁取回站內 artifact：
 
 - `savehub-api`
-- `savehub-cli-linux`（內含 `savehub` 執行檔）
+- `savehub-cli-linux`（內含 `savehub`、`savehubd` 與 systemd user unit）
 - `savehub-android-debug`
 - `savehub-windows-nsis`（需要 Windows runner）
 

@@ -1,7 +1,8 @@
 use std::process::ExitCode;
 
 use savehub_cli::app;
-use savehub_cli::cli::{self, CliError, exit_code};
+use savehub_cli::cli::{self, exit_code};
+use savehub_cli::ui::emit_error;
 
 fn main() -> ExitCode {
     let raw_args: Vec<String> = std::env::args().skip(1).collect();
@@ -20,20 +21,5 @@ fn main() -> ExitCode {
             emit_error(&err, json_mode);
             ExitCode::from(err.code)
         }
-    }
-}
-
-fn emit_error(err: &CliError, json_mode: bool) {
-    if json_mode {
-        if !err.json_emitted {
-            let payload = serde_json::json!({
-                "error": err.message,
-                "exitCode": err.code,
-            });
-            // 單行輸出，`watch --json` 的逐行讀取端在啟動失敗時也能解析
-            println!("{payload}");
-        }
-    } else {
-        eprintln!("錯誤：{}", err.message);
     }
 }

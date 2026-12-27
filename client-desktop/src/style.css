@@ -428,3 +428,36 @@ dialog h1 {
   display: grid;
   gap: 8px;
 }
+
+/* 版本備註與單檔選擇 */
+
+.slots .note {
+  flex-basis: 100%;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+.files {
+  max-height: 320px;
+  overflow-y: auto;
+  display: grid;
+  gap: 4px;
+}
+
+.files button {
+  width: 100%;
+  display: flex;
+  justify-content: space-between;
+  gap: 16px;
+  text-align: left;
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+
+.files .quiet {
+  white-space: nowrap;
+}
+
+meter {
+  width: min(420px, 100%);
+}

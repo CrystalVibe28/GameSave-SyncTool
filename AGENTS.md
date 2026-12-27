@@ -71,6 +71,8 @@
 - `feat/linux-cli`：實作 Linux CLI（共用 Rust 核心、安全憑證處理、XDG 資料目錄、前景 watch 與後期 daemon 交界）。
 - `t3/rust-version-export-api`：實作 Rust 共用核心的版本管理 API 模型與安全 ZIP 串流匯出及回歸測試。
 - `t3/android-sync-safety`：修正 Windows 手動補傳快取、Android 排除檔缺檔與上傳確認、放寬規則後的覆寫保護，以及舊伺服器忽略 deleted 查詢時的救回清單。
+- `t3/rust-version-restore`：Rust engine 補上封存防護、使用量與局部還原的共用介面，並在 Windows Tauri 接上版本管理（封存、備註、匯出、單檔還原與發布不明結果提示）。
+- `t3/linux-sync-daemon`：實作 Phase 6 Linux `savehubd` 常駐同步 daemon、本機 Unix socket 控制與狀態、inotify/輪詢備援、systemd user service、CLI 管理入口與回歸測試。
 - `t3/android-diagnostics-export`：Android 由使用者預覽並自選位置匯出診斷檔，只含白名單內的去識別狀態與錯誤代碼。
 - `t3/nas-operator-guide`：撰寫 NAS 管理員操作指南（`docs/nas-operator-guide.md`）、補齊文件索引，並修正計劃與清單文件中已合入功能仍寫成未做的舊描述。
 - `t3/websocket-realtime-reconnect`：實作 Rust 共用核心的 WebSocket 即時通知接收、去重背壓、安全連線與重連機制，串接 Windows 自動同步，並提供 Linux daemon 可用的介面。

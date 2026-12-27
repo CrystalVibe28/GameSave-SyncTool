@@ -1,9 +1,9 @@
 # SaveHub Linux CLI（`savehub`）
 
-Linux 第一版為純命令列工具，直接共用 [`crates/savehub-core`](../crates/savehub-core) 的掃描、manifest、hash cache、三方同步規劃、備份還原與 REST API 邏輯，不包含常駐 daemon / systemd service。
+Linux 客戶端包含命令列工具 `savehub` 與常駐同步 `savehubd`，直接共用 [`crates/savehub-core`](../crates/savehub-core) 的掃描、manifest、hash cache、三方同步規劃、備份還原與 REST API 邏輯。
 
 - Cargo 套件名稱：`savehub-cli`
-- 執行檔名稱：`savehub`
+- 執行檔名稱：`savehub`、`savehubd`
 
 ## 資料目錄（XDG Base Directory）
 
@@ -87,7 +87,8 @@ savehub watch ["Hollow Knight"...] [--interval 5] [--debounce 10] [--poll 60] [-
 ## 版本管理
 
 - **儲存配額**：`storage` 顯示配額上限與計入配額的用量。配額由 NAS 管理員設定；達上限時上傳會失敗（`quota_exceeded`），要刪除舊資料並等寬限期結束，或請管理員調高。`watch` 遇到超額後不會自動重試，也不會因重新連線或定期完整掃描而再試；要等本機存檔再變動、遠端版本標記改變，或使用者手動同步。
-- **封存**：`game archive` 需要確認。封存的遊戲不上傳也不下載：未指定遊戲的 `sync`／`upload`／`pull` 會略過它，明確指定時以退出碼 `3` 結束；`watch` 只提示一次並暫停，解封後立即重新掃描。歷史、匯出與只還原到本機照常。CLI 不會自動解封。
+- **封存**：`game archive` 需要確認。封存的遊戲不上傳也不下載：未指定遊戲的 `sync`／`upload`／`pull` 會略過它，明確指定時以退出碼 `3` 結束；`watch` 只提示一次並暫停，解封後立即重新掃描。取得遊戲清單後才被封存也一樣處理。歷史、匯出與只還原到本機照常；封存期間還原成功的狀態是 `archived`。CLI 不會自動解封。
+  - `game archive` 會先確認上次結果不明的上傳；`game unarchive` 接著重新比對並同步，已關閉自動同步的遊戲則只解封。兩者都重新讀取伺服器狀態後才回報成功，離線或錯誤時以非零退出碼結束。解封後的同步需要選擇、離線或失敗時，解封仍然有效。
 - **備註**：`note` 會取代既有備註，最多 500 字；清除必須明確使用 `--clear`。
 - **匯出**：下載到目的地旁的暫存檔，由核心逐項驗證後才產生檔案，絕不覆寫既有檔案，也拒絕寫進同步中的存檔位置。以 Ctrl-C 強制中斷時，可能在該資料夾留下 `.tmp` 開頭的暫存檔，可直接刪除。
 - **整版還原**：只套用本機已綁定、且來源版本有涵蓋的目標。預覽沒有任何可套用目標時（尚未綁定，或版本不含這些目標），即使加上 `--dry-run` 或 `--yes` 也會拒絕，不會寫入磁碟，也不會進入 Held。版本只涵蓋部分目標時，會列出未涵蓋的目標；這些位置維持原樣。
@@ -101,21 +102,76 @@ savehub watch ["Hollow Knight"...] [--interval 5] [--debounce 10] [--poll 60] [-
 
 - 一般指令輸出一份 JSON。失敗時至少有 `error` 與 `exitCode`；在確認提示選擇取消時有 `cancelled: true`，退出碼為 `0`。非互動環境沒有加 `--yes` 時不會提示，直接以退出碼 `3` 結束。
 - `sync`、`upload`、`pull` 的 `results` 逐款列出狀態；頂層的 `error` 與 `exitCode` 是其中最嚴重的一項，全部成功時為 `null` 與 `0`。
-- `restore` 的 `restored` 為 `null` 表示無法確定本機是否已還原（例如途中斷線），請再執行 `savehub status` 或 `--dry-run` 檢查。整版還原的 JSON 另有 `uncoveredTargetKeys`；預覽沒有可套用目標時以錯誤結束，不會回報 `restored: true`。
-- `publish`、`conflict resolve` 與 `restore --publish` 的 `published`／`resolved`：`true` 表示伺服器上的操作已生效，且後續狀態不是 Offline 或 Error；後續同步若變成 Offline 或 Error，無法區分是操作前失敗還是操作已生效後同步失敗，因此為 `null`；送出後斷線也為 `null`；`false` 表示確定沒有執行（取消、或伺服器明確拒絕）。`publish` 會先確認 snapshot 屬於指定遊戲。本機已還原但發布結果不明時，會是 `restored: true`、`published: null`。
-- `watch` 每行輸出一個事件，最後一行一定是 `finished`，包含 `exitCode`、`error`、`cancelled`（收到結束訊號）與 `checkedGames`。`watch --once` 被中斷而沒有做完時，若取消前已有衝突、離線或登入失效等錯誤，會保留該錯誤與退出碼；否則退出碼為 `1`。同步途中登入失效時退出碼為 `5`。
-- 開始監看前就失敗（例如參數錯誤或資料目錄被占用）時，只有一行 `error` 與 `exitCode`，沒有 `event`。
+- `sync`、`upload`、`pull` 未指定遊戲時，封存的遊戲以 `archived: true` 與 `exitCode: 0` 列出；明確指定時為錯誤與退出碼 `3`。
+- `game archive`／`game unarchive` 輸出遊戲欄位，另有 `status`：接著同步的結果，沒有同步時為 `null`。解封已生效但後續同步需要處理時，同時有 `error` 與 `exitCode`，並以 `archivedAt: null` 表示已解封。
+- `restore` 的 `restored: true` 表示本機已換掉。若同時有 `error`，代表還原後的同步離線、失敗或需要處理。沒有執行還原時只有 `error` 與 `exitCode`。整版還原的 JSON 另有 `uncoveredTargetKeys`；預覽沒有可套用目標時以錯誤結束，不會回報 `restored: true`。
+- `publish`、`conflict resolve` 與 `restore --publish` 的 `published`／`resolved`：`true` 表示伺服器上的操作已生效，後續同步的問題另見 `status`、`error` 與 `exitCode`；`null` 表示結果不明，例如送出後斷線，或先前一次發布結果不明、封存期間再次發布被拒；`false` 表示確定沒有執行（取消、或伺服器明確拒絕）。`publish` 會先確認 snapshot 屬於指定遊戲。本機已還原但發布結果不明時，會是 `restored: true`、`published: null`。
+- `watch` 與 `savehubd` 每行輸出一個事件，最後一行一定是 `finished`，包含 `exitCode`、`error`、`cancelled`（收到結束訊號或 `savehub daemon stop`）與 `checkedGames`。`watch --once` 被中斷而沒有做完時，若取消前已有衝突、離線或登入失效等錯誤，會保留該錯誤與退出碼；否則退出碼為 `1`。同步途中登入失效時退出碼為 `5`。
+- 開始監看前就失敗（例如參數錯誤、資料目錄被占用，或 `savehubd` 啟動時尚未登入）時，只有一行 `error` 與 `exitCode`，沒有 `event`。
 
 ```json
 {"event":"finished","exitCode":0,"error":null,"cancelled":false,"checkedGames":2}
 ```
 
-## 後期 Linux Daemon（`savehubd`）交界
+## 常駐同步 `savehubd`
 
-第一版刻意不做常駐背景服務，但在架構上已預留後期 `savehubd` + `systemd --user` 擴充交界：
+`savehubd` 與 `savehub watch` 共用同一個監看迴圈，同步所有開啟自動同步且已綁定本機路徑的遊戲。它不會代替使用者選擇版本：遇到衝突、首次連結、空目標確認、中斷復原或只還原到本機的內容時，會暫停該遊戲並在 journal 提示一次。封存的遊戲不上傳也不下載；`savehub daemon sync <遊戲>` 同樣停寫。
 
-- `paths::DataPaths` 與 `paths::InstanceLock`：CLI 與未來 daemon 共用 `$XDG_DATA_HOME/savehub/client.db` 與 `savehub.lock`，並預留 `$XDG_RUNTIME_DIR/savehub/savehubd.sock` 作為本機 IPC socket 路徑。
-- `watch::WatchConfig`、`watch::WatchEvent` 與 `watch::WatchEventSink`：排程參數、重試退避與結構化事件已與終端輸出解耦，後期 daemon 可改以 `inotify` + 定期全掃描驅動相同同步流程，並透過 IPC 將狀態與衝突通知轉交 CLI 或桌面通知。
-- `watch::run` 負責安裝訊號處理並輸出最後的 `finished` 事件；排程迴圈 `run_with_sink` 目前是私有函式，daemon 要重用時再公開，並自行處理啟動與結束。
-- 每個指令（包含唯讀的 `status`、`history`）都會取得 `savehub.lock`，因此 daemon 執行期間 CLI 會被擋下，必須先完成 IPC 或讓 daemon 只在同步時持有鎖，否則使用者無法處理衝突。
-- 封存：迴圈以輪詢得到的 `archivedAt` 暫停遊戲；日後的 WebSocket 提示只能讓輪詢提早，不可取代它。
+### 安裝與啟動
+
+```bash
+install -Dm755 savehub savehubd -t ~/.local/bin
+install -Dm644 savehubd.service -t ~/.config/systemd/user   # 原始碼位於 client-cli/systemd/
+savehub login --server https://savehub.example.com --username player
+systemctl --user daemon-reload
+systemctl --user enable --now savehubd
+journalctl --user -u savehubd -f
+```
+
+- 執行檔放在其他位置時，以 `systemctl --user edit savehubd` 改寫 `ExecStart`。
+- systemd 使用者服務讀不到 shell 設定檔中的環境變數。若平常以 `SAVEHUB_DATA_DIR`、`XDG_DATA_HOME` 或 `SAVEHUB_DAEMON_SOCKET` 執行 `savehub`，須在同一個 override 以 `Environment=` 設定相同的值，否則會使用不同的資料目錄。
+- 預設在使用者登入後執行、登出後停止。無人登入的主機需另行執行 `loginctl enable-linger`；此時通常沒有已解鎖的金鑰圈，須以 `--token-store file` 登入。
+
+### 控制
+
+```bash
+savehub daemon status                    # 連線、變更偵測方式與各遊戲狀態（封存顯示「已封存，暫停同步」）
+savehub daemon sync ["Hollow Knight"]    # 要求立即同步；省略時為所有開啟自動同步的遊戲
+savehub daemon stop                      # 等目前的同步結束後停止
+```
+
+- `sync` 只送出要求，不等待結果。明確指定的遊戲即使關閉自動同步也會同步一次；已封存的遊戲會拒絕，不會上傳或下載。
+- `status` 列出各遊戲狀態。遊戲已封存，或剛解封但核心狀態仍是 `archived` 時，顯示「已封存，暫停同步」；若本機還有未上傳變更，會一併說明。
+- 其他 `savehub` 命令需要獨占資料目錄，`savehubd` 執行期間會被拒絕。處理衝突的步驟：
+
+  ```bash
+  systemctl --user stop savehubd
+  savehub conflict resolve "Hollow Knight"
+  systemctl --user start savehubd
+  ```
+
+- 停止時會等進行中的同步與 token 換發結束，最多 240 秒。逾時後 `systemctl stop` 會強制結束，下次啟動從中斷處復原；`savehub daemon stop` 則只回報尚未停止，不會強制結束。
+- 登入失效時 `savehubd` 以結束碼 5 結束，由 systemd 逐步拉長間隔重試。重新登入後以 `systemctl --user restart savehubd` 立即恢復。
+
+### 變更偵測
+
+- 以 inotify 監看已綁定的目錄，收到事件後重新比對檔案大小與修改時間，靜止 `--debounce` 秒後才同步。
+- inotify 事件只用來喚醒掃描。即使沒有事件，仍每 30 秒掃描一次，涵蓋網路磁碟、mmap 寫入與以符號連結綁定的檔案。
+- 無法監看任一目錄時（例如超過 `fs.inotify.max_user_watches`，或磁碟尚未掛載），改為每 `--interval` 秒掃描，`savehub daemon status` 會顯示「定期掃描」。
+- 伺服器端變更以 `--poll` 秒輪詢（ADR-016）。前景 `watch`（不含 `--once`）與 `savehubd` 會另開一條 WebSocket；`Reload` 只提早輪詢，連線正常且上次輪詢成功時才把間隔放寬到 5 分鐘，`--poll` 設得更長時維持原值。斷線或輪詢失敗時恢復原本週期。輪詢仍是必要的 fallback。`--once` 不建立這條連線。
+
+### 安全性
+
+- `savehub.lock` 由 CLI、`watch` 與 `savehubd` 共用，同一資料目錄同時只有一個程序能同步或換發 refresh token。
+- 控制 socket 預設為 `$XDG_RUNTIME_DIR/savehub/savehubd.sock`；沒有 `XDG_RUNTIME_DIR` 時放在資料目錄。所在目錄必須是目前使用者擁有的 `0700` 目錄，socket 權限為 `0600`，雙方並以 `SO_PEERCRED` 確認屬於同一個使用者。
+- 多個資料目錄同時執行時，須以 `SAVEHUB_DAEMON_SOCKET` 指定不同的絕對路徑。要求會附上資料目錄，不符時 `savehubd` 會拒絕。
+- socket 不接受也不回傳帳密、access token 或 refresh token。
+
+### WebSocket
+
+前景 `watch` 與 `savehubd` 以 `Arc<Engine>` 呼叫 `EventSubscriber::start_for_engine`，由獨立執行緒讀取通知：
+
+- `Reload`：只呼叫 `WatchControl::request_poll()`。遊戲清單的版本標記已涵蓋最新版、設定、衝突與缺檔，不依事件類型直接同步。
+- `StateChanged`：只在上次輪詢成功且狀態為已連線時，依 `recommended_poll_interval()` 放寬輪詢。發現登入失效時立即輪詢一次，由監看迴圈確認後結束。
+- 結束前呼叫 `shutdown()`。`--once` 不連線。
+- 封存：迴圈以輪詢得到的 `archivedAt` 暫停遊戲，同步途中得到 `Status::Archived` 時也以同一個 `gameArchived` 事件提示並立即重新輪詢；WebSocket 提示只能讓輪詢提早，不可取代它。具名 `savehub daemon sync` 遇到封存遊戲會拒絕，不會排入同步。
