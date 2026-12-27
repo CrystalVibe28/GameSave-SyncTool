@@ -11,8 +11,6 @@ import androidx.room.PrimaryKey
 import androidx.room.Query
 import androidx.room.Room
 import androidx.room.RoomDatabase
-import androidx.room.migration.Migration
-import androidx.sqlite.db.SupportSQLiteDatabase
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
@@ -29,7 +27,9 @@ data class Game(
   val latestAt: String?,
   val fileCount: Int,
   // 舊版伺服器未回傳此欄位時維持 false，不影響原本手動同步。
-  @ColumnInfo(defaultValue = "0") val hasMissingBlobs: Boolean = false
+  @ColumnInfo(defaultValue = "0") val hasMissingBlobs: Boolean = false,
+  // 有值代表已封存。舊版伺服器沒有此欄位，視為未封存。
+  val archivedAt: String? = null
 )
 
 @Entity
@@ -78,7 +78,9 @@ data class Backup(
   val gameId: String,
   val created: Long,
   val files: Int,
-  val digest: String
+  val digest: String,
+  // 釘選的備份不會自動清理，也不佔用保留份數。
+  @ColumnInfo(defaultValue = "0") val pinned: Boolean = false
 )
 
 @Entity
@@ -154,42 +156,16 @@ interface LibraryDao {
   fun forgetBackup(id: String)
 }
 
-private val restoreMigration = object : Migration(1, 2) {
-  override fun migrate(db: SupportSQLiteDatabase) {
-    db.execSQL("""
-      CREATE TABLE Backup (id TEXT NOT NULL PRIMARY KEY, gameId TEXT NOT NULL,
-        created INTEGER NOT NULL, files INTEGER NOT NULL, digest TEXT NOT NULL)
-    """)
-    db.execSQL("""
-      CREATE TABLE RestoreJob (slot INTEGER NOT NULL PRIMARY KEY, gameId TEXT NOT NULL,
-        backupId TEXT NOT NULL, root TEXT NOT NULL, digest TEXT NOT NULL, started INTEGER NOT NULL,
-        writing INTEGER NOT NULL)
-    """)
-  }
-}
-
-private val linkMigration = object : Migration(2, 3) {
-  override fun migrate(db: SupportSQLiteDatabase) {
-    db.execSQL("ALTER TABLE UploadState ADD COLUMN linkingIds TEXT")
-  }
-}
-
-private val pendingOperationsMigration = object : Migration(3, 4) {
-  override fun migrate(db: SupportSQLiteDatabase) {
-    db.execSQL("ALTER TABLE UploadState ADD COLUMN pendingSnapshot TEXT")
-    db.execSQL("ALTER TABLE UploadState ADD COLUMN pendingCreateDigest TEXT")
-    db.execSQL("ALTER TABLE UploadState ADD COLUMN pendingPublishSource TEXT")
-    db.execSQL("ALTER TABLE UploadState ADD COLUMN pendingPublishExpected TEXT")
-    db.execSQL("ALTER TABLE Game ADD COLUMN hasMissingBlobs INTEGER NOT NULL DEFAULT 0")
-  }
-}
-
 @Database(
-  entities = [Game::class, Target::class, Binding::class, UploadState::class, Backup::class, RestoreJob::class],
-  version = 4, exportSchema = false
+  entities = [
+    Game::class, Target::class, Binding::class, UploadState::class, Backup::class, RestoreJob::class,
+    CachedSnapshot::class, HistoryCacheMeta::class
+  ],
+  version = LIBRARY_DB_VERSION, exportSchema = false
 )
 abstract class LibraryDatabase : RoomDatabase() {
   abstract fun dao(): LibraryDao
+  abstract fun historyCacheDao(): HistoryCacheDao
 }
 
 fun ByteArray.hex() = joinToString("") { (it.toInt() and 255).toString(16).padStart(2, '0') }
@@ -198,12 +174,12 @@ fun String.sha256() = MessageDigest.getInstance("SHA-256").digest(toByteArray())
 
 fun JSONArray.objects() = List(length()) { getJSONObject(it) }
 
-private fun parseGame(data: JSONObject): Game {
+internal fun parseGame(data: JSONObject): Game {
   val latest = data.optJSONObject("latest")
   return Game(
     data.getString("id"), data.getString("name"), data.getInt("configVersion"), data.getInt("openConflictCount"),
     latest?.getString("id"), latest?.getString("deviceName"), latest?.getString("completedAt"),
-    latest?.getInt("fileCount") ?: 0, data.optBoolean("hasMissingBlobs", false)
+    latest?.getInt("fileCount") ?: 0, data.optBoolean("hasMissingBlobs", false), data.optNullableString("archivedAt")
   )
 }
 
@@ -220,7 +196,7 @@ val Account.scope: String get() = "$server/$userId/$deviceId".sha256()
 class Library(context: Context, val account: Account, private val api: Api) {
   private val scope = account.scope
   private val db = Room.databaseBuilder(context, LibraryDatabase::class.java, "library-$scope.db")
-    .addMigrations(restoreMigration, linkMigration, pendingOperationsMigration).build()
+    .addMigrations(*ALL_LIBRARY_MIGRATIONS).build()
   private val storage = File(context.noBackupFilesDir, scope)
   private val settings = context.getSharedPreferences("library-$scope", Context.MODE_PRIVATE)
   val dao = db.dao()
