@@ -38,6 +38,10 @@
 - low disk space rejects upload。
 - unportable or case-colliding paths rejected。
 - every resource of another user returns 404。
+- events reach only the owner's devices, only after commit, and carry no content。
+- refreshed / expired / revoked token closes the event connection。
+- slow event subscriber never blocks others and collapses into one resync。
+- polling clients work unchanged without the event connection。
 
 ## Windows Tests
 

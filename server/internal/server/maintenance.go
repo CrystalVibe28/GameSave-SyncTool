@@ -58,6 +58,10 @@ func Migrate(ctx context.Context, db *pgxpool.Pool) error {
 		if unknown > 0 {
 			return errors.New("資料庫由較新的版本建立，不支援降版")
 		}
+		// 清單只是輔助功能，補入失敗時以 savepoint 復原並於下次啟動重試，不可讓整個服務無法啟動
+		if err := pgx.BeginFunc(ctx, tx, func(tx pgx.Tx) error { return seedCatalog(ctx, tx) }); err != nil {
+			slog.Error("game catalog seed failed", "error", err)
+		}
 		return nil
 	})
 }

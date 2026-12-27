@@ -53,6 +53,20 @@ docker compose -f deploy/compose.yaml exec savehub-api savehub-api user create <
 
 限制：Free / Pro 單次請求 100 MB、origin 125 秒內必須回應，因此 `MAX_UPLOAD_BYTES` 不可調到 100 MB 以上。
 
+## 即時通知（WebSocket）
+
+`/api/v1/events` 使用 WebSocket。內附的 Caddyfile 不需修改；連不上時同步仍以輪詢進行，只是較慢。
+
+- Cloudflare：確認該網域的 Network → WebSockets 已開啟。
+- 自行使用 Nginx：該路徑需設定 `proxy_http_version 1.1`、轉送 `Upgrade` 與 `Connection` 標頭，`proxy_read_timeout` 至少 60 秒。
+- 重新載入 Caddy 設定、重啟 API 或 PostgreSQL 都會中斷連線，client 會自行重連並重讀。
+
+確認是否運作：
+
+- API log 中 route 為 `GET /api/v1/events` 的紀錄在連線**結束時**寫入，`status` 101 表示曾成功升級，`duration_ms` 是連線時間（最長約 15 分鐘，之後以新 token 重連屬正常）。
+- 出現 `event listener stopped` 表示 API 與 PostgreSQL 的通知連線中斷，每 5 秒自動重試，期間握手回 503。
+- `error_code` 為 `too_many_connections` 表示連線數達上限。
+
 ## HTTPS
 
 - Caddy 預設負責 TLS。
