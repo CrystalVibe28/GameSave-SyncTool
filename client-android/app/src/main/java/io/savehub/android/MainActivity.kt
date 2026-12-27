@@ -692,7 +692,8 @@ private fun ConfirmRestore(model: SaveHubModel, plan: RestorePlan) {
               Hint("$action　${change.location.display}")
             }
           }
-          Hint("請先關閉遊戲。套用前會自動備份此目標，保留最近 5 份。")
+          Hint(if (single) "請先關閉遊戲。套用前會自動備份此目標，保留最近 5 份。"
+            else "請先關閉遊戲。套用前會自動備份，保留最近 5 份。")
           if (removed > 0) {
             Hint("若曾將原排除的檔案重新納入同步規則，而此版本未收錄該檔案，套用時會將其從本機移除，請先核對移除清單。")
           }
