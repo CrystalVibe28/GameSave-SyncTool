@@ -30,12 +30,30 @@ class LibraryStorageTest {
     pendingCreateDigest = "c", pendingPublishSource = "v0", pendingPublishExpected = "v1"
   )
 
+  private val archived = game.copy(archivedAt = "2026-01-03T00:00:00Z")
+
+  // 與伺服器相同：封存期間的寫入一律先回 game_archived，連已有結果的重送也不例外。
+  private inner class ArchivedServer(private val result: () -> JSONObject) : Api(SessionStore(app)) {
+    private var closed = true
+    val writes = mutableListOf<String>()
+
+    override fun json(method: String, path: String, body: JSONObject?): JSONObject {
+      if (path == "/games/g1/unarchive") {
+        closed = false
+        return JSONObject("""{"id":"g1","name":"Fake RPG","configVersion":1,"openConflictCount":0}""")
+      }
+      writes += "$path ${body?.getString("expectedLatestSnapshotId").orEmpty()}".trim()
+      if (closed) throw ApiError(409, "game_archived", "遊戲已封存")
+      return result()
+    }
+  }
+
   // Library 與正式環境一樣禁止在主執行緒存取 Room。
-  private fun <T> withLibrary(work: (Library) -> T): T {
+  private fun <T> withLibrary(api: Api = Api(SessionStore(app)), work: (Library) -> T): T {
     val executor = Executors.newSingleThreadExecutor()
     try {
       return executor.submit(Callable {
-        val library = Library(app, account, Api(SessionStore(app)))
+        val library = Library(app, account, api)
         try {
           work(library)
         } finally {
@@ -109,7 +127,7 @@ class LibraryStorageTest {
   }
 
   @Test
-  fun archivingDropsTheOldUploadButKeepsBaseLinksAndPublish() = withLibrary {
+  fun archivingDropsTheCreateRequestButKeepsUnconfirmedResults() = withLibrary {
     it.dao.saveUpload(pending)
     val request = File(it.gameDirectory("g1"), "pending-create.json")
     it.savePendingCreate("g1", "{}")
@@ -118,13 +136,71 @@ class LibraryStorageTest {
     assertEquals(pending, it.dao.upload("g1"))
 
     // 由其他裝置封存再解封，也不可沿用封存前的 operationId。
-    it.saveGames(listOf(game.copy(archivedAt = "2026-01-03T00:00:00Z")))
+    it.saveGames(listOf(archived))
     it.saveGames(listOf(game))
     val expected = UploadState(
-      "g1", base = "v1", linkingIds = "t1", pendingPublishSource = "v0", pendingPublishExpected = "v1"
+      "g1", base = "v1", linkingIds = "t1", pendingSnapshot = "v2",
+      pendingPublishSource = "v0", pendingPublishExpected = "v1"
     )
     assertEquals(expected, it.dao.upload("g1"))
     assertFalse(request.exists())
+  }
+
+  @Test
+  fun completedUploadIsConfirmedOnlyAfterUnarchiving() {
+    val server = ArchivedServer { JSONObject("""{"id":"v2","status":"completed"}""") }
+    val kept = UploadState("g1", base = "v1", linkingIds = "t1", pendingSnapshot = "v2")
+    withLibrary(server) {
+      it.saveGames(listOf(game))
+      it.dao.saveUpload(kept.copy(operation = "op", digest = "d"))
+
+      // 本機還不知道已封存：被拒絕時不可報錯擋住重新整理，也不可清除記錄。
+      it.reconcilePendingUpload("g1")
+      assertEquals("v2", it.dao.upload("g1")?.pendingSnapshot)
+
+      // 得知封存後不再重送。
+      it.saveGames(listOf(archived))
+      it.reconcilePendingUpload("g1")
+      assertEquals(kept, it.dao.upload("g1"))
+      assertEquals(1, server.writes.size)
+
+      it.setArchived("g1", false)
+      assertEquals(kept, it.dao.upload("g1"))
+      it.reconcilePendingUpload("g1")
+      assertEquals(UploadState("g1", base = "v2"), it.dao.upload("g1"))
+      assertEquals(List(2) { "/snapshots/v2/complete" }, server.writes)
+    }
+  }
+
+  @Test
+  fun uploadFailedByArchivingKeepsBaseAndFirstLink() {
+    val server = ArchivedServer { throw ApiError(409, "snapshot_already_failed", "已失敗") }
+    withLibrary(server) {
+      it.saveGames(listOf(archived))
+      it.dao.saveUpload(UploadState("g1", base = "v1", linkingIds = "t1", pendingSnapshot = "v2"))
+      it.setArchived("g1", false)
+      it.reconcilePendingUpload("g1")
+      assertEquals(UploadState("g1", base = "v1", linkingIds = "t1"), it.dao.upload("g1"))
+    }
+  }
+
+  @Test
+  fun publishRejectedByArchivingKeepsTheOriginalExpectedLatest() {
+    val server = ArchivedServer {
+      JSONObject("""{"id":"v3","status":"completed","gameId":"g1","sourceSnapshotId":"v0","baseSnapshotId":"v1"}""")
+    }
+    val source = Version("v0", "desktop", "2026-01-01T00:00:00Z", null, 1)
+    withLibrary(server) {
+      val error = assertThrows(ApiError::class.java) { it.publish(game.copy(latestId = "v1"), source) }
+      assertEquals("game_archived", error.code)
+      it.saveGames(listOf(archived))
+      it.setArchived("g1", false)
+
+      // 解封後最新版已推進，仍須送出原本的 expectedLatest 才能取得原結果。
+      assertEquals("v3", it.publish(game.copy(latestId = "v9"), source))
+      assertEquals(List(2) { "/snapshots/v0/publish v1" }, server.writes)
+      assertEquals(UploadState("g1"), it.dao.upload("g1"))
+    }
   }
 
   @Test
