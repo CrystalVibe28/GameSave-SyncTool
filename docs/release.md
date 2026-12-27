@@ -29,7 +29,7 @@ node .forgejo/scripts/check-version.mjs
 EXPECTED_VERSION=0.1.0 node .forgejo/scripts/check-version.mjs
 ```
 
-除了只跑測試的 `e2e.yml`，所有 workflow 都會執行同一份核對腳本，見 [CI 維護](ci.md)。
+只跑測試或只檢查設定、不建置產物的 workflow（例如 `e2e.yml`）不核對版本，其餘 workflow 都會執行同一份核對腳本，見 [CI 維護](ci.md)。
 
 ### 鎖檔更新
 
@@ -84,6 +84,7 @@ SaveHub Windows 桌面端整合官方 Tauri v2 updater（`tauri-plugin-updater`�
   - 無法解碼成 minisign 公鑰的 `pubkey`。
   - 任何未設為 `false` 的 `dangerous*` 選項（`dangerousInsecureTransportProtocol`、`dangerousAcceptInvalidCerts`、`dangerousAcceptInvalidHostnames` 及其 kebab-case 寫法）與 `allowDowngrades`。
   - 未設 `requireSignedVersion: true`。`latest.json` 本身沒有簽章，這個選項要求安裝檔簽章內的版本與公告版本相同，舊安裝檔才無法冒充新版。
+- 設定通過上述檢查、但 updater plugin 仍無法載入時（例如同一選項同時以 camelCase 與 kebab-case 寫入），只停用更新並在設定頁說明原因，SaveHub 仍可正常開啟與同步；不會改用較寬鬆的設定重試。
 - 啟用後，檢查更新須由使用者在「SaveHub 設定」主動點擊；安裝前一定跳出確認對話框，不在背景自動安裝或重啟。
 - 正在同步、還原或變更同步設定時不能開始更新。下載完成後會先暫停同步引擎，暫停後不會有新的操作開始，直到安裝程式啟動、SaveHub 結束；下載期間若已開始同步，就取消這次安裝。因此更新不會中斷存檔寫入。
 - 安裝程式啟動失敗時會恢復同步，但通知區圖示可能已經消失，需要重新啟動 SaveHub。

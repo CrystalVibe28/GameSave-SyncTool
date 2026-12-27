@@ -76,6 +76,6 @@ Linux 可以執行同一套 UI 供開發測試，但登入狀態只存在記憶�
 
 - 預設停用：`src-tauri/tauri.conf.json` 不含更新端點或公鑰，未於建置期注入受信任 `https://` 端點與 minisign 公鑰時，不會啟用官方 `tauri-plugin-updater`。
 - 啟用方式：僅在 Windows NSIS 建置期以 Tauri `--config` 覆寫注入 `bundle.createUpdaterArtifacts` 與 `plugins.updater`（詳見 [發行與封裝](../docs/release.md)），禁止任何 `http://` fallback 或內建佔位金鑰。
-- 危險設定：任何 `dangerous*` 選項（包含略過 TLS 憑證或主機名稱驗證）、`allowDowngrades`，或缺少 `requireSignedVersion: true`，都會讓更新功能停用並在設定頁顯示原因。
+- 危險設定：任何 `dangerous*` 選項（包含略過 TLS 憑證或主機名稱驗證）、`allowDowngrades`，或缺少 `requireSignedVersion: true`，都會讓更新功能停用並在設定頁顯示原因。更新 plugin 無法載入時也一樣只停用更新，不影響開啟與同步。
 - 使用行為：在「SaveHub 設定」由使用者手動檢查更新並二次確認才下載安裝。正在同步、還原或變更同步設定時不能安裝；安裝時會先暫停同步到程序結束，不會中斷存檔寫入。
 - 鎖檔：變更 Rust 相依後的更新方式見 [發行與封裝](../docs/release.md#鎖檔更新)。
