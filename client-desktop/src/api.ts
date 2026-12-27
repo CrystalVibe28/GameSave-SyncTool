@@ -16,6 +16,8 @@ export interface Summary {
   completedAt: string | null;
   /** 寬限期版本預定永久刪除的時間；未進入寬限期時為 null。 */
   purgeAt: string | null;
+  /** 沒有備註時為空字串；較舊的伺服器可能沒有這個欄位。 */
+  note?: string;
 }
 
 export type Status =
@@ -27,6 +29,8 @@ export type Status =
   | { state: "confirmEmpty"; keys: string[]; token: string }
   | { state: "interrupted"; backupId: string | null }
   | { state: "missingBlobs"; message: string }
+  /** `pending` 表示這台電腦有還沒同步的內容。 */
+  | { state: "archived"; pending: boolean }
   | { state: "error"; message: string };
 
 export interface Game {
@@ -39,6 +43,10 @@ export interface Game {
   status: Status | null;
   autoSync: boolean;
   backupKeep: number;
+  /** 封存時間；未封存或伺服器較舊時為 null。 */
+  archivedAt: string | null;
+  /** 這台電腦目前是只還原到本機、還沒決定上傳的內容。 */
+  held: boolean;
   /** 歷史版本或同步目標收到變更提示時遞增。 */
   revision: number;
 }
@@ -61,6 +69,9 @@ export interface Storage {
   usedBytes: number;
   freeBytes: number;
   totalBytes: number;
+  /** 配額上限，null 為無限制；較舊的伺服器沒有這兩個欄位。 */
+  quotaBytes?: number | null;
+  quotaUsedBytes?: number;
 }
 
 export interface AppState {
@@ -90,6 +101,8 @@ export interface FileEntry {
 
 export type Diffs = Record<string, { added: FileEntry[]; changed: FileEntry[]; removed: FileEntry[] }>;
 export type Source = { type: "snapshot" | "backup"; id: string };
+/** 版本中的一個檔案；`path` 必須是該版本清單中的原字串，單一檔案的目標為 `.`。 */
+export type FileSource = { snapshotId: string; targetKey: string; path: string };
 
 export interface Preview {
   token: string;
@@ -146,6 +159,7 @@ export const api = {
   deleteTarget: (gameId: string, targetId: string) => invoke<void>("delete_target", { gameId, targetId }),
   /** `confirmEmpty` 是畫面上 `confirmEmpty` 狀態的 token。 */
   sync: (gameId: string, confirmEmpty?: string) => invoke<Status>("sync", { gameId, confirmEmpty }),
+  repair: (gameId: string) => invoke<Status>("repair", { gameId }),
   keepInterrupted: (gameId: string, token: string) => invoke<Status>("keep_interrupted", { gameId, token }),
   uploadHeld: (gameId: string) => invoke<Status>("upload_held", { gameId }),
   setOptions: (gameId: string, autoSync: boolean, backupKeep: number) =>
@@ -165,6 +179,17 @@ export const api = {
     invoke<Status>("choose", { gameId, keys, useRemote, snapshotId, token }),
   publish: (gameId: string, snapshotId: string, expectedLatest: string) =>
     invoke<Status>("publish", { gameId, snapshotId, expectedLatest }),
+  /** 關閉自動同步的遊戲只解除封存、不同步，回傳 null。 */
+  setArchived: (gameId: string, archived: boolean) => invoke<Status | null>("set_archived", { gameId, archived }),
+  setNote: (snapshotId: string, note: string) => invoke<void>("set_note", { snapshotId, note }),
+  /** 回傳匯出內容涵蓋的目標；取消選擇位置時為 null。 */
+  exportSnapshot: (snapshotId: string, fileName: string) =>
+    invoke<string[] | null>("export_snapshot", { snapshotId, fileName }),
+  snapshotFiles: (snapshotId: string) => invoke<Record<string, FileEntry[]>>("snapshot_files", { snapshotId }),
+  previewFile: (gameId: string, source: FileSource) => invoke<Preview>("preview_file", { gameId, source }),
+  /** `token` 必須來自同一個 `source` 的 `previewFile`。 */
+  restoreFile: (gameId: string, source: FileSource, token: string) =>
+    invoke<Status>("restore_file", { gameId, source, token }),
   conflicts: (gameId: string) =>
     invoke<{ localConflictId: string | null; conflicts: Conflict[] }>("conflicts", { gameId }),
   resolve: (gameId: string, conflictId: string, keepLocal: boolean, expectedLatest: string) =>
