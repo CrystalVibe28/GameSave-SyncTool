@@ -167,6 +167,7 @@ pub struct SuggestedTarget {
 #[serde(rename_all = "camelCase")]
 pub struct GameSuggestion {
     pub catalog_id: String,
+    pub catalog_revision: u64,
     pub catalog_name: String,
     pub suggested_name: String,
     pub entry_kind: EntryKind,
@@ -226,6 +227,7 @@ impl<'a> Detector<'a> {
                 for resolved in self.resolve_anchors(game, profile, context, &steam_libraries, &mut report.warnings) {
                     if let Ok(suggestion) = build_suggestion(
                         game,
+                        self.catalog.revision,
                         profile,
                         context.platform,
                         &resolved.anchor,
@@ -271,7 +273,7 @@ impl<'a> Detector<'a> {
             return Err(Error::Invalid("Proton profile 只能用於 Linux".into()));
         }
 
-        build_suggestion(game, profile, platform, anchor, None, existing)
+        build_suggestion(game, self.catalog.revision, profile, platform, anchor, None, existing)
     }
 
     fn resolve_anchors(
@@ -487,6 +489,7 @@ fn marker_exists_without_symlink(anchor: &Path, marker: &str) -> bool {
 
 fn build_suggestion(
     game: &CatalogGame,
+    catalog_revision: u64,
     profile: &RuleProfile,
     platform: Platform,
     anchor: &Path,
@@ -568,6 +571,7 @@ fn build_suggestion(
 
     Ok(GameSuggestion {
         catalog_id: game.id.clone(),
+        catalog_revision,
         catalog_name: game.name.clone(),
         suggested_name,
         entry_kind: game.entry_kind,

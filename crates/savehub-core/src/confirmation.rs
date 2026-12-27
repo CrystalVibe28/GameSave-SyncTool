@@ -1,0 +1,602 @@
+//! 使用者檢視建議、修改路徑與規則、明確確認後才產生可執行計劃。
+//!
+//! `apply` 只建立遊戲 / 同步目標、寫入規則並以 `linked = false` 綁定路徑；
+//! 不會呼叫 `sync`、不會上傳或下載，也不會改寫任何遊戲存檔。
+
+use std::collections::HashSet;
+use std::path::PathBuf;
+
+use serde::{Deserialize, Serialize};
+
+use crate::api::SyncTarget;
+use crate::catalog::{validate_patterns, validate_target_key, validate_text};
+use crate::detection::{
+    ExistingBinding, GameSuggestion, bindability_error, local_existing_bindings, overlaps_with_existing,
+    paths_overlap,
+};
+use crate::engine::Engine;
+use crate::hashing::hash_bytes;
+use crate::scanner::Kind;
+use crate::{Error, Result};
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DraftTarget {
+    pub key: String,
+    pub kind: Kind,
+    pub local_path: PathBuf,
+    pub include_patterns: Vec<String>,
+    pub exclude_patterns: Vec<String>,
+    pub selected: bool,
+}
+
+/// 提供給 UI 的即時檢查結果（未確認，不會產生副作用）。
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TargetInspection {
+    pub key: String,
+    pub available: bool,
+    pub overlap_paths: Vec<PathBuf>,
+    pub selected: bool,
+    pub messages: Vec<String>,
+}
+
+/// UI 可自由編輯的草稿；只有 `confirm` 通過完整驗證後才能轉成 `ConfirmedPlan`。
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ConfirmationDraft {
+    pub catalog_id: String,
+    pub catalog_revision: u64,
+    pub game_name: String,
+    pub targets: Vec<DraftTarget>,
+}
+
+impl ConfirmationDraft {
+    pub fn from_suggestion(suggestion: &GameSuggestion) -> Self {
+        Self {
+            catalog_id: suggestion.catalog_id.clone(),
+            catalog_revision: suggestion.catalog_revision,
+            game_name: suggestion.suggested_name.clone(),
+            targets: suggestion
+                .targets
+                .iter()
+                .map(|target| DraftTarget {
+                    key: target.key.clone(),
+                    kind: target.kind,
+                    local_path: target.local_path.clone(),
+                    include_patterns: target.include_patterns.clone(),
+                    exclude_patterns: target.exclude_patterns.clone(),
+                    selected: target.selected,
+                })
+                .collect(),
+        }
+    }
+
+    pub fn set_target_selected(&mut self, key: &str, selected: bool) -> Result<()> {
+        let target = self
+            .targets
+            .iter_mut()
+            .find(|target| target.key == key)
+            .ok_or_else(|| Error::Invalid(format!("建議中找不到同步目標：{key}")))?;
+        target.selected = selected;
+        Ok(())
+    }
+
+    pub fn update_target(
+        &mut self,
+        key: &str,
+        local_path: PathBuf,
+        include_patterns: Vec<String>,
+        exclude_patterns: Vec<String>,
+    ) -> Result<()> {
+        validate_patterns(&include_patterns, &exclude_patterns)?;
+        let target = self
+            .targets
+            .iter_mut()
+            .find(|target| target.key == key)
+            .ok_or_else(|| Error::Invalid(format!("建議中找不到同步目標：{key}")))?;
+        target.local_path = local_path;
+        target.include_patterns = include_patterns;
+        target.exclude_patterns = exclude_patterns;
+        Ok(())
+    }
+
+    pub fn inspect(&self, existing: &[ExistingBinding]) -> Vec<TargetInspection> {
+        self.targets
+            .iter()
+            .map(|target| {
+                let mut messages = Vec::new();
+                let unavailable = bindability_error(&target.local_path, target.kind);
+                if let Some(reason) = &unavailable {
+                    messages.push(reason.clone());
+                }
+                if let Err(err) = validate_patterns(&target.include_patterns, &target.exclude_patterns) {
+                    messages.push(err.to_string());
+                }
+                let overlap_paths = overlaps_with_existing(&target.local_path, existing);
+                if !overlap_paths.is_empty() {
+                    messages.push("與既有本機綁定路徑重疊".into());
+                }
+                TargetInspection {
+                    key: target.key.clone(),
+                    available: unavailable.is_none(),
+                    overlap_paths,
+                    selected: target.selected,
+                    messages,
+                }
+            })
+            .collect()
+    }
+
+    /// 明確確認勾選項目。未勾選的目標完全不會進入計劃，也不需符合路徑存在性。
+    pub fn confirm(&self, existing: &[ExistingBinding]) -> Result<ConfirmedPlan> {
+        let selected: Vec<ConfirmedTarget> = self
+            .targets
+            .iter()
+            .filter(|target| target.selected)
+            .map(ConfirmedTarget::from)
+            .collect();
+        validate_plan_inputs(&self.game_name, &selected, existing)?;
+
+        let payload = PlanTokenPayload {
+            catalog_id: &self.catalog_id,
+            catalog_revision: self.catalog_revision,
+            game_name: &self.game_name,
+            targets: &selected,
+        };
+        let token = compute_token(&payload)?;
+        Ok(ConfirmedPlan {
+            catalog_id: self.catalog_id.clone(),
+            catalog_revision: self.catalog_revision,
+            game_name: self.game_name.clone(),
+            targets: selected,
+            token,
+        })
+    }
+}
+
+impl From<&DraftTarget> for ConfirmedTarget {
+    fn from(target: &DraftTarget) -> Self {
+        Self {
+            key: target.key.clone(),
+            kind: target.kind,
+            local_path: target.local_path.clone(),
+            include_patterns: target.include_patterns.clone(),
+            exclude_patterns: target.exclude_patterns.clone(),
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ConfirmedTarget {
+    pub key: String,
+    pub kind: Kind,
+    pub local_path: PathBuf,
+    pub include_patterns: Vec<String>,
+    pub exclude_patterns: Vec<String>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct PlanTokenPayload<'a> {
+    catalog_id: &'a str,
+    catalog_revision: u64,
+    game_name: &'a str,
+    targets: &'a [ConfirmedTarget],
+}
+
+/// 已由使用者確認的不可變計劃；無法直接反序列化或任意改欄位，`apply` 前會重算 token。
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ConfirmedPlan {
+    catalog_id: String,
+    catalog_revision: u64,
+    game_name: String,
+    targets: Vec<ConfirmedTarget>,
+    token: String,
+}
+
+impl ConfirmedPlan {
+    pub fn catalog_id(&self) -> &str {
+        &self.catalog_id
+    }
+
+    pub fn catalog_revision(&self) -> u64 {
+        self.catalog_revision
+    }
+
+    pub fn game_name(&self) -> &str {
+        &self.game_name
+    }
+
+    pub fn targets(&self) -> &[ConfirmedTarget] {
+        &self.targets
+    }
+
+    pub fn plan_token(&self) -> &str {
+        &self.token
+    }
+
+    pub fn verify(&self) -> Result<()> {
+        let expected = compute_token(&PlanTokenPayload {
+            catalog_id: &self.catalog_id,
+            catalog_revision: self.catalog_revision,
+            game_name: &self.game_name,
+            targets: &self.targets,
+        })?;
+        if expected != self.token {
+            return Err(Error::Invalid("確認後的計劃內容已變更，請重新確認".into()));
+        }
+        Ok(())
+    }
+
+    /// 在使用者按下「確認套用」後由呼叫端（背景執行緒）呼叫。
+    ///
+    /// - `existing_game_id` 為 `None` 時建立新遊戲；為 `Some` 時加入既有遊戲（不可有同名 key）。
+    /// - 建立目標後立刻更新 include / exclude 再綁定，避免把預設 `**/*` 留在本機設定。
+    /// - 所有綁定保持 server 預設 `linked = false`，之後必須走既有首次連結流程。
+    pub fn apply(
+        &self,
+        engine: &Engine,
+        existing_game_id: Option<&str>,
+    ) -> std::result::Result<ApplyReport, ApplyError> {
+        let pending_keys = || self.targets.iter().map(|target| target.key.clone()).collect::<Vec<_>>();
+        let local_existing = match local_existing_bindings(&engine.store) {
+            Ok(bindings) => bindings,
+            Err(error) => return Err(ApplyError::preflight(None, pending_keys(), ApplyStage::Validate, error)),
+        };
+        if let Err(error) = self.verify().and_then(|_| validate_plan_inputs(&self.game_name, &self.targets, &local_existing)) {
+            return Err(ApplyError::preflight(
+                existing_game_id.map(str::to_string),
+                pending_keys(),
+                ApplyStage::Validate,
+                error,
+            ));
+        }
+
+        let mut created_target_ids = Vec::new();
+        if let Some(game_id) = existing_game_id {
+            let remote_targets = match engine.api.targets(game_id) {
+                Ok(targets) => targets,
+                Err(error) => {
+                    return Err(ApplyError::preflight(
+                        Some(game_id.to_string()),
+                        pending_keys(),
+                        ApplyStage::ListExistingTargets,
+                        error,
+                    ));
+                }
+            };
+            ensure_keys_available(&self.targets, &remote_targets).map_err(|error| {
+                ApplyError::preflight(Some(game_id.to_string()), pending_keys(), ApplyStage::Validate, error)
+            })?;
+        }
+
+        let (game_id, created_game) = match existing_game_id {
+            Some(game_id) => (game_id.to_string(), false),
+            None => match engine.api.create_game(&self.game_name) {
+                Ok(game) => (game.id, true),
+                Err(error) => return Err(ApplyError::preflight(None, pending_keys(), ApplyStage::CreateGame, error)),
+            },
+        };
+
+        let mut applied = Vec::new();
+        for (index, target) in self.targets.iter().enumerate() {
+            let path_text = target.local_path.to_str().unwrap_or_default();
+            let created = match engine.api.create_target(&game_id, &target.key, target.kind) {
+                Ok(created) => created,
+                Err(error) => {
+                    return Err(ApplyError::target_failure(
+                        game_id,
+                        created_game,
+                        applied,
+                        created_target_ids,
+                        self.targets,
+                        index,
+                        target,
+                        None,
+                        ApplyStage::CreateTarget,
+                        error,
+                    ));
+                }
+            };
+            created_target_ids.push(created.id.clone());
+
+            let configured: SyncTarget = match engine
+                .api
+                .update_target(&created.id, &target.include_patterns, &target.exclude_patterns)
+            {
+                Ok(configured) => configured,
+                Err(error) => {
+                    return Err(ApplyError::target_failure(
+                        game_id,
+                        created_game,
+                        applied,
+                        created_target_ids,
+                        self.targets,
+                        index,
+                        target,
+                        Some(created.id),
+                        ApplyStage::UpdateRules,
+                        error,
+                    ));
+                }
+            };
+
+            if let Err(error) = engine.bind(&game_id, &configured, path_text) {
+                return Err(ApplyError::target_failure(
+                    game_id,
+                    created_game,
+                    applied,
+                    created_target_ids,
+                    self.targets,
+                    index,
+                    target,
+                    Some(configured.id),
+                    ApplyStage::BindTarget,
+                    error,
+                ));
+            }
+
+            applied.push(AppliedTarget {
+                target_id: configured.id,
+                key: target.key.clone(),
+                local_path: target.local_path.clone(),
+            });
+        }
+
+        Ok(ApplyReport {
+            game_id,
+            created_game,
+            applied,
+            requires_first_link_confirmation: true,
+        })
+    }
+}
+
+fn compute_token(payload: &PlanTokenPayload<'_>) -> Result<String> {
+    let bytes = serde_json::to_vec(payload)?;
+    Ok(hash_bytes(&bytes))
+}
+
+fn ensure_keys_available(plan: &[ConfirmedTarget], existing: &[SyncTarget]) -> Result<()> {
+    let keys: HashSet<&str> = existing.iter().map(|target| target.key.as_str()).collect();
+    for target in plan {
+        if keys.contains(target.key.as_str()) {
+            return Err(Error::Invalid(format!(
+                "遊戲已有同步目標 key「{}」；不會自動覆寫既有目標或規則",
+                target.key
+            )));
+        }
+    }
+    Ok(())
+}
+
+fn validate_plan_inputs(game_name: &str, targets: &[ConfirmedTarget], existing: &[ExistingBinding]) -> Result<()> {
+    validate_text(game_name, 1, 128, "遊戲名稱")?;
+    if targets.is_empty() {
+        return Err(Error::Invalid("至少要勾選一個同步目標才能確認".into()));
+    }
+    if targets.len() > 32 {
+        return Err(Error::Invalid("單次確認最多 32 個同步目標".into()));
+    }
+
+    let mut keys = HashSet::new();
+    for target in targets {
+        validate_target_key(&target.key)?;
+        if !keys.insert(&target.key) {
+            return Err(Error::Invalid(format!("重複的同步目標 key：{}", target.key)));
+        }
+        validate_patterns(&target.include_patterns, &target.exclude_patterns)?;
+        if let Some(reason) = bindability_error(&target.local_path, target.kind) {
+            return Err(Error::Invalid(format!("目標「{}」的位置無法使用：{reason}", target.key)));
+        }
+    }
+    for (index, left) in targets.iter().enumerate() {
+        for right in &targets[index + 1..] {
+            if paths_overlap(&left.local_path, &right.local_path) {
+                return Err(Error::Invalid(format!(
+                    "同步目標「{}」與「{}」的本機路徑重疊",
+                    left.key, right.key
+                )));
+            }
+        }
+        let overlaps = overlaps_with_existing(&left.local_path, existing);
+        if !overlaps.is_empty() {
+            return Err(Error::Invalid(format!(
+                "同步目標「{}」與既有綁定路徑 {} 重疊",
+                left.key,
+                overlaps[0].display()
+            )));
+        }
+    }
+    Ok(())
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AppliedTarget {
+    pub target_id: String,
+    pub key: String,
+    pub local_path: PathBuf,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ApplyReport {
+    pub game_id: String,
+    pub created_game: bool,
+    pub applied: Vec<AppliedTarget>,
+    /// 固定為 true：此次套用不會建立 `linked = true`，也不會觸發同步。
+    pub requires_first_link_confirmation: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ApplyStage {
+    Validate,
+    ListExistingTargets,
+    CreateGame,
+    CreateTarget,
+    UpdateRules,
+    BindTarget,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FailedTarget {
+    pub key: String,
+    pub local_path: PathBuf,
+    pub remote_target_id: Option<String>,
+}
+
+/// 失敗時保留已完成的項目與未處理項目（`pending` 包含失敗當下那一項）。
+/// 已建立的遊戲或遠端目標不會自動刪除，交由使用者檢視與決定如何處理。
+#[derive(Debug, thiserror::Error)]
+#[error("套用同步目標失敗（{stage:?}）：{source}")]
+pub struct ApplyError {
+    pub stage: ApplyStage,
+    pub game_id: Option<String>,
+    pub created_game: bool,
+    pub applied: Vec<AppliedTarget>,
+    pub created_target_ids: Vec<String>,
+    pub failed_target: Option<FailedTarget>,
+    pub pending: Vec<String>,
+    #[source]
+    pub source: Error,
+}
+
+impl ApplyError {
+    fn preflight(game_id: Option<String>, pending: Vec<String>, stage: ApplyStage, error: Error) -> Self {
+        Self {
+            stage,
+            game_id,
+            created_game: false,
+            applied: Vec::new(),
+            created_target_ids: Vec::new(),
+            failed_target: None,
+            pending,
+            source: error,
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn target_failure(
+        game_id: String,
+        created_game: bool,
+        applied: Vec<AppliedTarget>,
+        created_target_ids: Vec<String>,
+        all_targets: &[ConfirmedTarget],
+        failed_index: usize,
+        failed: &ConfirmedTarget,
+        remote_target_id: Option<String>,
+        stage: ApplyStage,
+        source: Error,
+    ) -> Self {
+        Self {
+            stage,
+            game_id: Some(game_id),
+            created_game,
+            applied,
+            created_target_ids,
+            failed_target: Some(FailedTarget {
+                key: failed.key.clone(),
+                local_path: failed.local_path.clone(),
+                remote_target_id,
+            }),
+            pending: all_targets[failed_index..].iter().map(|target| target.key.clone()).collect(),
+            source,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::catalog::Catalog;
+    use crate::detection::Detector;
+
+    #[test]
+    fn confirmation_requires_explicit_valid_selection() {
+        let temp = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(temp.path().join("www/js")).unwrap();
+        std::fs::write(temp.path().join("www/js/rpg_core.js"), "//mv").unwrap();
+        let saves = temp.path().join("www/save");
+        std::fs::create_dir_all(&saves).unwrap();
+        std::fs::write(saves.join("file1.rpgsave"), "save").unwrap();
+
+        let catalog = Catalog::builtin().unwrap();
+        let detector = Detector::new(&catalog).unwrap();
+        let anchor = temp.path();
+        let suggestion = detector
+            .preview_anchor("rpg-maker-mv", "local-game-dir", crate::catalog::Platform::Linux, anchor, &[])
+            .unwrap();
+
+        let mut draft = ConfirmationDraft::from_suggestion(&suggestion);
+        assert!(draft.confirm(&[]).is_ok());
+
+        draft.set_target_selected("save", false).unwrap();
+        assert!(draft.confirm(&[]).is_err(), "全未勾選不可確認");
+
+        draft.set_target_selected("save", true).unwrap();
+        draft.targets[0].include_patterns = vec!["../escape".into()];
+        assert!(draft.confirm(&[]).is_err());
+
+        draft.targets[0].include_patterns = vec!["*.rpgsave".into()];
+        draft.targets[0].local_path = temp.path().join("missing-dir");
+        assert!(draft.confirm(&[]).is_err());
+    }
+
+    #[test]
+    fn confirm_rejects_overlap_and_plan_detects_tampering() {
+        let temp = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(&temp.path()).unwrap();
+        let suggestion_target = DraftTarget {
+            key: "save".into(),
+            kind: Kind::Directory,
+            local_path: temp.path().to_path_buf(),
+            include_patterns: vec!["**/*".into()],
+            exclude_patterns: vec![],
+            selected: true,
+        };
+        let draft = ConfirmationDraft {
+            catalog_id: "custom".into(),
+            catalog_revision: 1,
+            game_name: "測試遊戲".into(),
+            targets: vec![suggestion_target],
+        };
+        let existing = vec![ExistingBinding {
+            game_id: Some("other".into()),
+            target_id: Some("t1".into()),
+            path: temp.path().join("sub"),
+            kind: Kind::Directory,
+        }];
+        assert!(draft.confirm(&existing).is_err(), "子目錄綁定也屬於重疊");
+
+        let mut plan = draft.confirm(&[]).unwrap();
+        assert!(plan.verify().is_ok());
+        plan.game_name.push_str("（已竄改）");
+        assert!(plan.verify().is_err());
+    }
+
+    #[test]
+    fn ensure_keys_available_never_overwrites_existing_targets() {
+        let plan = vec![ConfirmedTarget {
+            key: "save".into(),
+            kind: Kind::Directory,
+            local_path: PathBuf::from("/tmp/save"),
+            include_patterns: vec!["**/*".into()],
+            exclude_patterns: vec![],
+        }];
+        let existing = vec![SyncTarget {
+            id: "remote-1".into(),
+            key: "save".into(),
+            kind: Kind::Directory,
+            include_patterns: vec!["**/*".into()],
+            exclude_patterns: vec![],
+            bindings: vec![],
+        }];
+        assert!(ensure_keys_available(&plan, &existing).is_err());
+    }
+}
