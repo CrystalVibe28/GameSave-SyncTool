@@ -4,3 +4,4 @@
 
 - [CI 維護](ci.md)：Forgejo workflow、手動觸發、E2E 與一般測試的差別、站內 artifact 與無 runner 限制。
 - [發行與封裝](release.md)：各平台預定產物、本機封裝步驟與發行前檢查。這些步驟尚未在 runner 上驗證。
+- [遊戲清單、存檔偵測與規則確認](game-catalog.md)：版本化清單格式、公開來源、平台偵測、建議確認 API 與後續 UI / CLI 串接說明。
