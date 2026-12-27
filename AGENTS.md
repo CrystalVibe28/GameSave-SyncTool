@@ -46,3 +46,4 @@
 - `feat/android-client`：實作 Android/Kotlin 客戶端，支援 Winlator / mtool 遊戲庫與手動同步。
 - `fix/server-snapshot-integrity`：修正 server 的 snapshot 連結與重送、路徑與 glob 防護、衝突版本救回，以及遺失 blob 的回報。
 - `t3/ci-platform-delivery`：補齊 Windows、Android、Go 與 Linux CLI 的 Forgejo 手動 workflow、封裝設定與發行維護文件；並依審查修正 JDK 17、Rust E2E、映像檢查、站內 artifact 與 Windows NSIS job。
+- `fix/blob-reliability`：修復 blob 分段續傳卡死、上下載協定對齊、pending 續期與 GC 刪檔可靠性。

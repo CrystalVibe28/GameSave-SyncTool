@@ -634,14 +634,79 @@ func TestPendingExpiry(t *testing.T) {
 	a.uploadMissing(r, saves) // 有上傳進展就延長期限
 	e.cleanup()
 	a.do("POST", "/snapshots/"+id+"/complete", nil).want(200)
+	a.base = id
 
 	id = a.begin(game, map[string]files{"save": {"f": "abandoned"}})
+	e.exec(`UPDATE snapshots SET expires_at = now() - interval '1 minute' WHERE id = $1`, id)
+	// 重送已存在的 blob 也應延長等待它的 pending snapshot
+	a.put("abandoned").want(204)
+	e.cleanup()
+	a.do("POST", "/snapshots/"+id+"/complete", nil).want(200)
+	a.base = id
+
+	id = a.begin(game, map[string]files{"save": {"f": "truly-abandoned"}})
 	e.exec(`UPDATE snapshots SET expires_at = now() - interval '1 minute' WHERE id = $1`, id)
 	e.cleanup()
 	a.do("POST", "/snapshots/"+id+"/complete", nil).want(409, "snapshot_already_failed")
 	e.exec(`UPDATE snapshots SET expires_at = now() - interval '2 days' WHERE id = $1`, id)
 	e.cleanup()
 	a.do("GET", "/snapshots/"+id, nil).want(404)
+}
+
+func TestBlobDeletionRetryAndReuploadSafety(t *testing.T) {
+	e := newEnv(t)
+	e.user("alice")
+	c := e.login("alice", "pc")
+	uid := e.userID("alice")
+
+	// 1. 模擬已刪 blobs 列但磁碟檔尚未刪除（記錄在 blob_deletions）
+	orphan := "orphan-blob"
+	orphanHash := sum(orphan)
+	c.put(orphan).want(204)
+	orphanPath := filepath.Join(e.dir, uid, orphanHash[:2], orphanHash)
+	e.exec(`DELETE FROM blobs WHERE user_id = $1 AND hash = $2`, uid, orphanHash)
+	e.exec(`INSERT INTO blob_deletions (user_id, hash) VALUES ($1, $2)`, uid, orphanHash)
+
+	// 掛載標記遺失時，不可刪除檔案也不可清空待刪記錄
+	marker := filepath.Join(e.dir, ".savehub-storage")
+	if err := os.Rename(marker, marker+".bak"); err != nil {
+		t.Fatal(err)
+	}
+	if err := e.Cleanup(context.Background()); err == nil {
+		t.Fatal("cleanup succeeded without mount marker")
+	}
+	if e.count(`SELECT count(*) FROM blob_deletions WHERE hash = $1`, orphanHash) != 1 {
+		t.Fatal("blob_deletions cleared while storage unavailable")
+	}
+	if err := os.Rename(marker+".bak", marker); err != nil {
+		t.Fatal(err)
+	}
+
+	// 掛載恢復後，下次清理應回收殘留檔並清除佇列
+	e.cleanup()
+	if _, err := os.Stat(orphanPath); !os.IsNotExist(err) {
+		t.Fatalf("orphan file still exists: %v", err)
+	}
+	if e.count(`SELECT count(*) FROM blob_deletions WHERE hash = $1`, orphanHash) != 0 {
+		t.Fatal("blob_deletions entry left behind")
+	}
+
+	// 2. 待刪記錄尚未執行前，同一個 hash 重新上傳：必須清除待刪記錄且不可誤刪新檔案
+	reup := "reuploaded-blob"
+	reupHash := sum(reup)
+	c.put(reup).want(204)
+	reupPath := filepath.Join(e.dir, uid, reupHash[:2], reupHash)
+	e.exec(`DELETE FROM blobs WHERE user_id = $1 AND hash = $2`, uid, reupHash)
+	e.exec(`INSERT INTO blob_deletions (user_id, hash) VALUES ($1, $2)`, uid, reupHash)
+	c.put(reup).want(204)
+	if e.count(`SELECT count(*) FROM blob_deletions WHERE hash = $1`, reupHash) != 0 {
+		t.Fatal("reupload did not clear blob_deletions")
+	}
+	e.cleanup()
+	if _, err := os.Stat(reupPath); err != nil {
+		t.Fatalf("reuploaded blob was removed: %v", err)
+	}
+	c.send("GET", "/api/v1/blobs/"+reupHash, nil).want(200)
 }
 
 // 清理與建立 snapshot 同時搶同一個 blob：server 說存在的 blob 就必須真的存在。

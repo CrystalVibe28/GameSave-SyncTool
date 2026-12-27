@@ -131,11 +131,18 @@ func (s *Store) tmp(k Key, ext string) string {
 func (s *Store) Open(k Key) (*os.File, error) { return os.Open(s.path(k)) }
 
 func (s *Store) Remove(k Key) error {
-	err := os.Remove(s.path(k))
-	if errors.Is(err, fs.ErrNotExist) {
-		return nil
+	if err := s.Check(); err != nil {
+		return err
 	}
-	return err
+	err := os.Remove(s.path(k))
+	if err != nil && !errors.Is(err, fs.ErrNotExist) {
+		if cerr := s.Check(); cerr != nil {
+			return cerr
+		}
+		return err
+	}
+	// 刪除或遇到 ErrNotExist 後再次確認儲存區標記存在，避免在卸載瞬間把空目錄當成已刪除
+	return s.Check()
 }
 
 // partial 是上傳進度。保存雜湊的中間狀態，最後一段才不必重讀整個檔案。
@@ -151,7 +158,11 @@ func (s *Store) loadPartial(k Key) partial {
 	if err != nil || json.Unmarshal(b, &p) != nil {
 		return partial{}
 	}
-	if fi, err := os.Stat(s.tmp(k, ".part")); err != nil || fi.Size() < p.Offset {
+	// 進度必須嚴格小於總長度，避免殘留的 offset == total 導致續傳卡死
+	if p.Offset <= 0 || p.Total <= 0 || p.Offset >= p.Total || len(p.Hash) == 0 {
+		return partial{}
+	}
+	if fi, err := os.Stat(s.tmp(k, ".part")); err != nil || !fi.Mode().IsRegular() || fi.Size() < p.Offset {
 		return partial{}
 	}
 	return p
@@ -168,6 +179,9 @@ func (s *Store) discard(k Key) {
 // Append 從 start 寫入 n 位元組；restart 為 true 時捨棄先前的部分內容。
 // 收滿 total 且雜湊相符時才成為正式檔案並回傳 done。呼叫端必須持有 TryLock。
 func (s *Store) Append(k Key, start, n, total int64, restart bool, r io.Reader) (offset int64, done bool, err error) {
+	if start < 0 || n < 0 || total < 0 || start+n > total {
+		return 0, false, fmt.Errorf("invalid range: start=%d n=%d total=%d", start, n, total)
+	}
 	p := s.loadPartial(k)
 	if restart {
 		p = partial{}
@@ -184,17 +198,26 @@ func (s *Store) Append(k Key, start, n, total int64, restart bool, r io.Reader) 
 	h := sha256.New()
 	if p.Offset > 0 {
 		if err := h.(encoding.BinaryUnmarshaler).UnmarshalBinary(p.Hash); err != nil {
-			return 0, false, err
+			s.discard(k)
+			return 0, false, &OffsetError{0}
 		}
 	}
 	if err := os.MkdirAll(filepath.Join(s.dir, ".tmp"), 0o700); err != nil {
 		return p.Offset, false, err
 	}
+	if restart {
+		os.Remove(s.tmp(k, ".state"))
+	}
 	f, err := os.OpenFile(s.tmp(k, ".part"), os.O_RDWR|os.O_CREATE, 0o600)
 	if err != nil {
 		return p.Offset, false, err
 	}
-	defer f.Close()
+	closed := false
+	defer func() {
+		if !closed {
+			f.Close()
+		}
+	}()
 	// 上次中斷可能多寫了未記入進度的內容
 	if err := f.Truncate(p.Offset); err != nil {
 		return p.Offset, false, err
@@ -218,23 +241,36 @@ func (s *Store) Append(k Key, start, n, total int64, restart bool, r io.Reader) 
 		s.discard(k)
 		return 0, false, err
 	}
-	if copyErr != nil || p.Offset < total {
-		if err := s.savePartial(k, p, h); err != nil {
-			return start, false, err
+	if p.Offset < total {
+		if p.Offset > 0 {
+			if err := s.savePartial(k, p, h); err != nil {
+				return start, false, err
+			}
+		} else {
+			s.discard(k)
 		}
 		return p.Offset, false, copyErr
 	}
 
+	// 已收滿 total 位元組並落盤：即使最後一次 Read 伴隨錯誤，也不得把 offset == total 寫入 .state 卡死，
+	// 直接依 SHA-256 結果完成落盤或捨棄。
 	if hex.EncodeToString(h.Sum(nil)) != k.Hash {
 		s.discard(k)
 		return 0, false, ErrHashMismatch
 	}
+	closed = true
+	if err := f.Close(); err != nil {
+		return start, false, err
+	}
 	dst := s.path(k)
 	if err := os.MkdirAll(filepath.Dir(dst), 0o700); err != nil {
-		return p.Offset, false, err
+		return start, false, err
+	}
+	if err := s.Check(); err != nil {
+		return start, false, err
 	}
 	if err := os.Rename(f.Name(), dst); err != nil {
-		return p.Offset, false, err
+		return start, false, err
 	}
 	os.Remove(s.tmp(k, ".state"))
 	for d := filepath.Dir(dst); ; d = filepath.Dir(d) {
@@ -248,6 +284,9 @@ func (s *Store) Append(k Key, start, n, total int64, restart bool, r io.Reader) 
 }
 
 func (s *Store) savePartial(k Key, p partial, h hash.Hash) (err error) {
+	if p.Offset <= 0 || p.Offset >= p.Total {
+		return nil
+	}
 	if p.Hash, err = h.(encoding.BinaryMarshaler).MarshalBinary(); err != nil {
 		return err
 	}
@@ -256,7 +295,18 @@ func (s *Store) savePartial(k Key, p partial, h hash.Hash) (err error) {
 		return err
 	}
 	tmp := s.tmp(k, ".state.new")
-	if err := os.WriteFile(tmp, b, 0o600); err != nil {
+	f, err := os.OpenFile(tmp, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0o600)
+	if err != nil {
+		return err
+	}
+	if _, err = f.Write(b); err == nil {
+		err = f.Sync()
+	}
+	if cerr := f.Close(); err == nil {
+		err = cerr
+	}
+	if err != nil {
+		os.Remove(tmp)
 		return err
 	}
 	return os.Rename(tmp, s.tmp(k, ".state"))
@@ -264,26 +314,55 @@ func (s *Store) savePartial(k Key, p partial, h hash.Hash) (err error) {
 
 // CleanTemp 移除超過 maxAge 沒有進展的上傳。
 func (s *Store) CleanTemp(maxAge time.Duration) error {
-	entries, err := os.ReadDir(filepath.Join(s.dir, ".tmp"))
-	if errors.Is(err, fs.ErrNotExist) {
-		return nil
+	if err := s.Check(); err != nil {
+		return err
 	}
+	tmpDir := filepath.Join(s.dir, ".tmp")
+	entries, err := os.ReadDir(tmpDir)
+	if errors.Is(err, fs.ErrNotExist) {
+		return s.Check()
+	}
+	if err != nil {
+		return err
+	}
+	grouped := map[Key][]string{}
 	for _, e := range entries {
 		name, _, _ := strings.Cut(e.Name(), ".")
-		if len(name) != 36+1+64 {
+		if len(name) != 36+1+64 || name[36] != '-' {
 			continue
 		}
 		k := Key{name[:36], name[37:]}
+		grouped[k] = append(grouped[k], e.Name())
+	}
+	for k, names := range grouped {
 		unlock, ok := s.TryLock(k)
 		if !ok {
 			continue
 		}
-		if fi, err := e.Info(); err == nil && time.Since(fi.ModTime()) > maxAge {
-			os.Remove(filepath.Join(s.dir, ".tmp", e.Name()))
+		var latest time.Time
+		hasFile := false
+		for _, name := range names {
+			fi, serr := os.Stat(filepath.Join(tmpDir, name))
+			if serr != nil {
+				continue
+			}
+			if !hasFile || fi.ModTime().After(latest) {
+				latest = fi.ModTime()
+				hasFile = true
+			}
+		}
+		if hasFile && time.Since(latest) > maxAge {
+			if cerr := s.Check(); cerr != nil {
+				unlock()
+				return cerr
+			}
+			for _, name := range names {
+				os.Remove(filepath.Join(tmpDir, name))
+			}
 		}
 		unlock()
 	}
-	return err
+	return nil
 }
 
 // Verify 確認檔案存在且大小相符；checksum 為 true 時另外重算雜湊。
