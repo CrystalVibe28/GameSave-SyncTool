@@ -120,7 +120,8 @@ button.primary {
   gap: 8px;
 }
 
-.actions.start {
+.actions.start,
+.actions.history-tabs {
   justify-content: flex-start;
 }
 

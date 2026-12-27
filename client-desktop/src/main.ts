@@ -1,5 +1,5 @@
 import { listen } from "@tauri-apps/api/event";
-import { api, type AppState, type Backup, type DeletedGame, type Device, type Diffs, type Game, type Kind, type Source, type Status, type Storage, type Summary, type Target } from "./api";
+import { api, type AppState, type Backup, type DeletedGame, type Device, type Diffs, type Game, type HistoryStatus, type Kind, type Source, type Status, type Storage, type Summary, type Target } from "./api";
 import { ask, edit, h, size, time } from "./dom";
 
 let state: AppState;
@@ -387,40 +387,142 @@ function renderTargets(g: Game, targets: Target[]) {
 
 // ── 歷史、備份與設定 ──────────────────────────
 
+let historyView: { gameId: string | null; filter: HistoryStatus; pages: number } = {
+  gameId: null,
+  filter: "completed",
+  pages: 1,
+};
+
+const historyLabels: Record<HistoryStatus, string> = {
+  completed: "版本歷史",
+  conflicted: "衝突保留版本",
+  trashed: "寬限期版本",
+};
+
+const historyDescriptions: Record<HistoryStatus, string> = {
+  completed: "保留中的正式版本，由新到舊。調低保留版數時，超出部分會立即移入「寬限期版本」。",
+  conflicted: "狀態為 conflicted 且尚未移入寬限期的版本（例如未解決衝突的版本或已釘選的衝突版本）。衝突解決後，未選且未釘選的版本會進入寬限期。",
+  trashed: "已被保留策略淘汰或衝突落選、仍在寬限期內的版本。到期前按「釘選救回」即可恢復保留，不會被永久刪除。",
+};
+
 async function renderHistory(g: Game) {
-  const list = h("ol", { class: "slots" });
+  if (historyView.gameId !== g.id) {
+    historyView = { gameId: g.id, filter: "completed", pages: 1 };
+  }
+  const tabs = h("div", { class: "actions history-tabs", role: "group", "aria-label": "歷史分類" });
+  const desc = h("p", { class: "hint" });
+  const note = h("p", { role: "status", class: "hint" });
+  const content = h("div");
   const more = h("div", { class: "actions" });
-  const load = async (page: number) => {
-    const { snapshots, meta } = await api.history(g.id, page);
-    list.append(
-      ...snapshots.map((s) => {
-        const latest = s.id === g.latest?.id;
-        const when = time(s.latestFileModifiedAt);
-        const pin = button(s.pinned ? "取消釘選" : "釘選", async () => {
-          await api.pin({ type: "snapshot", id: s.id }, !s.pinned);
-          detailShown = "";
-        });
-        return h(
-          "li",
-          { class: latest ? "slot latest" : "slot" },
-          h("strong", {}, when),
-          h("span", {}, s.deviceName),
-          h("span", { class: "quiet" }, `${s.fileCount} 個檔案，${size(s.totalBytes)}`),
-          latest ? h("span", { class: "tag" }, "最新版") : s.pinned && h("span", { class: "tag" }, "已釘選"),
-          h(
-            "span",
-            { class: "actions" },
-            pin,
-            button("還原", () => restore(g, { type: "snapshot", id: s.id }, when), { "aria-label": `還原 ${when} 的版本` }),
-            !latest && button("發布為最新版", () => publish(g, s)),
-          ),
-        );
-      }),
+  let seq = 0;
+
+  const item = (s: Summary) => {
+    const latest = s.id === g.latest?.id;
+    const trashed = historyView.filter === "trashed" || s.purgeAt !== null;
+    const when = time(s.latestFileModifiedAt);
+    const pin = button(s.pinned ? "取消釘選" : trashed ? "釘選救回" : "釘選", async () => {
+      await api.pin({ type: "snapshot", id: s.id }, !s.pinned);
+      note.textContent = s.pinned
+        ? "已取消釘選。"
+        : trashed
+          ? "已釘選救回，此版本不會再被自動刪除。正式版本會回到「版本歷史」，衝突版本可在「衝突保留版本」檢視。"
+          : "已釘選，此版本不會被自動清理。";
+      await reload();
+    });
+    return h(
+      "li",
+      { class: latest ? "slot latest" : "slot" },
+      h("strong", {}, when),
+      h("span", {}, s.deviceName),
+      h("span", { class: "quiet" }, `${s.fileCount} 個檔案，${size(s.totalBytes)}`),
+      latest && h("span", { class: "tag" }, "最新版"),
+      s.status === "conflicted" && h("span", { class: "tag" }, "衝突版本"),
+      s.pinned && h("span", { class: "tag" }, "已釘選"),
+      s.purgeAt
+        ? h("span", { class: "quiet" }, `預定永久刪除：${time(s.purgeAt)}`)
+        : s.status === "conflicted" && h("span", { class: "quiet" }, "尚未進入寬限期"),
+      h(
+        "span",
+        { class: "actions" },
+        pin,
+        button("還原", () => restore(g, { type: "snapshot", id: s.id }, when), { "aria-label": `還原 ${when} 的版本` }),
+        !latest && s.status !== "conflicted" && button("發布為最新版", () => publish(g, s)),
+      ),
     );
-    more.replaceChildren(...(page < meta.totalPages ? [button("載入更早的版本", () => load(page + 1))] : []));
   };
-  await load(1);
-  return [h("h2", {}, "版本歷史"), list.childElementCount ? list : h("p", {}, "第一次同步後，每個版本都會列在這裡。"), more];
+
+  const show = (snapshots: Summary[], totalPages: number) => {
+    desc.textContent = historyDescriptions[historyView.filter];
+    tabs.replaceChildren(
+      ...(Object.keys(historyLabels) as HistoryStatus[]).map((key) =>
+        h(
+          "button",
+          {
+            type: "button",
+            class: historyView.filter === key ? "primary" : undefined,
+            "aria-pressed": historyView.filter === key ? "true" : "false",
+            click: () => {
+              if (historyView.filter === key) return;
+              historyView.filter = key;
+              historyView.pages = 1;
+              note.textContent = "";
+              reload().catch((e) => (note.textContent = String(e)));
+            },
+          },
+          historyLabels[key],
+        ),
+      ),
+    );
+    const empty =
+      historyView.filter === "trashed"
+        ? "沒有寬限期內的版本。"
+        : historyView.filter === "conflicted"
+          ? "沒有保留中的衝突版本。"
+          : "第一次同步後，每個版本都會列在這裡。";
+    content.replaceChildren(
+      snapshots.length
+        ? h("ol", { class: "slots" }, ...snapshots.map(item))
+        : h("p", {}, empty),
+    );
+    more.replaceChildren(
+      ...(historyView.pages < totalPages
+        ? [
+            button("載入更早的版本", async () => {
+              historyView.pages += 1;
+              await reload();
+            }),
+          ]
+        : []),
+    );
+  };
+
+  async function reload() {
+    const mySeq = ++seq;
+    const filter = historyView.filter;
+    const wanted = historyView.pages;
+    const snapshots: Summary[] = [];
+    const seen = new Set<string>();
+    let totalPages = 1;
+    let loadedPages = 0;
+    for (let page = 1; page <= wanted; page++) {
+      const res = await api.history(g.id, page, filter);
+      totalPages = Math.max(1, res.meta.totalPages);
+      for (const s of res.snapshots) {
+        if (!seen.has(s.id)) {
+          seen.add(s.id);
+          snapshots.push(s);
+        }
+      }
+      loadedPages = page;
+      if (page >= totalPages || res.snapshots.length === 0) break;
+    }
+    if (mySeq !== seq) return;
+    historyView.pages = Math.max(1, Math.min(loadedPages, totalPages));
+    show(snapshots, totalPages);
+  }
+
+  await reload();
+  return [h("h2", {}, "版本歷史"), tabs, desc, note, content, more];
 }
 
 function renderBackups(g: Game, backups: Backup[]) {
@@ -467,6 +569,7 @@ async function renderOptions(g: Game) {
     number("這台電腦保留的備份份數", "backups", g.backupKeep, 1, 100),
     retention && number("伺服器保留的版本數", "max", retention.maxSnapshots, 1, 1000),
     retention && number("另外保留最近幾天的每日版本", "days", retention.keepDailyDays, 0, 365),
+    retention && h("p", { class: "hint" }, "調低保留版數後，超出的舊版本會立即移入「寬限期版本」，預設 7 天內可釘選救回。"),
     h("div", { class: "actions" }, done, h("button", {}, "儲存設定")),
   );
   form.addEventListener("submit", async (event) => {
@@ -476,7 +579,10 @@ async function renderOptions(g: Game) {
     alertBox.textContent = "";
     try {
       await api.setOptions(g.id, data.has("auto"), Number(data.get("backups")));
-      if (retention) await api.setRetention(g.id, { maxSnapshots: Number(data.get("max")), keepDailyDays: Number(data.get("days")) });
+      if (retention) {
+        await api.setRetention(g.id, { maxSnapshots: Number(data.get("max")), keepDailyDays: Number(data.get("days")) });
+        detailRevision++;
+      }
       done.textContent = "已儲存";
     } catch (e) {
       alertBox.textContent = String(e);
@@ -698,6 +804,7 @@ function renderSidebar() {
 }
 
 let detailTurn = 0;
+let detailRevision = 0;
 
 async function renderDetails(g: Game, first: boolean) {
   const turn = ++detailTurn;
@@ -757,7 +864,7 @@ function render() {
     statusBox.append(h("p", {}, "另一台裝置有未選擇的版本。", button("比較並選擇", () => showConflicts(g))));
   }
   const settled = g.status?.state !== "syncing";
-  const detail = JSON.stringify([g.id, g.latest?.id, g.configVersion, g.status]);
+  const detail = JSON.stringify([g.id, g.latest?.id, g.configVersion, g.status, detailRevision]);
   if (!detailShown.includes(g.id)) {
     alertBox.textContent = "";
     for (const box of [targetBox, historyBox, backupBox, optionBox]) box.replaceChildren();

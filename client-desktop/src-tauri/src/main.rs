@@ -339,9 +339,14 @@ async fn set_retention(app: State<'_, App>, game_id: String, value: Retention) -
 }
 
 #[tauri::command]
-async fn history(app: State<'_, App>, game_id: String, page: u32) -> Reply<Value> {
+async fn history(app: State<'_, App>, game_id: String, page: u32, status: Option<String>) -> Reply<Value> {
     let engine = app.engine.clone();
-    read(move || engine.api.snapshots(&game_id, page)).await
+    read(move || {
+        engine
+            .api
+            .snapshots_with_status(&game_id, status.as_deref().unwrap_or("completed"), page)
+    })
+    .await
 }
 
 #[tauri::command]
