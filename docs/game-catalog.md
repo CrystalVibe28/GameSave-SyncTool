@@ -13,7 +13,7 @@
 - **平台範圍**：Rust core 支援 `windows` 與 `linux`（含 Linux Steam Proton prefix）。依 ADR-002、ADR-006 與 `plan/03-platforms/shared-client-core.md`，Android 以 Kotlin + SAF 獨立實作，本階段不提供 Android 原生遊戲路徑，也不導入 UniFFI。
 - **無外部查詢依賴**：`detect` / `preview_anchor` 只讀取本機檔案系統與 `DetectionContext` 給定的環境路徑；`sources[].url` 只是給 UI 顯示的出處文字，Rust core **絕不**自動請求這些 URL。
 - **本分支範圍**：只實作 `savehub-core` 的種子資料格式、偵測、建議與確認核心；未修改 `server/`、`api/openapi.yaml` 或 `api.rs`。
-- **已交付的伺服器分支**：`t3/game-catalog-server`（本文件核對的交付 commit `682124836e4cea2a513ec9519f057fd0b56cb021`）已實作 server migration、內建種子、`/api/v1/game-catalog/*` HTTP 端點與 NAS 本機 `savehub-api catalog` 管理指令。本分支**未合入該分支**，只靜態閱讀其 commit 並將第 7 節改寫為與其正式契約一致；兩分支都合回 `master` 後，以 `docs/game-catalog-server.md`、OpenAPI `game-catalog` tag 與 ADR-018 為準。
+- **已交付並在 `master` 的伺服器實作**：`t3/game-catalog-server` 的交付 commit `682124836e4cea2a513ec9519f057fd0b56cb021` 已先由專案維護者合入本機 `master`；本分支透過「合入本機 `master`」取得 `docs/game-catalog-server.md`、`server/` 與 `api/openapi.yaml` 的正式清單契約（本分支自身**沒有**修改這些 server／OpenAPI 檔案，也沒有直接合入 `t3/game-catalog-server` 分支）。第 7 節與現已進入本分支的正式契約一致，串接時以 `docs/game-catalog-server.md`、OpenAPI `game-catalog` tag 與 ADR-018 為準。
 
 ## 2. 版本化資料格式與驗證
 
@@ -27,7 +27,7 @@
 ### 版本與大小限制
 
 - `schemaVersion`：目前固定為 `1`（`CATALOG_SCHEMA_VERSION`），不相符直接拒絕，不做靜默降級。
-- `revision`：單調遞增整數，必須 `> 0`。未來下載新版清單時應比較 `revision` 後再取代本機快取；舊 revision 不應覆蓋新快取。
+- `revision`：必須 `> 0`（清單格式下限）。注意 server 下載的 bundle 其 `revision` 是該台 NAS 自己的計數，客戶端快取比較規則見第 7.7 節（對同一台 server 以「不同即整份取代」為準，不可與內建 `revision` 混比）。
 - JSON 大小上限：`MAX_CATALOG_BYTES` = 4 MiB。
 - 所有結構皆 `#[serde(deny_unknown_fields)]`：拼錯欄位名或塞入未支援欄位會在反序列化階段失敗。
 - 建議呼叫端在建構自訂 `Catalog` struct 後，使用 `Detector::new(&catalog)`（內部呼叫 `catalog.validate()?`）或直接呼叫 `catalog.validate()?`，因為 serde 反序列化本身不執行跨欄位業務驗證。
@@ -276,9 +276,8 @@ let suggestion = detector.preview_anchor(
 
 ### 7.1 對齊基準與合併關係
 
-- 本節核對的後端交付版本：`t3/game-catalog-server` 分支，完整 commit **`682124836e4cea2a513ec9519f057fd0b56cb021`**。透過 `git show` 靜態閱讀了該 commit 的 `api/openapi.yaml`、`server/internal/server/migrations/0012_game_catalog.sql`、`catalog.go`、`catalog_admin.go`、`server/cmd/savehub-api/main.go` 與 `docs/game-catalog-server.md`。
-- 本分支**沒有**合入 `t3/game-catalog-server`，也未修改 `server/`、`api/openapi.yaml` 或該分支的任何檔案。
-- 兩個分支都合回 `master` 後，後端細節以 `docs/game-catalog-server.md`、ADR-018（`plan/07-decisions/adr-index.md`）、`0012_game_catalog.sql` 與 OpenAPI 的 `game-catalog` tag（OpenAPI 中完整清單 schema 名稱為 `CatalogBundle`，形狀即本 crate 的 `Catalog`）為準。
+- 本節核對的後端交付版本：`t3/game-catalog-server` 的交付 commit **`682124836e4cea2a513ec9519f057fd0b56cb021`**。該分支先由專案維護者合入本機 `master`，本分支再依規則合入本機 `master` 取得這些檔案；本分支沒有直接合併 `t3/game-catalog-server` 分支，也沒有對 `server/`、`api/openapi.yaml` 做任何編輯（相對 `master` 的 diff 不含 `server/` 或 `api/`）。
+- 本節內容已與目前工作樹中的正式檔案（`docs/game-catalog-server.md`、ADR-018（`plan/07-decisions/adr-index.md`）、`server/internal/server/migrations/0012_game_catalog.sql`、`catalog.go`、`catalog_admin.go` 與 OpenAPI 的 `game-catalog` tag）核對一致；OpenAPI 中完整清單 schema 名稱為 `CatalogBundle`，形狀即本 crate 的 `Catalog`。
 
 ### 7.2 權限模型、投稿審核與管理員匯入
 
@@ -388,9 +387,10 @@ docker compose -f deploy/compose.yaml exec -T savehub-api savehub-api catalog ex
 4. **線上搜尋 vs 離線搜尋**：離線用 `Catalog::search`；線上可用 `GET /game-catalog/entries?q=...&platform=...`。兩者比對欄位相近（名稱、slug、別名、引擎），但排序不同：Rust 依相符程度排序，server 依 `lower(name)` / `slug` 排序；回傳的 `entries[].game` 是單筆 `CatalogGame`，不是 `Catalog` bundle，需轉給 `Detector` 時應先組成 `Catalog { schema_version: 1, revision, games: ... }` 再 `Detector::new(&catalog)?`（或下載 bundle 後本地搜尋）。
 5. **使用者投稿流程**：UI 可讓使用者把自訂規則整理成單筆 `CatalogGame`（只含 metadata、相對路徑與 glob，不含個人絕對路徑或憑證），直接 `POST /api/v1/game-catalog/submissions`（無外層包裝）。投稿成功後顯示「待 NAS 管理員審核」，可在「我的投稿」查看 `pending` / `approved` / `rejected` 與 `reviewNote`；核准生效後下一次刷新清單才會在公開搜尋看到。使用者自己的本機同步不需要等投稿核准，仍可走原本的 `ConfirmationDraft` 確認流程。
 
-### 7.8 兩分支合回 `master` 時的處理備忘
+### 7.8 與 `master`／其他分支文件合併時的處理備忘
 
-- `AGENTS.md`：兩分支都新增／保留了分支記錄，合併時保留全部條目（本次已在合入最新 `master` 時確認本分支記錄存在）。若之後 `master` 或對方再改動 `AGENTS.md`，同樣保留全部條目。
-- `docs/README.md`：若雙方都加了自己的文件連結，兩個連結都保留。
-- `plan/07-decisions/confirmed-decisions.md` 與 `plan/04-domain/game-detection-rules.md`：本分支先前寫過「匯入後先待審再由管理員批准」的字句，本次已改為 ADR-018 正式語意（**投稿才待審；管理員本機匯入即已審生效；無 HTTP 審核端點；無 `is_admin`**）。若對方分支文件也有相同區段，合併時保留 ADR-018 語意與雙方不重複的細節，不要保留舊的「匯入先待審」句子。
-- `crates/savehub-core/data/game-catalog.json` 與 `server/internal/server/seed/game-catalog.json`：兩分支合併後應維持逐位元組相同（後端 `TestCatalogSeedMatchesRust` 會檢查）；本分支本次未改種子 JSON。
+- 伺服器分支已先合入本機 `master`；本分支在合入該 `master` 時已實際解過 `docs/README.md` 與 `plan/07-decisions/confirmed-decisions.md` 衝突，並保留 `AGENTS.md` 全部分支記錄（包含 `t3/game-catalog-server`、`t3/websocket-live-notifications` 等）。
+- `AGENTS.md`：後續若 `master` 再新增其他分支記錄而產生衝突，合併時一律保留全部條目，不要刪掉任何分支的紀錄。
+- `docs/README.md`：`game-catalog-server.md` 與 `game-catalog.md` 兩個文件連結都已保留；後續合併時請同時保留兩條連結。
+- `plan/07-decisions/confirmed-decisions.md` 與 `plan/04-domain/game-detection-rules.md`：已合併為 ADR-018 正式語意（**投稿才待審；管理員本機匯入即已審生效；無 HTTP 審核端點；無 `is_admin`**），後續合併不要再帶回舊的「匯入先待審」字句。
+- `crates/savehub-core/data/game-catalog.json` 與 `server/internal/server/seed/game-catalog.json`：目前兩份種子維持逐位元組相同（後端 `TestCatalogSeedMatchesRust` 會檢查）；本分支本次未改種子 JSON。
