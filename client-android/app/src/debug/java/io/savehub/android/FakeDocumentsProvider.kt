@@ -225,7 +225,7 @@ class FakeTree {
   }
 }
 
-internal const val TREE_FLAGS =
+const val TREE_FLAGS =
   Intent.FLAG_GRANT_READ_URI_PERMISSION or
     Intent.FLAG_GRANT_WRITE_URI_PERMISSION or
     Intent.FLAG_GRANT_PREFIX_URI_PERMISSION or

@@ -27,7 +27,7 @@ class BackupRestoreProtectionTest {
 
   @Before
   fun setUp() {
-    FakeDocumentsProvider.tree.attach(instrumentation.context.cacheDir)
+    FakeDocumentsProvider.tree.attach(app.cacheDir)
     FakeDocumentsProvider.tree.seedLibrary()
     grant()
     documents = Documents(app.contentResolver, treeUri)
@@ -156,7 +156,7 @@ class BackupRestoreProtectionTest {
   }
 
   private fun grant() {
-    instrumentation.context.grantUriPermission(app.packageName, treeUri, TREE_FLAGS)
+    app.grantUriPermission(app.packageName, treeUri, TREE_FLAGS)
     app.contentResolver.takePersistableUriPermission(
       treeUri,
       Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_WRITE_URI_PERMISSION

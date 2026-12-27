@@ -22,7 +22,7 @@ class SafProviderTest {
 
   @Before
   fun setUp() {
-    FakeDocumentsProvider.tree.attach(instrumentation.context.cacheDir)
+    FakeDocumentsProvider.tree.attach(app.cacheDir)
     FakeDocumentsProvider.tree.seedLibrary()
     grant(write = true)
   }
@@ -119,7 +119,7 @@ class SafProviderTest {
         Intent.FLAG_GRANT_PREFIX_URI_PERMISSION or
         Intent.FLAG_GRANT_PERSISTABLE_URI_PERMISSION
     }
-    instrumentation.context.grantUriPermission(app.packageName, treeUri, flags)
+    app.grantUriPermission(app.packageName, treeUri, flags)
     val persist = Intent.FLAG_GRANT_READ_URI_PERMISSION or
       if (write) Intent.FLAG_GRANT_WRITE_URI_PERMISSION else 0
     app.contentResolver.takePersistableUriPermission(treeUri, persist)
