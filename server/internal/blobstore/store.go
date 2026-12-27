@@ -48,7 +48,7 @@ type Store struct {
 	id      string
 	minFree int64
 
-	// shortcut: 鎖只在程序內有效，要跑多個 API 實例時改用 PostgreSQL advisory lock
+	// shortcut: 鎖只在程序內有效，要跑多個 API 實例時改用 PostgreSQL advisory lock（手動 verify 只改標記，已用 xmin 條件更新）
 	mu   sync.Mutex
 	busy map[Key]struct{}
 }
