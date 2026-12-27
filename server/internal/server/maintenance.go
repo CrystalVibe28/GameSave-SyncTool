@@ -114,7 +114,7 @@ func (s *Server) Cleanup(ctx context.Context) error {
 	}
 
 	// 每日一版會隨時間過期，因此要定期重算
-	rows, err := s.db.Query(ctx, `SELECT id, user_id FROM games WHERE deleted_at IS NULL`)
+	rows, err := s.db.Query(ctx, `SELECT id, user_id FROM games WHERE deleted_at IS NULL AND archived_at IS NULL`)
 	if err != nil {
 		return err
 	}
@@ -124,23 +124,26 @@ func (s *Server) Cleanup(ctx context.Context) error {
 		return err
 	}
 	for _, g := range games {
-		var trashed []deletedSnapshot
+		var trashed, purged []deletedSnapshot
 		err := s.tx(ctx, func(tx pgx.Tx) (err error) {
 			if _, err = lockGame(ctx, tx, g.User, g.ID); err != nil {
 				return err
 			}
-			trashed, err = applyRetention(ctx, tx, g.ID)
+			if trashed, err = applyRetention(ctx, tx, g.ID); err != nil {
+				return err
+			}
+			// 必須持有遊戲鎖才刪除，否則會清掉剛封存的遊戲的版本
+			purged, err = collect[deletedSnapshot](ctx, tx, `DELETE FROM snapshots WHERE game_id = $1 AND deleted_at < now() - make_interval(days => $2)
+				RETURNING id, user_id, game_id, 'grace_expired'::text`, g.ID, s.cfg.GraceDays)
 			return err
 		})
-		if err != nil && !errors.Is(err, errGameNotFound) {
+		if err != nil && !errors.Is(err, errGameNotFound) && !errors.Is(err, errGameArchived) {
 			return err
 		}
 		s.recordSnapshotsDeleted("trashed", trashed)
+		s.recordSnapshotsDeleted("purged", purged)
 	}
 
-	if err := s.purgeExpiredSnapshots(ctx); err != nil {
-		return err
-	}
 	if _, err := s.db.Exec(ctx, `DELETE FROM games WHERE deleted_at < now() - make_interval(days => $1)`, s.cfg.GraceDays); err != nil {
 		return err
 	}

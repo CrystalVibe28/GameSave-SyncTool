@@ -44,6 +44,7 @@
 - `feat/server-mvp`：依審查結論修正計劃與 OpenAPI 契約，並實作完整的 Go API server。
 - `feat/windows-client`：實作 Rust 共用核心（掃描、同步、備份還原）與 Windows/Tauri GUI。
 - `feat/android-client`：實作 Android/Kotlin 客戶端，支援 Winlator / mtool 遊戲庫與手動同步。
+- `feat/version-management`：版本管理的 server 端與契約：snapshot 備註、遊戲封存／解封、整款遊戲指定版本匯出。
 - `t3/game-catalog-server`：實作 Phase 5 遊戲規則清單後端、本機管理指令與 OpenAPI 契約。
 - `t3/windows-sync-ui-history`：修正 Windows 桌面版衝突選版、版本歷史寬限期與釘選救回，以及自動同步排程問題。
 - `fix/android-sync-recovery`：修復 Android 中斷復原、待確認上傳協調、SAF 授權與清單/寫入檢查、歷史待清理與釘選救回、排除規則再納入移除確認，以及上下載 409/416 與內容編碼處理。

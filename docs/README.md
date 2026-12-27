@@ -2,6 +2,7 @@
 
 實作文件放在這裡；產品與架構計劃目前放在 `../plan/`。
 
+- [版本管理：備註、封存、匯出](version-management.md)
 - [CI 維護](ci.md)：Forgejo workflow、手動觸發、E2E 與一般測試的差別、站內 artifact 與無 runner 限制。
 - [發行與封裝](release.md)：各平台預定產物、本機封裝步驟與發行前檢查。這些步驟尚未在 runner 上驗證。
 - [NAS 定期完整性巡檢、告警、稽核與維運指標](nas-monitoring.md)：背景 SHA-256 巡檢、選填 HTTPS Webhook 告警、稽核事件與內網維運指標設定。

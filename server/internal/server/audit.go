@@ -1,10 +1,6 @@
 package server
 
-import (
-	"context"
-	"log/slog"
-	"time"
-)
+import "log/slog"
 
 func (s *Server) recordSnapshotCreated(r *request, gameID, snapshotID string) {
 	s.metrics.incSnapshotCreated()
@@ -52,19 +48,4 @@ func (s *Server) recordSnapshotsDeleted(stage string, list []deletedSnapshot) {
 			"snapshot_id", snap.ID,
 		)
 	}
-}
-
-// purgeExpiredSnapshots 永久刪除已過寬限期的 snapshot，並記錄稽核日誌與維運指標。
-func (s *Server) purgeExpiredSnapshots(ctx context.Context) error {
-	qStart := time.Now()
-	purged, err := collect[deletedSnapshot](ctx, s.db,
-		`DELETE FROM snapshots WHERE deleted_at < now() - make_interval(days => $1) RETURNING id, user_id, game_id, 'grace_expired'::text`,
-		s.cfg.GraceDays,
-	)
-	s.metrics.observeDBQuery(time.Since(qStart))
-	if err != nil {
-		return err
-	}
-	s.recordSnapshotsDeleted("purged", purged)
-	return nil
 }
