@@ -66,10 +66,32 @@ import java.time.format.DateTimeFormatter
 
 private val catalogSpacing = Arrangement.spacedBy(10.dp)
 
+enum class CatalogInitialTab { SEARCH, SUGGEST }
+
+data class CatalogDetailPrefill(
+  val profileId: String,
+  val anchorSafPath: String,
+  val suggestedGameName: String,
+  val relativePathOverrides: Map<String, String> = emptyMap(),
+  val evidenceSummary: List<String> = emptyList(),
+  val ambiguityNotes: List<String> = emptyList()
+)
+
 private sealed interface CatalogPage {
   data object Search : CatalogPage
-  data class Detail(val game: CatalogGame, val session: Int) : CatalogPage
-  data class ApplyResult(val result: CatalogApplyResult, val game: CatalogGame) : CatalogPage
+  data object Suggest : CatalogPage
+  data class Detail(
+    val game: CatalogGame,
+    val session: Int,
+    val prefill: CatalogDetailPrefill? = null,
+    val returnToSuggest: Boolean = false
+  ) : CatalogPage
+  data class ApplyResult(
+    val result: CatalogApplyResult,
+    val game: CatalogGame,
+    val prefill: CatalogDetailPrefill? = null,
+    val returnToSuggest: Boolean = false
+  ) : CatalogPage
   data class NewSubmission(val session: Int, val seed: CatalogGameDraft? = null) : CatalogPage
   data object MySubmissions : CatalogPage
 }
@@ -114,10 +136,17 @@ private fun CatalogInfoBanner(text: String) {
 }
 
 @Composable
-fun GameCatalogScreen(model: SaveHubModel, state: Screen, onDismiss: () -> Unit) {
+fun GameCatalogScreen(
+  model: SaveHubModel,
+  state: Screen,
+  initialTab: CatalogInitialTab = CatalogInitialTab.SEARCH,
+  onDismiss: () -> Unit
+) {
   val context = LocalContext.current.applicationContext
   val scope = rememberCoroutineScope()
-  var page by remember { mutableStateOf<CatalogPage>(CatalogPage.Search) }
+  var page by remember(initialTab) {
+    mutableStateOf<CatalogPage>(if (initialTab == CatalogInitialTab.SUGGEST) CatalogPage.Suggest else CatalogPage.Search)
+  }
   var sessionCounter by remember { mutableIntStateOf(0) }
   var loaded by remember { mutableStateOf<CatalogLoadedCatalog?>(null) }
   var loadingCatalog by remember { mutableStateOf(false) }
@@ -176,21 +205,21 @@ fun GameCatalogScreen(model: SaveHubModel, state: Screen, onDismiss: () -> Unit)
 
   fun backInside(): Boolean {
     return when (val current = page) {
-      CatalogPage.Search -> false
+      CatalogPage.Search, CatalogPage.Suggest -> false
       is CatalogPage.Detail -> {
-        page = CatalogPage.Search
+        page = if (current.returnToSuggest) CatalogPage.Suggest else CatalogPage.Search
         true
       }
       is CatalogPage.ApplyResult -> {
-        page = CatalogPage.Search
+        page = if (current.returnToSuggest) CatalogPage.Suggest else CatalogPage.Search
         true
       }
       is CatalogPage.NewSubmission -> {
-        page = CatalogPage.Search
+        page = if (initialTab == CatalogInitialTab.SUGGEST) CatalogPage.Suggest else CatalogPage.Search
         true
       }
       CatalogPage.MySubmissions -> {
-        page = CatalogPage.Search
+        page = if (initialTab == CatalogInitialTab.SUGGEST) CatalogPage.Suggest else CatalogPage.Search
         true
       }
     }
@@ -203,15 +232,18 @@ fun GameCatalogScreen(model: SaveHubModel, state: Screen, onDismiss: () -> Unit)
   Dialog(onDismissRequest = { if (!loadingCatalog) onDismiss() }, properties = DialogProperties(usePlatformDefaultWidth = false)) {
     Surface(Modifier.fillMaxSize(), color = MaterialTheme.colorScheme.background) {
       Column(Modifier.fillMaxSize().imePadding().padding(horizontal = 16.dp, vertical = 10.dp)) {
+        val isTopTab = page == CatalogPage.Search || page == CatalogPage.Suggest ||
+          page is CatalogPage.NewSubmission || page == CatalogPage.MySubmissions
         Row(
           Modifier.widthIn(max = 720.dp).fillMaxWidth().align(Alignment.CenterHorizontally),
           verticalAlignment = Alignment.CenterVertically
         ) {
-          if (page != CatalogPage.Search) {
+          if (!isTopTab) {
             TextButton(onClick = { if (!backInside()) onDismiss() }) { Text("返回") }
           }
           Text(
             when (page) {
+              CatalogPage.Suggest -> "依引擎建議路徑"
               CatalogPage.Search, CatalogPage.MySubmissions, is CatalogPage.NewSubmission -> "自架遊戲清單"
               is CatalogPage.Detail -> "規則預覽與套用"
               is CatalogPage.ApplyResult -> "套用結果"
@@ -220,17 +252,16 @@ fun GameCatalogScreen(model: SaveHubModel, state: Screen, onDismiss: () -> Unit)
             style = MaterialTheme.typography.headlineSmall,
             fontWeight = FontWeight.Bold
           )
-          if (page != CatalogPage.Search) {
-            TextButton(onClick = onDismiss) { Text("關閉") }
-          }
+          TextButton(onClick = onDismiss) { Text("關閉") }
         }
 
         val currentPage = page
-        if (currentPage == CatalogPage.Search || currentPage is CatalogPage.NewSubmission || currentPage == CatalogPage.MySubmissions) {
+        if (isTopTab) {
           Row(
             Modifier.widthIn(max = 720.dp).fillMaxWidth().align(Alignment.CenterHorizontally).horizontalScroll(rememberScrollState()),
             horizontalArrangement = Arrangement.spacedBy(8.dp)
           ) {
+            FilterChip(selected = currentPage == CatalogPage.Suggest, onClick = { page = CatalogPage.Suggest }, label = { Text("依引擎建議") })
             FilterChip(selected = currentPage == CatalogPage.Search, onClick = { page = CatalogPage.Search }, label = { Text("搜尋規則") })
             FilterChip(selected = currentPage == CatalogPage.MySubmissions, onClick = { page = CatalogPage.MySubmissions }, label = { Text("我的投稿") })
             FilterChip(
@@ -261,6 +292,35 @@ fun GameCatalogScreen(model: SaveHubModel, state: Screen, onDismiss: () -> Unit)
             }
             Box(Modifier.weight(1f)) {
               when (val current = page) {
+                CatalogPage.Suggest -> CatalogSuggestPage(
+                  model = model,
+                  state = state,
+                  loaded = loaded,
+                  refreshEnabled = !loadingCatalog,
+                  onRefreshCatalog = { refreshCatalog(true) },
+                  onPreviewSuggestion = { suggestion ->
+                    sessionCounter += 1
+                    page = CatalogPage.Detail(
+                      game = suggestion.game,
+                      session = sessionCounter,
+                      prefill = CatalogDetailPrefill(
+                        profileId = suggestion.profile.id,
+                        anchorSafPath = suggestion.anchorSafPath,
+                        suggestedGameName = suggestion.suggestedGameName,
+                        relativePathOverrides = suggestion.relativePathOverrides,
+                        evidenceSummary = suggestion.evidence,
+                        ambiguityNotes = suggestion.ambiguities
+                      ),
+                      returnToSuggest = true
+                    )
+                  },
+                  onOpenSearch = { page = CatalogPage.Search },
+                  onOpenSubmission = {
+                    sessionCounter += 1
+                    page = CatalogPage.NewSubmission(sessionCounter, null)
+                  },
+                  onClose = onDismiss
+                )
                 CatalogPage.Search -> CatalogSearchPage(
                   loaded = loaded,
                   refreshEnabled = !loadingCatalog,
@@ -275,20 +335,33 @@ fun GameCatalogScreen(model: SaveHubModel, state: Screen, onDismiss: () -> Unit)
                     model = model,
                     state = state,
                     game = current.game,
+                    prefill = current.prefill,
                     onTemplateSubmission = { seed ->
                       sessionCounter += 1
                       page = CatalogPage.NewSubmission(sessionCounter, seed)
                     },
-                    onApplied = { result -> page = CatalogPage.ApplyResult(result, current.game) }
+                    onApplied = { result ->
+                      page = CatalogPage.ApplyResult(
+                        result = result,
+                        game = current.game,
+                        prefill = current.prefill,
+                        returnToSuggest = current.returnToSuggest
+                      )
+                    }
                   )
                 }
                 is CatalogPage.ApplyResult -> CatalogApplyResultPage(
                   result = current.result,
                   onRetryPreview = {
                     sessionCounter += 1
-                    page = CatalogPage.Detail(current.game, sessionCounter)
+                    page = CatalogPage.Detail(
+                      game = current.game,
+                      session = sessionCounter,
+                      prefill = current.prefill,
+                      returnToSuggest = current.returnToSuggest
+                    )
                   },
-                  onContinueSearch = { page = CatalogPage.Search },
+                  onContinueSearch = { page = if (current.returnToSuggest) CatalogPage.Suggest else CatalogPage.Search },
                   onClose = onDismiss
                 )
                 is CatalogPage.NewSubmission -> key(current.session) {
@@ -303,6 +376,265 @@ fun GameCatalogScreen(model: SaveHubModel, state: Screen, onDismiss: () -> Unit)
             }
           }
         }
+      }
+    }
+  }
+}
+
+// ── 依引擎自動建議路徑頁 ──
+
+@Composable
+private fun CatalogSuggestPage(
+  model: SaveHubModel,
+  state: Screen,
+  loaded: CatalogLoadedCatalog?,
+  refreshEnabled: Boolean,
+  onRefreshCatalog: () -> Unit,
+  onPreviewSuggestion: (EnginePathSuggestion) -> Unit,
+  onOpenSearch: () -> Unit,
+  onOpenSubmission: () -> Unit,
+  onClose: () -> Unit
+) {
+  val context = LocalContext.current
+  val scope = rememberCoroutineScope()
+  val rootUri = state.root
+  val rootAccess = state.rootAccess
+  var scanning by remember { mutableStateOf(false) }
+  var scanError by remember { mutableStateOf<String?>(null) }
+  var report by remember(rootUri) { mutableStateOf<EngineSuggestionReport?>(null) }
+
+  val rootPicker = rememberLauncherForActivityResult(PickLibraryTree()) { uri ->
+    if (uri != null) model.authorize(uri)
+  }
+
+  fun runScan() {
+    val activeRoot = rootUri ?: return
+    if (scanning || rootAccess == RootAccess.REVOKED) return
+    scanning = true
+    scanError = null
+    scope.launch {
+      try {
+        val result = model.catalogSession { _, lib, ctx ->
+          val bindings = lib.dao.bindings().filter { it.root == activeRoot }
+            .map { CatalogExistingBinding(it.targetId, it.relativePath, it.documentId) }
+          scanAuthorizedLibraryForSuggestions(
+            context = ctx,
+            account = lib.account,
+            rootUri = activeRoot,
+            existingBindings = bindings,
+            loadedCatalog = loaded
+          )
+        }
+        report = result
+      } catch (ce: CancellationException) {
+        throw ce
+      } catch (e: Exception) {
+        scanError = explainCatalogError(e)
+      } finally {
+        scanning = false
+      }
+    }
+  }
+
+  LazyColumn(contentPadding = PaddingValues(bottom = 28.dp), verticalArrangement = catalogSpacing) {
+    item {
+      CatalogCard {
+        CatalogHeading("依引擎自動建議存檔位置（Winlator / mtool）")
+        CatalogHint("只唯讀檢視你已授權的 SAF 遊戲庫，比對自架 NAS 或內建清單中的引擎標記（例如 RPG Maker MV、MZ、VX Ace）與 Winlator／mtool 常見目錄結構。絕不探查未授權路徑、不改動檔案、不自動綁定，也不會啟動同步。")
+        if (loaded != null) {
+          val originText = when (loaded.origin) {
+            CatalogOrigin.NAS_APPROVED -> "NAS 已核准清單"
+            CatalogOrigin.CACHE -> "本機快取清單"
+            CatalogOrigin.BUILTIN -> "內建種子清單"
+          }
+          CatalogHint("目前比對規則來源：$originText · revision ${loaded.revision}（共 ${loaded.games.size} 筆規則）")
+        }
+        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+          OutlinedButton(onClick = onRefreshCatalog, enabled = refreshEnabled && !scanning) { Text("更新清單規則") }
+          OutlinedButton(onClick = onOpenSearch, enabled = !scanning) { Text("手動搜尋規則") }
+        }
+      }
+    }
+
+    if (rootUri == null || rootAccess == RootAccess.REVOKED) {
+      item {
+        CatalogCard {
+          CatalogHeading("需要先授權遊戲庫才能建議路徑")
+          CatalogError(
+            if (rootAccess == RootAccess.REVOKED) "原本授權的遊戲庫權限已失效。SaveHub 不會在無權限狀態下探查本機目錄。"
+            else "尚未授權任何遊戲庫資料夾。SaveHub 只會讀取你以系統選擇器明確授權的目錄樹，不會掃描裝置儲存空間或 /Android/data。"
+          )
+          Button(
+            onClick = { rootPicker.launch(rootUri?.let { Uri.parse(it) }) },
+            modifier = Modifier.fillMaxWidth()
+          ) { Text(if (rootUri == null) "選擇並授權遊戲庫資料夾" else "重新授權遊戲庫資料夾") }
+          CatalogHint("建議授權存放遊戲的上層共享資料夾（例如 Games 或 MTool/Games）。若暫不授權，也可點上方「手動搜尋規則」查閱各引擎常見位置。")
+        }
+      }
+    } else {
+      item {
+        CatalogCard {
+          CatalogHeading("已授權遊戲庫唯讀掃描")
+          if (rootAccess == RootAccess.READ_ONLY) {
+            CatalogInfoBanner("目前遊戲庫僅有讀取權限：仍可唯讀偵測並預覽建議路徑；未來需要下載或還原時，請重新授權並允許寫入。")
+            OutlinedButton(onClick = { rootPicker.launch(Uri.parse(rootUri)) }, modifier = Modifier.fillMaxWidth()) {
+              Text("重新授權遊戲庫並允許寫入")
+            }
+          }
+          Button(
+            onClick = ::runScan,
+            enabled = !scanning && loaded != null,
+            modifier = Modifier.fillMaxWidth()
+          ) {
+            Text(
+              when {
+                scanning -> "正在唯讀掃描已授權遊戲庫…"
+                report == null -> "開始掃描已授權遊戲庫"
+                else -> "重新掃描遊戲庫"
+              }
+            )
+          }
+          if (scanning) LinearProgressIndicator(Modifier.fillMaxWidth())
+          scanError?.let { CatalogError("掃描未完成：$it") }
+          report?.let { r ->
+            if (loaded != null && (r.catalogRevision != loaded.revision || r.catalogOrigin != loaded.origin)) {
+              CatalogInfoBanner("清單規則已更新，可按「重新掃描遊戲庫」改用最新規則重新比對。")
+            }
+            CatalogHint("已檢視 ${r.scannedDirectories} 個目錄 · 找到 ${r.suggestions.size} 筆路徑建議 · ${r.unmatchedFolders.size} 個未比對到規則的資料夾。")
+            r.warnings.forEach { CatalogInfoBanner("掃描提醒：$it") }
+          }
+        }
+      }
+
+      val currentReport = report
+      if (currentReport != null) {
+        if (currentReport.suggestions.isEmpty()) {
+          item {
+            CatalogCard {
+              CatalogHeading("未比對到已核准清單中的引擎規則")
+              CatalogHint("在已授權遊戲庫內沒有找到符合目前清單引擎標記或 Winlator 共享結構的存檔位置。SaveHub 不會猜測或虛構未確認的路徑。")
+              CatalogHint("常見原因：遊戲使用未收錄的引擎、Winlator 遊戲將存檔留在容器內部 C: 槽（尚未對應到共享磁碟），或遊戲尚未產生過存檔。")
+            }
+          }
+        }
+
+        items(currentReport.suggestions, key = { it.id }) { suggestion ->
+          CatalogCard {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+              Column(Modifier.weight(1f)) {
+                Text(suggestion.suggestedGameName, style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold)
+                CatalogHint("${suggestion.game.name} · ${suggestionLayoutLabel(suggestion.layoutKind)}")
+              }
+              Text(
+                when (suggestion.confidence) {
+                  SuggestionConfidence.HIGH -> "高信心"
+                  SuggestionConfidence.MEDIUM -> "中信心"
+                  SuggestionConfidence.LOW -> "低信心"
+                },
+                style = MaterialTheme.typography.labelMedium,
+                fontWeight = FontWeight.Bold,
+                color = when (suggestion.confidence) {
+                  SuggestionConfidence.HIGH -> MaterialTheme.colorScheme.primary
+                  SuggestionConfidence.MEDIUM -> MaterialTheme.colorScheme.onSurfaceVariant
+                  SuggestionConfidence.LOW -> MaterialTheme.colorScheme.error
+                }
+              )
+            }
+            CatalogHint("信心評估：${suggestionConfidenceLabel(suggestion.confidence)}")
+            CatalogHint("建議錨點：${if (suggestion.anchorSafPath.isEmpty()) "（遊戲庫根目錄本身）" else "遊戲庫/${suggestion.anchorSafPath}"}")
+
+            Text("具體建議位置", style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.Bold)
+            suggestion.targets.forEach { t ->
+              Surface(
+                Modifier.fillMaxWidth(),
+                shape = MaterialTheme.shapes.medium,
+                color = MaterialTheme.colorScheme.surfaceVariant
+              ) {
+                Column(Modifier.padding(10.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                  Text(
+                    "${t.key} · ${if (t.directory) "資料夾" else "單一檔案"} · ${if (t.fullSafPath.isEmpty()) "（不可直接綁定根目錄）" else "遊戲庫/${t.fullSafPath}"}",
+                    style = MaterialTheme.typography.bodyMedium,
+                    fontWeight = FontWeight.Bold
+                  )
+                  val statusText = when {
+                    t.fullSafPath.isEmpty() -> "不可直接綁定遊戲庫根目錄，請改授權上一層資料夾"
+                    !t.exists -> "本機尚未找到此位置（可先於遊戲內存檔一次，或進預覽調整路徑）"
+                    !t.kindMatches -> "位置存在但類型不符（需要${if (t.directory) "資料夾" else "單一檔案"}）"
+                    t.directory -> {
+                      val sizeText = Formatter.formatFileSize(context, t.matchedBytes)
+                      val more = if (t.scanTruncated) "（部分估算）" else ""
+                      "位置存在 · 目前符合篩選的檔案約 ${t.matchedFiles} 個（$sizeText）$more"
+                    }
+                    else -> "檔案存在（約 ${Formatter.formatFileSize(context, t.matchedBytes)}）"
+                  }
+                  CatalogHint(statusText)
+                  CatalogHint(catalogPatternSummary(CatalogTarget(t.key, t.kind, t.resolvedRelativePath, t.includePatterns, t.excludePatterns)))
+                  if (t.overlappingBindings.isNotEmpty()) {
+                    CatalogError("與本機既有綁定重疊：${t.overlappingBindings.joinToString("、")}")
+                  }
+                  t.notes.filterNot { it.startsWith("與本機既有綁定位置重疊") }.forEach { CatalogHint("• $it") }
+                }
+              }
+            }
+
+            if (suggestion.evidence.isNotEmpty()) {
+              Text("判斷依據", style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.Bold)
+              suggestion.evidence.forEach { CatalogHint("• $it") }
+            }
+            if (suggestion.ambiguities.isNotEmpty()) {
+              Surface(
+                Modifier.fillMaxWidth(),
+                shape = MaterialTheme.shapes.medium,
+                color = MaterialTheme.colorScheme.errorContainer
+              ) {
+                Column(Modifier.padding(10.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                  Text("可能歧義（請務必核對）", fontWeight = FontWeight.Bold, style = MaterialTheme.typography.titleSmall, color = MaterialTheme.colorScheme.onErrorContainer)
+                  suggestion.ambiguities.forEach {
+                    Text("• $it", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onErrorContainer)
+                  }
+                }
+              }
+            }
+            suggestion.warnings.forEach { CatalogInfoBanner("提醒：$it") }
+
+            Button(
+              onClick = { onPreviewSuggestion(suggestion) },
+              modifier = Modifier.fillMaxWidth()
+            ) {
+              Text(if (suggestion.hasBindableTarget) "預覽並確認套用" else "預覽並手動調整路徑")
+            }
+          }
+        }
+
+        if (currentReport.unmatchedFolders.isNotEmpty()) {
+          item {
+            CatalogCard {
+              CatalogHeading("未比對到引擎規則的資料夾（${currentReport.unmatchedFolders.size}）")
+              CatalogHint("以下資料夾未符合目前清單的引擎標記或規則。系統不猜測未知引擎的存檔位置；請依下方手動退路處理：")
+              currentReport.unmatchedFolders.take(20).forEach { folder ->
+                val suffix = if (folder.alreadyBound) "（此資料夾內已有手動綁定）" else ""
+                CatalogHint("• 遊戲庫/${folder.relativePath}$suffix")
+              }
+              if (currentReport.unmatchedFolders.size > 20) {
+                CatalogHint("（另有 ${currentReport.unmatchedFolders.size - 20} 個未列出）")
+              }
+            }
+          }
+        }
+      }
+    }
+
+    item {
+      CatalogCard {
+        CatalogHeading("不支援或未識別時的手動退路（Winlator / mtool）")
+        CatalogHint("1. Winlator：若遊戲把存檔存在 Wine 容器內部的 C:（例如 Documents、Saved Games、AppData），Android SAF 無法直接讀取容器私有區。請先在 Winlator 容器磁碟設定將共享資料夾掛載到容器，確認遊戲寫入該共享資料夾後，再回 SaveHub 手動指定位置。")
+        CatalogHint("2. mtool：請確認授權的是 MTool/Games 或其上層資料夾。若外掛或特殊封裝改寫了存檔路徑，請先在遊戲內存檔一次，再從遊戲頁按「指定位置」手動瀏覽挑選。")
+        CatalogHint("3. 未收錄引擎或遊戲：你隨時可在遊戲頁手動「新增目標 → 指定位置」，或到「投稿新規則」提供經公開來源核對的規則給 NAS 管理員審核。")
+        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+          OutlinedButton(onClick = onOpenSearch) { Text("搜尋完整清單") }
+          OutlinedButton(onClick = onOpenSubmission) { Text("投稿新規則") }
+        }
+        TextButton(onClick = onClose) { Text("關閉清單，改由遊戲頁手動指定位置") }
       }
     }
   }
@@ -400,6 +732,7 @@ private fun CatalogDetailPage(
   model: SaveHubModel,
   state: Screen,
   game: CatalogGame,
+  prefill: CatalogDetailPrefill? = null,
   onTemplateSubmission: (CatalogGameDraft) -> Unit,
   onApplied: (CatalogApplyResult) -> Unit
 ) {
@@ -408,7 +741,10 @@ private fun CatalogDetailPage(
   val rootUri = state.root
   val rootAccess = state.rootAccess
 
-  var profileId by remember { mutableStateOf((game.profiles.firstOrNull { it.base == "game_root" } ?: game.profiles.first()).id) }
+  var profileId by remember {
+    val preferred = prefill?.profileId?.let { id -> game.profiles.firstOrNull { it.id == id } }
+    mutableStateOf((preferred ?: game.profiles.firstOrNull { it.base == "game_root" } ?: game.profiles.first()).id)
+  }
   val profile = game.profiles.firstOrNull { it.id == profileId } ?: game.profiles.first()
 
   var existingGames by remember { mutableStateOf(state.games.map { CatalogExistingGame(it.id, it.name, it.isArchived) }) }
@@ -446,14 +782,16 @@ private fun CatalogDetailPage(
 
     Box(Modifier.weight(1f)) {
       key(profile.id) {
-    var anchorSafPath by remember { mutableStateOf<String?>(null) }
-    var anchorText by remember { mutableStateOf("") }
-    var overrides by remember { mutableStateOf(emptyMap<String, String>()) }
+    val matchedPrefill = prefill?.takeIf { it.profileId == profile.id }
+    var anchorSafPath by remember { mutableStateOf<String?>(matchedPrefill?.anchorSafPath) }
+    var anchorText by remember { mutableStateOf(matchedPrefill?.anchorSafPath.orEmpty()) }
+    var overrides by remember { mutableStateOf(matchedPrefill?.relativePathOverrides.orEmpty()) }
     var selectedKeys by remember { mutableStateOf<Set<String>?>(null) }
     var linkError by remember { mutableStateOf<String?>(null) }
     var nameEdited by remember { mutableStateOf(false) }
-    var gameName by remember { mutableStateOf(game.name) }
-    var gameChoice by remember { mutableStateOf<CatalogGameChoice>(CatalogGameChoice.NewGame(game.name)) }
+    val initialGameName = matchedPrefill?.suggestedGameName?.ifBlank { null } ?: game.name
+    var gameName by remember { mutableStateOf(initialGameName) }
+    var gameChoice by remember { mutableStateOf<CatalogGameChoice>(CatalogGameChoice.NewGame(initialGameName)) }
     var showExistingPicker by remember { mutableStateOf(false) }
     var browserOpen by remember { mutableStateOf(false) }
     var browsePath by remember { mutableStateOf("") }
@@ -580,6 +918,16 @@ private fun CatalogDetailPage(
       completedSignature == signature && !selectedUninspected
 
     LazyColumn(contentPadding = PaddingValues(bottom = 28.dp), verticalArrangement = catalogSpacing) {
+      if (matchedPrefill != null) {
+        item {
+          CatalogCard {
+            CatalogHeading("來自依引擎路徑建議（尚未套用）")
+            CatalogHint("以下已預填建議的錨點位置與遊戲名稱，但尚未建立遊戲或綁定。請核對實際位置、依據與歧義後，在最下方勾選確認才套用（綁定維持 linked=false，不會自動同步）。")
+            matchedPrefill.evidenceSummary.forEach { CatalogHint("• $it") }
+            matchedPrefill.ambiguityNotes.forEach { CatalogError("• $it") }
+          }
+        }
+      }
       item {
         CatalogCard {
           CatalogHeading("1. 選擇規則 profile")
@@ -639,7 +987,11 @@ private fun CatalogDetailPage(
               }
             }
             Text(
-              "目前錨點相對路徑：" + (anchorSafPath?.let { "遊戲庫/$it" } ?: "尚未指定"),
+              "目前錨點相對路徑：" + when (anchorSafPath) {
+                null -> "尚未指定"
+                "" -> "遊戲庫根目錄（由下方目標相對路徑指定子目錄）"
+                else -> "遊戲庫/$anchorSafPath"
+              },
               style = MaterialTheme.typography.bodyMedium,
               fontWeight = FontWeight.Bold
             )
@@ -679,8 +1031,10 @@ private fun CatalogDetailPage(
               isError = anchorText.isNotEmpty() && checkCatalogRelativePath(anchorText.trim().trim('/'), allowEmpty = false) != null,
               modifier = Modifier.fillMaxWidth()
             )
-            anchorText.trim('/').let { cleaned ->
-              checkCatalogRelativePath(cleaned, allowEmpty = false)?.let { CatalogError(it) }
+            if (anchorText.isNotEmpty()) {
+              anchorText.trim('/').let { cleaned ->
+                checkCatalogRelativePath(cleaned, allowEmpty = false)?.let { CatalogError(it) }
+              }
             }
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
               OutlinedButton(onClick = {

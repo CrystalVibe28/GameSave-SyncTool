@@ -4,6 +4,7 @@ import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
@@ -16,13 +17,32 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 
 @Composable
-fun SavePathGuide() {
+fun SavePathGuide(
+  hasAuthorizedRoot: Boolean = false,
+  rootRevoked: Boolean = false,
+  onOpenEngineSuggest: (() -> Unit)? = null
+) {
   var expanded by rememberSaveable { mutableStateOf(false) }
   Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+    if (onOpenEngineSuggest != null) {
+      OutlinedButton(onClick = onOpenEngineSuggest, modifier = Modifier.fillMaxWidth()) {
+        Text("依引擎自動建議存檔位置")
+      }
+      GuideBody(
+        when {
+          rootRevoked -> "遊戲庫授權已失效：可先開啟引導並重新授權，未授權前不會探查本機資料夾。"
+          hasAuthorizedRoot -> "唯讀比對已授權遊戲庫內的引擎標記與 Winlator／mtool 結構，列出具體路徑、依據與歧義；只供預覽確認，不自動綁定或同步。"
+          else -> "請先授權遊戲庫資料夾，即可依清單引擎規則掃描並建議存檔位置；未授權前不會探查裝置目錄。"
+        }
+      )
+    }
     TextButton(onClick = { expanded = !expanded }, modifier = Modifier.fillMaxWidth()) {
       Text(if (expanded) "收合 Winlator / mtool 選路引導" else "展開 Winlator / mtool 選路引導")
     }
     if (!expanded) return
+    GuideHeading("依引擎自動建議與手動退路")
+    GuideBody("授權遊戲庫後，可點「依引擎自動建議存檔位置」，或在個別目標的「指定位置」畫面使用建議功能。系統只讀取已授權目錄內的必要項目，比對自架 NAS／內建規則中的引擎標記（如 RPG Maker MV、MZ、VX Ace 及已核准規則）與 Winlator／mtool 常見結構。")
+    GuideBody("每次建議都會列出具體相對路徑、判斷依據、可能歧義與重疊提醒，必須由你預覽並勾選確認才會建立或綁定（且維持未連結狀態，不自動同步）。若引擎未收錄、存檔留在 Winlator 容器內部 C: 槽或外掛改寫了位置，系統不會猜測虛構路徑，請依下方手動退路自行瀏覽指定。")
     GuideHeading("使用步驟")
     GuideBody("1. 先關閉遊戲。把要同步的遊戲或存檔放到系統檔案選擇器看得到的共享儲存空間，不要放在其他應用的專用目錄。")
     GuideBody("2. 在本頁按「選擇資料夾」，用系統選擇器授權一個遊戲庫根目錄。建議選共享的 Games 目錄，或你實際存放遊戲的上層資料夾。")
