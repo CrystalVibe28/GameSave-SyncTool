@@ -250,6 +250,12 @@ class UploadFlowTest {
         }
       }
       assertEquals(name, case.getString("expect"), direction)
+      if (name == "case-first") {
+        val before = server.latest
+        library.send(review)
+        assertEquals(name, before, server.latest)
+        assertEquals(name, before, library.dao.upload("g")?.base)
+      }
       if (direction == "download") {
         val plan = planRestore(review.scan, Source.LATEST, server.snapshot(checkNotNull(server.latest)), review)
         assertEquals(name, 1, plan.changes.size)

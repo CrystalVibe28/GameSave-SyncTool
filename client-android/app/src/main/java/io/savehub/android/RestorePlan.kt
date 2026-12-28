@@ -81,6 +81,13 @@ internal fun remoteFiles(target: Target, items: List<JSONObject>): Map<String, B
   return files
 }
 
+// 大小寫不同仍是同一個存檔。已有檔案和目錄沿用本機寫法，避免在 SAF 產生刪除再新增。
+internal fun Map<String, Blob>.forLocalPaths(local: Collection<String>): Map<String, Blob> {
+  val names = local.associateBy(::fold)
+  val paths = alignDirectories(local + keys).drop(local.size)
+  return entries.zip(paths).associate { (entry, path) -> (names[fold(path)] ?: path) to entry.value }
+}
+
 internal fun JSONObject.manifestFor(gameId: String, allowConflicted: Boolean = false): Map<String, List<JSONObject>> {
   val status = getString("status")
   require(getString("gameId") == gameId &&
@@ -107,8 +114,8 @@ fun planRestore(scan: Scan, source: Source, data: JSONObject, review: Review? = 
   require(selected.isNotEmpty()) { "此版本未包含這台裝置的任何同步目標" }
   val changes = mutableListOf<Change>()
   for (part in selected) {
-    val remote = remoteFiles(part.target, byKey[part.target.key].orEmpty())
     val local = part.entries.associateBy { it.path }
+    val remote = remoteFiles(part.target, byKey[part.target.key].orEmpty()).forLocalPaths(local.keys)
     require(part.target.directory || remote.isNotEmpty()) {
       "版本要求刪除單檔目標「${part.target.key}」，為保留綁定已停止還原"
     }

@@ -282,7 +282,7 @@ class Library(context: Context, val account: Account, private val api: Api) {
           if (body == null) {
             dao.saveUpload(state.settled(linkingIds = state.linkingIds))
             pendingCreateFile(gameId).delete()
-          } else create(state, JSONObject(body))
+          } else create(state, JSONObject(body), replay = true)
         }
         state.pendingSnapshot != null -> complete(state)
       }
@@ -310,14 +310,13 @@ class Library(context: Context, val account: Account, private val api: Api) {
   }
 
   // state 必須已記下 body 的摘要。伺服器會先依 operationId 回傳原結果，因此首次送出與重送走同一流程。
-  fun create(state: UploadState, body: JSONObject): JSONObject {
+  fun create(state: UploadState, body: JSONObject, replay: Boolean = false): JSONObject {
     val gameId = state.gameId
     val created = try {
       api.json("POST", "/games/$gameId/snapshots", body)
     } catch (e: ApiError) {
-      if (isFinal(e)) {
-        // 遊戲可能只是暫時刪除，還原後仍須確認原請求。
-        // 封存會使未完成建立請求失效，因此 game_archived 亦清除建立請求與暫存檔，避免解封後誤重送。
+      // 首次送出被封存拒絕可放棄。重送時被拒，無法證明第一次是否已成功。
+      if (isFinal(e) && !(replay && e.code == "game_archived")) {
         confirmLiveGameOrKeepPending(gameId, e)
         dao.saveUpload(state.settled(linkingIds = state.linkingIds))
         pendingCreateFile(gameId).delete()
@@ -326,8 +325,12 @@ class Library(context: Context, val account: Account, private val api: Api) {
     }
     dao.saveUpload(when (created.getString("status")) {
       "completed" -> state.settled(created.getString("snapshotId"))
-      // 保留 operationId，相同內容再次上傳時可接續缺少的檔案。
-      "pending" -> state.copy(pendingCreateDigest = null)
+      "pending" -> if (replay) {
+        // 只確認先前結果，不沿用過期的連結或清空同意。即使 fail 回應遺失也不會送出 complete。
+        val id = created.getString("snapshotId")
+        runCatching { api.json("POST", "/snapshots/$id/fail") }
+        state.settled(linkingIds = state.linkingIds)
+      } else state.copy(pendingCreateDigest = null)
       "conflicted" -> state.settled()
       "failed" -> state.settled(linkingIds = state.linkingIds)
       else -> error("無法辨識上傳狀態")
@@ -444,7 +447,7 @@ class Library(context: Context, val account: Account, private val api: Api) {
     }
   }
 
-  // 每次得知遊戲已封存就清除未完成的建立請求，之後不論由哪台裝置解封，都會重新掃描並使用新的 operationId。
+  // 封存時停止既有續傳，保留尚待查證的請求。
   internal fun saveGames(games: List<Game>) {
     dao.saveGames(games)
     for (game in games) if (game.isArchived) abandonUpload(game.id)

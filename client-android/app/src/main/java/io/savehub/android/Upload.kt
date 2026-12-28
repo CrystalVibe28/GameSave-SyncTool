@@ -21,7 +21,8 @@ data class Review(
   val remoteRemoved: Map<String, List<String>> = emptyMap(),
   val excluded: Map<String, List<JSONObject>> = emptyMap(),
   val changedPaths: List<String> = emptyList(),
-  val configChanged: Boolean = false
+  val configChanged: Boolean = false,
+  val remoteNames: Map<String, Map<String, String>> = emptyMap()
 ) {
   val willConflict get() = remoteChanges.isNotEmpty() && !downloadOnly
 
@@ -89,21 +90,27 @@ open class Upload(private val library: Library, private val api: Api, private va
     val remoteRemoved = mutableMapOf<String, List<String>>()
     val excluded = mutableMapOf<String, List<JSONObject>>()
     val changedPaths = mutableListOf<String>()
+    val remoteNames = mutableMapOf<String, Map<String, String>>()
     var changed = 0
     var localChanges = false
     val configChanged = !isConfigSettled(library.confirmedConfigVersion(game.id), game.configVersion, base)
     for (part in scan.targets) {
       val key = part.target.key
-      val ours = part.entries.associate { it.path to it.hash }
+      val ours = part.entries.associate { it.path to Blob(it.hash, it.size) }
       val rows = remote[key].orEmpty()
-      val theirs = remoteFiles(part.target, rows).mapValues { it.value.hash }
+      val covered = remoteFiles(part.target, rows)
+      val theirs = covered.forLocalPaths(ours.keys)
       // 遠端被規則排除的檔案不參與比較，上傳時原樣帶入，否則伺服器會當成刪除。
-      excluded[key] = rows.filter { it.getString("path") !in theirs }
+      excluded[key] = rows.filter { it.getString("path") !in covered }
       // 可比較的內容相同就會送出與遠端一致的清單；只剩被排除檔案的未連結目標也由伺服器直接連結。
-      if (ours == theirs) continue
+      if (ours == theirs) {
+        // 伺服器以完整路徑比對首次連結。沿用遠端拼字，避免同內容被當成不同版本。
+        remoteNames[key] = covered.keys.associateBy(::fold)
+        continue
+      }
       val localOnly = (ours.keys - theirs.keys).sorted().map { "$key/$it" }
       if (localOnly.isNotEmpty()) remoteRemoved[key] = localOnly
-      val diffs = ours.filter { (path, hash) -> theirs[path] != hash }.keys.sorted().map { "$key/$it" }
+      val diffs = ours.filter { (path, blob) -> theirs[path] != blob }.keys.sorted().map { "$key/$it" }
       changed += diffs.size
       changedPaths += diffs
       removed += (theirs.keys - ours.keys).map { "$key/$it" }
@@ -117,12 +124,12 @@ open class Upload(private val library: Library, private val api: Api, private va
         continue
       }
       val old = if (previous === remote) theirs else
-        remoteFiles(part.target, previous?.get(key).orEmpty()).mapValues { it.value.hash }
+        remoteFiles(part.target, previous?.get(key).orEmpty()).forLocalPaths(ours.keys)
       if (previous == null || old != ours) localChanges = true
       if (previous == null || old != theirs) remoteChanges += key
       // 設定版本未確認時，本機缺少或不同的遠端檔案可能從未同步過，不能當成已確認的更動去覆寫。
       // 首次連結與遠端沒有的目標已在前面處理；只新增遠端沒有的檔案不會覆寫任何內容。
-      if (configChanged && theirs.any { (path, hash) -> ours[path] != hash }) remoteChanges += key
+      if (configChanged && theirs.any { (path, blob) -> ours[path] != blob }) remoteChanges += key
     }
     val allSame = changed == 0 && removed.isEmpty()
     if (settleConfig && (!configChanged || allSame)) library.confirmConfig(game.id, game.configVersion)
@@ -132,7 +139,7 @@ open class Upload(private val library: Library, private val api: Api, private va
       (first.isEmpty() && remoteChanges.isNotEmpty() && !localChanges && !downloadWillRemove && !configChanged)
     return Review(scan.copy(game = game), removed.sorted(), changed, emptied, latest?.let(::versionOf),
       base, unlinked, first, remoteChanges, downloadOnly, remoteRemoved, excluded, changedPaths.sorted(),
-      configChanged)
+      configChanged, remoteNames)
   }
 
   // 背景同步必須傳入 settleConfig = false，只有使用者操作才能確認設定版本。
@@ -158,7 +165,9 @@ open class Upload(private val library: Library, private val api: Api, private va
     val blobs = mutableMapOf<String, Entry>()
     for (part in current.targets) {
       val carried = review.excluded[part.target.key].orEmpty()
-      val paths = alignDirectories(part.entries.map { it.path } + carried.map { it.getString("path") })
+      val names = review.remoteNames[part.target.key].orEmpty()
+      val paths = alignDirectories(part.entries.map { names[fold(it.path)] ?: it.path } +
+        carried.map { it.getString("path") })
       val entries = JSONArray()
       for ((path, entry) in paths.zip(part.entries)) {
         entries.put(JSONObject().put("path", path).put("hash", entry.hash)
