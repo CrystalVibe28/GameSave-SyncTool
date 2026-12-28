@@ -119,6 +119,21 @@ impl Device {
         self.engine.sync(&self.game).unwrap()
     }
 
+    fn choose_after_filter_change(&self, use_remote: bool) {
+        let keys = vec!["save".to_owned()];
+        let latest = self.latest();
+        let source = Source::Snapshot { id: latest.clone() };
+        let preview = self.engine.preview(&self.game, &source).unwrap();
+        for _ in 0..2 {
+            assert_eq!(self.sync(), Status::Choose { keys: keys.clone() });
+            assert_eq!(self.latest(), latest);
+        }
+        assert_eq!(
+            self.engine.choose(&self.game, &keys, use_remote, &latest, &preview.token).unwrap(),
+            Status::Synced
+        );
+    }
+
     /// 同步後應詢問是否清空 `keys`，回傳確認用的 token。
     fn confirm_empty(&self, keys: &[&str]) -> String {
         match self.sync() {
@@ -842,6 +857,20 @@ fn local_change_conflicts_with_files_added_to_an_empty_target() {
 }
 
 #[test]
+fn purged_base_cannot_be_advanced_while_waiting_for_confirmation() {
+    let Some((one, _two)) = pair() else { return };
+    let gone = Uuid::new_v4().to_string();
+    one.engine.store.set_base_id(&one.game, &gone).unwrap();
+    one.write("a", "new");
+    let latest = one.latest();
+    for _ in 0..2 {
+        assert!(matches!(one.sync(), Status::Choose { .. }));
+        assert_eq!(one.engine.store.game(&one.game).unwrap().base_id.as_deref(), Some(gone.as_str()));
+        assert_eq!(one.latest(), latest);
+    }
+}
+
+#[test]
 fn new_exclude_rule_never_deletes_files() {
     let Some((one, two)) = pair() else { return };
     one.write("log.txt", "one");
@@ -853,8 +882,8 @@ fn new_exclude_rule_never_deletes_files() {
         .unwrap();
     two.write("log.txt", "two");
     one.write("a", "2");
-    one.sync();
-    assert_eq!(two.sync(), Status::Synced);
+    one.choose_after_filter_change(false);
+    two.choose_after_filter_change(true);
     assert_eq!(
         (
             two.read("a").as_str(),
@@ -1017,7 +1046,7 @@ fn restoring_after_a_rule_is_relaxed_needs_a_new_preview() {
     one.exclude(&["*.txt"]);
     one.write("log.txt", "one");
     one.write("a", "2");
-    assert_eq!(one.sync(), Status::Synced);
+    one.choose_after_filter_change(false);
     let newest = Source::Snapshot { id: one.latest() };
     let token = one.engine.preview(&one.game, &source).unwrap().token;
     assert_eq!(one.engine.restore(&one.game, &source, &token).unwrap(), Status::Held);
@@ -1116,6 +1145,9 @@ fn shared_offline_replay() {
         }
         let latest = one.latest();
         let sent = proxy.posts(lost);
+        let paths = || proxy.posts.lock().unwrap().iter()
+            .filter(|(path, _)| path.ends_with(lost)).map(|(path, _)| path.clone()).collect::<Vec<_>>();
+        let before = paths();
         let after = case["after"].as_str().unwrap();
         one.write("a", after);
         one.restart(&user);
@@ -1134,6 +1166,7 @@ fn shared_offline_replay() {
         };
         assert_eq!(case["expect"], actual);
         assert_eq!(proxy.posts(lost)[sent.len()], *sent.last().unwrap());
+        assert_eq!(paths()[before.len()], *before.last().unwrap());
         assert_eq!(one.pending(), None);
         assert_eq!(one.read("a"), after);
     }

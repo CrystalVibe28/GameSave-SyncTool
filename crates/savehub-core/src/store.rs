@@ -244,6 +244,11 @@ impl Store {
         self.set_game(id, "base_id", Some(base.into()))
     }
 
+    pub(crate) fn forget_config_version(&self, id: &str) -> Result<()> {
+        self.db().execute("UPDATE games SET config_version = NULL WHERE id = ?", [id])?;
+        Ok(())
+    }
+
     pub fn set_config_version(&self, id: &str, version: i64) -> Result<()> {
         self.db()
             .execute("UPDATE games SET config_version = ? WHERE id = ?", params![version, id])?;

@@ -305,20 +305,33 @@ fn states(bound: &[Bound], local: &Files, remote: &Files) -> Vec<State> {
         .collect()
 }
 
-/// `settled` 為 false 時，曾被排除的檔案也會從遠端消失，無法與刪除區分，由使用者看過差異再決定。
-fn decide(states: &[State], settled: bool) -> Plan {
+/// 改過篩選規則或無從確認基準時，取代和移除都要先選邊。
+/// 只知道設定版號變動時，仍防止把錯過排除期間的檔案誤刪。
+#[derive(Clone, Copy)]
+struct Comparison {
+    settled: bool,
+    known_rules: bool,
+}
+
+fn decide(states: &[State], comparison: Comparison) -> Plan {
     let action = plan(states);
-    if !settled && let Plan::Download(keys) = &action {
-        let unsure = states.iter().filter(|s| {
-            let removes = |r| !diff(&s.local, r).removed.is_empty();
-            keys.contains(&s.key) && s.remote.as_deref().is_some_and(removes)
-        });
-        let unsure: Vec<_> = unsure.map(|s| s.key.clone()).collect();
-        if !unsure.is_empty() {
-            return Plan::Choose(unsure);
+    if comparison.settled {
+        return action;
+    }
+    let mut unsure = vec![];
+    for s in states {
+        let Some(remote) = &s.remote else { continue };
+        let changes = match &action {
+            Plan::Download(keys) if keys.contains(&s.key) => diff(&s.local, remote),
+            Plan::Upload => diff(remote, &s.local),
+            Plan::ConfirmEmpty(keys) if !keys.contains(&s.key) => diff(remote, &s.local),
+            _ => continue,
+        };
+        if (!comparison.known_rules && !changes.changed.is_empty()) || !changes.removed.is_empty() {
+            unsure.push(s.key.clone());
         }
     }
-    action
+    if unsure.is_empty() { action } else { Plan::Choose(unsure) }
 }
 
 /// 本機是否仍停留在還原後的保留狀態（`Status::Held`），`step` 與 `first_sync` 共用同一判斷。
@@ -338,9 +351,9 @@ fn is_held(bound: &[Bound], local: &Files, remote: &Files, held: &Files, settled
 }
 
 /// 開始同步後每個目標會發生的事，與 `states` 同順序。
-fn first_actions(states: &[State], settled: bool) -> Vec<FirstSyncAction> {
+fn first_actions(states: &[State], comparison: Comparison) -> Vec<FirstSyncAction> {
     let is_first_link = |s: &State| s.remote_exists && (!s.linked || s.base.is_none());
-    let plans: Vec<_> = states.iter().map(|s| decide(std::slice::from_ref(s), settled)).collect();
+    let plans: Vec<_> = states.iter().map(|s| decide(std::slice::from_ref(s), comparison)).collect();
     // 任一目標有本機變更（上傳、衝突或本機清空）時，既有目標的遠端新版不會直接下載，整款遊戲會成為衝突
     let local_changed = plans
         .iter()
@@ -719,6 +732,11 @@ impl Engine {
                 ..target.clone()
             };
             let local = local_target(row, &target)?;
+            let previous: SyncTarget = serde_json::from_str(&row.target)?;
+            if previous.include_patterns != target.include_patterns || previous.exclude_patterns != target.exclude_patterns {
+                // 預覽也會更新目標快取。先持久保存尚未確認的狀態，否則下次會看不出規則曾改過。
+                self.store.forget_config_version(game_id)?;
+            }
             // 被排除的檔案不再追蹤；之後放寬規則時當成新檔案，不會誤認為任何一邊刪除了它
             let base = row.base.as_deref().map(|b| local.covered(b));
             self.store
@@ -730,6 +748,29 @@ impl Engine {
             });
         }
         Ok(out)
+    }
+
+    fn comparison(
+        &self,
+        row: &crate::store::GameRow,
+        latest: Option<&str>,
+        settled: bool,
+        states: &[State],
+    ) -> Result<Comparison> {
+        // 只有可能直接取代或移除時才需查證舊基準。正常淘汰與 NAS 回退是不同情況。
+        if let (Some(base), Some(id)) = (row.base_id.as_deref(), latest)
+            && base != id
+            && matches!(plan(states), Plan::Download(_) | Plan::Upload | Plan::ConfirmEmpty(_))
+        {
+            match self.api.snapshot(base) {
+                Err(e) if e.code() == "snapshot_not_found" => {
+                    return Ok(Comparison { settled: false, known_rules: false });
+                }
+                Err(e) => return Err(e),
+                Ok(_) => {}
+            }
+        }
+        Ok(Comparison { settled, known_rules: row.config_version.is_some() })
     }
 
     fn sync_locked(&self, game_id: &str, confirm_empty: Option<&str>, force_repair: bool) -> Result<Status> {
@@ -903,8 +944,10 @@ impl Engine {
         }
 
         let states = states(&bound, &local, &remote);
-        let action = decide(&states, settled);
+        let comparison = self.comparison(&row, latest, settled, &states)?;
+        let action = decide(&states, comparison);
         if !settled
+            && !matches!(action, Plan::Choose(_))
             && states.iter().all(|s| match (&s.base, &s.remote) {
                 (Some(base), Some(remote)) => same(base, remote),
                 (None, Some(_)) => false,
@@ -925,7 +968,8 @@ impl Engine {
         }
 
         // 遠端版本較新但本裝置的目標都沒變：依據的內容相同，可以推進 base
-        if let Some(id) = latest
+        if !matches!(action, Plan::Choose(_))
+            && let Some(id) = latest
             && row.base_id.as_deref() != Some(id)
             && advances(&bound, &remote, &HashSet::new())
         {
@@ -1406,6 +1450,7 @@ impl Engine {
             None => Files::new(),
             Some(id) => self.api.snapshot(id)?.files(),
         };
+        let row = self.store.game(game_id)?;
         let settled = row.config_version == Some(game.config_version);
         let held = row
             .held
@@ -1414,7 +1459,8 @@ impl Engine {
         let actions = if held {
             vec![FirstSyncAction::None; bound.len()]
         } else {
-            first_actions(&states(&bound, &local, &remote), settled)
+            let states = states(&bound, &local, &remote);
+            first_actions(&states, self.comparison(&row, latest, settled, &states)?)
         };
         let mut target_meta: Vec<_> = bound
             .iter()
@@ -1515,8 +1561,19 @@ impl Engine {
             }
             let snapshot = owned(game_id, self.api.snapshot(snapshot_id)?)?;
             let (bound, local) = self.confirmed(game_id, seen)?;
-            let local = use_remote.then_some(&local);
-            self.take(game_id, &bound, keys, &snapshot.files(), Some(snapshot_id), local)
+            let game = self.api.game(game_id)?;
+            if game.latest.as_ref().map(|s| s.id.as_str()) != Some(snapshot_id) {
+                return Err(Error::Invalid("遠端版本已變更，請重新比對".into()));
+            }
+            let remote = snapshot.files();
+            let confirmed_all = states(&bound, &local, &remote).iter().all(|s| {
+                keys.contains(&s.key) || s.local.is_empty() || s.remote.as_ref().is_none_or(|r| same(&s.local, r))
+            });
+            self.take(game_id, &bound, keys, &remote, Some(snapshot_id), use_remote.then_some(&local))?;
+            if confirmed_all {
+                self.store.set_config_version(game_id, game.config_version)?;
+            }
+            Ok(())
         })
     }
 
@@ -1962,6 +2019,18 @@ mod tests {
     }
 
     #[test]
+    fn confirming_empty_cannot_authorize_another_replacement() {
+        let states: Vec<_> = [("cleared", vec![]), ("edited", vec![file("a", "2")])]
+            .into_iter()
+            .map(|(key, local)| State {
+                key: key.to_owned(), local, base: Some(vec![file("a", "1")]),
+                remote: Some(vec![file("a", "1")]), remote_exists: true, linked: true,
+            }).collect();
+        let unknown = Comparison { settled: false, known_rules: false };
+        assert_eq!(decide(&states, unknown), Plan::Choose(vec!["edited".into()]));
+    }
+
+    #[test]
     fn shared_sync_decisions() {
         let cases: Value = serde_json::from_str(include_str!("../../../tests/save-safety/sync.json")).unwrap();
         for case in cases["compare"].as_array().unwrap() {
@@ -1980,7 +2049,8 @@ mod tests {
             }
             let local = [("save".into(), b.target.covered(&entries(&case["local"])))].into();
             let remote = [("save".into(), entries(&case["remote"]))].into();
-            let decision = decide(&states(&[b], &local, &remote), case["configChanged"] != true);
+            let settled = case["configChanged"] != true;
+            let decision = decide(&states(&[b], &local, &remote), Comparison { settled, known_rules: settled });
             let actual = match decision {
                 Plan::UpToDate => "synced",
                 Plan::Adopt(_) => "adopt",
@@ -2153,7 +2223,7 @@ mod tests {
                 vec![Download, Upload],
             ),
         ] {
-            assert_eq!(first_actions(&states, true), want);
+            assert_eq!(first_actions(&states, Comparison { settled: true, known_rules: true }), want);
         }
     }
 
