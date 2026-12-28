@@ -64,8 +64,6 @@ struct TargetKind {
 #[derive(Deserialize)]
 struct BackupTargets {
     dir: PathBuf,
-    #[serde(default)]
-    kind: Option<Kind>,
 }
 
 /// 以唯讀方式檢查既有資料庫。路徑不存在回 [`ReadOnlyInspect::Missing`]。
@@ -105,6 +103,14 @@ pub fn inspect_readonly(db_path: &Path) -> Result<ReadOnlyInspect> {
         if after.wal_has_content() {
             return read_with_wal(db_path, &after);
         }
+        // 重讀前重取 metadata；仍無法確認一致就拒絕，不改用較寬鬆的開啟方式。
+        let retry_meta = match fs::symlink_metadata(db_path) {
+            Ok(meta) if meta.file_type().is_symlink() || !meta.is_file() => {
+                return Ok(ReadOnlyInspect::Unreadable);
+            }
+            Ok(meta) => meta,
+            Err(_) => return Ok(ReadOnlyInspect::Unreadable),
+        };
         let second = match read_snapshot(db_path, true) {
             Ok(snapshot) => snapshot,
             Err(_) => return Ok(ReadOnlyInspect::Unreadable),
@@ -113,7 +119,7 @@ pub fn inspect_readonly(db_path: &Path) -> Result<ReadOnlyInspect> {
             Ok(state) => state,
             Err(_) => return Ok(ReadOnlyInspect::Unreadable),
         };
-        if sidecar_created(&before, &again) || again.wal_has_content() || db_changed(&db_meta, db_path) {
+        if sidecar_created(&before, &again) || again.wal_has_content() || db_changed(&retry_meta, db_path) {
             return Ok(ReadOnlyInspect::Unreadable);
         }
         return Ok(ReadOnlyInspect::Ready(second));
@@ -165,10 +171,11 @@ fn sqlite_file_uri(path: &Path, immutable: bool) -> Result<String> {
     let text = abs
         .to_str()
         .ok_or_else(|| Error::Invalid("資料庫路徑不是 UTF-8，無法組成 SQLite URI".into()))?;
+    let normalized = sqlite_uri_path(text);
     let mut uri = String::from("file:");
-    for byte in text.as_bytes() {
+    for byte in normalized.as_bytes() {
         match byte {
-            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'.' | b'_' | b'~' | b'/' => {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'.' | b'_' | b'~' | b'/' | b':' => {
                 uri.push(*byte as char);
             }
             _ => uri.push_str(&format!("%{byte:02X}")),
@@ -179,6 +186,23 @@ fn sqlite_file_uri(path: &Path, immutable: bool) -> Result<String> {
         uri.push_str("&immutable=1");
     }
     Ok(uri)
+}
+
+/// SQLite URI：Windows 把 `\` 轉成 `/`，磁碟代號路徑補成 `/C:/...`。
+fn sqlite_uri_path(path: &str) -> String {
+    #[cfg(windows)]
+    {
+        let mut text = path.replace('\\', "/");
+        let bytes = text.as_bytes();
+        if bytes.len() >= 2 && bytes[1] == b':' && bytes[0].is_ascii_alphabetic() && !text.starts_with('/') {
+            text.insert(0, '/');
+        }
+        text
+    }
+    #[cfg(not(windows))]
+    {
+        path.to_string()
+    }
 }
 
 #[derive(Clone, Copy)]
