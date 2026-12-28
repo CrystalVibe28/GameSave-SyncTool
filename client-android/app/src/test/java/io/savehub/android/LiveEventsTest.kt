@@ -33,6 +33,8 @@ class LiveEventsTest {
       cancelled = true
     }
 
+    fun open() = listener.onOpen(this, Response.Builder().request(request)
+      .protocol(Protocol.HTTP_1_1).code(101).message("switching").build())
     fun message() = listener.onMessage(this, """{"type":"resync"}""")
     fun closing(code: Int) = listener.onClosing(this, code, "")
     fun refuse(code: Int) = listener.onFailure(this, IOException(), Response.Builder().request(request)
@@ -111,6 +113,16 @@ class LiveEventsTest {
       sockets[0].refuse(404)
       delay(2_000)
       assertEquals(1, sockets.size)
+    }
+  }
+
+  @Test
+  fun successfulOpenResetsBackoffWithoutWaitingForAHint() {
+    follow("https://open.example.com") {
+      until { sockets.size == 1 }
+      sockets[0].open()
+      sockets[0].closing(1001)
+      until { sockets.size == 2 }
     }
   }
 

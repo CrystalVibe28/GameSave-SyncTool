@@ -1,7 +1,5 @@
 package io.savehub.android
 
-import android.content.Context
-import android.content.Intent
 import android.os.Build
 import android.os.Bundle
 import android.provider.DocumentsContract
@@ -13,7 +11,6 @@ import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts.CreateDocument
-import androidx.activity.result.contract.ActivityResultContracts.OpenDocumentTree
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.foundation.layout.*
@@ -67,24 +64,6 @@ class MainActivity : ComponentActivity() {
       )
       MaterialTheme(colorScheme = colors) { SaveHub(model) }
     }
-  }
-}
-
-private class PickLibraryTree : OpenDocumentTree() {
-  override fun createIntent(context: Context, input: Uri?): Intent {
-    val initial = input?.let {
-      runCatching {
-        if (DocumentsContract.isTreeUri(it)) {
-          DocumentsContract.buildDocumentUriUsingTree(it, DocumentsContract.getTreeDocumentId(it))
-        } else it
-      }.getOrDefault(it)
-    }
-    return super.createIntent(context, initial).addFlags(
-      Intent.FLAG_GRANT_READ_URI_PERMISSION or
-        Intent.FLAG_GRANT_WRITE_URI_PERMISSION or
-        Intent.FLAG_GRANT_PERSISTABLE_URI_PERMISSION or
-        Intent.FLAG_GRANT_PREFIX_URI_PERMISSION
-    )
   }
 }
 
@@ -489,8 +468,11 @@ private fun GameDetail(model: SaveHubModel, state: Screen, game: Game, pickRoot:
     text = {
       Column(verticalArrangement = spacing) {
         Text("所有裝置都會停止同步這款遊戲，直到解封為止。歷史版本會全部保留，本機存檔不會變更。")
-        if (game.id in state.pendingUploadGameIds) {
-          Text("尚未完成的上傳會作廢，解封後需重新掃描並上傳。", color = MaterialTheme.colorScheme.error)
+        if (game.id in state.pendingConfirmGameIds) {
+          Text("結果尚未確認的上傳會保留，解封後會先確認原結果，不會當成未送出。", color = MaterialTheme.colorScheme.error)
+        }
+        if (game.id in state.resumableUploadGameIds) {
+          Text("尚未完成的分段續傳會中斷；解封後可用相同內容接續，不必當成待確認結果。", color = MaterialTheme.colorScheme.error)
         }
       }
     },
@@ -509,6 +491,8 @@ private fun GameDetail(model: SaveHubModel, state: Screen, game: Game, pickRoot:
     TargetRulesDialog(
       target = target,
       hasPendingUpload = game.id in state.pendingUploadGameIds,
+      awaitingConfirm = game.id in state.pendingConfirmGameIds,
+      resumableUpload = game.id in state.resumableUploadGameIds,
       onDismiss = { editingTarget = null },
       onSave = { includes, excludes ->
         editingTarget = null

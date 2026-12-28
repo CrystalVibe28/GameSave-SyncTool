@@ -259,10 +259,12 @@ class Library(context: Context, val account: Account, private val api: Api) {
   }
 
   // 只有伺服器明確拒絕才代表請求未生效；代理或驗證錯誤時原請求可能已成功。
+  // quota_exceeded 可能發生在首次建立或重送：前者伺服器未建版本，後者原請求仍可能已成功，一律保留待確認紀錄。
   private fun isFinal(e: ApiError) = e.status == 413 ||
-    (e.status in 400..499 && e.status !in setOf(401, 408, 429) && e.code.isNotEmpty())
+    (e.status in 400..499 && e.status !in setOf(401, 408, 429) && e.code.isNotEmpty() && e.code != "quota_exceeded")
 
   // 封存期間伺服器一律先回 game_archived，連已有結果的請求也不例外，因此不能當成原請求未生效。
+  // 配額超額同樣不可當成 complete 已失敗，否則會誤棄結果不明的版本。
   private fun outcomeKnown(e: ApiError) = isFinal(e) && e.code != "game_archived"
 
   // 回應遺失時，在下次比對、下載或改綁前重送同一請求以取得原結果，避免和自己的版本衝突。

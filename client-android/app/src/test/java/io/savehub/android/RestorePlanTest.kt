@@ -217,4 +217,9 @@ class RestorePlanTest {
     val hash = text.sha256()
     return Blob(hash, text.toByteArray().size.toLong())
   }
+
+  @Test
+  fun instantOfAcceptsOffsetTimestampsUsedByCatalogAndSettings() {
+    assertEquals(instantOf("2026-01-02T00:00:00Z"), instantOf("2026-01-02T08:00:00+08:00"))
+  }
 }

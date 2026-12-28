@@ -454,4 +454,87 @@ class LibraryStorageTest {
       db.close()
     }
   }
+
+  @Test
+  fun backgroundSyncStateAndNoticesNeverLeakAcrossLogoutOrAccountSwitch() {
+    val accountB = account.copy(userId = "u2")
+    val notices = mutableListOf<List<String>>()
+    var cleared = 0
+    var cancelled = 0
+    val schedule = BackgroundSync(
+      context = app,
+      enqueueWork = { _, _ -> },
+      cancelWork = { cancelled++ },
+      onAttention = { notices += it },
+      onClearAttention = { cleared++ }
+    )
+
+    schedule.enable(account, unmetered = true, charging = false)
+    assertTrue(schedule.finish(account.scope, listOf("GameA：衝突"), retrying = true))
+    assertEquals(1, notices.size)
+    assertEquals("GameA：衝突", schedule.state().attention)
+
+    // 登出後，原本正在結束的背景作業不可再回寫舊帳號狀態或送出通知。
+    schedule.disable()
+    val noticesAfterDisable = notices.size
+    assertFalse(schedule.finish(account.scope, listOf("GameA：遲到通知"), retrying = true))
+    assertFalse(schedule.disableFor(account.scope, "登入已失效"))
+    assertEquals(noticesAfterDisable, notices.size)
+    assertEquals("", schedule.state().attention)
+    assertNull(schedule.state().lastRun)
+    assertFalse(schedule.state().retrying)
+
+    // 切換帳號登入並啟用背景同步時，不繼承前帳號殘留狀態，也不受前帳號過期作業影響。
+    schedule.keepOnly(accountB)
+    schedule.enable(accountB, unmetered = false, charging = true)
+    assertFalse(schedule.finish(account.scope, listOf("GameA：跨帳號"), retrying = true))
+    assertFalse(schedule.disableFor(account.scope, "前帳號失效"))
+    assertTrue(schedule.state().enabled)
+    assertEquals(accountB.scope, schedule.scope)
+    assertEquals("", schedule.state().attention)
+    assertNull(schedule.state().lastRun)
+    assertFalse(schedule.state().retrying)
+    assertEquals(noticesAfterDisable, notices.size)
+    assertTrue(cancelled >= 1 && cleared >= 2)
+  }
+
+  @Test
+  fun quotaExceededKeepsPendingCreateAndCompleteResults() {
+    val server = object : Api(SessionStore(app)) {
+      override fun json(method: String, path: String, body: JSONObject?): JSONObject =
+        throw ApiError(403, "quota_exceeded", "超過配額")
+    }
+    withLibrary(server) {
+      it.saveGames(listOf(game))
+      val body = JSONObject("""{"operationId":"op","configVersion":1,"baseSnapshotId":"v1","targets":[]}""")
+      val digest = it.savePendingCreate("g1", body.toString())
+      val creating = UploadState("g1", base = "v1", operation = "op", digest = "d", pendingCreateDigest = digest)
+      it.dao.saveUpload(creating)
+      val request = File(it.gameDirectory("g1"), "pending-create.json")
+      assertEquals("quota_exceeded", assertThrows(ApiError::class.java) { it.create(creating, body) }.code)
+      assertEquals(creating, it.dao.upload("g1"))
+      assertTrue(request.isFile)
+
+      val completing = UploadState("g1", base = "v1", operation = "op", digest = "d", pendingSnapshot = "v2")
+      it.dao.saveUpload(completing)
+      assertEquals("quota_exceeded", assertThrows(ApiError::class.java) { it.complete(completing) }.code)
+      assertEquals(completing, it.dao.upload("g1"))
+    }
+  }
+
+  @Test
+  fun quotaPauseIsStoredPerAccountAndGame() {
+    val pause = QuotaPause(app)
+    pause.pause(account.scope, "g1", "fp-a")
+    pause.pause(account.scope, "g2", "fp-b")
+    pause.pause(account.copy(userId = "u2").scope, "g1", "fp-other")
+    assertEquals("fp-a", pause.stored(account.scope, "g1"))
+    assertTrue(pause.paused(account.scope, "g2"))
+    pause.clear(account.scope, "g1")
+    assertFalse(pause.paused(account.scope, "g1"))
+    assertEquals("fp-b", pause.stored(account.scope, "g2"))
+    pause.clearAccount(account.scope)
+    assertFalse(pause.paused(account.scope, "g2"))
+    assertEquals("fp-other", pause.stored(account.copy(userId = "u2").scope, "g1"))
+  }
 }

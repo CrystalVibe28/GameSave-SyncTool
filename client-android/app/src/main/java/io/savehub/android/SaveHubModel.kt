@@ -54,6 +54,8 @@ data class Screen(
   val serverSettings: ServerSettingsState? = null,
   val gameSettings: GameSettingsState? = null,
   val pendingUploadGameIds: Set<String> = emptySet(),
+  val pendingConfirmGameIds: Set<String> = emptySet(),
+  val resumableUploadGameIds: Set<String> = emptySet(),
   val sessionExpired: Boolean = false,
   val backupLimit: Int = DEFAULT_BACKUP_LIMIT
 )
@@ -121,7 +123,9 @@ class SaveHubModel(application: Application) : AndroidViewModel(application) {
             val pendingUploads = if (result.account != null) currentPendingUploadIds() else emptySet()
             result.copy(
               storage = if (result.account != null) result.storage ?: lastStorage else null,
-              pendingUploadGameIds = pendingUploads
+              pendingUploadGameIds = pendingUploads,
+              pendingConfirmGameIds = if (result.account != null) currentPendingConfirmIds() else emptySet(),
+              resumableUploadGameIds = if (result.account != null) currentResumableUploadIds() else emptySet()
             )
           } catch (cancelled: CancellationException) {
             throw cancelled
@@ -136,6 +140,12 @@ class SaveHubModel(application: Application) : AndroidViewModel(application) {
               message = explain(e),
               storage = if (fallback.account != null) fallback.storage ?: lastStorage else null,
               pendingUploadGameIds = pendingUploads,
+              pendingConfirmGameIds = if (fallback.account != null) {
+                runCatching { currentPendingConfirmIds() }.getOrDefault(fallback.pendingConfirmGameIds)
+              } else emptySet(),
+              resumableUploadGameIds = if (fallback.account != null) {
+                runCatching { currentResumableUploadIds() }.getOrDefault(fallback.resumableUploadGameIds)
+              } else emptySet(),
               sessionExpired = isSessionExpiredError(e)
             )
           }
@@ -163,6 +173,22 @@ class SaveHubModel(application: Application) : AndroidViewModel(application) {
         try {
           followEvents({ withContext(Dispatchers.IO) { operations.withLock { api.events() } } }, ::reread)
         } catch (e: ApiError) {
+          // 忙碌中的 401 可能只是換發競態；等目前操作結束後再確認，避免前景重讀永久停擺。
+          if (e.status == 401 && screen.busy != null) {
+            while (screen.busy != null) delay(500)
+            try {
+              reread()
+              if (followed == account && foreground) {
+                followEvents({ withContext(Dispatchers.IO) { operations.withLock { api.events() } } }, ::reread)
+              }
+              return@launch
+            } catch (retry: ApiError) {
+              if (screen.busy == null) {
+                screen = screen.copy(message = explain(retry), sessionExpired = isSessionExpiredError(retry))
+              }
+              return@launch
+            }
+          }
           if (screen.busy == null) screen = screen.copy(message = explain(e), sessionExpired = isSessionExpiredError(e))
         }
       }
@@ -175,7 +201,12 @@ class SaveHubModel(application: Application) : AndroidViewModel(application) {
       while (screen.busy != null) delay(500)
       background = schedule.state()
       val before = screen
-      val updated = withContext(Dispatchers.IO) { operations.withLock { fetch(before) } } ?: return
+      val updated = try {
+        withContext(Dispatchers.IO) { operations.withLock { fetch(before) } } ?: return
+      } catch (e: ApiError) {
+        if (e.status == 401 && screen.busy != null) continue
+        throw e
+      }
       // 期間若有操作或切換畫面就捨棄結果重來，避免舊資料蓋過新畫面。
       if (screen === before) {
         screen = updated
@@ -271,6 +302,7 @@ class SaveHubModel(application: Application) : AndroidViewModel(application) {
 
   private fun connect(account: Account): Screen {
     schedule.keepOnly(account)
+    failures.clear()
     library?.close()
     lastStorage = null
     library = Library(getApplication(), account, api)
@@ -339,6 +371,7 @@ class SaveHubModel(application: Application) : AndroidViewModel(application) {
 
   // 登出後不留下匯出暫存與離線歷史。必須在清除登入資訊前呼叫，程序若中途被終止才不會留下已登出帳號的資料。綁定、同步基準與本機備份仍保留，同一帳號在這台裝置重新登入後可繼續使用。
   private fun leaveLibrary(): String? {
+    failures.clear()
     snapshotExporter.cleanupAll()
     val failure = runCatching { current.clearHistoryCache() }.exceptionOrNull()
     current.close()
@@ -446,9 +479,13 @@ class SaveHubModel(application: Application) : AndroidViewModel(application) {
   }
 
   fun upload(review: Review) = action("複查並上傳存檔", transfer = true) {
+    val pause = QuotaPause(getApplication())
+    val fingerprint = quotaFingerprint(review.scan, review.previousBase)
     try {
       uploader().submit(review)
+      pause.clear(current.account.scope, review.scan.game.id)
     } catch (e: ApiError) {
+      if (isQuotaExceeded(e)) pause.pause(current.account.scope, review.scan.game.id, fingerprint)
       if (e.code != "snapshot_conflict" && e.code != "conflict_open") throw e
       return@action conflictList(review.scan.game.id, e.message)
     }
@@ -731,6 +768,16 @@ class SaveHubModel(application: Application) : AndroidViewModel(application) {
         state != null && (state.operation != null || state.pendingSnapshot != null || state.pendingCreateDigest != null)
       }
     }.toSet()
+  }
+
+  private fun currentPendingConfirmIds(): Set<String> {
+    val lib = library ?: return emptySet()
+    return lib.dao.games().mapNotNull { game -> game.id.takeIf { lib.dao.upload(game.id)?.awaitingConfirm() == true } }.toSet()
+  }
+
+  private fun currentResumableUploadIds(): Set<String> {
+    val lib = library ?: return emptySet()
+    return lib.dao.games().mapNotNull { game -> game.id.takeIf { lib.dao.upload(game.id)?.resumableUpload() == true } }.toSet()
   }
 
   private fun pendingUploadGames(): List<String> =
