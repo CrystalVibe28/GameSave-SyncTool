@@ -19,6 +19,8 @@ Release 附上未做 Authenticode 簽章的 Windows 安裝檔、debug 簽章的 
 
 以下各節是本機與 Forgejo 手動封裝的說明。
 
+GitHub Actions（`.github/workflows/`）涵蓋 PR、推送 `master` 與 `v*` tag；本文件只描述其設定與預定產物，不聲稱已在 GitHub runner 實測或已建立任何 Release。
+
 Forgejo 目前沒有 runner，下列 Forgejo 流程尚未驗證。
 
 不要把未跑過的 workflow 或本機指令寫成已產出安裝包。Forgejo 手動 workflow 若成功，產物只會留在 Forgejo 站內 artifact，供該次執行取回。
@@ -46,7 +48,7 @@ node .forgejo/scripts/check-version.mjs
 EXPECTED_VERSION=0.0.1 node .forgejo/scripts/check-version.mjs
 ```
 
-只跑測試的 `e2e.yml` 與只檢查設定的 `compose.yml` 不核對版本，其餘 workflow 都會執行同一份核對腳本，見 [CI 維護](ci.md)。
+GitHub 的 `ci.yml` 與 `release.yml`，以及 Forgejo 除只跑測試的 `e2e.yml`、只檢查設定的 `compose.yml` 外的 workflow，都會執行同一份核對腳本。GitHub 的 `desktop.yml` 與 `android.yml` 不單獨核對版本（由 `release.yml` 的 `version` job 先核對），見 [CI 維護](ci.md)。
 
 ### 鎖檔更新
 
@@ -88,7 +90,7 @@ npm run tauri build
 
 預期輸出目錄為 `client-desktop/src-tauri/target/release/bundle/nsis/`。實際檔名與能否成功產出，需在 Windows 上建置後才能確認。
 
-有 Windows runner 時，可手動觸發 `package.yml` 的 `windows-nsis` job，從站內 artifact `savehub-windows-nsis` 取回輸出。目前沒有 Windows runner。`desktop.yml` 只做前端建置與 `cargo test`，不產生 NSIS。Linux 開發環境不能當成 Windows 安裝檔的建置機。
+Forgejo 有 Windows runner 時，可手動觸發 Forgejo `package.yml` 的 `windows-nsis` job，從 Forgejo 站內 artifact `savehub-windows-nsis` 取回輸出（目前沒有 Forgejo runner）。GitHub 的 [`.github/workflows/desktop.yml`](../.github/workflows/desktop.yml) 則在 `windows-latest` 執行測試並建置 NSIS，於相關路徑的 PR、推送 `master`、手動觸發及 `release.yml` 呼叫時上傳 GitHub Actions artifact；Forgejo 的 `desktop.yml` 只做前端建置與 `cargo test`，不產生 NSIS。GitHub `desktop.yml` 與 `release.yml` 產出的安裝檔皆未啟用選用簽章更新（無 `.sig`／`latest.json`）。Linux 開發環境不能當成 Windows 安裝檔的建置機。
 
 Refresh token 使用 Windows 認證管理員；這與安裝檔或更新器簽章無關。目前沒有 Windows Authenticode 程式碼簽章設定。
 
@@ -124,7 +126,7 @@ npx tauri signer generate -w <私鑰儲存路徑>
 
 #### 2. 透過手動 workflow 產出簽章更新產物
 
-在具備 Windows runner 且已配置上述 secrets 後，手動觸發 `package.yml` 並填入以下輸入：
+以下 workflow 步驟只適用於 Forgejo `package.yml`（含 `enable_windows_updater` 輸入）；GitHub Actions 的 `desktop.yml` 與 `release.yml` 不提供此開關。在具備 Forgejo Windows runner 且已配置上述 secrets 後，手動觸發 Forgejo `package.yml` 並填入以下輸入：
 
 - `release_version`（選填）：須與 `VERSION` 一致，避免版本錯置。
 - `enable_windows_updater`：設為 `true`（預設為 `false`）。
@@ -164,7 +166,7 @@ cd client-android
 
 需要 JDK 17、Gradle Wrapper 8.11.1、Android SDK 35。debug APK 僅供自行側載測試，不是已簽章的正式發行檔。
 
-`android.yml` 與 `package.yml` 的 Android job 使用 Node 容器，並明確安裝 JDK 17 與 Android SDK 35，以配合 checkout 與 `jvmToolchain(17)`。有 runner 時，debug APK 會上傳成站內 artifact `savehub-android-debug`。沒有 runner 時不會產生 APK。
+Forgejo 的 `android.yml` 與 `package.yml` 的 Android job 使用 Node 容器，並明確安裝 JDK 17 與 Android SDK 35，以配合 checkout 與 `jvmToolchain(17)`。有 Forgejo runner 時，debug APK 會上傳成 Forgejo 站內 artifact `savehub-android-debug`，沒有 runner 時不會產生 APK。GitHub 的 `android.yml` 則在 `ubuntu-latest` 以 JDK 17 組裝並測試 debug APK，上傳 GitHub Actions artifact `savehub-android-debug`；兩者都只有 debug 簽章，不是 release 簽章 APK。
 
 之後若要做 release 簽章：
 
