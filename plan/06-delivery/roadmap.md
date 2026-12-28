@@ -88,3 +88,11 @@
 - 安裝包與自動更新（程式碼已合入 `master`：GitHub Actions `ci.yml`／`desktop.yml`／`android.yml` 於 PR 與推送 `master` 測試建置，推送 `v*` tag 由 `release.yml` 測試建置後發布 GitHub Release，手動觸發 `release.yml` 只演練不發布；Forgejo `package.yml` 僅手動產生站內 artifact；Windows 選用簽章更新只在 Forgejo 或本機建置且預設停用，GitHub Release 不含 `.sig`／`latest.json` 或 Authenticode 簽章，Android 產物皆為 debug APK。此處僅確認原始碼與設定存在，不聲稱已在 runner 實測或已建立 Release，見 [發行與封裝](../../docs/release.md)）。
 - 交付追蹤與驗收對照：實作入口與待驗收項目見 [實作 Backlog](implementation-backlog.md) Milestone 9；驗收準則見 [測試與驗收](testing-acceptance.md)（含 Server 版本管理與配額、各端 WebSocket 輪詢 fallback、Linux CLI／Daemon、Android 背景條件、NAS 巡檢與告警、封裝與發行驗收），撰寫時均未執行，不代表驗收通過。
 - Winlator／mtool 依引擎建議路徑：原始碼已實作，介面見 [Android 客戶端計劃](../03-platforms/client-android.md#依引擎建議路徑) 與 [Android 自架遊戲清單介面](../../docs/android-game-catalog.md)，驗收準則見 [測試與驗收](testing-acceptance.md)「Android Tests」（驗收尚未執行）。
+
+## 後續提案：跨裝置存檔安全與操作體驗
+
+- **P0** 先統一跨端同步決策，保護遊玩中與離線進度，處理版本回退、還原保留及中斷復原，再補 Android 離線備份匯入／匯出與 Windows 備份遷移。
+- **P1** 改善首次設定、選版、危險操作與通知，減少重複掃描和備份寫入，完成實機與升級驗收。
+- 遊戲本體儲存與下載暫緩。既有遊戲規則清單維持原範圍。
+
+詳見[設計提案](save-safety.md)、[實作順序](implementation-backlog.md#存檔安全與操作體驗)與[驗收案例](testing-acceptance.md#存檔安全與操作體驗)。本節尚未實作或驗收。

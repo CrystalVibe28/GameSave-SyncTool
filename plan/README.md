@@ -52,6 +52,7 @@ SaveHub 是一套面向 Windows、Android 與 Linux 的個人自架遊戲存檔�
 - [部署規劃](05-production/deployment.md)
 - [觀測性與營運](05-production/observability-operations.md)
 - [RoadMap](06-delivery/roadmap.md)
+- [跨裝置存檔安全、本機備份與操作體驗（提案）](06-delivery/save-safety.md)
 - [實作 Backlog](06-delivery/implementation-backlog.md)
 - [測試與驗收](06-delivery/testing-acceptance.md)
 - [Repo、CI 與工作流程](06-delivery/repo-ci-workflow.md)
