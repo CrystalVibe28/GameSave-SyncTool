@@ -1,0 +1,221 @@
+/* 遊戲規則清單；顏色沿用 style.css 的變數 */
+
+.catalog-view {
+  display: grid;
+  gap: 20px;
+}
+
+.catalog-banner {
+  display: grid;
+  gap: 10px;
+  padding: 14px 18px;
+  background: var(--panel);
+  border: 1px solid var(--line);
+  border-radius: 6px;
+}
+
+.catalog-banner.warn {
+  background: var(--gold-wash);
+  border-color: var(--gold);
+}
+
+.catalog-banner-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+}
+
+.catalog-meta-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px 12px;
+  font-size: 13px;
+}
+
+.catalog-tabs {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  border-bottom: 1px solid var(--line);
+  padding-bottom: 10px;
+}
+
+.catalog-tabs button[aria-pressed="true"] {
+  background: var(--blue);
+  border-color: var(--blue);
+  color: var(--on-blue);
+}
+
+.catalog-card {
+  display: grid;
+  gap: 10px;
+  padding: 14px 16px;
+  background: var(--panel);
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  overflow-wrap: anywhere;
+}
+
+.catalog-card.candidate {
+  border-left: 4px solid var(--gold);
+}
+
+.catalog-card.danger {
+  border-color: var(--red);
+}
+
+.catalog-card-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 8px 12px;
+}
+
+.catalog-badge {
+  display: inline-block;
+  font-size: 12px;
+  font-weight: 600;
+  padding: 1px 8px;
+  border-radius: 3px;
+  border: 1px solid var(--line);
+  background: var(--ground);
+}
+
+.catalog-badge.pending {
+  background: var(--gold-wash);
+  border-color: var(--gold);
+}
+
+.catalog-badge.approved {
+  border-color: var(--blue);
+  color: var(--blue);
+}
+
+.catalog-badge.rejected {
+  border-color: var(--red);
+  color: var(--red);
+}
+
+.catalog-search-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px 12px;
+}
+
+.catalog-search-bar input[type="search"] {
+  flex: 1 1 260px;
+}
+
+.catalog-list {
+  display: grid;
+  gap: 12px;
+}
+
+.catalog-sub-list {
+  display: grid;
+  gap: 8px;
+  padding-left: 12px;
+  border-left: 2px solid var(--line);
+}
+
+.catalog-profile-row {
+  display: grid;
+  gap: 6px;
+  padding: 10px 12px;
+  background: var(--ground);
+  border-radius: 4px;
+}
+
+.catalog-root-chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.catalog-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 2px 8px;
+  font-size: 13px;
+  background: var(--ground);
+  border: 1px solid var(--line);
+  border-radius: 4px;
+  overflow-wrap: anywhere;
+}
+
+.catalog-chip button {
+  padding: 0 6px;
+  font-size: 12px;
+}
+
+.catalog-dialog {
+  width: min(760px, calc(100vw - 40px));
+}
+
+.catalog-grid-2 {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));
+  gap: 10px 14px;
+}
+
+.catalog-draft-target {
+  display: grid;
+  gap: 8px;
+  padding: 12px;
+  background: var(--panel);
+  border: 1px solid var(--line);
+  border-radius: 4px;
+}
+
+.catalog-draft-target.has-error {
+  border-color: var(--red);
+}
+
+.catalog-code {
+  margin: 0;
+  padding: 10px 12px;
+  max-height: 260px;
+  overflow: auto;
+  background: var(--panel);
+  border: 1px solid var(--line);
+  border-radius: 4px;
+  font: 13px/1.5 ui-monospace, "Cascadia Mono", Consolas, monospace;
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+
+.catalog-checks {
+  display: grid;
+  gap: 4px;
+  padding-left: 18px;
+  list-style: disc;
+  font-size: 13px;
+}
+
+.catalog-form-block {
+  display: grid;
+  gap: 12px;
+  padding: 12px;
+  background: var(--ground);
+  border: 1px solid var(--line);
+  border-radius: 6px;
+}
+
+.catalog-inline-radios {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 12px 18px;
+  align-items: center;
+}
+
+.catalog-inline-radios label {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}

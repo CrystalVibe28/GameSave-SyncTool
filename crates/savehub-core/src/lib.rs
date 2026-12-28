@@ -1,6 +1,7 @@
 pub mod api;
 pub mod backup_restore;
 pub mod catalog;
+pub mod catalog_client;
 pub mod confirmation;
 pub mod detection;
 pub mod engine;

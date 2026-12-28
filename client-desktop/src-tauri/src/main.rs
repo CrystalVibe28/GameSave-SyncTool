@@ -1,6 +1,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod auto_sync;
+mod catalog_ui;
 mod diagnostics;
 mod secrets;
 mod updater;
@@ -13,7 +14,7 @@ use std::time::Instant;
 
 use savehub_core::Error;
 use savehub_core::api::{Api, Game, Retention, SyncTarget};
-use savehub_core::engine::{ConflictView, Engine, FileSource, Preview, Source, Status};
+use savehub_core::engine::{ConflictView, Engine, FileSource, FirstSync, Preview, Source, Status};
 use savehub_core::manifest::Files;
 use savehub_core::scanner::Kind;
 use savehub_core::store::{Backup, Store};
@@ -33,10 +34,11 @@ use auto_sync::{
 /// 開機自動啟動時帶入的參數，只留在通知區而不開視窗。
 const HIDDEN: &str = "--hidden";
 
-struct App {
-    engine: Arc<Engine>,
-    remote: Arc<Mutex<Remote>>,
-    wake: Sender<Message>,
+pub(crate) struct App {
+    pub(crate) engine: Arc<Engine>,
+    pub(crate) remote: Arc<Mutex<Remote>>,
+    pub(crate) wake: Sender<Message>,
+    pub(crate) catalog: catalog_ui::CatalogState,
 }
 
 type Reply<T> = Result<T, String>;
@@ -163,6 +165,7 @@ async fn login(
     device_name: String,
 ) -> Reply<()> {
     blocking(&app, move |e| e.login(&server, &username, &password, &device_name)).await?;
+    app.catalog.clear_pending();
     let _ = app.wake.send(Message::LoggedIn);
     Ok(())
 }
@@ -172,6 +175,7 @@ async fn logout(app: State<'_, App>) -> Reply<()> {
     blocking(&app, |e| e.api.logout()).await?;
     *app.remote.lock().unwrap_or_else(|e| e.into_inner()) = Remote::default();
     app.engine.clear_statuses();
+    app.catalog.clear_pending();
     Ok(())
 }
 
@@ -446,6 +450,20 @@ async fn restore(app: State<'_, App>, game_id: String, source: Source, token: St
     sync_blocking(&app, game_id, move |e| e.restore(&id, &source, &token)).await
 }
 
+/// 只列出開始首次同步會發生的事，不代表同意開始。
+#[tauri::command]
+async fn first_sync(app: State<'_, App>, game_id: String) -> Reply<FirstSync> {
+    let engine = app.engine.clone();
+    read(move || engine.first_sync(&game_id)).await
+}
+
+/// 使用者看過 `first_sync` 後明確按下開始。`token` 過期時拒絕。
+#[tauri::command]
+async fn start_first_sync(app: State<'_, App>, game_id: String, token: String) -> Reply<Status> {
+    let id = game_id.clone();
+    sync_blocking(&app, game_id, move |e| e.start_first_sync(&id, &token)).await
+}
+
 #[tauri::command]
 async fn choose(
     app: State<'_, App>,
@@ -644,6 +662,7 @@ fn setup(app: &mut tauri::App) -> Result<(), Box<dyn StdError>> {
         engine: engine.clone(),
         remote: remote.clone(),
         wake: wake.clone(),
+        catalog: catalog_ui::CatalogState::new(dir.join("catalog-cache")),
     });
     updater::init(app);
     let handle = app.handle().clone();
@@ -745,6 +764,8 @@ fn main() {
             preview,
             preview_current,
             restore,
+            first_sync,
+            start_first_sync,
             choose,
             publish,
             set_archived,
@@ -755,6 +776,17 @@ fn main() {
             restore_file,
             conflicts,
             resolve,
+            catalog_ui::catalog_sync,
+            catalog_ui::catalog_search,
+            catalog_ui::catalog_detect,
+            catalog_ui::catalog_preview_anchor,
+            catalog_ui::catalog_inspect_draft,
+            catalog_ui::catalog_confirm_draft,
+            catalog_ui::catalog_discard_plan,
+            catalog_ui::catalog_apply_plan,
+            catalog_ui::catalog_preview_submission,
+            catalog_ui::catalog_submit_game,
+            catalog_ui::catalog_my_submissions,
             updater::updater_status,
             updater::updater_check,
             updater::updater_install

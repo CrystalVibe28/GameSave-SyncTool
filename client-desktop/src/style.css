@@ -173,7 +173,7 @@ nav li button[aria-current] {
   border-color: var(--line);
 }
 
-nav li button:is([data-state="conflict"], [data-state="choose"], [data-state="confirmEmpty"], [data-state="interrupted"], [data-state="error"]) span {
+nav li button:is([data-state="conflict"], [data-state="choose"], [data-state="awaitingStart"], [data-state="confirmEmpty"], [data-state="interrupted"], [data-state="error"]) span {
   color: var(--red);
   font-weight: 600;
 }
@@ -242,7 +242,7 @@ main > .status {
   overflow-wrap: anywhere;
 }
 
-.status:is([data-state="conflict"], [data-state="choose"], [data-state="confirmEmpty"], [data-state="interrupted"], [data-state="held"]) {
+.status:is([data-state="conflict"], [data-state="choose"], [data-state="awaitingStart"], [data-state="confirmEmpty"], [data-state="interrupted"], [data-state="held"]) {
   background: var(--gold-wash);
 }
 
