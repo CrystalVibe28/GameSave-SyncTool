@@ -145,6 +145,8 @@ open class Upload(private val library: Library, private val api: Api, private va
     }
     val current = scan(game)
     check(current.targets == expected.targets) { "本機存檔已變更，請重新掃描" }
+    // 掃描可能很久；取消後不可再連結、建立版本或送出 complete。
+    api.transfer.value?.check()
 
     val state = dao.upload(game.id) ?: UploadState(game.id)
     check(state.pendingSnapshot == null && state.pendingCreateDigest == null && state.base == review.previousBase) {
@@ -183,11 +185,13 @@ open class Upload(private val library: Library, private val api: Api, private va
     val linkingIds = linking.takeIf { it.isNotEmpty() }?.joinToString(",") { it.target.id }
     val prepared = state.copy(operation = operation, digest = digest, linkingIds = linkingIds)
     dao.saveUpload(prepared)
+    api.transfer.value?.check()
     if (linking.isNotEmpty()) library.link(linking)
 
     // 送出前先保存完整請求。即使內容無變更而回應遺失，且其他裝置已推進最新版，也能原樣重送。
     val pending = prepared.copy(pendingCreateDigest = library.savePendingCreate(game.id, payload))
     dao.saveUpload(pending)
+    api.transfer.value?.check()
     val created = library.create(pending, body)
     when (created.getString("status")) {
       "completed" -> {
@@ -214,6 +218,7 @@ open class Upload(private val library: Library, private val api: Api, private va
     // 若成為衝突，使用者選擇採用本機後才能確認這次的設定。
     if (settleConfig) library.rememberSubmission(game.id, created.getString("snapshotId"), game.configVersion)
     dao.saveUpload(ready)
+    api.transfer.value?.check()
     library.complete(ready)
     if (settleConfig) library.confirmConfig(game.id, game.configVersion)
   }

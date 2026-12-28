@@ -4,7 +4,6 @@ import android.net.Uri
 import android.text.format.Formatter
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
-import androidx.activity.result.contract.ActivityResultContracts.OpenDocumentTree
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -61,7 +60,6 @@ import androidx.compose.ui.window.DialogProperties
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
-import java.time.Instant
 import java.time.LocalDate
 import java.time.ZoneId
 import java.time.format.DateTimeFormatter
@@ -77,7 +75,7 @@ private sealed interface CatalogPage {
 }
 
 private fun catalogTimeText(value: String): String = runCatching {
-  val time = Instant.parse(value).atZone(ZoneId.systemDefault())
+  val time = instantOf(value).atZone(ZoneId.systemDefault())
   DateTimeFormatter.ofPattern("yyyy/MM/dd HH:mm").format(time)
 }.getOrDefault(value)
 
@@ -470,7 +468,7 @@ private fun CatalogDetailPage(
     var applying by remember { mutableStateOf(false) }
     var applyError by remember { mutableStateOf<String?>(null) }
 
-    val rootPicker = rememberLauncherForActivityResult(OpenDocumentTree()) { uri ->
+    val rootPicker = rememberLauncherForActivityResult(PickLibraryTree()) { uri ->
       if (uri != null) model.authorize(uri)
     }
 
@@ -576,7 +574,8 @@ private fun CatalogDetailPage(
     val selectedUninspected = plan.items.any { item ->
       item.selected && !item.duplicate && inspection[item.key] == null
     }
-    val remoteReady = gameChoice !is CatalogGameChoice.ExistingGame || remoteTargetsLoadedFor == gameChoice.gameId
+    val currentChoice = gameChoice
+    val remoteReady = currentChoice !is CatalogGameChoice.ExistingGame || remoteTargetsLoadedFor == currentChoice.gameId
     val confirmReady = plan.canConfirm && anchorProvided && !inspecting && remoteReady &&
       completedSignature == signature && !selectedUninspected
 
@@ -626,6 +625,7 @@ private fun CatalogDetailPage(
       item {
         CatalogCard {
           CatalogHeading("2. 指定 SAF 錨點目錄（在已授權遊戲庫內）")
+          state.message?.let { CatalogHint(it) }
           if (rootUri == null || rootAccess == RootAccess.REVOKED) {
             Text("尚未授權可用的遊戲庫資料夾。請用系統選擇器授權存放 Winlator／mtool 遊戲的上層目錄（例如共享的 Games 資料夾）。")
             OutlinedButton(onClick = { rootPicker.launch(rootUri?.let { Uri.parse(it) }) }, modifier = Modifier.fillMaxWidth()) {
@@ -634,6 +634,9 @@ private fun CatalogDetailPage(
           } else {
             if (rootAccess == RootAccess.READ_ONLY) {
               CatalogHint("目前遊戲庫僅有讀取權限：仍可用清單建立並上傳存檔；之後若要下載或還原，請再重新授權寫入。")
+              OutlinedButton(onClick = { rootPicker.launch(Uri.parse(rootUri)) }, modifier = Modifier.fillMaxWidth()) {
+                Text("重新授權遊戲庫並允許寫入")
+              }
             }
             Text(
               "目前錨點相對路徑：" + (anchorSafPath?.let { "遊戲庫/$it" } ?: "尚未指定"),
