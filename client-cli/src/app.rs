@@ -1408,7 +1408,7 @@ fn sync_single_game(
     {
         (ctx.engine.upload_held(&game.id)?, false)
     } else {
-        (ctx.engine.sync(&game.id)?, false)
+        (ctx.engine.sync_repair(&game.id)?, false)
     };
 
     handle_sync_status(ctx, game, initial, intent, was_confirm_empty, allow_start_prompt)

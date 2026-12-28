@@ -849,7 +849,12 @@ pub(crate) fn run_with_sink(
             // 同步前先清除 dirty 並保留基準指紋；同步期間若本機檔案再有變動，立即重新標記 dirty
             dirty.remove(&game.id);
             let before_sync = fingerprints.get(&game.id).cloned();
-            match ctx.engine.sync(&game.id) {
+            let sync_result = if forced {
+                ctx.engine.sync_repair(&game.id)
+            } else {
+                ctx.engine.sync(&game.id)
+            };
+            match sync_result {
                 // 輪詢之後才被封存：不算檢查過，立即重新輪詢，之後由上方的封存處理接手
                 Ok(Status::Archived { .. }) => {
                     alert_archived(&mut last_alerts, sink, game);
