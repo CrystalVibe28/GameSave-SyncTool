@@ -1949,6 +1949,39 @@ mod tests {
         }
     }
 
+    #[test]
+    fn shared_sync_decisions() {
+        let cases: Value = serde_json::from_str(include_str!("../../../tests/save-safety/sync.json")).unwrap();
+        for case in cases["compare"].as_array().unwrap() {
+            let excludes: Vec<_> = case["exclude"].as_str().into_iter().collect();
+            let mut b = bound("save", &excludes);
+            b.linked = case["linked"].as_bool().unwrap_or(true);
+            let entries = |v: &Value| {
+                v.as_object()
+                    .unwrap()
+                    .iter()
+                    .map(|(path, text)| crate::manifest::entry(path, text.as_str().unwrap()))
+                    .collect::<Vec<_>>()
+            };
+            if !case["base"].is_null() {
+                b.base = Some(entries(&case["base"]));
+            }
+            let local = [("save".into(), b.target.covered(&entries(&case["local"])))].into();
+            let remote = [("save".into(), entries(&case["remote"]))].into();
+            let decision = decide(&states(&[b], &local, &remote), case["configChanged"] != true);
+            let actual = match decision {
+                Plan::UpToDate => "synced",
+                Plan::Adopt(_) => "adopt",
+                Plan::Upload => "upload",
+                Plan::Download(_) => "download",
+                Plan::Choose(_) => "choose",
+                Plan::ConfirmEmpty(_) => "confirmEmpty",
+                Plan::Conflict => "conflict",
+            };
+            assert_eq!(case["expect"], actual, "{}", case["name"]);
+        }
+    }
+
     struct NoToken;
 
     impl crate::api::TokenStore for NoToken {

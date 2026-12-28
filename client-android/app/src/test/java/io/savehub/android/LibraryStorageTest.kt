@@ -221,23 +221,41 @@ class LibraryStorageTest {
   }
 
   @Test
-  fun archivingDropsTheCreateRequestButKeepsUnconfirmedResults() = withLibrary {
-    it.dao.saveUpload(pending)
-    val request = File(it.gameDirectory("g1"), "pending-create.json")
-    it.savePendingCreate("g1", "{}")
-
-    it.saveGames(listOf(game))
-    assertEquals(pending, it.dao.upload("g1"))
-
-    // 由其他裝置封存再解封，也不可沿用封存前的 operationId。
+  fun archivingDropsResumableOperationButKeepsUnconfirmedComplete() = withLibrary {
+    val completing = pending.copy(pendingCreateDigest = null)
+    it.dao.saveUpload(completing)
     it.saveGames(listOf(archived))
     it.saveGames(listOf(game))
-    val expected = UploadState(
-      "g1", base = "v1", linkingIds = "t1", pendingSnapshot = "v2",
-      pendingPublishSource = "v0", pendingPublishExpected = "v1"
-    )
-    assertEquals(expected, it.dao.upload("g1"))
-    assertFalse(request.exists())
+    assertEquals(completing.copy(operation = null, digest = null), it.dao.upload("g1"))
+    it.dao.saveUpload(completing.copy(pendingSnapshot = null))
+    it.saveGames(listOf(archived))
+    assertEquals(completing.settled(linkingIds = "t1"), it.dao.upload("g1"))
+  }
+
+  @Test
+  fun archivedReplayKeepsUnknownCreateUntilUnarchived() {
+    for (status in listOf("completed", "pending")) {
+      val server = ArchivedServer { JSONObject("""{"snapshotId":"v2","status":"$status"}""") }
+      withLibrary(server) {
+        it.saveGames(listOf(game))
+        val digest = it.savePendingCreate("g1", """{"operationId":"op","baseSnapshotId":"v1"}""")
+        val creating = UploadState("g1", base = "v1", operation = "op", digest = "d", pendingCreateDigest = digest)
+        it.dao.saveUpload(creating)
+        it.reconcilePendingUpload("g1")
+        assertEquals(creating, it.dao.upload("g1"))
+        it.saveGames(listOf(archived))
+        it.reconcilePendingUpload("g1")
+        assertEquals(creating, it.dao.upload("g1"))
+        assertEquals(1, server.writes.size)
+        it.setArchived("g1", false)
+        it.reconcilePendingUpload("g1")
+        val completed = status == "completed"
+        assertEquals(UploadState("g1", base = if (completed) "v2" else "v1"), it.dao.upload("g1"))
+        assertEquals(2, server.writes.count { path -> path == "/games/g1/snapshots" })
+        assertEquals(!completed, "/snapshots/v2/fail" in server.writes)
+        assertFalse(File(it.gameDirectory("g1"), "pending-create.json").exists())
+      }
+    }
   }
 
   @Test

@@ -1,0 +1,24 @@
+{
+  "compare": [
+    {"name":"unchanged", "base":{"a":"1111"}, "local":{"a":"1111"}, "remote":{"a":"1111"}, "expect":"synced"},
+    {"name":"local", "base":{"a":"1111"}, "local":{"a":"2222"}, "remote":{"a":"1111"}, "expect":"upload"},
+    {"name":"remote", "base":{"a":"1111"}, "local":{"a":"1111"}, "remote":{"a":"2222"}, "expect":"download"},
+    {"name":"diverged", "base":{"a":"1111"}, "local":{"a":"2222"}, "remote":{"a":"3333"}, "expect":"conflict"},
+    {"name":"converged", "base":{"a":"1111"}, "local":{"a":"2222"}, "remote":{"a":"2222"}, "expect":"adopt"},
+    {"name":"empty", "base":{"a":"1111"}, "local":{}, "remote":{"a":"1111"}, "expect":"confirmEmpty"},
+    {"name":"first-same", "linked":false, "local":{"a":"1111"}, "remote":{"a":"1111"}, "expect":"adopt"},
+    {"name":"first-empty", "linked":false, "local":{}, "remote":{"a":"1111"}, "expect":"download"},
+    {"name":"first-different", "linked":false, "local":{"a":"2222"}, "remote":{"a":"1111"}, "expect":"choose"},
+    {"name":"missing-base", "local":{"a":"2222"}, "remote":{"a":"1111"}, "expect":"choose"},
+    {"name":"exclude", "exclude":"*.log", "linked":false, "local":{}, "remote":{"x.log":"1111"}, "expect":"adopt"},
+    {"name":"exclude-first", "exclude":"*.log", "linked":false, "local":{"a":"1111"}, "remote":{"x.log":"1111"}, "expect":"choose"},
+    {"name":"widen-removes", "configChanged":true, "base":{"a":"1111"}, "local":{"a":"1111"}, "remote":{}, "expect":"choose"},
+    {"name":"case-only", "base":{"a":"1111"}, "local":{"A":"1111"}, "remote":{"a":"1111"}, "expect":"synced"},
+    {"name":"case-replace", "base":{"A":"1111"}, "local":{"A":"1111"}, "remote":{"a":"2222"}, "expect":"download"},
+    {"name":"case-first", "linked":false, "local":{"A":"1111"}, "remote":{"a":"1111"}, "expect":"adopt"}
+  ],
+  "replay": [
+    {"lost":"/snapshots", "local":"2222", "remote":"3333", "after":"4444", "expect":"conflict"},
+    {"lost":"/complete", "local":"2222", "after":"4444", "expect":"upload"}
+  ]
+}

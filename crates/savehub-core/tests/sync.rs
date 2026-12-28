@@ -256,6 +256,7 @@ impl Lossy {
                 }
                 let mut head = format!("{first}Connection: close\r\n");
                 let mut length = 0;
+                let mut chunked = false;
                 loop {
                     let mut line = String::new();
                     reader.read_line(&mut line).unwrap();
@@ -263,6 +264,7 @@ impl Lossy {
                     if let Some(value) = lower.strip_prefix("content-length:") {
                         length = value.trim().parse().unwrap();
                     }
+                    chunked |= lower.trim() == "transfer-encoding: chunked";
                     if !lower.starts_with("connection:") {
                         head.push_str(&line);
                     }
@@ -275,6 +277,13 @@ impl Lossy {
                 let mut server = TcpStream::connect(&upstream).unwrap();
                 server.write_all(head.as_bytes()).unwrap();
                 server.write_all(&body).unwrap();
+                // ureq 可能用 chunked 傳空的 complete／fail。漏掉結尾會讓 Go 等待尚未抵達的 body。
+                if chunked {
+                    let mut end = [0; 5];
+                    reader.read_exact(&mut end).unwrap();
+                    assert_eq!(&end, b"0\r\n\r\n");
+                    server.write_all(&end).unwrap();
+                }
                 let mut reply = Vec::new();
                 server.read_to_end(&mut reply).unwrap();
                 if missing.load(Ordering::SeqCst) {
@@ -1080,6 +1089,74 @@ fn file_target_uses_a_different_name_on_each_device() {
     two.engine.bind(&two.game, &target, &file(&two, "two.cfg")).unwrap();
     two.sync();
     assert_eq!(fs::read_to_string(file(&two, "two.cfg")).unwrap(), "cfg");
+}
+
+#[test]
+fn shared_offline_replay() {
+    let cases: serde_json::Value = serde_json::from_str(include_str!("../../../tests/save-safety/sync.json")).unwrap();
+    for case in cases["replay"].as_array().unwrap() {
+        let Some((mut one, two, proxy, user)) = lossy_pair() else {
+            return;
+        };
+        let base = one.latest();
+        one.write("a", case["local"].as_str().unwrap());
+        let lost = match case["lost"].as_str().unwrap() {
+            "/complete" => "/complete",
+            "/snapshots" => "/snapshots",
+            other => panic!("{other}"),
+        };
+        proxy.lose(lost);
+        assert!(matches!(one.sync(), Status::Offline { .. }));
+        let row = one.engine.store.game(&one.game).unwrap();
+        assert_eq!(row.base_id, Some(base));
+        assert!(row.pending.is_some());
+        if let Some(text) = case["remote"].as_str() {
+            two.write("a", text);
+            assert_eq!(two.sync(), Status::Synced);
+        }
+        let latest = one.latest();
+        let sent = proxy.posts(lost);
+        let after = case["after"].as_str().unwrap();
+        one.write("a", after);
+        one.restart(&user);
+        let actual = match one.sync() {
+            Status::Conflict { .. } => {
+                assert_eq!(one.latest(), latest);
+                "conflict"
+            }
+            Status::Synced => {
+                assert_eq!(one.versions(), 3);
+                assert_eq!(two.sync(), Status::Synced);
+                assert_eq!(two.read("a"), after);
+                "upload"
+            }
+            status => panic!("{status:?}"),
+        };
+        assert_eq!(case["expect"], actual);
+        assert_eq!(proxy.posts(lost)[sent.len()], *sent.last().unwrap());
+        assert_eq!(one.pending(), None);
+        assert_eq!(one.read("a"), after);
+    }
+}
+
+#[test]
+fn soft_deleted_game_keeps_unanswered_upload_until_restored() {
+    for lost in ["/complete", "/snapshots"] {
+        let Some((one, two, proxy, _)) = lossy_pair() else { return };
+        one.write("a", "2");
+        proxy.lose(lost);
+        assert!(matches!(one.sync(), Status::Offline { .. }));
+        let before = one.pending().unwrap();
+        two.engine.api.delete_game(&two.game).unwrap();
+        assert!(matches!(one.sync(), Status::Error { .. }));
+        assert_eq!(one.pending(), Some(before), "{lost}");
+        two.engine.api.restore_game(&two.game).unwrap();
+        one.write("a", "3");
+        assert_eq!(one.sync(), Status::Synced);
+        assert!(one.pending().is_none());
+        assert_eq!(two.sync(), Status::Synced);
+        assert_eq!(two.read("a"), "3");
+    }
 }
 
 #[test]

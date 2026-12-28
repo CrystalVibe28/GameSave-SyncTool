@@ -92,3 +92,12 @@ game_paths   本機路徑與該目標的 base 清單
 hash_cache
 backups
 ```
+
+## 跨端決策與重送案例（存檔安全 01）
+
+[共用案例](../../tests/save-safety/sync.json)由 Rust 的 `shared_sync_decisions`、`shared_offline_replay` 和 Android 的 `sharedSyncDecisions`、`sharedOfflineReplay` 讀取。案例使用同一帳號和遊戲、目標 `save`，以相對路徑對應合成內容。省略 `base` 表示沒有已確認的基準，空物件表示已確認的空清單。`linked` 預設為真。排除項不參與比對，但首次連結仍檢查完整遠端清單。
+
+- 來源版本記錄實際載入或還原的 snapshot。只查詢、下載到暫存、還原到本機或取得遊玩權，都不推進同步基準。基準的變更時機依[同步流程](../02-communication/sync-flows.md)。
+- `synced` 表示內容已同步。`adopt` 表示兩端相同，僅須確認版本或綁定。`upload`、`download` 是傳輸方向，實際寫入仍受遊玩、穩定性、備份及平台確認限制。
+- `choose` 先保留兩邊等待選擇，`confirmEmpty` 必須確認當次清空，`conflict` 用原基準保留分岔版本。篩選規則已變、基準已清除或無法辨識先前同步範圍時，涉及取代或刪除須先確認。
+- `replay` 先模擬伺服器已處理但回應遺失，再離線改寫本機並重新啟動。重送原始 create 或同一 snapshot 的 complete。封存或軟刪除期間保留未知結果，解封或救回後先確認。已完成才採用原結果，仍為 pending 的 create 放棄後重新比對，新請求使用新的操作 ID。

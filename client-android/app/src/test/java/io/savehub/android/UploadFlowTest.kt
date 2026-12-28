@@ -155,7 +155,7 @@ private class FakeServer(context: Context) : Api(SessionStore(context)) {
 class UploadFlowTest {
   private val app: Application = RuntimeEnvironment.getApplication()
   private val account = Account("https://save.example.com", "tester", "u1", "d1")
-  private val server = FakeServer(app)
+  private var server = FakeServer(app)
   private var local = emptyMap<String, Map<String, String>>()
 
   // 沿用正式的比對與上傳流程，只把 SAF 掃描換成 local 的內容。
@@ -214,6 +214,86 @@ class UploadFlowTest {
   private fun assertBase(expected: String?) {
     val body = server.creates.last()
     assertEquals(expected, if (body.isNull("baseSnapshotId")) null else body.getString("baseSnapshotId"))
+  }
+
+  private fun sharedCases(group: String): List<JSONObject> =
+    checkNotNull(javaClass.getResourceAsStream("/sync.json")).bufferedReader().use {
+      JSONObject(it.readText()).getJSONArray(group).objects()
+    }
+
+  @Test
+  fun sharedSyncDecisions() = withLibrary { library ->
+    for (case in sharedCases("compare")) {
+      fun contents(field: String) = case.getJSONObject(field).run {
+        keys().asSequence().associateWith { getString(it).sha256() }
+      }
+      val name = case.getString("name")
+      target("save", case.optBoolean("linked", true), listOfNotNull(case.optString("exclude").ifEmpty { null }))
+      val base = if (case.has("base")) "s1" else null
+      if (base != null) server.publish(base, "save" to contents("base"))
+      val remote = contents("remote")
+      if (base == null || contents("base") != remote) server.publish("s2", "save" to remote)
+      local = mapOf("save" to contents("local"))
+      library.start(base, if (case.optBoolean("configChanged")) 0 else 1)
+      val review = library.compare(settleConfig = false)
+      assertEquals(name, base, library.dao.upload("g")?.base)
+      assertTrue(name, server.creates.isEmpty())
+      val direction = with(review) {
+        when {
+          downloadOnly -> "download"
+          first.isNotEmpty() || (configChanged && downloadRemoved.isNotEmpty()) -> "choose"
+          emptied.isNotEmpty() -> "confirmEmpty"
+          willConflict -> "conflict"
+          changed > 0 || removed.isNotEmpty() -> "upload"
+          unlinked.isNotEmpty() || base != server.latest -> "adopt"
+          else -> "synced"
+        }
+      }
+      assertEquals(name, case.getString("expect"), direction)
+      if (direction == "download") {
+        val plan = planRestore(review.scan, Source.LATEST, server.snapshot(checkNotNull(server.latest)), review)
+        assertEquals(name, 1, plan.changes.size)
+        if (review.first.isEmpty()) assertEquals(name, contents("local").keys.single(), plan.changes.single().location.path)
+      }
+    }
+  }
+
+  @Test
+  fun sharedOfflineReplay() {
+    for (case in sharedCases("replay")) {
+      val lost = case.getString("lost")
+      server = FakeServer(app)
+      target("save")
+      server.publish("s1", "save" to files("a" to "1"))
+      local = mapOf("save" to files("a" to case.getString("local")))
+      withLibrary { library ->
+        library.start("s1", 1)
+        server.lose = lost
+        assertThrows(IOException::class.java) { library.send(library.compare()) }
+        assertEquals("s1", library.dao.upload("g")?.base)
+        assertTrue(checkNotNull(library.dao.upload("g")).awaitingConfirm())
+      }
+      if (case.has("remote")) server.publish("s2", "save" to files("a" to case.getString("remote")))
+      local = mapOf("save" to files("a" to case.getString("after")))
+      withLibrary { library ->
+        val review = library.compare()
+        if (lost == "/snapshots") assertEquals(server.creates.first().toString(), server.creates.last().toString())
+        else assertEquals(2, server.calls.count { it == "POST /snapshots/new-1/complete" })
+        assertEquals(case.getString("expect"), if (review.willConflict) "conflict" else "upload")
+        if (review.willConflict) {
+          assertThrows(ApiError::class.java) { library.send(review) }
+          assertBase("s1")
+          assertEquals("s2", server.latest)
+          assertEquals(1, server.conflicted.size)
+        } else {
+          library.send(review)
+          assertBase("new-1")
+          assertEquals(local, server.snapshots[server.latest])
+        }
+        assertEquals(2, server.creates.map { it.getString("operationId") }.distinct().size)
+        assertFalse(checkNotNull(library.dao.upload("g")).awaitingConfirm())
+      }
+    }
   }
 
   // cfg.sav 在 v2 被排除，遠端與本機內容不同。
