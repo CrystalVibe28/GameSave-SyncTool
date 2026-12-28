@@ -66,7 +66,7 @@ MVP 採使用者自選本地遊戲庫根目錄與同步目標。
 
 ## 遊戲清單
 
-已可搜尋自架 NAS 的已核准規則，預覽並確認後套用，也可投稿新規則。不覆寫既有目標，也不自動連結或同步。詳見 [Android 自架遊戲清單介面](../../docs/android-game-catalog.md)。
+已可搜尋自架 NAS 的已核准規則，預覽並確認後套用，也可投稿新規則。不覆寫既有目標，也不自動連結或同步。詳見 [Android 自架遊戲清單介面](../../docs/android-game-catalog.md)。待審 `t3/android-archive-history-cache`（`17a19bf`）另修正清單套用頁與遊戲庫共用 SAF 選擇器等項目，尚未合入。
 
 ## 後期
 
