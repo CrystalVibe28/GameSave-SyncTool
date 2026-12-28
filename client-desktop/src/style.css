@@ -120,7 +120,8 @@ button.primary {
   gap: 8px;
 }
 
-.actions.start {
+.actions.start,
+.actions.history-tabs {
   justify-content: flex-start;
 }
 
@@ -172,7 +173,7 @@ nav li button[aria-current] {
   border-color: var(--line);
 }
 
-nav li button:is([data-state="conflict"], [data-state="choose"], [data-state="confirmEmpty"], [data-state="error"]) span {
+nav li button:is([data-state="conflict"], [data-state="choose"], [data-state="awaitingStart"], [data-state="confirmEmpty"], [data-state="interrupted"], [data-state="error"]) span {
   color: var(--red);
   font-weight: 600;
 }
@@ -241,7 +242,7 @@ main > .status {
   overflow-wrap: anywhere;
 }
 
-.status:is([data-state="conflict"], [data-state="choose"], [data-state="confirmEmpty"], [data-state="held"]) {
+.status:is([data-state="conflict"], [data-state="choose"], [data-state="awaitingStart"], [data-state="confirmEmpty"], [data-state="interrupted"], [data-state="held"]) {
   background: var(--gold-wash);
 }
 
@@ -410,4 +411,53 @@ dialog h1 {
 
 .diff .removed span {
   color: var(--red);
+}
+
+.diff-heading {
+  position: sticky;
+  top: -8px;
+  background: var(--panel);
+  padding: 4px 0;
+}
+
+.diff-more {
+  padding: 4px 0;
+}
+
+.diff-block {
+  display: grid;
+  gap: 8px;
+}
+
+/* 版本備註與單檔選擇 */
+
+.slots .note {
+  flex-basis: 100%;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+.files {
+  max-height: 320px;
+  overflow-y: auto;
+  display: grid;
+  gap: 4px;
+}
+
+.files button {
+  width: 100%;
+  display: flex;
+  justify-content: space-between;
+  gap: 16px;
+  text-align: left;
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+
+.files .quiet {
+  white-space: nowrap;
+}
+
+meter {
+  width: min(420px, 100%);
 }

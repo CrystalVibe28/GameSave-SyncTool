@@ -24,7 +24,10 @@ Snapshot 的 manifest 是整款遊戲的完整檔案清單：
 
 - Client 一次提交本裝置**所有已綁定**的目標，每個目標都是完整清單，未列出的檔案視為已刪除。
 - 未綁定的目標不提交，由 server 從最新版補齊。
-- 被過濾規則排除的檔案不提交；client 套用 snapshot 時也不得刪除符合排除規則的本機檔案。因此新增排除規則只會停止同步，不會刪檔。
+- 本機被過濾規則排除的檔案不提交；client 套用 snapshot 時也不得刪除符合排除規則的本機檔案。因此新增排除規則只會停止同步，不會刪檔。
+- 最新版中被排除的檔案，上傳時由 client 帶入清單（同樣的路徑與 hash，不需重傳內容；目錄只差大小寫時採用本機寫法），否則 server 會當成刪除。它們不是本機內容，不記入 base。
+- 被排除的檔案同時從本機 base 移除，base 也只記錄當時規則涵蓋的檔案。放寬規則後，它們視為新檔案：本機有就上傳，遠端有就下載，兩邊不同則進入衝突。
+- 裝置錯過了排除期間時，無法分辨遠端少掉的檔案是被排除還是被刪除。因此設定版本改變後，若下載會移除本機檔案，先顯示差異由使用者選擇；base 與最新版在目前設定下一致後，刪除照常自動同步。
 - 從遊戲移除一個目標後，新 snapshot 不再包含它；歷史版本不變，本機檔案不刪。
 
 ## 路徑規則
@@ -50,7 +53,7 @@ Snapshot 是一款遊戲在某一時間點的完整版本。
 
 Snapshot 不必重複保存所有 blob；它只引用 blob hash。內容與最新版相同時不建立新版本。
 
-唯一例外是修復：最新版引用的 blob 在 server 遺失時，`Game.hasMissingBlobs` 為 true，持有相同內容的裝置再次提交會建立一個內容相同的修復版本並補傳。
+缺檔修復不需要例外建立 snapshot：最新版引用的 blob 在 server 遺失時，`Game.hasMissingBlobs` 為 true；因為 blob 以 hash 去重共用，持有相同 hash 內容的裝置直接按 hash 重新上傳 blob，所有引用該 hash 的既有 snapshot（含最新版）立即恢復可讀，**最新版 id、manifest 與各裝置 base 都不變**。這也避免多台裝置同時補傳產生假衝突，或把本機篩選規則排除的遠端檔案排除在新清單之外。（`createSnapshot` 對「相同內容但提交目標有缺檔」仍保留回 201 修復版本的 server 相容行為，供一般上傳與舊 client 使用；本系統 client 的純缺檔補傳統一走按 hash 補傳。）封存的遊戲須先解封才能修復：封存期間不可建立修復 snapshot（`createSnapshot` 會回 409 `game_archived`），client 應提示使用者先解除封存。
 
 ## Blob Dedup
 
@@ -84,7 +87,7 @@ Server 不要求 base 仍然存在。離線很久的裝置，其 base 可能已�
 
 ```text
 settings
-games        自動同步、base 版本、還原狀態、未確認的上傳、替換 journal
+games        自動同步、base 版本與確認過的設定版本、還原狀態、未確認的上傳或發布、替換 journal 與中斷暫停
 game_paths   本機路徑與該目標的 base 清單
 hash_cache
 backups

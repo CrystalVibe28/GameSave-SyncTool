@@ -1,16 +1,21 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod auto_sync;
+mod catalog_ui;
 mod diagnostics;
 mod secrets;
+mod updater;
 
 use std::error::Error as StdError;
 use std::path::PathBuf;
 use std::sync::mpsc::{Sender, channel};
 use std::sync::{Arc, Mutex};
+use std::time::Instant;
 
+use savehub_core::Error;
 use savehub_core::api::{Api, Game, Retention, SyncTarget};
-use savehub_core::engine::{ConflictView, Engine, Preview, Source, Status};
+use savehub_core::engine::{ConflictView, Engine, FileSource, FirstSync, Preview, Source, Status};
+use savehub_core::manifest::Files;
 use savehub_core::scanner::Kind;
 use savehub_core::store::{Backup, Store};
 use serde::Serialize;
@@ -22,28 +27,62 @@ use tauri_plugin_autostart::ManagerExt;
 use tauri_plugin_dialog::DialogExt;
 use tauri_plugin_notification::NotificationExt;
 
-use auto_sync::{Message, Remote};
+use auto_sync::{
+    ManualSync, Message, Remote, classify, is_quota_exceeded_error, should_enqueue_due_on_options_change,
+};
 
 /// 開機自動啟動時帶入的參數，只留在通知區而不開視窗。
 const HIDDEN: &str = "--hidden";
 
-struct App {
-    engine: Arc<Engine>,
-    remote: Arc<Mutex<Remote>>,
-    wake: Sender<Message>,
+pub(crate) struct App {
+    pub(crate) engine: Arc<Engine>,
+    pub(crate) remote: Arc<Mutex<Remote>>,
+    pub(crate) wake: Sender<Message>,
+    pub(crate) catalog: catalog_ui::CatalogState,
 }
 
 type Reply<T> = Result<T, String>;
 
 /// 同步與網路操作會等待很久，不可佔用 UI 或 async 執行緒。
+async fn run_blocking<T: Send + 'static>(
+    app: &State<'_, App>,
+    action: impl FnOnce(&Engine) -> savehub_core::Result<T> + Send + 'static,
+) -> savehub_core::Result<T> {
+    let engine = app.engine.clone();
+    match tauri::async_runtime::spawn_blocking(move || action(&engine)).await {
+        Ok(result) => result,
+        Err(e) => Err(Error::Invalid(e.to_string())),
+    }
+}
+
 async fn blocking<T: Send + 'static>(
     app: &State<'_, App>,
     action: impl FnOnce(&Engine) -> savehub_core::Result<T> + Send + 'static,
 ) -> Reply<T> {
-    let engine = app.engine.clone();
-    let result = tauri::async_runtime::spawn_blocking(move || action(&engine)).await;
+    let result = run_blocking(app, action).await;
     let _ = app.wake.send(Message::Refresh);
-    result.map_err(|e| e.to_string())?.map_err(|e| e.to_string())
+    result.map_err(|e| e.to_string())
+}
+
+/// 執行會同步這款遊戲的手動操作，並把最終結果通知排程，避免剛遇到配額上限又自動重試。
+async fn sync_blocking(
+    app: &State<'_, App>,
+    game_id: String,
+    action: impl FnOnce(&Engine) -> savehub_core::Result<Status> + Send + 'static,
+) -> Reply<Status> {
+    let started_at = Instant::now();
+    let result = run_blocking(app, action).await;
+    if result.is_ok() || result.as_ref().is_err_and(is_quota_exceeded_error) {
+        let _ = app.wake.send(Message::Synced(ManualSync {
+            game_id,
+            started_at,
+            outcome: classify(&result),
+            unarchived: false,
+        }));
+    } else {
+        let _ = app.wake.send(Message::Refresh);
+    }
+    result.map_err(|e| e.to_string())
 }
 
 /// 變更同步設定後立即返回，首次同步由排程在背景進行。
@@ -66,6 +105,9 @@ struct GameView {
     status: Option<Status>,
     auto_sync: bool,
     backup_keep: u32,
+    /// 目前是只還原到本機的內容；封存或離線時狀態不會顯示 `held`，因此另外提供。
+    held: bool,
+    revision: u64,
 }
 
 #[derive(Serialize)]
@@ -77,6 +119,7 @@ struct AppView {
     device_id: String,
     device_name: String,
     offline: Option<String>,
+    watcher_error: Option<String>,
     games: Vec<GameView>,
 }
 
@@ -93,6 +136,8 @@ fn state(app: State<'_, App>) -> Reply<AppView> {
             game: game.clone(),
             auto_sync: row.auto_sync,
             backup_keep: row.backup_keep,
+            held: row.held.is_some(),
+            revision: remote.revisions.get(&game.id).copied().unwrap_or_default(),
         });
     }
     let mut device_name = setting("device_name");
@@ -106,6 +151,7 @@ fn state(app: State<'_, App>) -> Reply<AppView> {
         device_id: setting("device_id"),
         device_name,
         offline: remote.error.clone(),
+        watcher_error: remote.watcher_error.clone(),
         games,
     })
 }
@@ -118,7 +164,10 @@ async fn login(
     password: String,
     device_name: String,
 ) -> Reply<()> {
-    blocking(&app, move |e| e.login(&server, &username, &password, &device_name)).await
+    blocking(&app, move |e| e.login(&server, &username, &password, &device_name)).await?;
+    app.catalog.clear_pending();
+    let _ = app.wake.send(Message::LoggedIn);
+    Ok(())
 }
 
 #[tauri::command]
@@ -126,6 +175,7 @@ async fn logout(app: State<'_, App>) -> Reply<()> {
     blocking(&app, |e| e.api.logout()).await?;
     *app.remote.lock().unwrap_or_else(|e| e.into_inner()) = Remote::default();
     app.engine.clear_statuses();
+    app.catalog.clear_pending();
     Ok(())
 }
 
@@ -138,6 +188,18 @@ async fn create_game(app: State<'_, App>, name: String) -> Reply<Game> {
         .unwrap_or_else(|e| e.into_inner())
         .games
         .push(game.clone());
+    Ok(game)
+}
+
+#[tauri::command]
+async fn update_game(app: State<'_, App>, game_id: String, name: String) -> Reply<Game> {
+    let id = game_id.clone();
+    // 只改名稱；用 blocking 重新整理畫面，不排入同步。
+    let game = blocking(&app, move |e| e.api.update_game(&id, &name)).await?;
+    let mut remote = app.remote.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(existing) = remote.games.iter_mut().find(|g| g.id == game.id) {
+        existing.name = game.name.clone();
+    }
     Ok(game)
 }
 
@@ -303,28 +365,47 @@ async fn delete_target(app: State<'_, App>, game_id: String, target_id: String) 
 }
 
 #[tauri::command]
-async fn sync(app: State<'_, App>, game_id: String, confirm_empty: bool) -> Reply<Status> {
-    blocking(&app, move |e| {
-        if confirm_empty {
-            e.sync_confirm_empty(&game_id)
-        } else {
-            e.sync(&game_id)
-        }
+async fn sync(app: State<'_, App>, game_id: String, confirm_empty: Option<String>) -> Reply<Status> {
+    let id = game_id.clone();
+    sync_blocking(&app, game_id, move |e| match confirm_empty {
+        Some(seen) => e.sync_confirm_empty(&id, &seen),
+        None => e.sync(&id),
     })
     .await
+}
+
+#[tauri::command]
+async fn repair(app: State<'_, App>, game_id: String) -> Reply<Status> {
+    let id = game_id.clone();
+    sync_blocking(&app, game_id, move |e| e.sync_repair(&id)).await
+}
+
+#[tauri::command]
+async fn keep_interrupted(app: State<'_, App>, game_id: String, token: String) -> Reply<Status> {
+    let id = game_id.clone();
+    sync_blocking(&app, game_id, move |e| e.keep_interrupted(&id, &token)).await
 }
 
 #[tauri::command]
 async fn upload_held(app: State<'_, App>, game_id: String) -> Reply<Status> {
-    blocking(&app, move |e| e.upload_held(&game_id)).await
+    let id = game_id.clone();
+    sync_blocking(&app, game_id, move |e| e.upload_held(&id)).await
 }
 
 #[tauri::command]
 async fn set_options(app: State<'_, App>, game_id: String, auto_sync: bool, backup_keep: u32) -> Reply<()> {
-    blocking(&app, move |e| {
-        e.store.set_options(&game_id, auto_sync, backup_keep.clamp(1, 100))
+    let id = game_id.clone();
+    let was_auto = blocking(&app, move |e| {
+        let prev = e.store.game(&id)?.auto_sync;
+        e.store.set_options(&id, auto_sync, backup_keep.clamp(1, 100))?;
+        Ok(prev)
     })
-    .await
+    .await?;
+    if should_enqueue_due_on_options_change(was_auto, auto_sync) {
+        // 重新開啟自動同步時立即排入同步，不等下一次輪詢或退避結束
+        let _ = app.wake.send(Message::Due(game_id));
+    }
+    Ok(())
 }
 
 #[tauri::command]
@@ -339,9 +420,14 @@ async fn set_retention(app: State<'_, App>, game_id: String, value: Retention) -
 }
 
 #[tauri::command]
-async fn history(app: State<'_, App>, game_id: String, page: u32) -> Reply<Value> {
+async fn history(app: State<'_, App>, game_id: String, page: u32, status: Option<String>) -> Reply<Value> {
     let engine = app.engine.clone();
-    read(move || engine.api.snapshots(&game_id, page)).await
+    read(move || {
+        engine
+            .api
+            .snapshots_with_status(&game_id, status.as_deref().unwrap_or("completed"), page)
+    })
+    .await
 }
 
 #[tauri::command]
@@ -365,8 +451,29 @@ async fn preview(app: State<'_, App>, game_id: String, source: Source) -> Reply<
 }
 
 #[tauri::command]
+async fn preview_current(app: State<'_, App>, game_id: String) -> Reply<Preview> {
+    let engine = app.engine.clone();
+    read(move || engine.preview_current(&game_id)).await
+}
+
+#[tauri::command]
 async fn restore(app: State<'_, App>, game_id: String, source: Source, token: String) -> Reply<Status> {
-    blocking(&app, move |e| e.restore(&game_id, &source, &token)).await
+    let id = game_id.clone();
+    sync_blocking(&app, game_id, move |e| e.restore(&id, &source, &token)).await
+}
+
+/// 只列出開始首次同步會發生的事，不代表同意開始。
+#[tauri::command]
+async fn first_sync(app: State<'_, App>, game_id: String) -> Reply<FirstSync> {
+    let engine = app.engine.clone();
+    read(move || engine.first_sync(&game_id)).await
+}
+
+/// 使用者看過 `first_sync` 後明確按下開始。`token` 過期時拒絕。
+#[tauri::command]
+async fn start_first_sync(app: State<'_, App>, game_id: String, token: String) -> Reply<Status> {
+    let id = game_id.clone();
+    sync_blocking(&app, game_id, move |e| e.start_first_sync(&id, &token)).await
 }
 
 #[tauri::command]
@@ -378,28 +485,152 @@ async fn choose(
     snapshot_id: String,
     token: String,
 ) -> Reply<Status> {
-    blocking(&app, move |e| {
-        e.choose(&game_id, &keys, use_remote, &snapshot_id, &token)
+    let id = game_id.clone();
+    sync_blocking(&app, game_id, move |e| {
+        e.choose(&id, &keys, use_remote, &snapshot_id, &token)
     })
     .await
 }
 
 #[tauri::command]
 async fn publish(app: State<'_, App>, game_id: String, snapshot_id: String, expected_latest: String) -> Reply<Status> {
-    blocking(&app, move |e| e.publish(&game_id, &snapshot_id, &expected_latest)).await
+    let id = game_id.clone();
+    sync_blocking(&app, game_id, move |e| {
+        e.publish(&id, &snapshot_id, &expected_latest).map_err(|why| {
+            // 斷線、伺服器錯誤或封存中重試時可能已經發布，不可讓使用者以為確定失敗
+            if e.publish_unsettled(&id, &snapshot_id) {
+                Error::Invalid(format!(
+                    "發布結果尚未確認，不會自動重試。請等連線恢復並確認版本歷史，再決定是否重新發布（{why}）"
+                ))
+            } else {
+                why
+            }
+        })
+    })
+    .await
 }
 
-/// 遊戲所有未解決的衝突，包含其他裝置的。
+/// 較舊的 server 沒有版本管理端點，未知路徑回 `not_found`；資源不存在則是 `snapshot_not_found` 等。
+fn supported<T>(result: savehub_core::Result<T>) -> savehub_core::Result<T> {
+    result.map_err(|e| {
+        if e.code() == "not_found" {
+            Error::Invalid("伺服器版本較舊，不支援這項功能。請先更新伺服器".into())
+        } else {
+            e
+        }
+    })
+}
+
 #[tauri::command]
-async fn conflicts(app: State<'_, App>, game_id: String) -> Reply<Vec<ConflictView>> {
+async fn set_archived(app: State<'_, App>, game_id: String, archived: bool) -> Reply<Option<Status>> {
+    let started_at = Instant::now();
+    let id = game_id.clone();
+    let result = run_blocking(&app, move |e| supported(e.set_archived(&id, archived))).await;
+    let manual = match &result {
+        Ok(Some(status)) => Some((classify(&Ok(status.clone())), !archived)),
+        Err(err) if is_quota_exceeded_error(err) => {
+            Some((classify(&Err(Error::Invalid(err.to_string()))), false))
+        }
+        _ => None,
+    };
+    if let Some((outcome, unarchived)) = manual {
+        let _ = app.wake.send(Message::Synced(ManualSync {
+            game_id,
+            started_at,
+            outcome,
+            unarchived,
+        }));
+    } else {
+        let _ = app.wake.send(Message::Refresh);
+    }
+    result.map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn set_note(app: State<'_, App>, snapshot_id: String, note: String) -> Reply<()> {
+    blocking(&app, move |e| {
+        supported(e.api.update_snapshot_note(&snapshot_id, &note)).map(|_| ())
+    })
+    .await
+}
+
+/// 匯出並驗證整個版本，回傳其中涵蓋的目標；使用者取消選擇位置時為 None。只讀取 server，不影響同步。
+#[tauri::command]
+async fn export_snapshot(
+    handle: AppHandle,
+    app: State<'_, App>,
+    snapshot_id: String,
+    file_name: String,
+) -> Reply<Option<Vec<String>>> {
+    let engine = app.engine.clone();
+    let export = move || -> Reply<Option<Vec<String>>> {
+        let dialog = handle.dialog().file().add_filter("ZIP", &["zip"]);
+        let Some(path) = dialog.set_file_name(file_name).blocking_save_file() else {
+            return Ok(None);
+        };
+        let path = path.into_path().map_err(|e| e.to_string())?;
+        let manifest = supported(engine.export_snapshot(&snapshot_id, &path)).map_err(|e| e.to_string())?;
+        Ok(Some(manifest.target_keys))
+    };
+    tauri::async_runtime::spawn_blocking(export)
+        .await
+        .map_err(|e| e.to_string())?
+}
+
+/// 版本中的檔案，依目標分組，供選擇要單獨還原的檔案。
+#[tauri::command]
+async fn snapshot_files(app: State<'_, App>, snapshot_id: String) -> Reply<Files> {
+    let engine = app.engine.clone();
+    read(move || Ok(engine.api.snapshot(&snapshot_id)?.files())).await
+}
+
+#[tauri::command]
+async fn preview_file(app: State<'_, App>, game_id: String, source: FileSource) -> Reply<Preview> {
+    let engine = app.engine.clone();
+    read(move || engine.preview_file(&game_id, &source)).await
+}
+
+#[tauri::command]
+async fn restore_file(app: State<'_, App>, game_id: String, source: FileSource, token: String) -> Reply<Status> {
+    let id = game_id.clone();
+    sync_blocking(&app, game_id, move |e| e.restore_file(&id, &source, &token)).await
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct ConflictsView {
+    /// 本裝置應優先處理的 conflictId。
+    local_conflict_id: Option<String>,
+    conflicts: Vec<ConflictView>,
+}
+
+/// 遊戲所有未解決的衝突，包含其他裝置的；另外指出本裝置的衝突 ID 供優先顯示。
+#[tauri::command]
+async fn conflicts(app: State<'_, App>, game_id: String) -> Reply<ConflictsView> {
     let engine = app.engine.clone();
     read(move || {
-        engine
-            .api
-            .open_conflicts(&game_id)?
+        let open = engine.api.open_conflicts(&game_id)?;
+        let local_conflict_id = {
+            let stored = engine.store.game(&game_id)?.conflict_id;
+            let in_status = match engine.status(&game_id) {
+                Some(Status::Conflict { conflict_id }) => Some(conflict_id),
+                _ => None,
+            };
+            let device_id = engine.store.setting("device_id")?.unwrap_or_default();
+            in_status
+                .into_iter()
+                .chain(stored)
+                .find(|id| open.iter().any(|c| &c.id == id))
+                .or_else(|| open.iter().find(|c| c.device_id == device_id).map(|c| c.id.clone()))
+        };
+        let conflicts = open
             .iter()
             .map(|c| engine.conflict(&c.id))
-            .collect()
+            .collect::<savehub_core::Result<Vec<_>>>()?;
+        Ok(ConflictsView {
+            local_conflict_id,
+            conflicts,
+        })
     })
     .await
 }
@@ -412,8 +643,9 @@ async fn resolve(
     keep_local: bool,
     expected_latest: String,
 ) -> Reply<Status> {
-    blocking(&app, move |e| {
-        e.resolve(&game_id, &conflict_id, keep_local, &expected_latest)
+    let id = game_id.clone();
+    sync_blocking(&app, game_id, move |e| {
+        e.resolve(&id, &conflict_id, keep_local, &expected_latest)
     })
     .await
 }
@@ -442,7 +674,9 @@ fn setup(app: &mut tauri::App) -> Result<(), Box<dyn StdError>> {
         engine: engine.clone(),
         remote: remote.clone(),
         wake: wake.clone(),
+        catalog: catalog_ui::CatalogState::new(dir.join("catalog-cache")),
     });
+    updater::init(app);
     let handle = app.handle().clone();
     app.notification().on_action(move |_| show(&handle))?;
     let handle = app.handle().clone();
@@ -512,6 +746,7 @@ fn main() {
             login,
             logout,
             create_game,
+            update_game,
             delete_game,
             deleted_games,
             restore_game,
@@ -530,6 +765,8 @@ fn main() {
             update_target,
             delete_target,
             sync,
+            repair,
+            keep_interrupted,
             upload_held,
             set_options,
             retention,
@@ -538,11 +775,34 @@ fn main() {
             backups,
             pin,
             preview,
+            preview_current,
             restore,
+            first_sync,
+            start_first_sync,
             choose,
             publish,
+            set_archived,
+            set_note,
+            export_snapshot,
+            snapshot_files,
+            preview_file,
+            restore_file,
             conflicts,
-            resolve
+            resolve,
+            catalog_ui::catalog_sync,
+            catalog_ui::catalog_search,
+            catalog_ui::catalog_detect,
+            catalog_ui::catalog_preview_anchor,
+            catalog_ui::catalog_inspect_draft,
+            catalog_ui::catalog_confirm_draft,
+            catalog_ui::catalog_discard_plan,
+            catalog_ui::catalog_apply_plan,
+            catalog_ui::catalog_preview_submission,
+            catalog_ui::catalog_submit_game,
+            catalog_ui::catalog_my_submissions,
+            updater::updater_status,
+            updater::updater_check,
+            updater::updater_install
         ])
         .run(tauri::generate_context!())
         .expect("無法啟動 SaveHub");

@@ -7,6 +7,7 @@ use std::time::Duration;
 use jiff::Timestamp;
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 
 use crate::backup_restore::Journal;
 use crate::manifest::{FileEntry, Files};
@@ -23,7 +24,10 @@ CREATE TABLE IF NOT EXISTS games (
   held TEXT,
   conflict_id TEXT,
   pending TEXT,
-  journal TEXT
+  journal TEXT,
+  config_version INTEGER,
+  publishing TEXT,
+  awaiting_start INTEGER NOT NULL DEFAULT 0
 );
 CREATE TABLE IF NOT EXISTS game_paths (
   target_id TEXT PRIMARY KEY,
@@ -50,6 +54,11 @@ CREATE TABLE IF NOT EXISTS backups (
 );
 ";
 
+/// 替換與回復存檔都會設定修改時間，大小與時間剛好相同時，舊快取會把內容誤認成替換前的樣子，
+/// 接著被當成本機變更上傳而蓋掉新內容。
+const FORGET_HASHES: &str =
+    "DELETE FROM hash_cache WHERE target_id IN (SELECT target_id FROM game_paths WHERE game_id = ?)";
+
 /// 一款遊戲在本裝置的同步狀態。
 pub struct GameRow {
     pub auto_sync: bool,
@@ -59,15 +68,26 @@ pub struct GameRow {
     /// 只還原到本機的內容；檔案再次改變前不上傳。
     pub held: Option<Files>,
     pub conflict_id: Option<String>,
-    /// 已建立但不確定是否完成的上傳。
+    /// 已送出但結果不明的上傳。
     pub pending: Option<Pending>,
     pub journal: Option<Journal>,
+    /// 最近一次確認所有 base 都與最新版相同時的設定版本。與目前不同時，
+    /// 遠端少掉的檔案可能只是曾被排除，不能直接當成刪除。
+    pub config_version: Option<i64>,
+    /// 還不知道結果的發布：來源版本，以及使用者當時看到的最新版。
+    pub publishing: Option<(String, String)>,
+    /// 套用過清單規則，使用者還沒明確開始首次同步。只有 `Engine::start_first_sync` 可以清除。
+    pub awaiting_start: bool,
 }
 
-#[derive(Serialize, Deserialize)]
-pub struct Pending {
-    pub snapshot_id: String,
-    pub files: Files,
+/// 結果不明的上傳。送出前先保存，之後原樣重送，server 才會回傳原本的結果而不是再做一次。
+#[derive(Debug, PartialEq, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum Pending {
+    /// `request` 是含 `operationId` 的完整請求；`files` 只有本機內容，不含帶入的遠端檔案。
+    Create { request: Value, files: Files },
+    /// Blob 都已上傳。格式與較早的資料庫相同。
+    Complete { snapshot_id: String, files: Files },
 }
 
 /// 目標在本裝置的路徑。`target` 是最後一次取得的目標設定，供離線掃描使用。
@@ -112,6 +132,16 @@ impl Store {
         // journal 必須在替換存檔前真正寫入磁碟
         db.pragma_update(None, "synchronous", "FULL")?;
         db.execute_batch(SCHEMA)?;
+        // 較早建立的資料庫沒有這個欄位
+        if db.prepare("SELECT config_version FROM games").is_err() {
+            db.execute_batch("ALTER TABLE games ADD COLUMN config_version INTEGER")?;
+        }
+        if db.prepare("SELECT publishing FROM games").is_err() {
+            db.execute_batch("ALTER TABLE games ADD COLUMN publishing TEXT")?;
+        }
+        if db.prepare("SELECT awaiting_start FROM games").is_err() {
+            db.execute_batch("ALTER TABLE games ADD COLUMN awaiting_start INTEGER NOT NULL DEFAULT 0")?;
+        }
         Ok(Store(Mutex::new(db)))
     }
 
@@ -135,7 +165,8 @@ impl Store {
     pub fn game(&self, id: &str) -> Result<GameRow> {
         let db = self.db();
         db.execute("INSERT OR IGNORE INTO games (id) VALUES (?)", [id])?;
-        let sql = "SELECT auto_sync, backup_keep, base_id, held, conflict_id, pending, journal FROM games WHERE id = ?";
+        let sql = "SELECT auto_sync, backup_keep, base_id, held, conflict_id, pending, journal,
+            config_version, publishing, awaiting_start FROM games WHERE id = ?";
         type Row = (
             bool,
             u32,
@@ -144,6 +175,9 @@ impl Store {
             Option<String>,
             Option<String>,
             Option<String>,
+            Option<i64>,
+            Option<String>,
+            bool,
         );
         let row: Row = db.query_row(sql, [id], |r| {
             Ok((
@@ -154,6 +188,9 @@ impl Store {
                 r.get(4)?,
                 r.get(5)?,
                 r.get(6)?,
+                r.get(7)?,
+                r.get(8)?,
+                r.get(9)?,
             ))
         })?;
         Ok(GameRow {
@@ -164,7 +201,19 @@ impl Store {
             conflict_id: row.4,
             pending: from_json(row.5)?,
             journal: from_json(row.6)?,
+            config_version: row.7,
+            publishing: from_json(row.8)?,
+            awaiting_start: row.9,
         })
+    }
+
+    pub fn set_awaiting_start(&self, id: &str, awaiting: bool) -> Result<()> {
+        self.game(id)?;
+        self.db().execute(
+            "UPDATE games SET awaiting_start = ? WHERE id = ?",
+            params![awaiting, id],
+        )?;
+        Ok(())
     }
 
     /// 清除所有綁定與同步狀態；備份記錄保留。
@@ -195,6 +244,12 @@ impl Store {
         self.set_game(id, "base_id", Some(base.into()))
     }
 
+    pub fn set_config_version(&self, id: &str, version: i64) -> Result<()> {
+        self.db()
+            .execute("UPDATE games SET config_version = ? WHERE id = ?", params![version, id])?;
+        Ok(())
+    }
+
     pub fn set_held(&self, id: &str, held: Option<&Files>) -> Result<()> {
         self.set_game(id, "held", held.map(serde_json::to_string).transpose()?)
     }
@@ -207,8 +262,21 @@ impl Store {
         self.set_game(id, "pending", pending.map(serde_json::to_string).transpose()?)
     }
 
-    pub fn clear_journal(&self, id: &str) -> Result<()> {
-        self.set_game(id, "journal", None)
+    pub fn set_publishing(&self, id: &str, publishing: Option<(&str, &str)>) -> Result<()> {
+        let value = publishing.map(|p| serde_json::to_string(&p)).transpose()?;
+        self.set_game(id, "publishing", value)
+    }
+
+    /// 回復完成後更新 journal；只有需要使用者處理時才留下。
+    pub fn set_journal(&self, id: &str, journal: Option<&Journal>) -> Result<()> {
+        let mut db = self.db();
+        let tx = db.transaction()?;
+        tx.execute(
+            "UPDATE games SET journal = ? WHERE id = ?",
+            params![journal.map(serde_json::to_string).transpose()?, id],
+        )?;
+        tx.execute(FORGET_HASHES, [id])?;
+        Ok(tx.commit()?)
     }
 
     pub fn paths(&self, game_id: &str) -> Result<Vec<PathRow>> {
@@ -262,10 +330,11 @@ impl Store {
         Ok(tx.commit()?)
     }
 
-    pub fn set_target(&self, target_id: &str, target: &str) -> Result<()> {
+    /// 記錄最新的目標設定，以及依此設定過濾後的 base。
+    pub fn set_target(&self, target_id: &str, target: &str, base: Option<&[FileEntry]>) -> Result<()> {
         self.db().execute(
-            "UPDATE game_paths SET target = ?1 WHERE target_id = ?2 AND target <> ?1",
-            [target, target_id],
+            "UPDATE game_paths SET target = ?1, base = ?2 WHERE target_id = ?3 AND (target <> ?1 OR base IS NOT ?2)",
+            params![target, base.map(serde_json::to_string).transpose()?, target_id],
         )?;
         Ok(())
     }
@@ -297,6 +366,7 @@ impl Store {
             "UPDATE games SET journal = ? WHERE id = ?",
             params![serde_json::to_string(journal)?, game_id],
         )?;
+        tx.execute(FORGET_HASHES, [game_id])?;
         Ok(tx.commit()?)
     }
 
@@ -321,6 +391,15 @@ impl Store {
             params![held.map(serde_json::to_string).transpose()?, base_id, game_id],
         )?;
         Ok(tx.commit()?)
+    }
+
+    /// 還原到本機完成：清除 journal 並記錄 `held`。封存期間可能有未確認的上傳，必須保留到解封後。
+    pub fn finish_restore(&self, game_id: &str, held: Option<&Files>) -> Result<()> {
+        self.db().execute(
+            "UPDATE games SET journal = NULL, held = ? WHERE id = ?",
+            params![held.map(serde_json::to_string).transpose()?, game_id],
+        )?;
+        Ok(())
     }
 
     pub fn cache(&self, target_id: &str) -> Result<HashCache> {
@@ -350,6 +429,12 @@ impl Store {
             }
         }
         Ok(tx.commit()?)
+    }
+
+    /// 下次掃描重新計算這款遊戲所有檔案的 hash。
+    pub fn clear_cache(&self, game_id: &str) -> Result<()> {
+        self.db().execute(FORGET_HASHES, [game_id])?;
+        Ok(())
     }
 
     pub fn backups(&self, game_id: &str) -> Result<Vec<Backup>> {

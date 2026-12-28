@@ -49,18 +49,26 @@ target_bindings
 ## PostgreSQL 表
 
 ```text
-users
+schema_migrations        已套用的 migration 紀錄
+instance                 blob 儲存區 ID
+users                    含可選儲存配額 quota_bytes（0014）
 devices
 sessions
-games            含保留設定、config_version、latest_snapshot_id
+games                    含保留設定、config_version、latest_snapshot_id、archived_at（0010）
 sync_targets
-target_bindings
-snapshots
+target_bindings          含 revision（0002）
+snapshots                含 note（0010）
 snapshot_files
+unchanged_operations     內容與最新版相同的操作去重紀錄（0003）
 blobs
+blob_deletions           磁碟上可能有檔案、但 blobs 沒有對應列的待回收項目（0004）
 conflicts
-instance         blob 儲存區 ID
+game_catalog_state       自架遊戲規則清單的全域 revision 與種子版本（0012）
+game_catalog_entries     已核准的遊戲規則清單（0012）
+game_catalog_submissions 使用者投稿與審核紀錄（0012）
 ```
+
+另有 `NOTIFY` 觸發器掛載於 `games`、`sync_targets`、`target_bindings`、`conflicts`、`snapshots` 與 `sessions`（`0016`），供 WebSocket 即時通知（ADR-019）在 commit 後推送變更提示。
 
 ## Storage
 
@@ -80,8 +88,10 @@ $BLOB_DIR/<user_id>/ab/abcdef...
 ## Blob 清理
 
 1. 沒有任何 snapshot 引用的 blob 先標記時間，不立即刪除。
-2. 超過寬限期後鎖定該列，重新確認仍無引用，才刪除資料列與檔案。
-3. 建立 snapshot 時先寫入引用，再鎖定並檢查 blob 是否存在。因此清理要嘛看到引用而放棄，要嘛先完成而讓 client 重新上傳。
+2. 超過寬限期後鎖定該列，重新確認仍無引用，才刪除資料列，再刪除檔案。
+3. 刪除資料列與寫入 `blob_deletions` 在同一個 transaction；檔案刪除並 fsync 上層目錄後才移除該記錄，失敗則下次清理重試。
+4. 上傳在落盤前先寫入 `blob_deletions`，登記 `blobs` 時一併移除；落盤後、登記前中斷的檔案由下次清理回收。只要 `blobs` 有對應列就不刪檔。
+5. 建立 snapshot 時先寫入引用，再鎖定並檢查 blob 是否存在。因此清理要嘛看到引用而放棄，要嘛先完成而讓 client 重新上傳。
 
 pending、未解決衝突、已淘汰但仍在寬限期內的 snapshot 都算引用。
 
@@ -101,6 +111,7 @@ Server snapshot retention：
 - 使用者可調整。
 - 手動 pin 的 snapshot 不自動清理，也不計入版數。
 - 未解決衝突引用的 snapshot 不自動清理，也不計入版數。
+- 封存的遊戲完全不清理；解封後，寬限期內的版本重新計算寬限期。
 
 Local restore backup：
 

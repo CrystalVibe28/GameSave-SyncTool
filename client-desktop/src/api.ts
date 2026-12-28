@@ -4,21 +4,34 @@ export type Kind = "file" | "directory";
 
 export interface Summary {
   id: string;
+  deviceId: string;
   deviceName: string;
+  /** completed、conflicted 等伺服器端版本狀態。 */
+  status: string;
   pinned: boolean;
   fileCount: number;
   totalBytes: number;
   latestFileModifiedAt: string | null;
   createdAt: string;
   completedAt: string | null;
+  /** 寬限期版本預定永久刪除的時間；未進入寬限期時為 null。 */
+  purgeAt: string | null;
+  /** 沒有備註時為空字串；較舊的伺服器可能沒有這個欄位。 */
+  note?: string;
 }
 
 export type Status =
-  | { state: "noTargets" | "synced" | "held" }
+  /** `awaitingStart` 表示套用過清單規則，要由使用者明確開始首次同步。 */
+  | { state: "noTargets" | "awaitingStart" | "synced" | "held" }
   | { state: "syncing"; done: number; total: number }
   | { state: "offline"; pending: boolean }
   | { state: "conflict"; conflictId: string }
-  | { state: "choose" | "confirmEmpty"; keys: string[] }
+  | { state: "choose"; keys: string[] }
+  | { state: "confirmEmpty"; keys: string[]; token: string }
+  | { state: "interrupted"; backupId: string | null }
+  | { state: "missingBlobs"; message: string }
+  /** `pending` 表示這台電腦有還沒同步的內容。 */
+  | { state: "archived"; pending: boolean }
   | { state: "error"; message: string };
 
 export interface Game {
@@ -27,9 +40,16 @@ export interface Game {
   configVersion: number;
   latest: Summary | null;
   openConflictCount: number;
+  hasMissingBlobs?: boolean;
   status: Status | null;
   autoSync: boolean;
   backupKeep: number;
+  /** 封存時間；未封存或伺服器較舊時為 null。 */
+  archivedAt: string | null;
+  /** 這台電腦目前是只還原到本機、還沒決定上傳的內容。 */
+  held: boolean;
+  /** 歷史版本或同步目標收到變更提示時遞增。 */
+  revision: number;
 }
 
 export interface DeletedGame {
@@ -50,6 +70,9 @@ export interface Storage {
   usedBytes: number;
   freeBytes: number;
   totalBytes: number;
+  /** 配額上限，null 為無限制；較舊的伺服器沒有這兩個欄位。 */
+  quotaBytes?: number | null;
+  quotaUsedBytes?: number;
 }
 
 export interface AppState {
@@ -59,6 +82,7 @@ export interface AppState {
   deviceId: string;
   deviceName: string;
   offline: string | null;
+  watcherError: string | null;
   games: Game[];
 }
 
@@ -78,10 +102,24 @@ export interface FileEntry {
 
 export type Diffs = Record<string, { added: FileEntry[]; changed: FileEntry[]; removed: FileEntry[] }>;
 export type Source = { type: "snapshot" | "backup"; id: string };
+/** 版本中的一個檔案；`path` 必須是該版本清單中的原字串，單一檔案的目標為 `.`。 */
+export type FileSource = { snapshotId: string; targetKey: string; path: string };
 
 export interface Preview {
   token: string;
   targets: Diffs;
+}
+
+export type FirstSyncAction = "none" | "upload" | "download" | "choose" | "confirmEmpty" | "conflict";
+
+/** 開始首次同步前給使用者看的內容；取得它不代表同意開始。 */
+export interface FirstSync {
+  token: string;
+  targets: { key: string; path: string; files: number; bytes: number; action: FirstSyncAction }[];
+  /** 這台電腦還沒設定位置的目標，不包含在這次同步。 */
+  unbound: string[];
+  /** 目前為本機還原保留狀態；解除等待後不會立即傳輸，會回到保留狀態由使用者決定。 */
+  held: boolean;
 }
 
 export interface Conflict {
@@ -103,6 +141,8 @@ export interface Retention {
   keepDailyDays: number;
 }
 
+export type HistoryStatus = "completed" | "conflicted" | "trashed";
+
 /** 對應 src-tauri/src/main.rs 的命令。 */
 export const api = {
   state: () => invoke<AppState>("state"),
@@ -117,6 +157,7 @@ export const api = {
   setAutostart: (enabled: boolean) => invoke<void>("set_autostart", { enabled }),
   exportDiagnostics: () => invoke<boolean>("export_diagnostics"),
   createGame: (name: string) => invoke<Game>("create_game", { name }),
+  updateGame: (gameId: string, name: string) => invoke<Game>("update_game", { gameId, name }),
   deleteGame: (gameId: string) => invoke<void>("delete_game", { gameId }),
   deletedGames: () => invoke<DeletedGame[]>("deleted_games"),
   restoreGame: (gameId: string) => invoke<void>("restore_game", { gameId }),
@@ -130,24 +171,43 @@ export const api = {
   updateTarget: (gameId: string, targetId: string, include: string[], exclude: string[]) =>
     invoke<void>("update_target", { gameId, targetId, include, exclude }),
   deleteTarget: (gameId: string, targetId: string) => invoke<void>("delete_target", { gameId, targetId }),
-  sync: (gameId: string, confirmEmpty = false) => invoke<Status>("sync", { gameId, confirmEmpty }),
+  /** `confirmEmpty` 是畫面上 `confirmEmpty` 狀態的 token。 */
+  sync: (gameId: string, confirmEmpty?: string) => invoke<Status>("sync", { gameId, confirmEmpty }),
+  repair: (gameId: string) => invoke<Status>("repair", { gameId }),
+  keepInterrupted: (gameId: string, token: string) => invoke<Status>("keep_interrupted", { gameId, token }),
   uploadHeld: (gameId: string) => invoke<Status>("upload_held", { gameId }),
   setOptions: (gameId: string, autoSync: boolean, backupKeep: number) =>
     invoke<void>("set_options", { gameId, autoSync, backupKeep }),
   retention: (gameId: string) => invoke<Retention>("retention", { gameId }),
   setRetention: (gameId: string, value: Retention) => invoke<Retention>("set_retention", { gameId, value }),
-  history: (gameId: string, page: number) =>
-    invoke<{ snapshots: Summary[]; meta: { totalPages: number } }>("history", { gameId, page }),
+  history: (gameId: string, page: number, status: HistoryStatus = "completed") =>
+    invoke<{ snapshots: Summary[]; meta: { totalPages: number } }>("history", { gameId, page, status }),
   backups: (gameId: string) => invoke<Backup[]>("backups", { gameId }),
   pin: (source: Source, pinned: boolean) => invoke<void>("pin", { source, pinned }),
   preview: (gameId: string, source: Source) => invoke<Preview>("preview", { gameId, source }),
+  /** 沒有版本可比較時，列出目前的本機檔案。 */
+  previewCurrent: (gameId: string) => invoke<Preview>("preview_current", { gameId }),
   restore: (gameId: string, source: Source, token: string) =>
     invoke<Status>("restore", { gameId, source, token }),
+  firstSync: (gameId: string) => invoke<FirstSync>("first_sync", { gameId }),
+  startFirstSync: (gameId: string, token: string) => invoke<Status>("start_first_sync", { gameId, token }),
   choose: (gameId: string, keys: string[], useRemote: boolean, snapshotId: string, token: string) =>
     invoke<Status>("choose", { gameId, keys, useRemote, snapshotId, token }),
   publish: (gameId: string, snapshotId: string, expectedLatest: string) =>
     invoke<Status>("publish", { gameId, snapshotId, expectedLatest }),
-  conflicts: (gameId: string) => invoke<Conflict[]>("conflicts", { gameId }),
+  /** 關閉自動同步的遊戲只解除封存、不同步，回傳 null。 */
+  setArchived: (gameId: string, archived: boolean) => invoke<Status | null>("set_archived", { gameId, archived }),
+  setNote: (snapshotId: string, note: string) => invoke<void>("set_note", { snapshotId, note }),
+  /** 回傳匯出內容涵蓋的目標；取消選擇位置時為 null。 */
+  exportSnapshot: (snapshotId: string, fileName: string) =>
+    invoke<string[] | null>("export_snapshot", { snapshotId, fileName }),
+  snapshotFiles: (snapshotId: string) => invoke<Record<string, FileEntry[]>>("snapshot_files", { snapshotId }),
+  previewFile: (gameId: string, source: FileSource) => invoke<Preview>("preview_file", { gameId, source }),
+  /** `token` 必須來自同一個 `source` 的 `previewFile`。 */
+  restoreFile: (gameId: string, source: FileSource, token: string) =>
+    invoke<Status>("restore_file", { gameId, source, token }),
+  conflicts: (gameId: string) =>
+    invoke<{ localConflictId: string | null; conflicts: Conflict[] }>("conflicts", { gameId }),
   resolve: (gameId: string, conflictId: string, keepLocal: boolean, expectedLatest: string) =>
     invoke<Status>("resolve", { gameId, conflictId, keepLocal, expectedLatest }),
 };

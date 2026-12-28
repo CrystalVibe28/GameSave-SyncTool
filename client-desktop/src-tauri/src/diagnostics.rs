@@ -36,15 +36,22 @@ pub fn report(engine: &Engine, remote: &Mutex<Remote>, version: &str) -> Result<
     let host = authority.rsplit_once(':').map_or(authority, |(host, _)| host);
     private.push((host.into(), "<伺服器>"));
 
-    let (games, error) = {
+    let (games, error, watcher_error) = {
         let remote = remote.lock().unwrap_or_else(|e| e.into_inner());
-        (remote.games.clone(), remote.error.clone())
+        (
+            remote.games.clone(),
+            remote.error.clone(),
+            remote.watcher_error.clone(),
+        )
     };
     let mut rows = Vec::new();
     for game in games {
         let row = store.game(&game.id)?;
         let status = match engine.status(&game.id) {
             Some(Status::Error { message }) => Some(Status::Error {
+                message: redact(&message, &private),
+            }),
+            Some(Status::MissingBlobs { message }) => Some(Status::MissingBlobs {
                 message: redact(&message, &private),
             }),
             other => other,
@@ -54,11 +61,14 @@ pub fn report(engine: &Engine, remote: &Mutex<Remote>, version: &str) -> Result<
             "configVersion": game.config_version,
             "latestSnapshotId": game.latest.map(|s| s.id),
             "openConflictCount": game.open_conflict_count,
+            "hasMissingBlobs": game.has_missing_blobs,
+            "archived": game.archived_at.is_some(),
             "status": status,
             "autoSync": row.auto_sync,
             "baseSnapshotId": row.base_id,
             "conflictId": row.conflict_id,
             "restoredLocally": row.held.is_some(),
+            "awaitingStart": row.awaiting_start,
             "pendingUpload": row.pending.is_some(),
             "interruptedReplace": row.journal.is_some(),
             "boundTargets": store.paths(&game.id)?.len(),
@@ -71,6 +81,7 @@ pub fn report(engine: &Engine, remote: &Mutex<Remote>, version: &str) -> Result<
         "arch": std::env::consts::ARCH,
         "loggedIn": engine.api.logged_in(),
         "connectionError": error.map(|e| redact(&e, &private)),
+        "watcherError": watcher_error.map(|e| redact(&e, &private)),
         "games": rows,
     }))
 }

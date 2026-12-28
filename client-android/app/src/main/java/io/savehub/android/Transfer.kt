@@ -1,0 +1,66 @@
+package io.savehub.android
+
+import android.content.Context
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.sync.Mutex
+
+// WorkManager 與畫面在同一個程序執行。所有同步都要持有同一把鎖並共用 Api，才不會同時換發同一枚 refresh token。
+object SyncRuntime {
+  val operations = Mutex()
+  private var instance: Api? = null
+
+  @Synchronized
+  fun api(context: Context): Api =
+    instance ?: Api(SessionStore(context.applicationContext)).also { instance = it }
+}
+
+// 不可繼承 CancellationException，否則畫面的作業會無聲結束。
+class TransferCancelled : IllegalStateException("已取消。已傳輸的部分會保留，下次同步相同內容時可接續。")
+
+/**
+ * 持有同步鎖的作業目前的傳輸進度。只在傳輸途中與開始寫入本機前檢查取消；
+ * 開始寫入本機後不再中斷，避免留下需要復原的存檔。
+ */
+class Transfer(
+  val label: String,
+  private val stopped: () -> Boolean = { false },
+  // 匯出不支援續傳，取消後會清除已傳輸的內容。
+  val resumable: Boolean = true,
+  private val onBegin: (Transfer) -> Unit = {}
+) {
+  data class Progress(val done: Long = 0, val total: Long = 0)
+
+  val progress = MutableStateFlow(Progress())
+  @Volatile private var cancelled = false
+
+  fun cancel() {
+    cancelled = true
+  }
+
+  fun check() {
+    if (cancelled || stopped()) throw TransferCancelled()
+  }
+
+  fun begin(total: Long) {
+    check()
+    progress.value = Progress(total = total)
+    if (total > 0) onBegin(this)
+  }
+
+  // 續傳位置重新查詢時可能重複計入，因此以總量為上限。
+  fun advance(bytes: Long) {
+    val now = progress.value
+    progress.value = now.copy(done = (now.done + bytes).coerceAtMost(now.total))
+    check()
+  }
+}
+
+// 呼叫者必須持有 SyncRuntime.operations。
+inline fun <T> Api.track(transfer: Transfer, work: () -> T): T {
+  this.transfer.value = transfer
+  try {
+    return work()
+  } finally {
+    this.transfer.value = null
+  }
+}

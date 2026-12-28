@@ -1,14 +1,20 @@
 package io.savehub.android
 
 import android.content.ContentResolver
+import android.content.Context
 import android.content.Intent
 import android.net.Uri
 import android.os.Build
 import android.provider.DocumentsContract
 import android.provider.DocumentsContract.Document
 import android.webkit.MimeTypeMap
+import androidx.activity.result.contract.ActivityResultContracts.OpenDocumentTree
 import java.io.File
+import java.io.FileOutputStream
 import java.io.InputStream
+import java.io.SyncFailedException
+
+enum class RootAccess { NONE, READ_WRITE, READ_ONLY, REVOKED }
 
 data class Node(
   val id: String,
@@ -17,6 +23,7 @@ data class Node(
   val size: Long?,
   val modified: Long?,
   val partial: Boolean,
+  val virtual: Boolean,
   val flags: Int,
   val mime: String
 )
@@ -25,21 +32,61 @@ data class Folder(val target: Target, val path: String, val children: List<Node>
 
 fun childPath(parent: String, name: String) = if (parent.isEmpty()) name else "$parent/$name"
 
+fun releaseTreePermission(resolver: ContentResolver, uri: Uri) {
+  val flags = Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_WRITE_URI_PERMISSION
+  runCatching { resolver.releasePersistableUriPermission(uri, flags) }
+}
+
+/** 遊戲庫與清單共用：要求可持久的讀寫授權，避免只拿到一次性讀取。 */
+internal class PickLibraryTree : OpenDocumentTree() {
+  override fun createIntent(context: Context, input: Uri?): Intent {
+    val initial = input?.let {
+      runCatching {
+        if (DocumentsContract.isTreeUri(it)) {
+          DocumentsContract.buildDocumentUriUsingTree(it, DocumentsContract.getTreeDocumentId(it))
+        } else it
+      }.getOrDefault(it)
+    }
+    return super.createIntent(context, initial).addFlags(
+      Intent.FLAG_GRANT_READ_URI_PERMISSION or
+        Intent.FLAG_GRANT_WRITE_URI_PERMISSION or
+        Intent.FLAG_GRANT_PERSISTABLE_URI_PERMISSION or
+        Intent.FLAG_GRANT_PREFIX_URI_PERMISSION
+    )
+  }
+}
+
 class Documents(private val resolver: ContentResolver, val root: Uri) {
-  private val rootId = DocumentsContract.getTreeDocumentId(root)
+  private val rootId = run {
+    require(DocumentsContract.isTreeUri(root)) { "請透過系統檔案選擇器選取資料夾" }
+    DocumentsContract.getTreeDocumentId(root)
+  }
   private val columns = arrayOf(
     Document.COLUMN_DOCUMENT_ID, Document.COLUMN_DISPLAY_NAME, Document.COLUMN_MIME_TYPE,
     Document.COLUMN_SIZE, Document.COLUMN_LAST_MODIFIED, Document.COLUMN_FLAGS
   )
 
-  fun authorize() {
+  fun accessState(): RootAccess {
+    val permission = resolver.persistedUriPermissions.find { it.uri == root } ?: return RootAccess.REVOKED
+    if (!permission.isReadPermission) return RootAccess.REVOKED
+    return if (permission.isWritePermission) RootAccess.READ_WRITE else RootAccess.READ_ONLY
+  }
+
+  fun authorize(requireWrite: Boolean = false): Boolean {
     resolver.takePersistableUriPermission(root, Intent.FLAG_GRANT_READ_URI_PERMISSION)
-    try {
+    val grantedWrite = try {
       resolver.takePersistableUriPermission(root, Intent.FLAG_GRANT_WRITE_URI_PERMISSION)
+      true
     } catch (_: SecurityException) {
       // 唯讀供應者仍可掃描及上傳。
+      false
     }
     verifyAccess()
+    val writable = grantedWrite && resolver.persistedUriPermissions.any { it.uri == root && it.isWritePermission }
+    if (requireWrite) {
+      check(writable) { "此操作需要寫入權限，請重新授權原本的資料夾並允許寫入" }
+    }
+    return writable
   }
 
   fun verifyWrite() {
@@ -65,18 +112,25 @@ class Documents(private val resolver: ContentResolver, val root: Uri) {
       val indices = columns.map { column -> cursor.getColumnIndexOrThrow(column) }
       val nodes = mutableListOf<Node>()
       while (cursor.moveToNext()) {
-        val id = checkNotNull(cursor.getString(indices[0]))
-        val name = checkNotNull(cursor.getString(indices[1]))
-        val mime = checkNotNull(cursor.getString(indices[2]))
-        val size = if (cursor.isNull(indices[3])) null else cursor.getLong(indices[3])
+        val id = checkNotNull(cursor.getString(indices[0])) { "檔案清單缺少識別碼" }
+        val name = checkNotNull(cursor.getString(indices[1])) { "檔案清單缺少名稱" }
+        val mime = checkNotNull(cursor.getString(indices[2])) { "檔案清單缺少類型" }
+        val size = if (cursor.isNull(indices[3])) null else cursor.getLong(indices[3]).takeIf { it >= 0 }
         val modified = if (cursor.isNull(indices[4])) null else cursor.getLong(indices[4])
-        val flags = cursor.getInt(indices[5])
+        val flags = if (cursor.isNull(indices[5])) 0 else cursor.getInt(indices[5])
         val partial = Build.VERSION.SDK_INT >= 29 && (flags and Document.FLAG_PARTIAL) != 0
-        nodes += Node(id, name, mime == Document.MIME_TYPE_DIR, size, modified, partial, flags, mime)
+        val virtual = (flags and Document.FLAG_VIRTUAL_DOCUMENT) != 0
+        nodes += Node(id, name, mime == Document.MIME_TYPE_DIR, size, modified, partial, virtual, flags, mime)
       }
+      check(cursor.count == nodes.size) { "檔案清單不完整，請稍後重試" }
       val extras = cursor.extras
-      check(!extras.getBoolean(DocumentsContract.EXTRA_LOADING) && !extras.containsKey(DocumentsContract.EXTRA_ERROR)) {
-        "檔案清單尚未完整，請稍後重試"
+      if (extras != null) {
+        val loading = extras.getBoolean(DocumentsContract.EXTRA_LOADING)
+        val hasError = extras.containsKey(DocumentsContract.EXTRA_ERROR)
+        val total = extras.getInt(ContentResolver.EXTRA_TOTAL_COUNT, -1)
+        check(!loading && !hasError && (total < 0 || total == nodes.size)) {
+          "檔案清單尚未完整，請稍後重試"
+        }
       }
       nodes
     }
@@ -85,6 +139,7 @@ class Documents(private val resolver: ContentResolver, val root: Uri) {
   fun stat(id: String): Node {
     val node = query(uri(id)).singleOrNull()
     check(node != null && node.id == id && !node.partial) { "找不到檔案或內容尚未完整" }
+    check(!node.virtual) { "不支援虛擬檔案「${node.name}」" }
     return node
   }
 
@@ -98,6 +153,22 @@ class Documents(private val resolver: ContentResolver, val root: Uri) {
     }
   }
 
+  // 只採信供應者回報的階層；documentId 是不透明字串，不從中猜測路徑。無法確認時拋出例外或回傳 false。
+  fun contains(directoryId: String, documentId: String): Boolean {
+    if (Build.VERSION.SDK_INT >= 29) {
+      return DocumentsContract.isChildDocument(resolver, uri(directoryId), uri(documentId))
+    }
+    val seen = mutableSetOf(directoryId)
+    val folders = ArrayDeque(seen)
+    while (folders.isNotEmpty()) {
+      for (node in children(folders.removeLast())) {
+        if (node.id == documentId) return true
+        if (node.directory && seen.add(node.id)) folders.add(node.id)
+      }
+    }
+    return false
+  }
+
   fun resolve(path: String): Node {
     var current = stat(rootId)
     if (path.isEmpty()) return current
@@ -105,6 +176,7 @@ class Documents(private val resolver: ContentResolver, val root: Uri) {
       check(current.directory) { "上層資料夾不存在" }
       current = checkNotNull(children(current.id).singleOrNull { it.name == part }) { "找不到「$path」，請重新指定位置" }
       check(!current.partial) { "「$part」尚未完整下載" }
+      check(!current.virtual) { "不支援虛擬檔案「$part」" }
     }
     return current
   }
@@ -113,7 +185,7 @@ class Documents(private val resolver: ContentResolver, val root: Uri) {
     verifyAccess()
     val directory = resolve(path)
     check(directory.directory)
-    val nodes = children(directory.id).filter { it.directory || !target.directory }
+    val nodes = children(directory.id).filter { !it.virtual && (it.directory || !target.directory) }
       .sortedWith(compareByDescending<Node> { it.directory }.thenBy { it.name.lowercase() })
     return Folder(target, path, nodes)
   }
@@ -138,17 +210,26 @@ class Documents(private val resolver: ContentResolver, val root: Uri) {
     val type = if (directory) Document.MIME_TYPE_DIR else originalMime
       ?: MimeTypeMap.getSingleton().getMimeTypeFromExtension(name.substringAfterLast('.', "").lowercase())
       ?: "application/octet-stream"
-    val created = checkNotNull(DocumentsContract.createDocument(resolver, uri(parent.id), type, name)) {
-      "無法建立「$name」"
+    val created = try {
+      checkNotNull(DocumentsContract.createDocument(resolver, uri(parent.id), type, name)) {
+        "無法建立「$name」"
+      }
+    } catch (e: SecurityException) {
+      throw e
+    } catch (e: Exception) {
+      throw IllegalStateException("無法建立「$name」：${e.message ?: "請檢查寫入權限或儲存空間"}", e)
     }
     val id = DocumentsContract.getDocumentId(created)
     val child = children(parent.id).singleOrNull { it.id == id }
-    if (child == null || child.name != name || child.directory != directory || child.partial ||
-      (!directory && (child.flags and Document.FLAG_SUPPORTS_DELETE) == 0)) {
+    if (child == null || child.name != name || child.directory != directory || child.partial || child.virtual ||
+      (directory && (child.flags and Document.FLAG_DIR_SUPPORTS_CREATE) == 0) ||
+      (!directory && ((child.flags and Document.FLAG_SUPPORTS_DELETE) == 0 ||
+        (child.flags and Document.FLAG_SUPPORTS_WRITE) == 0))) {
       // 有些供應者會附加副檔名。只清理由這次建立、尚未寫入的空檔。
-      if (child != null && !child.directory && !child.partial && child.size == 0L &&
-        (child.flags and Document.FLAG_SUPPORTS_DELETE) != 0 && content(child)?.size == 0L) {
-        DocumentsContract.deleteDocument(resolver, created)
+      if (child != null && !child.directory && !child.partial && !child.virtual && child.size == 0L &&
+        (child.flags and Document.FLAG_SUPPORTS_DELETE) != 0 &&
+        runCatching { content(child)?.size == 0L }.getOrDefault(false)) {
+        runCatching { DocumentsContract.deleteDocument(resolver, created) }
       }
       error("供應者無法建立可安全復原的「$name」，請檢查存檔位置")
     }
@@ -175,8 +256,8 @@ class Documents(private val resolver: ContentResolver, val root: Uri) {
           return null
         }
       }
-      check(found != null && found.name == name && found.directory == directory && !found.partial) {
-        "本機路徑「${location.display}」有大小寫或類型衝突"
+      check(found != null && found.name == name && found.directory == directory && !found.partial && !found.virtual) {
+        "本機路徑「${location.display}」有大小寫、虛擬檔案或類型衝突"
       }
       if (preflight && !directory) node.requireFlag(Document.FLAG_DIR_SUPPORTS_CREATE)
       node = found
@@ -197,7 +278,14 @@ class Documents(private val resolver: ContentResolver, val root: Uri) {
       if (node == null) return
       check(location.path != "." && !node.directory)
       node.requireFlag(Document.FLAG_SUPPORTS_DELETE)
-      check(DocumentsContract.deleteDocument(resolver, uri(node.id)) && locate(location) == null) {
+      val deleted = try {
+        DocumentsContract.deleteDocument(resolver, uri(node.id))
+      } catch (e: SecurityException) {
+        throw e
+      } catch (e: Exception) {
+        throw IllegalStateException("無法移除「${location.display}」：${e.message ?: "請檢查寫入權限"}", e)
+      }
+      check(deleted && locate(location) == null) {
         "無法移除「${location.display}」"
       }
       return
@@ -205,12 +293,26 @@ class Documents(private val resolver: ContentResolver, val root: Uri) {
     val source = File(directory, blob.hash)
     check(blob.matches(source)) { "暫存或備份檔案已損毀" }
     val target = node ?: checkNotNull(locate(location, createMissing = true))
-    check(!target.directory)
+    check(!target.directory && !target.virtual)
     target.requireFlag(Document.FLAG_SUPPORTS_WRITE)
-    source.inputStream().use { input ->
-      checkNotNull(resolver.openOutputStream(uri(target.id), "wt")) { "無法寫入存檔" }.use { output ->
-        input.copyExactly(output, blob.size)
+    try {
+      source.inputStream().use { input ->
+        checkNotNull(resolver.openOutputStream(uri(target.id), "wt")) { "無法寫入「${location.display}」" }.use { output ->
+          input.copyExactly(output, blob.size)
+          output.flush()
+          if (output is FileOutputStream) {
+            try {
+              output.fd.sync()
+            } catch (_: SyncFailedException) {
+              // 部分 SAF 供應者不支援 fsync，改由下方讀回校驗確保內容一致。
+            }
+          }
+        }
       }
+    } catch (e: SecurityException) {
+      throw e
+    } catch (e: Exception) {
+      throw IllegalStateException("寫入「${location.display}」失敗：${e.message ?: "請檢查儲存空間與資料夾權限"}", e)
     }
     check(content(locate(location)) == blob) { "寫入「${location.display}」後驗證失敗" }
   }

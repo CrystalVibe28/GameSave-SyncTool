@@ -20,6 +20,9 @@ jobs:
         working-directory: client-android
     steps:
       - uses: https://data.forgejo.org/actions/checkout@v7
+      - name: 核對單一版本對齊
+        working-directory: .
+        run: node .forgejo/scripts/check-version.mjs
       - name: 安裝並確認 JDK 17
         working-directory: .
         run: |
@@ -42,7 +45,9 @@ jobs:
           yes | "${ANDROID_HOME}/cmdline-tools/latest/bin/sdkmanager" --licenses >/dev/null
           "${ANDROID_HOME}/cmdline-tools/latest/bin/sdkmanager" "platforms;android-35" "build-tools;35.0.0" "platform-tools"
       - run: chmod +x gradlew
-      - run: ./gradlew assembleDebug --no-daemon
+      # 建置 debug APK、執行 JVM 單元測試，並組裝裝置測試 APK。
+      # 此 job 沒有模擬器或實機，不會執行 connectedDebugAndroidTest。
+      - run: ./gradlew assembleDebug testDebugUnitTest assembleDebugAndroidTest --no-daemon
       - run: mkdir -p ../dist && cp app/build/outputs/apk/debug/app-debug.apk ../dist/savehub-android-debug.apk && ls -l ../dist
       - uses: https://data.forgejo.org/actions/upload-artifact@v4
         with:

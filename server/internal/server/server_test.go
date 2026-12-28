@@ -10,6 +10,8 @@ import (
 	"strings"
 	"testing"
 	"uuid"
+
+	"savehub/server/internal/blobstore"
 )
 
 // 契約與實作的端點必須一致。
@@ -238,17 +240,32 @@ func TestBlobTransfer(t *testing.T) {
 	c.send("PUT", url, bytes.NewReader(data[1<<20:2<<20]), "Content-Range", "bytes 1048576-2097151/2400000").want(202)
 	c.send("PUT", url, bytes.NewReader(data[2<<20:]), "Content-Range", "bytes 2097152-2399999/2400000").want(204)
 	c.send("PUT", url, bytes.NewReader(data[:10]), "Content-Range", "bytes 0-9/2400000").want(204) // 已存在
-	if r := c.send("HEAD", url, nil).want(200); r.header.Get("Content-Length") != "2400000" {
-		t.Fatalf("Content-Length = %q", r.header.Get("Content-Length"))
+	if r := c.send("HEAD", url, nil).want(200); r.header.Get("Content-Length") != "2400000" ||
+		r.header.Get("ETag") != `"`+sum(string(data))+`"` ||
+		r.header.Get("Accept-Ranges") != "bytes" ||
+		r.header.Get("Content-Type") != "application/octet-stream" {
+		t.Fatalf("HEAD headers = %v", r.header)
 	}
-	if r := c.send("GET", url, nil).want(200); !bytes.Equal(r.raw, data) {
-		t.Fatal("content differs")
+	if r := c.send("GET", url, nil).want(200); !bytes.Equal(r.raw, data) ||
+		r.header.Get("ETag") != `"`+sum(string(data))+`"` ||
+		r.header.Get("Accept-Ranges") != "bytes" {
+		t.Fatal("content or headers differ")
 	}
 	r := c.send("GET", url, nil, "Range", "bytes=2399990-").want(206)
 	if string(r.raw) != string(data[2399990:]) || r.header.Get("Content-Range") != "bytes 2399990-2399999/2400000" {
 		t.Fatalf("range: %q %q", r.raw, r.header.Get("Content-Range"))
 	}
-	c.send("GET", url, nil, "Range", "bytes=2400000-").want(416)
+	r = c.send("GET", url, nil, "Range", "bytes=-10").want(206)
+	if string(r.raw) != string(data[2399990:]) || r.header.Get("Content-Range") != "bytes 2399990-2399999/2400000" {
+		t.Fatalf("suffix range: %q %q", r.raw, r.header.Get("Content-Range"))
+	}
+	// multi-range 忽略 Range 回 200，不回傳 multipart/byteranges
+	if r := c.send("GET", url, nil, "Range", "bytes=0-1, 2-3").want(200); !bytes.Equal(r.raw, data) {
+		t.Fatal("multi-range did not return full content")
+	}
+	if r := c.send("GET", url, nil, "Range", "bytes=2400000-").want(416, "range_not_satisfiable"); r.header.Get("Content-Range") != "bytes */2400000" {
+		t.Fatalf("416 Content-Range = %q", r.header.Get("Content-Range"))
+	}
 
 	c.send("PUT", "/api/v1/blobs/"+sum("a"), strings.NewReader("b")).want(400, "blob_hash_mismatch")
 	c.send("PUT", "/api/v1/blobs/"+sum("a"), struct{ *strings.Reader }{strings.NewReader("a")}).want(411)
@@ -256,7 +273,104 @@ func TestBlobTransfer(t *testing.T) {
 	c.send("PUT", "/api/v1/blobs/"+sum("z"), strings.NewReader("z"), "Content-Range", "bytes 0-0/99999999").want(413, "blob_too_large")
 	c.put("").want(204)
 	c.send("GET", "/api/v1/blobs/"+sum(""), nil).want(200)
+	if r := c.send("GET", "/api/v1/blobs/"+sum(""), nil, "Range", "bytes=0-").want(416, "range_not_satisfiable"); r.header.Get("Content-Range") != "bytes */0" {
+		t.Fatalf("empty blob 416 Content-Range = %q", r.header.Get("Content-Range"))
+	}
 	c.send("GET", "/api/v1/blobs/..%2f..%2fetc", nil).want(404)
+}
+
+func TestParseSingleByteRange(t *testing.T) {
+	cases := []struct {
+		header        string
+		size          int64
+		start, end    int64
+		ok, unsatisfy bool
+	}{
+		{"", 100, 0, 0, false, false},
+		{"bytes=0-9", 100, 0, 9, true, false},
+		{"bytes=10-", 100, 10, 99, true, false},
+		{"bytes=50-500", 100, 50, 99, true, false},
+		{"bytes=-10", 100, 90, 99, true, false},
+		{"bytes=-500", 100, 0, 99, true, false},
+		{"bytes=100-", 100, 0, 0, false, true},
+		{"bytes=100-120", 100, 0, 0, false, true},
+		{"bytes=-0", 100, 0, 0, false, true},
+		{"bytes=0-", 0, 0, 0, false, true},
+		{"bytes=-1", 0, 0, 0, false, true},
+		{"bytes=0-1, 2-3", 100, 0, 0, false, false},
+		{"items=0-5", 100, 0, 0, false, false},
+		{"bytes=10-5", 100, 0, 0, false, false},
+		{"bytes=+0-5", 100, 0, 0, false, false},
+		{"bytes=-", 100, 0, 0, false, false},
+	}
+	for _, tc := range cases {
+		s, e, ok, unsat := parseSingleByteRange(tc.header, tc.size)
+		if s != tc.start || e != tc.end || ok != tc.ok || unsat != tc.unsatisfy {
+			t.Errorf("parseSingleByteRange(%q, %d) = (%d,%d,%v,%v), want (%d,%d,%v,%v)",
+				tc.header, tc.size, s, e, ok, unsat, tc.start, tc.end, tc.ok, tc.unsatisfy)
+		}
+	}
+}
+
+func TestHeadAndGetDiskConsistency(t *testing.T) {
+	e := newEnv(t)
+	e.user("alice")
+	c := e.login("alice", "pc")
+	content := "hello-consistency"
+	h := sum(content)
+	c.put(content).want(204)
+
+	// 刪除磁碟上的實體檔案：HEAD 與 GET 都必須回 404 並標記 missing，且 PUT 可補傳修復
+	diskPath := filepath.Join(e.dir, e.userID("alice"), h[:2], h)
+	if err := os.Remove(diskPath); err != nil {
+		t.Fatal(err)
+	}
+	if r := c.send("HEAD", "/api/v1/blobs/"+h, nil).want(404); r.header.Get("Upload-Offset") != "0" {
+		t.Fatalf("HEAD Upload-Offset = %q", r.header.Get("Upload-Offset"))
+	}
+	c.send("GET", "/api/v1/blobs/"+h, nil).want(404, "blob_not_found")
+	if e.count(`SELECT count(*) FROM blobs WHERE hash = $1 AND missing`, h) != 1 {
+		t.Fatal("missing flag not set")
+	}
+	c.put(content).want(204)
+	c.send("HEAD", "/api/v1/blobs/"+h, nil).want(200)
+	if r := c.send("GET", "/api/v1/blobs/"+h, nil).want(200); string(r.raw) != content {
+		t.Fatalf("repaired content = %q", r.raw)
+	}
+}
+
+// 讀取發現檔案異常時若有上傳持鎖，檔案可能即將或剛剛補好，不可標記遺失。
+func TestReadDoesNotMarkBlobBeingRepaired(t *testing.T) {
+	e := newEnv(t)
+	e.user("alice")
+	c := e.login("alice", "pc")
+	content := "repair-race"
+	h, uid := sum(content), e.userID("alice")
+	c.put(content).want(204)
+	path := filepath.Join(e.dir, uid, h[:2], h)
+
+	for name, damage := range map[string]func() error{
+		"missing":   func() error { return os.Remove(path) },
+		"truncated": func() error { return os.Truncate(path, 1) },
+	} {
+		if err := damage(); err != nil {
+			t.Fatal(err)
+		}
+		unlock, ok := e.blobs.TryLock(blobstore.Key{User: uid, Hash: h})
+		if !ok {
+			t.Fatal("blob unexpectedly locked")
+		}
+		c.send("GET", "/api/v1/blobs/"+h, nil).want(404, "blob_not_found")
+		c.send("HEAD", "/api/v1/blobs/"+h, nil).want(404)
+		if err := os.WriteFile(path, []byte(content), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		unlock()
+		if e.count(`SELECT count(*) FROM blobs WHERE missing`) != 0 {
+			t.Fatalf("%s: read marked a blob that was being repaired", name)
+		}
+		c.send("GET", "/api/v1/blobs/"+h, nil).want(200)
+	}
 }
 
 func TestStorageProtection(t *testing.T) {

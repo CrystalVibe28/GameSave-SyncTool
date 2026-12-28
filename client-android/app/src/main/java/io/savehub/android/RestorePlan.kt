@@ -1,6 +1,8 @@
 package io.savehub.android
 
 import org.json.JSONObject
+import java.time.Instant
+import java.time.OffsetDateTime
 
 enum class Source { LATEST, HISTORY, BACKUP }
 
@@ -9,13 +11,28 @@ data class Version(
   val device: String,
   val time: String,
   val savedAt: String?,
-  val count: Int
+  val count: Int,
+  val status: String = "completed",
+  val pinned: Boolean = false,
+  val purgeAt: String? = null,
+  val note: String = "",
+  val totalBytes: Long = 0
 )
 
+// 較舊 Android 的 Instant.parse 只接受 Z；伺服器時戳可能帶有其他時區。
+fun instantOf(value: String): Instant = OffsetDateTime.parse(value).toInstant()
+
 fun versionOf(data: JSONObject) = Version(
-  data.getString("id"), data.getString("deviceName"), data.getString("completedAt"),
-  if (data.isNull("latestFileModifiedAt")) null else data.getString("latestFileModifiedAt"),
-  data.getInt("fileCount")
+  id = data.getString("id"),
+  device = data.getString("deviceName"),
+  time = if (data.isNull("completedAt")) data.getString("createdAt") else data.getString("completedAt"),
+  savedAt = if (data.isNull("latestFileModifiedAt")) null else data.getString("latestFileModifiedAt"),
+  count = data.getInt("fileCount"),
+  status = data.optString("status", "completed"),
+  pinned = data.optBoolean("pinned", false),
+  purgeAt = if (data.isNull("purgeAt")) null else data.getString("purgeAt"),
+  note = parseSnapshotNote(data),
+  totalBytes = data.optLong("totalBytes")
 )
 
 data class Location(val rootPath: String, val rootId: String, val path: String, val originalMime: String? = null) {
@@ -30,7 +47,8 @@ data class RestorePlan(
   val version: Version,
   val selected: List<ScannedTarget>,
   val changes: List<Change>,
-  val advanceBase: Boolean
+  val advanceBase: Boolean,
+  val filePick: FilePick? = null
 )
 
 internal fun remoteFiles(target: Target, items: List<JSONObject>): Map<String, Blob> {
@@ -63,9 +81,11 @@ internal fun remoteFiles(target: Target, items: List<JSONObject>): Map<String, B
   return files
 }
 
-internal fun JSONObject.manifestFor(gameId: String): Map<String, List<JSONObject>> {
-  require(getString("gameId") == gameId && getString("status") == "completed") {
-    "只能套用這款遊戲已完成的版本"
+internal fun JSONObject.manifestFor(gameId: String, allowConflicted: Boolean = false): Map<String, List<JSONObject>> {
+  val status = getString("status")
+  require(getString("gameId") == gameId &&
+    (status == "completed" || (allowConflicted && status == "conflicted"))) {
+    "只能套用這款遊戲已完成或已保存的衝突版本"
   }
   val keys = getJSONArray("targetKeys")
   val covered = List(keys.length()) { keys.getString(it) }.toSet()
@@ -79,7 +99,7 @@ internal fun JSONObject.manifestFor(gameId: String): Map<String, List<JSONObject
 
 fun planRestore(scan: Scan, source: Source, data: JSONObject, review: Review? = null): RestorePlan {
   val version = versionOf(data)
-  val byKey = data.manifestFor(scan.game.id)
+  val byKey = data.manifestFor(scan.game.id, allowConflicted = source == Source.HISTORY)
   val covered = byKey.keys
   val requested = review?.downloadKeys ?: covered
   require(covered.containsAll(requested)) { "最新版未包含所有選定目標，請重新比對" }
