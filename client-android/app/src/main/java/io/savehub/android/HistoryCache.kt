@@ -3,7 +3,7 @@ package io.savehub.android
 import androidx.room.Dao
 import androidx.room.Entity
 import androidx.room.Insert
-import androidx.room.OnConflictStrategy.REPLACE
+import androidx.room.OnConflictStrategy.Companion.REPLACE
 import androidx.room.Query
 
 @Entity(primaryKeys = ["accountKey", "gameId", "filter", "snapshotId"])

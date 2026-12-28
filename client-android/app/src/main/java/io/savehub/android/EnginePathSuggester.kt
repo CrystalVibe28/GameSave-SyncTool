@@ -1195,7 +1195,7 @@ private fun annotateAmbiguities(suggestions: List<EnginePathSuggestion>): List<E
 /**
  * 檢查規則建議套用到既有 [target] 時，是否因「目標為遊戲根目錄且篩選規則不一致」而須禁止直接綁定。
  * 例如 RPG Maker VX Ace（base = game_root、relativePath = ""、includePatterns = ["Save*.rvdata2"]），
- * 若既有資料夾目標仍為預設 **/*（或空陣列代表全部包含、或其他不相符規則），直接綁定會納入整個遊戲目錄。
+ * 若既有資料夾目標仍為預設的全部包含規則（或空陣列、或其他不相符規則），直接綁定會納入整個遊戲目錄。
  */
 fun gameRootFilterBlockReason(
   suggestion: EnginePathSuggestion,
