@@ -1944,6 +1944,122 @@ fn partly_applied_rules_keep_waiting_after_failure() {
 }
 
 #[test]
+fn first_sync_token_works_across_restart_and_cannot_be_replayed() {
+    let Some(user) = user() else { return };
+    let mut one = Device::new(&user, "one");
+    one.write("a", "1");
+    let report = one.rules(&[("save", "save")]).apply(&one.engine, None).unwrap();
+    one.game = report.game_id;
+
+    let seen = one.engine.first_sync(&one.game).unwrap();
+    assert!(!seen.held);
+    // 模擬另一個 CLI 程序重新啟動後，憑原本印出的 token 開始首次同步
+    one.restart(&user);
+    assert_eq!(
+        one.engine.start_first_sync(&one.game, &seen.token).unwrap(),
+        Status::Synced
+    );
+    assert_eq!(one.versions(), 1);
+    // 已解除等待的遊戲不可再用舊 token 重放
+    assert!(one.engine.start_first_sync(&one.game, &seen.token).is_err());
+}
+
+#[test]
+fn waiting_game_restored_locally_recovers_through_held_without_deadlock() {
+    let Some((one, _two)) = pair() else { return };
+    let v1 = one.latest();
+    one.write("a", "2");
+    assert_eq!(one.sync(), Status::Synced);
+    assert_eq!(one.versions(), 2);
+
+    one.rules(&[("config", "config")])
+        .apply(&one.engine, Some(&one.game))
+        .unwrap();
+    assert_eq!(one.sync(), Status::AwaitingStart);
+
+    // 等待期間還原舊版本到本機：保留 held 且不可繞過等待開始
+    let source = Source::Snapshot { id: v1 };
+    let preview = one.engine.preview(&one.game, &source).unwrap();
+    assert_eq!(
+        one.engine.restore(&one.game, &source, &preview.token).unwrap(),
+        Status::AwaitingStart
+    );
+    assert!(one.engine.upload_held(&one.game).is_err());
+    assert!(one.engine.store.game(&one.game).unwrap().held.is_some());
+    assert!(
+        one.engine
+            .choose(&one.game, &["save".into()], true, &one.latest(), &preview.token)
+            .is_err()
+    );
+
+    // 預覽誠實標示 held 且不傳輸；解除等待後進入 Held，再由使用者選擇上傳為最新版
+    let seen = one.engine.first_sync(&one.game).unwrap();
+    assert!(seen.held);
+    assert!(seen.targets.iter().all(|t| t.action == FirstSyncAction::None));
+    assert_eq!(
+        one.engine.start_first_sync(&one.game, &seen.token).unwrap(),
+        Status::Held
+    );
+    assert_eq!(one.versions(), 2);
+    assert_eq!(one.engine.upload_held(&one.game).unwrap(), Status::Synced);
+    assert_eq!(one.versions(), 3);
+    assert_eq!(one.latest_keys(), ["config", "save"]);
+}
+
+#[test]
+fn archived_existing_game_refuses_apply_and_archive_takes_precedence_over_awaiting_start() {
+    let Some((one, _two)) = pair() else { return };
+    let plan = one.rules(&[("config", "config")]);
+    assert!(matches!(
+        one.engine.set_archived(&one.game, true).unwrap(),
+        Some(Status::Archived { .. })
+    ));
+    let err = plan.apply(&one.engine, Some(&one.game)).unwrap_err();
+    assert_eq!(err.stage, ApplyStage::Validate);
+    assert!(err.created_target_ids.is_empty());
+    assert!(!one.engine.store.game(&one.game).unwrap().awaiting_start);
+
+    one.engine.set_archived(&one.game, false).unwrap();
+    plan.apply(&one.engine, Some(&one.game)).unwrap();
+    assert_eq!(one.sync(), Status::AwaitingStart);
+
+    // 等待期間封存必須回報並維持 Archived，不可被 AwaitingStart 蓋掉；解封後仍繼續等待
+    assert!(matches!(
+        one.engine.set_archived(&one.game, true).unwrap(),
+        Some(Status::Archived { .. })
+    ));
+    assert!(matches!(one.engine.status(&one.game), Some(Status::Archived { .. })));
+    assert!(one.engine.first_sync(&one.game).is_err());
+    assert_eq!(
+        one.engine.set_archived(&one.game, false).unwrap(),
+        Some(Status::AwaitingStart)
+    );
+    assert_eq!(one.versions(), 1);
+}
+
+#[test]
+fn first_sync_reports_conflict_when_existing_target_is_behind_and_new_target_uploads() {
+    let Some((one, two)) = pair() else { return };
+    two.write("a", "2");
+    assert_eq!(two.sync(), Status::Synced);
+
+    one.rules(&[("config", "config")])
+        .apply(&one.engine, Some(&one.game))
+        .unwrap();
+    let seen = one.engine.first_sync(&one.game).unwrap();
+    assert!(!seen.held);
+    assert!(
+        seen.targets.iter().all(|t| t.action == FirstSyncAction::Conflict),
+        "既有目標落後且新目標要上傳時應明確標示 Conflict：{:?}",
+        seen.targets
+    );
+    assert!(matches!(
+        one.engine.start_first_sync(&one.game, &seen.token).unwrap(),
+        Status::Conflict { .. }
+    ));
+}
+
+#[test]
 fn switching_account_forgets_bindings_but_not_files() {
     let (Some((one, _two)), Some((url, other))) = (pair(), user()) else {
         return;
