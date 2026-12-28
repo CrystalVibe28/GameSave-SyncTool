@@ -11,8 +11,7 @@ import org.junit.Test
 import java.io.File
 
 /**
- * 依引擎自動建議路徑的純 JVM 回歸測試原始碼。
- * 依任務限制本次未執行編譯或測試；可在可建置環境以 ./gradlew :app:testDebugUnitTest 執行。
+ * 依引擎自動建議路徑的純 JVM 回歸測試；可在完整 Android 環境以 ./gradlew :app:testDebugUnitTest 執行。
  */
 class EnginePathSuggesterTest {
 
@@ -538,6 +537,41 @@ class EnginePathSuggesterTest {
   }
 
   @Test
+  fun detectsMappedDriveCRootWithoutUsersWhenWindowsAndProgramFilesPresent() {
+    val tree = FakeSafTree().apply {
+      addFile("windows/system32/kernel32.dll", 1024)
+      addFile("Program Files/MyMV/www/js/rpg_core.js", 200)
+      addFile("Program Files/MyMV/www/save/file1.rpgsave", 512)
+      addFile("Program Files/MyVXAce/Data/System.rvdata2", 200)
+      addFile("Program Files/MyVXAce/Save01.rvdata2", 512)
+      addFile("Program Files/UnknownWinGame/game.exe", 2048)
+    }
+    val bundle = seedBundle()
+    val report = suggestEnginePaths(tree, bundle.games, CatalogOrigin.BUILTIN, bundle.revision)
+
+    assertEquals(2, report.suggestions.size)
+
+    val mv = report.suggestions.single { it.game.id == "rpg-maker-mv" }
+    assertEquals(SuggestionLayoutKind.WINLATOR_GAME_ROOT, mv.layoutKind)
+    assertEquals(SuggestionConfidence.HIGH, mv.confidence)
+    assertEquals("Program Files/MyMV/www/save", mv.targets.single().fullSafPath)
+
+    val vx = report.suggestions.single { it.game.id == "rpg-maker-vx-ace" }
+    assertEquals(SuggestionLayoutKind.WINLATOR_GAME_ROOT, vx.layoutKind)
+    assertEquals("Program Files/MyVXAce", vx.targets.single().fullSafPath)
+
+    assertTrue(report.unmatchedFolders.any { it.relativePath == "Program Files/UnknownWinGame" })
+    assertFalse(report.unmatchedFolders.any { "windows" in it.relativePath.lowercase() })
+
+    val defaultTarget = Target("t-1", "g-1", "save", true, """["**/*"]""", """[".savehub/**"]""", null)
+    val ranked = rankSuggestionsForTarget(report, "MyVXAce", defaultTarget, emptyList(), "content://root")
+    val vxCand = ranked.first { it.fullSafPath == "Program Files/MyVXAce" }
+    assertTrue(vxCand.requiresFilterAdjustmentBeforeBind)
+    assertFalse(vxCand.bindableNow)
+    assertEquals(vxCand.id, blockedGameRootCandidateForPath(ranked, "Program Files/MyVXAce")?.id)
+  }
+
+  @Test
   fun doesNotTreatOrdinarySafRootAsDriveCEvenWithUsersSubdir() {
     val bundle = seedBundle()
 
@@ -563,5 +597,16 @@ class EnginePathSuggesterTest {
     val mv2 = reportWin.suggestions.single()
     assertEquals(SuggestionLayoutKind.GAME_ROOT, mv2.layoutKind)
     assertEquals("MyMV/www/save", mv2.targets.single().fullSafPath)
+
+    // 僅有 Program Files（無 windows 或 users），亦不可誤判為 drive_c
+    val withProgramFilesOnly = FakeSafTree().apply {
+      addFile("MyMV/www/js/rpg_core.js", 200)
+      addFile("MyMV/www/save/file1.rpgsave", 512)
+      addFile("Program Files/readme.txt", 64)
+    }
+    val reportPf = suggestEnginePaths(withProgramFilesOnly, bundle.games, CatalogOrigin.BUILTIN, bundle.revision)
+    val mv3 = reportPf.suggestions.single()
+    assertEquals(SuggestionLayoutKind.GAME_ROOT, mv3.layoutKind)
+    assertEquals("MyMV/www/save", mv3.targets.single().fullSafPath)
   }
 }
