@@ -58,6 +58,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import java.time.LocalDate
@@ -140,12 +141,24 @@ fun GameCatalogScreen(
   model: SaveHubModel,
   state: Screen,
   initialTab: CatalogInitialTab = CatalogInitialTab.SEARCH,
+  initialDetail: Pair<CatalogGame, CatalogDetailPrefill>? = null,
   onDismiss: () -> Unit
 ) {
   val context = LocalContext.current.applicationContext
   val scope = rememberCoroutineScope()
-  var page by remember(initialTab) {
-    mutableStateOf<CatalogPage>(if (initialTab == CatalogInitialTab.SUGGEST) CatalogPage.Suggest else CatalogPage.Search)
+  var page by remember(initialTab, initialDetail) {
+    mutableStateOf<CatalogPage>(
+      when {
+        initialDetail != null -> CatalogPage.Detail(
+          game = initialDetail.first,
+          session = 0,
+          prefill = initialDetail.second,
+          returnToSuggest = initialTab == CatalogInitialTab.SUGGEST
+        )
+        initialTab == CatalogInitialTab.SUGGEST -> CatalogPage.Suggest
+        else -> CatalogPage.Search
+      }
+    )
   }
   var sessionCounter by remember { mutableIntStateOf(0) }
   var loaded by remember { mutableStateOf<CatalogLoadedCatalog?>(null) }
@@ -400,6 +413,7 @@ private fun CatalogSuggestPage(
   val rootUri = state.root
   val rootAccess = state.rootAccess
   var scanning by remember { mutableStateOf(false) }
+  var scanJob by remember { mutableStateOf<Job?>(null) }
   var scanError by remember { mutableStateOf<String?>(null) }
   var report by remember(rootUri) { mutableStateOf<EngineSuggestionReport?>(null) }
 
@@ -412,9 +426,10 @@ private fun CatalogSuggestPage(
     if (scanning || rootAccess == RootAccess.REVOKED) return
     scanning = true
     scanError = null
-    scope.launch {
+    scanJob = scope.launch {
+      val activeJob = coroutineContext[Job]
       try {
-        val result = model.catalogSession { _, lib, ctx ->
+        val result = model.catalogSession { api, lib, ctx ->
           val bindings = lib.dao.bindings().filter { it.root == activeRoot }
             .map { CatalogExistingBinding(it.targetId, it.relativePath, it.documentId) }
           scanAuthorizedLibraryForSuggestions(
@@ -422,7 +437,9 @@ private fun CatalogSuggestPage(
             account = lib.account,
             rootUri = activeRoot,
             existingBindings = bindings,
-            loadedCatalog = loaded
+            loadedCatalog = loaded,
+            api = api,
+            isCancelled = { activeJob?.isActive == false }
           )
         }
         report = result
@@ -432,6 +449,7 @@ private fun CatalogSuggestPage(
         scanError = explainCatalogError(e)
       } finally {
         scanning = false
+        scanJob = null
       }
     }
   }
@@ -494,7 +512,12 @@ private fun CatalogSuggestPage(
               }
             )
           }
-          if (scanning) LinearProgressIndicator(Modifier.fillMaxWidth())
+          if (scanning) {
+            LinearProgressIndicator(Modifier.fillMaxWidth())
+            OutlinedButton(onClick = { scanJob?.cancel() }, modifier = Modifier.fillMaxWidth()) {
+              Text("取消掃描")
+            }
+          }
           scanError?.let { CatalogError("掃描未完成：$it") }
           report?.let { r ->
             if (loaded != null && (r.catalogRevision != loaded.revision || r.catalogOrigin != loaded.origin)) {
