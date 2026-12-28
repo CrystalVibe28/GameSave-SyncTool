@@ -32,7 +32,8 @@ type quotaTracker struct {
 
 type userQuotaState struct {
 	mu       sync.Mutex
-	inFlight map[string]int64 // hash -> 這次上傳預計新增的位元組數
+	inFlight map[string]int64             // hash -> 這次上傳預計新增的位元組數
+	holders  map[string]*quotaReservation // hash -> 目前持有該預留的物件
 }
 
 func (q *quotaTracker) user(userID string) *userQuotaState {
@@ -43,7 +44,7 @@ func (q *quotaTracker) user(userID string) *userQuotaState {
 	}
 	u, ok := q.users[userID]
 	if !ok {
-		u = &userQuotaState{inFlight: map[string]int64{}}
+		u = &userQuotaState{inFlight: map[string]int64{}, holders: map[string]*quotaReservation{}}
 		q.users[userID] = u
 	}
 	return u
@@ -116,7 +117,11 @@ func (r *quotaReservation) releaseLocked() {
 		return
 	}
 	r.released = true
+	if holder, ok := r.user.holders[r.hash]; ok && holder != r {
+		return
+	}
 	delete(r.user.inFlight, r.hash)
+	delete(r.user.holders, r.hash)
 }
 
 func (r *quotaReservation) release() {
@@ -344,7 +349,11 @@ func (s *Server) reserveBlobQuota(ctx context.Context, k blobstore.Key, total in
 	}
 	res := &quotaReservation{user: u, hash: k.Hash}
 	if delta > 0 {
+		if u.holders == nil {
+			u.holders = map[string]*quotaReservation{}
+		}
 		u.inFlight[k.Hash] = delta
+		u.holders[k.Hash] = res
 	} else {
 		res.released = true
 	}

@@ -28,10 +28,10 @@ class SyncNotices(private val context: Context) {
     const val ATTENTION_ID = 2
   }
 
-  private val manager = context.getSystemService(NotificationManager::class.java)
+  private val manager: NotificationManager? = context.getSystemService(NotificationManager::class.java)
 
   init {
-    manager.createNotificationChannels(listOf(
+    manager?.createNotificationChannels(listOf(
       NotificationChannel(PROGRESS_CHANNEL, "傳輸進度", NotificationManager.IMPORTANCE_LOW),
       NotificationChannel(ATTENTION_CHANNEL, "需要處理的同步", NotificationManager.IMPORTANCE_DEFAULT)
     ))
@@ -62,18 +62,20 @@ class SyncNotices(private val context: Context) {
   // 前景服務由 WorkManager 持有，這裡只更新同一則通知。呼叫者取消或傳輸結束時停止。
   suspend fun follow(api: Api, transfer: Transfer) {
     while (api.transfer.value === transfer) {
-      manager.notify(PROGRESS_ID, progress(transfer))
+      manager?.notify(PROGRESS_ID, progress(transfer))
       delay(1_000)
     }
   }
 
   fun attention(lines: List<String>) {
     val text = lines.joinToString("\n")
-    manager.notify(ATTENTION_ID, builder(ATTENTION_CHANNEL).setContentTitle("背景同步需要你處理")
+    manager?.notify(ATTENTION_ID, builder(ATTENTION_CHANNEL).setContentTitle("背景同步需要你處理")
       .setContentText(lines.first()).setStyle(Notification.BigTextStyle().bigText(text)).setAutoCancel(true).build())
   }
 
-  fun clearAttention() = manager.cancel(ATTENTION_ID)
+  fun clearAttention() {
+    manager?.cancel(ATTENTION_ID)
+  }
 }
 
 // 不可改用 WorkManager 的取消 intent：那會連同週期排程一起取消。
