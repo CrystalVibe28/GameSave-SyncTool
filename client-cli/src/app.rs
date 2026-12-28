@@ -21,6 +21,7 @@ use crate::credentials::{
     LinuxTokenStore, TokenBackend, TokenStorePreference, read_password_interactive, read_password_stdin,
     remove_token_file, resolve_login_backend,
 };
+use crate::diagnostics;
 use crate::paths::{DataPaths, InstanceLock, default_device_name, harden_private_file, resolve_user_path};
 use crate::ui;
 
@@ -338,6 +339,10 @@ pub fn execute(inv: Invocation) -> Result<(), CliError> {
         Command::Conflict(sub) => {
             let ctx = AppContext::open(inv.global, None)?;
             cmd_conflict(&ctx, sub)
+        }
+        Command::Diagnostics { output, confirm } => {
+            let ctx = AppContext::open(inv.global, None)?;
+            cmd_diagnostics(&ctx, output.as_deref(), confirm)
         }
         Command::Watch {
             games,
@@ -2817,6 +2822,53 @@ fn cmd_export(
         );
     }
     Ok(())
+}
+
+fn cmd_diagnostics(ctx: &AppContext, output: Option<&str>, confirm: bool) -> Result<(), CliError> {
+    let report = diagnostics::report(ctx)?;
+    let body = diagnostics::render(&report)?;
+    if !confirm {
+        if output.is_some() {
+            let err = CliError::action_required(
+                "已顯示診斷預覽，尚未寫檔。請確認內容後加上 --confirm 再執行。",
+            );
+            if ctx.global.json {
+                ui::print_json(&json!({
+                    "written": false,
+                    "diagnostics": report,
+                    "error": err.message,
+                    "exitCode": err.code,
+                }))?;
+                return Err(err.with_json_emitted());
+            }
+            println!("以下是即將匯出的全部內容（不含帳號、伺服器網址、遊戲名稱、路徑、原始錯誤或金鑰）：");
+            println!("{body}");
+            println!("尚未寫入任何檔案。確認後請執行 `savehub diagnostics --output <檔案.json> --confirm`。");
+            return Err(err);
+        }
+        if ctx.global.json {
+            return ui::print_json(&json!({
+                "written": false,
+                "diagnostics": report,
+            }));
+        }
+        println!("以下是即將匯出的全部內容（不含帳號、伺服器網址、遊戲名稱、路徑、原始錯誤或金鑰）：");
+        println!("{body}");
+        println!("尚未寫入任何檔案。確認後請執行 `savehub diagnostics --output <檔案.json> --confirm`。");
+        return Ok(());
+    }
+    let output = output.ok_or_else(|| CliError::usage("寫入診斷檔必須指定 --output <檔案.json>"))?;
+    let roots = diagnostics::save_roots(ctx)?;
+    diagnostics::write_new_file(output, &format!("{body}\n"), &roots)?;
+    if ctx.global.json {
+        ui::print_json(&json!({
+            "written": true,
+            "diagnostics": report,
+        }))
+    } else {
+        println!("{}", ui::ok_badge("已儲存診斷檔。程式不會自動傳送，是否分享由你決定。"));
+        Ok(())
+    }
 }
 
 // ── 衝突檢視與解決 ────────────────────────────

@@ -237,6 +237,11 @@ pub enum Command {
     },
     Daemon(DaemonCommand),
     Catalog(CatalogCommand),
+    /// 預覽或匯出去識別診斷檔。未加 `--confirm` 時不落檔。
+    Diagnostics {
+        output: Option<String>,
+        confirm: bool,
+    },
 }
 
 /// `savehub daemon` 子命令，同時是控制 socket 的要求格式。
@@ -501,6 +506,7 @@ where
         "watch" => parse_watch(sub)?,
         "daemon" => Command::Daemon(parse_daemon(sub)?),
         "catalog" => Command::Catalog(parse_catalog(sub)?),
+        "diagnostics" | "diag" => parse_diagnostics(sub)?,
         other => {
             return Err(CliError::usage(format!(
                 "未知的命令「{other}」。請執行 `savehub --help` 查看可用命令。"
@@ -564,6 +570,7 @@ fn help_topic_for(cmd: &str, sub: &[String]) -> String {
         "targets" => "target",
         "backups" => "backup",
         "conflicts" => "conflict",
+        "diag" => "diagnostics",
         other => other,
     };
     if matches!(canonical, "device" | "game" | "target" | "backup" | "conflict" | "catalog")
@@ -2126,6 +2133,40 @@ fn parse_watch(args: &[String]) -> Result<Command, CliError> {
     })
 }
 
+fn parse_diagnostics(args: &[String]) -> Result<Command, CliError> {
+    let mut output = None;
+    let mut confirm = false;
+    let mut i = 0;
+    while i < args.len() {
+        let (flag, inline) = split_flag(&args[i]);
+        match flag {
+            "--output" | "-o" => {
+                let raw = take_val(args, &mut i, "--output", inline)?;
+                if raw.trim().is_empty() {
+                    return Err(CliError::usage("--output 不可為空"));
+                }
+                if output.is_some() {
+                    return Err(CliError::usage("`savehub diagnostics` 只能指定一個 --output"));
+                }
+                output = Some(raw.to_string());
+            }
+            "--confirm" => confirm = true,
+            other => {
+                return Err(CliError::usage(format!(
+                    "`savehub diagnostics` 不認識參數「{other}」。請執行 `savehub diagnostics --help`。"
+                )));
+            }
+        }
+        i += 1;
+    }
+    if confirm && output.is_none() {
+        return Err(CliError::usage(
+            "`--confirm` 必須搭配 `--output <檔案>`。未指定輸出時只預覽、不寫檔。",
+        ));
+    }
+    Ok(Command::Diagnostics { output, confirm })
+}
+
 fn parse_daemon(args: &[String]) -> Result<DaemonCommand, CliError> {
     match args.split_first().map(|(sub, rest)| (sub.as_str(), rest)) {
         None | Some(("status", [])) => Ok(DaemonCommand::Status),
@@ -2236,7 +2277,8 @@ pub fn help_text(topic: Option<&str>) -> &'static str {
         | Some("catalog submit")
         | Some("catalog submissions")
         | Some("catalog submission")
-        | Some("catalog mine") => HELP_CATALOG,
+        |         Some("catalog mine") => HELP_CATALOG,
+        Some("diagnostics") | Some("diag") => HELP_DIAGNOSTICS,
         _ => MAIN_HELP,
     }
 }
@@ -2286,6 +2328,7 @@ SaveHub Linux CLI — 個人自架遊戲存檔同步管理工具
   watch [<遊戲>...]     前景監看本機變更並定時輪詢伺服器自動同步
   daemon status|sync|stop
                         查詢或控制常駐同步 savehubd（執行期間其他命令須先停止它）
+  diagnostics           預覽並在確認後匯出去識別診斷檔（不含路徑、帳號、網址或金鑰）
 
 退出碼：
   0 成功 | 1 一般錯誤 | 2 參數錯誤 | 3 需使用者選擇或確認 | 4 離線/網路失敗 | 5 未登入或憑證失效
@@ -2571,6 +2614,20 @@ const HELP_SAVEHUBD: &str = "\
   常駐同步所有開啟自動同步且已綁定本機路徑的遊戲，一般由 systemd --user 啟動。
   須先以 `savehub login` 登入。控制 socket 路徑可用 SAVEHUB_DAEMON_SOCKET 指定。";
 
+const HELP_DIAGNOSTICS: &str = "\
+用法：
+  savehub diagnostics
+  savehub diagnostics --output <檔案.json> --confirm
+
+說明：
+  整理本機去識別診斷資料。第一次執行只預覽全部內容，不寫入任何檔案。
+  確認預覽後，須同時指定 --output 與 --confirm 才會建立新檔。
+  `--yes` 不會代替 `--confirm`。非互動或 --json 模式同樣必須明確確認。
+  未登入、離線或舊資料目錄仍可匯出；只讀本機狀態，不連線、不同步、不上傳。
+  內容不含帳號、裝置、遊戲名稱、識別碼、伺服器網址、絕對路徑、原始錯誤、權杖或存檔。
+  遊戲以清單序號表示。絕不覆寫既有檔案，拒絕符號連結，也不寫進已綁定的存檔位置。
+  新檔權限為 0600。`savehubd` 執行期間須先停止，因為本命令需要獨占資料目錄。";
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2770,6 +2827,42 @@ mod tests {
         ));
         assert!(parse(&["export", "g1", "s1"]).is_err());
         assert!(parse(&["export", "g1", "s1", "a.zip", "-o", "b.zip"]).is_err());
+    }
+
+    #[test]
+    fn diagnostics_preview_does_not_imply_write() {
+        assert_eq!(
+            parse(&["diagnostics"]).unwrap().command,
+            Command::Diagnostics {
+                output: None,
+                confirm: false
+            }
+        );
+        assert_eq!(
+            parse(&["diag", "--output", "a.json"]).unwrap().command,
+            Command::Diagnostics {
+                output: Some("a.json".into()),
+                confirm: false
+            }
+        );
+        assert_eq!(
+            parse(&["diagnostics", "-o", "a.json", "--confirm"]).unwrap().command,
+            Command::Diagnostics {
+                output: Some("a.json".into()),
+                confirm: true
+            }
+        );
+        assert!(parse(&["diagnostics", "--confirm"]).is_err());
+        assert!(parse(&["diagnostics", "--output"]).is_err());
+        let yes_preview = parse(&["--yes", "diagnostics", "--output", "a.json"]).unwrap();
+        assert!(yes_preview.global.yes);
+        assert_eq!(
+            yes_preview.command,
+            Command::Diagnostics {
+                output: Some("a.json".into()),
+                confirm: false
+            }
+        );
     }
 
     #[test]
