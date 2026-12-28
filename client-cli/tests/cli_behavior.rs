@@ -325,4 +325,8 @@ fn catalog_commands_require_explicit_confirm_apply_and_start_token() {
         })
     );
     assert!(parse_args(["sync", "g1", "--start-token", "a", "--confirm-empty-token", "b"]).is_err());
+    assert!(matches!(
+        parse_args(["upload", "g1", "--from-held"]).unwrap().command,
+        Command::Upload { from_held: true, .. }
+    ));
 }
