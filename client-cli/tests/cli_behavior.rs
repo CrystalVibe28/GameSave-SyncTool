@@ -43,6 +43,7 @@ fn covers_all_planned_cli_commands_and_help_topics() {
         Some("daemon"),
         Some("savehubd"),
         Some("catalog"),
+        Some("diagnostics"),
     ];
     for topic in topics {
         let text = help_text(topic);
@@ -329,4 +330,84 @@ fn catalog_commands_require_explicit_confirm_apply_and_start_token() {
         parse_args(["upload", "g1", "--from-held"]).unwrap().command,
         Command::Upload { from_held: true, .. }
     ));
+}
+
+#[test]
+fn diagnostics_requires_explicit_confirm_and_help_lists_privacy() {
+    let inv = parse_args(["diagnostics"]).unwrap();
+    assert_eq!(
+        inv.command,
+        Command::Diagnostics {
+            output: None,
+            confirm: false,
+        }
+    );
+    let inv = parse_args(["diagnostics", "--output", "savehub-diagnostics.json"]).unwrap();
+    assert_eq!(
+        inv.command,
+        Command::Diagnostics {
+            output: Some("savehub-diagnostics.json".into()),
+            confirm: false,
+        }
+    );
+    assert!(parse_args(["diagnostics", "--confirm"]).is_err());
+    let help = help_text(Some("diagnostics"));
+    assert!(help.contains("--confirm"));
+    assert!(help.contains("不寫入任何檔案") || help.contains("只預覽"));
+    assert!(help.contains("0600"));
+}
+
+#[cfg(unix)]
+#[test]
+fn diagnostics_report_omits_paths_and_write_needs_new_file() {
+    use savehub_cli::diagnostics;
+
+    let temp = tempfile::tempdir().unwrap();
+    let data_dir = temp.path().join("savehub-data");
+    let save_dir = temp.path().join("private-saves");
+    fs::create_dir_all(&save_dir).unwrap();
+    let ctx = AppContext::open(
+        GlobalOptions {
+            data_dir: Some(data_dir.clone()),
+            json: true,
+            yes: true,
+        },
+        Some(TokenBackend::File),
+    )
+    .unwrap();
+    ctx.engine
+        .store
+        .set_path(
+            "private-game-id",
+            "private-target-id",
+            save_dir.to_str().unwrap(),
+            r#"{"id":"private-target-id","key":"save","kind":"directory","includePatterns":[],"excludePatterns":[],"bindings":[]}"#,
+        )
+        .unwrap();
+
+    let report = diagnostics::report(&ctx).unwrap();
+    let text = report.to_string();
+    assert_eq!(report["loggedIn"], false);
+    assert_eq!(report["platform"], "linux");
+    assert_eq!(report["games"][0]["number"], 1);
+    assert_eq!(report["games"][0]["boundTargets"], 1);
+    for secret in [
+        "private-game-id",
+        "private-target-id",
+        "private-saves",
+        data_dir.to_str().unwrap(),
+        save_dir.to_str().unwrap(),
+    ] {
+        assert!(!text.contains(secret), "診斷報告不可含 {secret}");
+    }
+
+    let output = temp.path().join("savehub-diagnostics.json");
+    let body = diagnostics::render(&report).unwrap();
+    diagnostics::write_new_file(output.to_str().unwrap(), &body, &[save_dir.clone()]).unwrap();
+    let written = fs::read_to_string(&output).unwrap();
+    assert!(!written.contains("private-saves"));
+    assert!(diagnostics::write_new_file(output.to_str().unwrap(), &body, &[]).is_err());
+    let inside = save_dir.join("leak.json");
+    assert!(diagnostics::write_new_file(inside.to_str().unwrap(), &body, &[save_dir]).is_err());
+    assert!(!inside.exists());
 }

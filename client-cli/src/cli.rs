@@ -2277,7 +2277,7 @@ pub fn help_text(topic: Option<&str>) -> &'static str {
         | Some("catalog submit")
         | Some("catalog submissions")
         | Some("catalog submission")
-        |         Some("catalog mine") => HELP_CATALOG,
+        | Some("catalog mine") => HELP_CATALOG,
         Some("diagnostics") | Some("diag") => HELP_DIAGNOSTICS,
         _ => MAIN_HELP,
     }
