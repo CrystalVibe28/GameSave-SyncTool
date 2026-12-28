@@ -313,9 +313,10 @@ fun inspectCatalogTargets(
     pending.add(Triple(node.id, "", 0))
     scan@ while (pending.isNotEmpty()) {
       val (dirId, relDir, depth) = pending.removeFirst()
-      val children = runCatching { documents.children(dirId) }.getOrElse {
+      val children = runCatching { documents.children(dirId) }.getOrNull()
+      if (children == null) {
         truncated = true
-        break@scan
+        break
       }
       for (child in children) {
         visited++
