@@ -7,7 +7,7 @@
 - 已確認決策：清單內建於自架 NAS 的 PostgreSQL 與 Go API server；由 NAS 管理者以本機指令匯入更新；使用者投稿一律預設 `pending`，由 NAS 管理員在本機審核（核准或駁回）。
 - 契約基準：OpenAPI `game-catalog` tag 與 `docs/game-catalog-server.md`（基準 commit `682124836e4cea2a513ec9519f057fd0b56cb021`，已隨 `t3/game-catalog-server` 合入 `master`）。
 - 種子與規則語義：`crates/savehub-core/src/catalog.rs` 與 `game-catalog.json`（基準 commit `565b1591eb44486ff31ed722f4fe1f5ec31df8c6`）。Android 內建備援種子放在 `client-android/app/src/main/assets/game-catalog.json`，與 server 種子逐位元組相同（SHA-256 `08f18debdc96cea9cc6afd87b19b0962bd79d5b0e8222edd0e41d13c85018180`）。
-- 本文件涵蓋 Android 端自架遊戲清單實作；清單快取獨立存放在應用私有檔案，不依賴 Room schema 欄位。待審 `t3/android-archive-history-cache`（`17a19bf`）另讓遊戲庫與清單套用頁共用可持久讀寫的 SAF 選擇器，尚未合入 `master`。
+- 本文件涵蓋 Android 端自架遊戲清單實作；清單快取獨立存放在應用私有檔案，不依賴 Room schema 欄位。遊戲庫與清單套用頁共用同一個可持久讀寫的 SAF 選擇器，畫面會顯示授權結果。
 
 ## 2. 入口與畫面結構
 

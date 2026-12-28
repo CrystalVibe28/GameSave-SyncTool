@@ -2,7 +2,7 @@
 
 本文說明 `savehub catalog` 的操作方式、安全限制，以及與共用核心 `catalog_client`、偵測、確認和首次同步 API 的對應。伺服器契約見 [game-catalog-server.md](game-catalog-server.md)，Rust 核心見 [game-catalog.md](game-catalog.md)。
 
-本分支已合入本機 `master`（含共用清單 API 與首次同步預覽的 `ConfirmEmpty`、`Conflict`、`held`）。
+程式碼已合入 `master`（含共用清單 API 與首次同步預覽的 `ConfirmEmpty`、`Conflict`、`held`）。撰寫時未執行測試。
 
 ## 清單來源、快取與內建備援
 
@@ -52,6 +52,7 @@ savehub catalog apply rpg-maker-mv --profile local-game-dir --anchor ~/Games/MyG
 4. 只有明確指定單款遊戲的互動 `savehub sync <遊戲>` 可在看過預覽後當場確認；`upload`、`pull`、整批 `sync`、`--yes`、`--json` 都不能代替這次同意。
 5. `watch` 與 `savehubd` 只提示一次並略過，不會開始首次同步，也不會清除等待狀態。
 6. 預覽會列出 `ConfirmEmpty`、`Conflict` 與 `held`：開始後若本機為空需再確認清空，雙方都有變更會建立衝突版本，Held 則只解除等待、不立即傳輸。
+7. 等待首次同步期間，`upload --from-held` 會拒絕並要求先檢視預覽，不會上傳還原版本。
 
 開始之後若兩邊內容不同，仍走既有首次連結選擇流程。
 
@@ -64,7 +65,7 @@ savehub catalog submissions --status pending
 savehub catalog submission <投稿 ID>
 ```
 
-- 投稿檔必須是單筆 `CatalogGame` JSON。送出前以 `prepare_catalog_submission` 檢查，並印出即將送出的內容。
+- 投稿檔必須是單筆 `CatalogGame` JSON，且必須是一般檔案。目錄、FIFO 等非常態檔案會在開啟前拒絕，避免卡住。送出前以 `prepare_catalog_submission` 檢查，並印出即將送出的內容。
 - 未加 `--confirm` 不會 POST。
 - 投稿不得夾帶本機絕對路徑、權杖或存檔；核心會拒絕常見絕對路徑、可執行檔與憑證字樣。
 - `POST` 遇到網路錯誤時結果不明，應先查本人投稿再決定是否重送。

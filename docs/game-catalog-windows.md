@@ -79,7 +79,7 @@
 
 ## Linux CLI 可用的 API
 
-以下都在 `savehub-core`，不依賴 Tauri。`master` 的 Linux CLI 尚未呼叫這些 API；待審 `feat/linux-cli`（`7155ed5`）已呼叫，尚未合入。
+以下都在 `savehub-core`，不依賴 Tauri。Linux CLI 已呼叫這些 API，操作見 [game-catalog-linux.md](game-catalog-linux.md)。
 
 ```rust
 use savehub_core::catalog::Platform;
@@ -126,7 +126,7 @@ let status = engine.start_first_sync(&applied.game_id, &seen.token)?;
 CLI 串接時要遵守：
 
 - `detect`、`search` 與預覽預設不寫入任何設定，`apply` 必須由使用者以互動或獨立旗標明確觸發。
-- 開始首次同步是另一次同意，不可在 `apply` 後自動呼叫 `start_first_sync`，也不可由 `sync`、`watch` 或 `savehubd` 代為開始。建議的命令形式見[對接文件](game-catalog.md#5-各端串接狀態與清單)。
+- 開始首次同步是另一次同意，不可在 `apply` 後自動呼叫 `start_first_sync`，也不可由 `sync`、`watch` 或 `savehubd` 代為開始。命令形式見 [Linux CLI 自架遊戲清單](game-catalog-linux.md)。
 - 投稿前先印出 `SubmissionPreview::pretty_json` 再要求確認。
 - 不提供審核或匯入功能，也不要自動開啟 `sources[].url`。
 - `POST` 遇到網路錯誤時結果不明，先查自己的投稿再決定是否重送。重複送出同一個 `id` 時，伺服器回 `game_catalog_duplicate_submission`。

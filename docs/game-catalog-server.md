@@ -315,6 +315,6 @@ let detector = Detector::new(&catalog)?;
 
 1. **種子有兩份**：`server/internal/server/seed/game-catalog.json` 必須與 `crates/savehub-core/data/game-catalog.json` 逐位元組相同（Go 無法嵌入 module 外的檔案）。`TestCatalogSeedMatchesRust` 會比對兩者。更新種子時兩份一起改，並遞增檔內 `revision`，否則既有安裝不會補入新規則。
 2. **migration 編號**：`Migrate` 依檔名套用尚未執行的檔案，編號較小的檔案較晚加入也能正常套用。已套用 `0012` 的資料庫不可再用不含它的舊版程式啟動。曾以 `t3/game-catalog-server` 較早的 commit 建立的測試資料庫需重建，因為 `0012` 在合入前仍有修改。
-3. **Client 串接狀態**：Rust core 與 Windows 桌面版見 [game-catalog-windows.md](game-catalog-windows.md)，Android 見 [android-game-catalog.md](android-game-catalog.md)。`master` 的 Linux CLI 尚未呼叫這些端點；待審 `feat/linux-cli`（`7155ed5`）已呼叫，尚未合入。
+3. **Client 串接狀態**：Rust core 與 Windows 桌面版見 [game-catalog-windows.md](game-catalog-windows.md)，Android 見 [android-game-catalog.md](android-game-catalog.md)，Linux CLI 見 [game-catalog-linux.md](game-catalog-linux.md)。
 4. **驗證狀態**：撰寫時沒有編譯、執行測試或跑 OpenAPI 驗證器，本文件也沒有後續的測試結果。需在可執行的環境跑 `go vet ./...` 與 `go test ./...`（須設定 `TEST_DATABASE_URL`）。
 5. **沒有刪除指令**：已核准的規則可用匯入覆寫，但無法移除。
