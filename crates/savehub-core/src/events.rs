@@ -1048,6 +1048,7 @@ impl EventReceiver {
     }
 }
 
+#[derive(Debug)]
 enum HandshakeFailure {
     Http { status: u16, retry_after: Option<Duration> },
     Network,

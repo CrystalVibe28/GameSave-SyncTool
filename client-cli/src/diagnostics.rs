@@ -601,7 +601,7 @@ mod tests {
             save_file.to_str().unwrap(),
             "{}",
             &[BoundLocation {
-                path: save_file,
+                path: save_file.clone(),
                 kind: Some(Kind::File),
             }],
             &[],

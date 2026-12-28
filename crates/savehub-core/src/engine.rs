@@ -1879,7 +1879,7 @@ fn by_hash_sources<'a>(
                 && l.hash == r.hash
                 && l.size == r.size
             {
-                out.entry(r.hash.as_str()).or_insert((&b.target, l));
+                out.entry(r.hash.as_str()).or_insert((&b.target, *l));
             }
         }
     }
@@ -2176,8 +2176,8 @@ mod tests {
         let remote: Files = [("save".into(), vec![file("a.sav", "h1"), file("b.sav", "h2")])].into();
         let mut missing: HashSet<&str> = ["h1", "h2"].into();
 
-        for (bound, local) in [(bound_a, local_a), (bound_b, local_b)] {
-            let sources = by_hash_sources(&bound, &local, &remote);
+        for (bound, local) in [(&bound_a, &local_a), (&bound_b, &local_b)] {
+            let sources = by_hash_sources(bound, local, &remote);
             for hash in sources.keys() {
                 missing.remove(hash);
             }
