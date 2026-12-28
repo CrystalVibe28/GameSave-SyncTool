@@ -1009,7 +1009,12 @@ class SaveHubModel(application: Application) : AndroidViewModel(application) {
       else client.loadGameSettings(game.id, hasPendingUpload(game.id), it, ::explain)
     }
     val summary = "已更新「${target.key}」的篩選規則。同步設定已更新，下次上傳前請重新掃描。本機存檔不受影響。"
-    cached(game.id).copy(
+    val updated = cached(game.id)
+    val refreshedFolder = state.folder?.let { f ->
+      updated.targets.find { it.id == f.target.id }?.let { f.copy(target = it) }
+    }
+    updated.copy(
+      folder = refreshedFolder,
       scan = null,
       gameSettings = settings,
       sessionExpired = refreshExpired || settings?.sessionExpired == true,
