@@ -271,6 +271,14 @@ class GameCatalogTest {
       name = "  My Game  ",
       aliasesText = "MG, MyGame",
       kind = "game",
+      sources = listOf(
+        CatalogSourceDraft(
+          url = "https://example.com/docs/save",
+          title = "官方說明",
+          kind = "official_wiki",
+          verifiedAt = "2026-12-27"
+        )
+      ),
       profiles = listOf(
         CatalogProfileDraft(
           platforms = listOf("windows"),
@@ -284,6 +292,19 @@ class GameCatalogTest {
     assertEquals(listOf("**/*"), built.game.profiles.first().targets.first().includePatterns)
     assertFalse(built.game.toJson().has("status"))
     assertTrue(built.sizeBytes <= MAX_CATALOG_SUBMISSION_BYTES)
+
+    val pendingSub = CatalogSubmission.fromJson(
+      JSONObject()
+        .put("id", "sub-1")
+        .put("game", built.game.toJson())
+        .put("status", "pending")
+        .put("reviewNote", "")
+        .put("catalogEntryId", JSONObject.NULL)
+        .put("createdAt", "2026-12-27T00:00:00Z")
+        .put("reviewedAt", JSONObject.NULL)
+    )
+    assertNull(pendingSub.catalogEntryId)
+    assertNull(pendingSub.reviewedAt)
 
     val absoluteDraft = draft.copy(profiles = listOf(draft.profiles.first().copy(
       targets = listOf(CatalogTargetDraft(key = "save", relativePath = "/storage/emulated/0/Games/save"))
