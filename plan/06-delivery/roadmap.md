@@ -57,6 +57,11 @@
 - upload / pull / restore。
 - history / conflict。
 
+> 下列「程式碼已合入 `master`」僅代表靜態確認已實作，不代表已完成測試、外網環境驗收或發布。
+
+- 程式碼已合入 `master`：Rust CLI、共用 Rust core、login、game／target、upload／pull／restore、history／conflict 與前景 `watch`（用法見 [client-cli/README.md](../../client-cli/README.md)）。
+- 實作入口與待驗收項目見 [實作 Backlog](implementation-backlog.md) Milestone 8 與 [測試與驗收](testing-acceptance.md)「Linux CLI Tests」，目前驗收尚未執行。
+
 ## Phase 5：公共遊戲清單庫
 
 > 下列「程式碼已合入 `master`」僅代表靜態確認已實作，不代表已完成測試或發布。
@@ -80,3 +85,4 @@
 - quota（server 與本機管理指令、Android、Linux CLI 及 Windows 設定程式碼已合入 `master`，見 [使用者儲存配額](../../docs/storage-quota.md)）。
 - E2EE 評估（僅完成[評估文件](../../docs/e2ee-evaluation.md)，尚未決定實作）。
 - 安裝包與自動更新（手動封裝 workflow 與 Windows 選用簽章更新程式碼已合入 `master`，預設停用，尚未於 runner 實建或對外發布，見 [發行與封裝](../../docs/release.md)）。
+- 交付追蹤與驗收對照：實作入口與待驗收項目見 [實作 Backlog](implementation-backlog.md) Milestone 9；驗收準則見 [測試與驗收](testing-acceptance.md)（含 Server 版本管理與配額、各端 WebSocket 輪詢 fallback、Linux CLI／Daemon、Android 背景條件、NAS 巡檢與告警、封裝與發行驗收），撰寫時均未執行，不代表驗收通過。
