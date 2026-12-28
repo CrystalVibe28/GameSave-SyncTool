@@ -295,9 +295,11 @@ function openApplyDialog(
 
   const renderDraftStage = () => {
     const games = hooks.getGames();
-    if (mode === "existing" && !existingGameId && games.length > 0) {
-      existingGameId = games[0].id;
-      draft.gameName = games[0].name;
+    const isGameArchived = (g: Game) => g.archivedAt !== null || g.status?.state === "archived";
+    const availableGames = games.filter((g) => !isGameArchived(g));
+    if (mode === "existing" && !existingGameId && availableGames.length > 0) {
+      existingGameId = availableGames[0].id;
+      draft.gameName = availableGames[0].name;
     }
     const inspectMap = new Map((inspection?.targets ?? []).map((t) => [t.key, t]));
 
@@ -326,15 +328,19 @@ function openApplyDialog(
           type: "radio",
           name: "apply-dest",
           checked: mode === "existing",
-          disabled: games.length === 0,
+          disabled: availableGames.length === 0,
           change: () => {
             mode = "existing";
-            existingGameId = games[0]?.id ?? null;
-            if (games[0]) draft.gameName = games[0].name;
+            existingGameId = availableGames[0]?.id ?? null;
+            if (availableGames[0]) draft.gameName = availableGames[0].name;
             changeDestination();
           },
         }),
-        games.length > 0 ? "加入既有遊戲（不覆寫既有目標）" : "加入既有遊戲（目前尚無既有遊戲）",
+        availableGames.length > 0
+          ? "加入既有遊戲（不覆寫既有目標）"
+          : games.length > 0
+            ? "加入既有遊戲（現有遊戲皆已封存）"
+            : "加入既有遊戲（目前尚無既有遊戲）",
       ),
     );
 
@@ -369,13 +375,19 @@ function openApplyDialog(
         existingGameId !== null &&
           !games.some((g) => g.id === existingGameId) &&
           h("option", { value: existingGameId }, draft.gameName),
-        ...games.map((g) => h("option", { value: g.id }, g.name)),
+        ...games.map((g) =>
+          h(
+            "option",
+            { value: g.id, disabled: isGameArchived(g) },
+            isGameArchived(g) ? `${g.name}（已封存，不可套用）` : g.name,
+          ),
+        ),
       );
       select.value = existingGameId ?? "";
       destField = h(
         "label",
         {},
-        "選擇既有遊戲（若有同名同步目標 key 或衝突／待復原狀態，將拒絕套用且絕不覆寫）",
+        "選擇既有遊戲（若有同名同步目標 key、已封存、本機還原保留或衝突／待復原狀態，將拒絕套用且絕不覆寫）",
         select,
       );
     }
@@ -609,6 +621,7 @@ function openApplyDialog(
           renderStage();
           try {
             const outcome = await catalogApi.applyPlan(plan.token);
+            if (closed) return;
             confirmedPlan = null;
             if (outcome.ok && outcome.report) {
               applyReport = outcome.report;
@@ -622,11 +635,12 @@ function openApplyDialog(
               actionError = "套用結果異常，請回到遊戲清單確認目前狀態。";
             }
           } catch (e) {
+            if (closed) return;
             confirmedPlan = null;
             actionError = String(e);
           } finally {
             busy = false;
-            renderStage();
+            if (!closed) renderStage();
           }
         },
       },

@@ -110,12 +110,16 @@ export interface Preview {
   targets: Diffs;
 }
 
+export type FirstSyncAction = "none" | "upload" | "download" | "choose" | "confirmEmpty" | "conflict";
+
 /** 開始首次同步前給使用者看的內容；取得它不代表同意開始。 */
 export interface FirstSync {
   token: string;
-  targets: { key: string; path: string; files: number; bytes: number; action: "none" | "upload" | "download" | "choose" }[];
+  targets: { key: string; path: string; files: number; bytes: number; action: FirstSyncAction }[];
   /** 這台電腦還沒設定位置的目標，不包含在這次同步。 */
   unbound: string[];
+  /** 目前為本機還原保留狀態；解除等待後不會立即傳輸，會回到保留狀態由使用者決定。 */
+  held: boolean;
 }
 
 export interface Conflict {

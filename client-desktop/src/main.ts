@@ -457,14 +457,22 @@ function slot(summary: Summary, title: string, latest: boolean, ...extra: Node[]
 async function startFirstSync(g: Game) {
   const preview = await api.firstSync(g.id);
   const actions = {
-    none: "已經相同或都沒有檔案，不會傳輸",
+    none: preview.held ? "目前保留本機還原版本，解除等待後不會立即傳輸" : "已經相同或都沒有檔案，不會傳輸",
     upload: "上傳這台電腦的存檔",
     download: "下載伺服器的存檔到這台電腦，現有檔案會先備份",
-    choose: "兩邊的存檔不同，開始後會先請你選擇，選擇前不會覆蓋任何一邊",
+    choose: "兩邊的存檔不同，開始後會先請你選擇，選擇前不傳輸也不覆蓋任何一邊",
+    confirmEmpty: "這台電腦沒有符合規則的檔案但伺服器有存檔，開始後會先請你確認是否清空，確認前不會覆蓋",
+    conflict: "兩邊都有新進度，開始後會先上傳這台電腦的存檔建立衝突版本，再由你比較選擇（不覆蓋伺服器最新版）",
   };
   const answer = await ask(
     `開始「${g.name}」的首次同步？`,
     [
+      preview.held &&
+        h(
+          "p",
+          {},
+          "這台電腦目前保留著本機還原的版本。解除等待後不會立刻上傳或下載，會回到「目前是還原的舊版本」狀態，由你決定「上傳為最新版」或「改回最新版」。",
+        ),
       h(
         "ul",
         { class: "slots" },
@@ -488,7 +496,7 @@ async function startFirstSync(g: Game) {
           : "這款遊戲的自動同步是關閉的，這次只同步一次，不會改變這個設定。",
       ),
     ],
-    [{ value: "yes", label: "開始首次同步", primary: true }],
+    [{ value: "yes", label: preview.held ? "解除等待並前往處理還原版本" : "開始首次同步", primary: true }],
   );
   if (answer) await api.startFirstSync(g.id, preview.token);
 }
