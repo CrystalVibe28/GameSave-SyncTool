@@ -454,4 +454,47 @@ class LibraryStorageTest {
       db.close()
     }
   }
+
+  @Test
+  fun backgroundSyncStateAndNoticesNeverLeakAcrossLogoutOrAccountSwitch() {
+    val accountB = account.copy(userId = "u2")
+    val notices = mutableListOf<List<String>>()
+    var cleared = 0
+    var cancelled = 0
+    val schedule = BackgroundSync(
+      context = app,
+      enqueueWork = { _, _ -> },
+      cancelWork = { cancelled++ },
+      onAttention = { notices += it },
+      onClearAttention = { cleared++ }
+    )
+
+    schedule.enable(account, unmetered = true, charging = false)
+    assertTrue(schedule.finish(account.scope, listOf("GameA：衝突"), retrying = true))
+    assertEquals(1, notices.size)
+    assertEquals("GameA：衝突", schedule.state().attention)
+
+    // 登出後，原本正在結束的背景作業不可再回寫舊帳號狀態或送出通知。
+    schedule.disable()
+    val noticesAfterDisable = notices.size
+    assertFalse(schedule.finish(account.scope, listOf("GameA：遲到通知"), retrying = true))
+    assertFalse(schedule.disableFor(account.scope, "登入已失效"))
+    assertEquals(noticesAfterDisable, notices.size)
+    assertEquals("", schedule.state().attention)
+    assertNull(schedule.state().lastRun)
+    assertFalse(schedule.state().retrying)
+
+    // 切換帳號登入並啟用背景同步時，不繼承前帳號殘留狀態，也不受前帳號過期作業影響。
+    schedule.keepOnly(accountB)
+    schedule.enable(accountB, unmetered = false, charging = true)
+    assertFalse(schedule.finish(account.scope, listOf("GameA：跨帳號"), retrying = true))
+    assertFalse(schedule.disableFor(account.scope, "前帳號失效"))
+    assertTrue(schedule.state().enabled)
+    assertEquals(accountB.scope, schedule.scope)
+    assertEquals("", schedule.state().attention)
+    assertNull(schedule.state().lastRun)
+    assertFalse(schedule.state().retrying)
+    assertEquals(noticesAfterDisable, notices.size)
+    assertTrue(cancelled >= 1 && cleared >= 2)
+  }
 }

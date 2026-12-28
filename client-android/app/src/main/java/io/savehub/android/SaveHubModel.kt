@@ -271,6 +271,7 @@ class SaveHubModel(application: Application) : AndroidViewModel(application) {
 
   private fun connect(account: Account): Screen {
     schedule.keepOnly(account)
+    failures.clear()
     library?.close()
     lastStorage = null
     library = Library(getApplication(), account, api)
@@ -339,6 +340,7 @@ class SaveHubModel(application: Application) : AndroidViewModel(application) {
 
   // 登出後不留下匯出暫存與離線歷史。必須在清除登入資訊前呼叫，程序若中途被終止才不會留下已登出帳號的資料。綁定、同步基準與本機備份仍保留，同一帳號在這台裝置重新登入後可繼續使用。
   private fun leaveLibrary(): String? {
+    failures.clear()
     snapshotExporter.cleanupAll()
     val failure = runCatching { current.clearHistoryCache() }.exceptionOrNull()
     current.close()
