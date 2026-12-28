@@ -42,6 +42,7 @@ savehub logout
 # 遊戲與同步目標
 savehub game add "Hollow Knight"
 savehub game list [--deleted]
+savehub game rename "Hollow Knight" "空洞騎士"   # 只改名稱，不啟動同步
 savehub game archive "Hollow Knight"        # 全裝置停止同步並變成唯讀
 savehub game unarchive "Hollow Knight"
 savehub game options "Hollow Knight" --auto-sync true --backup-keep 5
@@ -51,11 +52,23 @@ savehub target list "Hollow Knight"
 savehub target bind "Hollow Knight" save --path /path/to/save
 savehub target rules "Hollow Knight" save --exclude "**/*.tmp" --exclude "logs/**"
 
+# 自架遊戲清單（搜尋、偵測與預覽不寫入設定）
+savehub catalog status
+savehub catalog search "Witcher" [--offline]
+savehub catalog detect [--game-root ~/Games/MyGame] [--library-root /mnt/games] [--no-proton]
+savehub catalog suggest the-witcher-3 --profile linux-proton --anchor ~/.local/share/Steam/steamapps/compatdata/292030/pfx/drive_c/users/steamuser/Documents/The\ Witcher\ 3/gamesaves
+savehub catalog apply rpg-maker-mv --profile local-game-dir --anchor ~/Games/MyGame --confirm
+savehub catalog apply rpg-maker-mv --profile local-game-dir --anchor ~/Games/MyGame --confirm --apply --plan-token <TOKEN>
+savehub catalog submit --file ./my-rule.json          # 只預覽
+savehub catalog submit --file ./my-rule.json --confirm
+savehub catalog submissions [--status pending]
+savehub catalog submission <SUBMISSION_ID>
+
 # 同步、歷史、備份與還原
 savehub upload ["Hollow Knight"] [--from-held] [--choose local] [--confirm-empty-token <TOKEN>] [--keep-interrupted]
 savehub pull ["Hollow Knight"] [--use-remote] [--choose remote] [--restore-interrupted]
-savehub sync ["Hollow Knight" | --all] [--choose local|remote] [--recover-remote] [--confirm-empty-token <TOKEN>] [--interrupted keep|restore]
-savehub history "Hollow Knight" [--page 1] [--all]
+savehub sync ["Hollow Knight" | --all] [--choose local|remote] [--recover-remote] [--confirm-empty-token <TOKEN>] [--start-token <TOKEN>] [--interrupted keep|restore]
+savehub history "Hollow Knight" [--status completed|conflicted|trashed] [--page 1] [--all]
 savehub backup list "Hollow Knight"
 savehub backup pin <BACKUP_ID> [--unpin]
 savehub restore "Hollow Knight" --snapshot <SNAPSHOT_ID> [--dry-run] [--publish]
@@ -82,6 +95,7 @@ savehub watch ["Hollow Knight"...] [--interval 5] [--debounce 10] [--poll 60] [-
 - **清空保護**：本機目標為空而遠端仍有檔案時，核心回傳綁定當下本機與遠端狀態的確認 `token`；禁止無條件布林 `--confirm-empty`，須改用 `--recover-remote` 安全取回或明確提供 `--confirm-empty-token <TOKEN>`。
 - **中斷復原（`Interrupted`）**：替換存檔途中中斷且事後又有檔案變動時，核心會暫停該遊戲同步並回報 `backup_id`；CLI 會顯示差異並要求明確選擇 `--interrupted restore`（改回中斷前備份／伺服器最新版）或 `--interrupted keep`（確認沿用目前存檔繼續同步）。若同時沒有中斷前備份與伺服器最新版，CLI 會以 `Engine::preview_current` 列出目前本機檔案供使用者確認後再呼叫 `keep_interrupted`。
 - **遠端缺檔補傳（`MissingBlobs`）**：`app.rs` 與 `watch.rs` 皆已相容 `Status::MissingBlobs` 與 `Game.has_missing_blobs` 輪詢標記，偵測到缺檔時會提示使用者於保有完整檔案的裝置執行同步補傳，並於前景 `watch` 避免重複洗版。
+- **清單套用與首次同步**：`catalog detect`／`search`／`suggest` 只預覽。套用必須同時提供 `--confirm --apply`，只建立遊戲與 `linked = false` 的綁定，遊戲進入等待首次同步。`savehub sync <遊戲>` 會列出 `Engine::first_sync` 預覽與 token；非互動模式須另一次執行 `--start-token <TOKEN>`。預覽內容改變時拒絕開始。`--yes`、`watch` 與 `savehubd` 都不會代替使用者開始。
 - **退出碼**：`0` 成功、`1` 一般錯誤、`2` 參數錯誤、`3` 需使用者選擇或確認、`4` 離線／網路失敗、`5` 未登入或憑證失效。
 
 ## 版本管理
@@ -115,7 +129,7 @@ savehub watch ["Hollow Knight"...] [--interval 5] [--debounce 10] [--poll 60] [-
 
 ## 常駐同步 `savehubd`
 
-`savehubd` 與 `savehub watch` 共用同一個監看迴圈，同步所有開啟自動同步且已綁定本機路徑的遊戲。它不會代替使用者選擇版本：遇到衝突、首次連結、空目標確認、中斷復原或只還原到本機的內容時，會暫停該遊戲並在 journal 提示一次。封存的遊戲不上傳也不下載；`savehub daemon sync <遊戲>` 同樣停寫。
+`savehubd` 與 `savehub watch` 共用同一個監看迴圈，同步所有開啟自動同步且已綁定本機路徑的遊戲。它不會代替使用者選擇版本：遇到衝突、首次連結、空目標確認、中斷復原、只還原到本機的內容，或套用清單後等待首次同步時，會暫停該遊戲並提示一次。封存的遊戲不上傳也不下載；`savehub daemon sync <遊戲>` 同樣停寫。
 
 ### 安裝與啟動
 

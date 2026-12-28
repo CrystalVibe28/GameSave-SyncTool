@@ -303,7 +303,9 @@ impl WatchEventSink for TerminalSink {
                 Status::Synced => println!("[{game_name}] {}", ui::ok_badge("已同步")),
                 Status::NoTargets => println!("[{game_name}] 尚未綁定本機同步目標，略過。"),
                 Status::AwaitingStart => {
-                    println!("[{game_name}] 已套用清單規則，等待使用者確認後才開始首次同步，略過。");
+                    println!(
+                        "[{game_name}] 已套用清單規則，等待使用者確認後才開始首次同步，略過。請執行 `savehub sync {game_id}`。"
+                    );
                 }
                 Status::Offline { pending } => {
                     if *pending {
@@ -847,7 +849,12 @@ pub(crate) fn run_with_sink(
             // 同步前先清除 dirty 並保留基準指紋；同步期間若本機檔案再有變動，立即重新標記 dirty
             dirty.remove(&game.id);
             let before_sync = fingerprints.get(&game.id).cloned();
-            match ctx.engine.sync(&game.id) {
+            let sync_result = if forced {
+                ctx.engine.sync_repair(&game.id)
+            } else {
+                ctx.engine.sync(&game.id)
+            };
+            match sync_result {
                 // 輪詢之後才被封存：不算檢查過，立即重新輪詢，之後由上方的封存處理接手
                 Ok(Status::Archived { .. }) => {
                     alert_archived(&mut last_alerts, sink, game);
@@ -1189,6 +1196,10 @@ mod tests {
             message: "missing".into(),
         })
         .is_some());
+        assert_eq!(
+            alert_signature(&Status::AwaitingStart).as_deref(),
+            Some("awaiting_start")
+        );
     }
 
     #[cfg(unix)]
@@ -1335,6 +1346,10 @@ mod tests {
             )
             .unwrap()
             .code,
+            exit_code::ACTION_REQUIRED
+        );
+        assert_eq!(
+            once_error_for_status("g", &Status::AwaitingStart).unwrap().code,
             exit_code::ACTION_REQUIRED
         );
         assert_eq!(

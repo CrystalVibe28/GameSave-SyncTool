@@ -57,7 +57,8 @@ internal fun failureCode(e: Exception): String {
 
 // 只逐項放入白名單欄位。遊戲以清單順序編號，不輸出名稱、目標代號、路徑或任何識別碼。
 internal fun gameDiagnostics(
-  number: Int, game: Game, targets: Int, boundTargets: Int, upload: UploadState?, backups: Int, lastError: String?
+  number: Int, game: Game, targets: Int, boundTargets: Int, upload: UploadState?, backups: Int, lastError: String?,
+  quotaPaused: Boolean = false
 ): JSONObject = JSONObject()
   .put("number", number)
   .put("configVersion", game.configVersion)
@@ -68,6 +69,7 @@ internal fun gameDiagnostics(
   .put("pendingUpload", upload != null &&
     (upload.operation != null || upload.pendingSnapshot != null || upload.pendingCreateDigest != null))
   .put("pendingPublish", upload?.pendingPublishSource != null)
+  .put("quotaPaused", quotaPaused)
   .put("targets", targets)
   .put("boundTargets", boundTargets)
   .put("backups", backups)
@@ -90,13 +92,14 @@ internal fun backgroundDiagnostics(state: BackgroundState): JSONObject {
 internal fun diagnosticsReport(
   context: Context, library: Library?, access: RootAccess, background: BackgroundState, failures: Map<String, String>
 ): String {
+  val pause = QuotaPause(context)
   val games = library?.dao?.let { dao ->
     val bound = dao.bindings().map { it.targetId }.toSet()
     dao.games().mapIndexed { index, game ->
       val targets = dao.targets(game.id)
       gameDiagnostics(
         index + 1, game, targets.size, targets.count { it.id in bound }, dao.upload(game.id),
-        dao.backups(game.id).size, failures[game.id]
+        dao.backups(game.id).size, failures[game.id], pause.paused(library.account.scope, game.id)
       )
     }
   }.orEmpty()

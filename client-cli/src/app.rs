@@ -154,6 +154,7 @@ enum SyncIntent {
         recover_remote: bool,
         confirm_empty_token: Option<String>,
         interrupted: Option<InterruptedAction>,
+        start_token: Option<String>,
     },
     Upload {
         from_held: bool,
@@ -228,6 +229,7 @@ pub fn execute(inv: Invocation) -> Result<(), CliError> {
             recover_remote,
             confirm_empty_token,
             interrupted,
+            start_token,
         } => {
             let ctx = AppContext::open(inv.global, None)?;
             cmd_sync_many(
@@ -239,8 +241,13 @@ pub fn execute(inv: Invocation) -> Result<(), CliError> {
                     recover_remote,
                     confirm_empty_token,
                     interrupted,
+                    start_token,
                 },
             )
+        }
+        Command::Catalog(sub) => {
+            let ctx = AppContext::open(inv.global, None)?;
+            crate::catalog::cmd_catalog(&ctx, sub)
         }
         Command::Upload {
             game,
@@ -282,9 +289,14 @@ pub fn execute(inv: Invocation) -> Result<(), CliError> {
                 },
             )
         }
-        Command::History { game, page, all_pages } => {
+        Command::History {
+            game,
+            page,
+            all_pages,
+            status,
+        } => {
             let ctx = AppContext::open(inv.global, None)?;
-            cmd_history(&ctx, &game, page, all_pages)
+            cmd_history(&ctx, &game, page, all_pages, &status)
         }
         Command::Backup(sub) => {
             let ctx = AppContext::open(inv.global, None)?;
@@ -513,6 +525,7 @@ fn cmd_status(ctx: &AppContext, game_query: Option<&str>) -> Result<(), CliError
                     "pendingUpload": row.pending.is_some(),
                     "interruptedBackupId": interrupted_backup,
                     "interruptedPendingRecover": pending_recover,
+                    "awaitingStart": matches!(ctx.engine.status(&g.id), Some(Status::AwaitingStart)),
                 }));
             }
         }
@@ -579,6 +592,9 @@ fn cmd_status(ctx: &AppContext, game_query: Option<&str>) -> Result<(), CliError
                     flags.push(ui::warn_badge("中斷復原待選擇(Interrupted)"));
                 } else if row.journal.as_ref().is_some_and(|j| !j.targets.is_empty()) {
                     flags.push("待回復中斷替換".into());
+                }
+                if matches!(ctx.engine.status(&g.id), Some(Status::AwaitingStart)) {
+                    flags.push(ui::warn_badge("等待首次同步"));
                 }
                 if bound_count == 0 {
                     flags.push("未綁定本機路徑".into());
@@ -783,6 +799,24 @@ fn cmd_game(ctx: &AppContext, sub: GameCommand) -> Result<(), CliError> {
                 }
             }
             Ok(())
+        }
+        GameCommand::Rename { game, name } => {
+            let resolved = resolve_game(ctx, &game)?;
+            if resolved.is_archived() {
+                return Err(archived_error(&resolved));
+            }
+            let updated = ctx.engine.api.update_game(&resolved.id, &name)?;
+            if ctx.global.json {
+                ui::print_json(&updated)
+            } else {
+                println!(
+                    "已將遊戲「{}」重新命名為「{}」（{}）。本機綁定與同步狀態未改變。",
+                    ui::single_line(&resolved.name),
+                    ui::single_line(&updated.name),
+                    updated.id
+                );
+                Ok(())
+            }
         }
         GameCommand::Archive { game } => {
             let resolved = resolve_game(ctx, &game)?;
@@ -1170,6 +1204,7 @@ struct SyncOutcome {
     status: Status,
     note: Option<String>,
     err: Option<CliError>,
+    first_sync: Option<savehub_core::engine::FirstSync>,
 }
 
 impl SyncOutcome {
@@ -1178,6 +1213,7 @@ impl SyncOutcome {
             status,
             note,
             err: None,
+            first_sync: None,
         }
     }
 
@@ -1186,6 +1222,7 @@ impl SyncOutcome {
             status,
             note: None,
             err: Some(err),
+            first_sync: None,
         }
     }
 }
@@ -1237,7 +1274,7 @@ fn cmd_sync_many(
         let mut result = if batch && game.is_archived() {
             None
         } else {
-            Some(sync_single_game(ctx, &game, intent))
+            Some(sync_single_game(ctx, &game, intent, !batch))
         };
         // 取得清單後才被封存時，核心會停在封存狀態
         if matches!(ctx.engine.status(&game.id), Some(Status::Archived { .. })) {
@@ -1268,14 +1305,18 @@ fn cmd_sync_many(
         match result {
             Ok(outcome) => {
                 if ctx.global.json {
-                    json_results.push(json!({
+                    let mut entry = json!({
                         "gameId": game.id,
                         "name": game.name,
                         "status": outcome.status,
                         "note": outcome.note,
                         "error": outcome.err.as_ref().map(|e| &e.message),
                         "exitCode": outcome.err.as_ref().map(|e| e.code).unwrap_or(0),
-                    }));
+                    });
+                    if let Some(first_sync) = outcome.first_sync {
+                        entry["firstSync"] = json!(first_sync);
+                    }
+                    json_results.push(entry);
                 } else if multi && let Some(ref err) = outcome.err {
                     eprintln!("[{}] {}", game.name, err.message);
                 }
@@ -1332,6 +1373,7 @@ fn sync_single_game(
     ctx: &AppContext,
     game: &Game,
     intent: &SyncIntent,
+    allow_start_prompt: bool,
 ) -> Result<SyncOutcome, CliError> {
     if game.is_archived() {
         return Err(archived_error(game));
@@ -1343,17 +1385,39 @@ fn sync_single_game(
         SyncIntent::Pull { .. } => None,
     };
 
-    let initial = if let Some(seen) = explicit_empty_token {
-        ctx.engine.sync_confirm_empty(&game.id, seen)?
+    let start_token = match intent {
+        SyncIntent::Sync { start_token, .. } => start_token.as_deref(),
+        _ => None,
+    };
+    let (initial, was_confirm_empty) = if let Some(seen) = start_token {
+        let row = ctx.engine.store.game(&game.id)?;
+        if !row.awaiting_start || ctx.engine.store.paths(&game.id)?.is_empty() {
+            return Err(CliError::usage(
+                "--start-token 只用於套用清單規則後、等待首次同步的遊戲",
+            ));
+        }
+        let status = ctx
+            .engine
+            .start_first_sync(&game.id, seen)
+            .map_err(|err| map_start_first_sync_err(game, err))?;
+        (status, false)
+    } else if let Some(seen) = explicit_empty_token {
+        (ctx.engine.sync_confirm_empty(&game.id, seen)?, true)
     } else if matches!(intent, SyncIntent::Upload { from_held: true, .. })
         && ctx.engine.store.game(&game.id)?.held.is_some()
     {
-        ctx.engine.upload_held(&game.id)?
+        if ctx.engine.store.game(&game.id)?.awaiting_start {
+            return Err(CliError::action_required(format!(
+                "遊戲「{}」正在等待開始首次同步，不會上傳還原版本。請先執行 `savehub sync {}` 檢視預覽，再以 `--start-token <TOKEN>` 明確開始。",
+                game.name, game.id
+            )));
+        }
+        (ctx.engine.upload_held(&game.id)?, false)
     } else {
-        ctx.engine.sync(&game.id)?
+        (ctx.engine.sync_repair(&game.id)?, false)
     };
 
-    handle_sync_status(ctx, game, initial, intent, explicit_empty_token.is_some())
+    handle_sync_status(ctx, game, initial, intent, was_confirm_empty, allow_start_prompt)
 }
 
 fn handle_sync_status(
@@ -1362,6 +1426,7 @@ fn handle_sync_status(
     status: Status,
     intent: &SyncIntent,
     was_confirm_empty_attempt: bool,
+    allow_start_prompt: bool,
 ) -> Result<SyncOutcome, CliError> {
     match status {
         Status::Synced => {
@@ -1390,7 +1455,7 @@ fn handle_sync_status(
             }
             Ok(SyncOutcome::ok(Status::NoTargets, Some("尚未設定同步目標".into())))
         }
-        Status::AwaitingStart => Ok(awaiting_start_outcome(game)),
+        Status::AwaitingStart => handle_awaiting_start(ctx, game, intent, allow_start_prompt),
         Status::Offline { pending } => Ok(SyncOutcome::with_err(
             Status::Offline { pending },
             CliError::offline(if pending {
@@ -1456,7 +1521,7 @@ fn handle_sync_status(
             Status::Error {
                 message: message.clone(),
             },
-            sync_error_cli(&game.name, message),
+            sync_error_cli(&game.name, &message),
         )),
         Status::Syncing { done, total } => Ok(SyncOutcome::ok(Status::Syncing { done, total }, None)),
         Status::Archived { pending } => Ok(SyncOutcome::with_err(
@@ -1466,14 +1531,116 @@ fn handle_sync_status(
     }
 }
 
-/// CLI 還沒有套用清單規則的命令，正常不會產生這個狀態；一般同步命令絕不代替使用者開始。
-/// 串接清單時改為顯示 `Engine::first_sync` 並提供明確的開始旗標，見 docs/game-catalog.md。
+/// 套用清單規則後等待使用者明確開始。`watch`、`savehubd`、`upload`、`pull` 與整批 `sync` 都不會代替使用者開始。
+fn handle_awaiting_start(
+    ctx: &AppContext,
+    game: &Game,
+    intent: &SyncIntent,
+    allow_start_prompt: bool,
+) -> Result<SyncOutcome, CliError> {
+    let preview = match ctx.engine.first_sync(&game.id) {
+        Ok(preview) => preview,
+        Err(CoreError::Network(msg)) => {
+            return Err(CliError::offline(format!(
+                "遊戲「{}」等待確認後才開始首次同步，目前離線無法產生預覽（{msg}）；恢復連線後請執行 `savehub sync {}`。",
+                game.name, game.id
+            )));
+        }
+        Err(err) => return Err(map_start_first_sync_err(game, err)),
+    };
+    if !ctx.global.json {
+        print_first_sync(game, &preview);
+    }
+    let can_prompt = allow_start_prompt && matches!(intent, SyncIntent::Sync { start_token: None, .. });
+    // 只有明確指定單款遊戲的 `savehub sync <遊戲>` 可在互動終端機詢問；`--yes` 絕不能代替這次獨立同意。
+    if can_prompt && !ctx.global.json && ui::is_stdin_tty() {
+        if ui::confirm("確認依上述預覽開始首次同步？", false)? {
+            let status = ctx
+                .engine
+                .start_first_sync(&game.id, &preview.token)
+                .map_err(|err| map_start_first_sync_err(game, err))?;
+            return handle_sync_status(ctx, game, status, intent, false, false);
+        }
+        return Ok(SyncOutcome::with_err(
+            Status::AwaitingStart,
+            CliError::action_required(format!(
+                "遊戲「{}」仍等待開始首次同步；未同意前不會上傳或下載。",
+                game.name
+            )),
+        ));
+    }
+    let mut outcome = awaiting_start_outcome(game);
+    outcome.note = Some(format!(
+        "預覽 token：{}；內容未變時可另一次執行 savehub sync {} --start-token {}",
+        preview.token, game.id, preview.token
+    ));
+    outcome.first_sync = Some(preview);
+    Ok(outcome)
+}
+
+fn map_start_first_sync_err(game: &Game, err: CoreError) -> CliError {
+    match &err {
+        CoreError::Invalid(msg) if msg.contains("請重新確認後再開始") => CliError::action_required(format!(
+            "{msg}。請重新執行 `savehub sync {}` 取得新的預覽 token。",
+            game.id
+        )),
+        CoreError::Invalid(msg) if msg.contains("沒有等待開始首次同步") => CliError::usage(msg.clone()),
+        CoreError::Invalid(msg) if msg.contains("中斷") || msg.contains("衝突") => {
+            CliError::action_required(msg.clone())
+        }
+        _ => game_error(game, err),
+    }
+}
+
+fn print_first_sync(game: &Game, preview: &savehub_core::engine::FirstSync) {
+    println!(
+        "[{}] 已套用清單規則，等待你確認後才開始首次同步。開始前不會上傳或下載。",
+        game.name
+    );
+    if preview.held {
+        println!("  目前為本機還原保留狀態（Held）：開始後只會解除等待並維持 Held，不會立即上傳或下載。");
+    }
+    for target in &preview.targets {
+        println!(
+            "  - {} | {} | {} 個檔案 / {} | 開始後：{}",
+            target.key,
+            target.path.display(),
+            target.files,
+            ui::format_bytes(target.bytes),
+            first_sync_action_label(target.action)
+        );
+    }
+    if !preview.unbound.is_empty() {
+        println!(
+            "  尚未在這台裝置設定位置、不會納入這次同步：{}",
+            preview.unbound.join("、")
+        );
+    }
+    println!("  預覽 token：{}", preview.token);
+    println!(
+        "  內容未變時可另一次執行：savehub sync {} --start-token {}",
+        game.id, preview.token
+    );
+}
+
+fn first_sync_action_label(action: savehub_core::engine::FirstSyncAction) -> &'static str {
+    match action {
+        savehub_core::engine::FirstSyncAction::None => "無需傳輸",
+        savehub_core::engine::FirstSyncAction::Upload => "上傳本機",
+        savehub_core::engine::FirstSyncAction::Download => "下載遠端",
+        savehub_core::engine::FirstSyncAction::Choose => "需選擇本機或遠端",
+        savehub_core::engine::FirstSyncAction::ConfirmEmpty => "本機為空，需確認是否清空遠端",
+        savehub_core::engine::FirstSyncAction::Conflict => "雙方皆有變更，將上傳本機建立衝突版本",
+    }
+}
+
 fn awaiting_start_outcome(game: &Game) -> SyncOutcome {
     SyncOutcome::with_err(
         Status::AwaitingStart,
         CliError::action_required(format!(
-            "遊戲「{}」已套用清單規則，等待你確認後才開始首次同步；在那之前不會上傳或下載。",
-            game.name
+            "遊戲「{}」已套用清單規則，等待你確認後才開始首次同步；在那之前不會上傳或下載。\n\
+             請先執行 `savehub sync {}` 檢視預覽，再以 `--start-token <TOKEN>` 明確開始。",
+            game.name, game.id
         )),
     )
 }
@@ -1756,7 +1923,7 @@ fn finish_followup_status(
             Status::Error {
                 message: message.clone(),
             },
-            sync_error_cli(&game.name, message),
+            sync_error_cli(&game.name, &message),
         )),
     }
 }
@@ -1979,7 +2146,13 @@ fn back_to_latest(ctx: &AppContext, game: &Game, only_keys: Option<&[String]>) -
 
 // ── 歷史、備份、還原與發布 ────────────────────
 
-fn cmd_history(ctx: &AppContext, game_query: &str, start_page: u32, all_pages: bool) -> Result<(), CliError> {
+fn cmd_history(
+    ctx: &AppContext,
+    game_query: &str,
+    start_page: u32,
+    all_pages: bool,
+    status: &str,
+) -> Result<(), CliError> {
     ctx.require_logged_in()?;
     let game = resolve_game(ctx, game_query)?;
     let latest_id = game.latest.as_ref().map(|s| s.id.as_str());
@@ -1987,7 +2160,7 @@ fn cmd_history(ctx: &AppContext, game_query: &str, start_page: u32, all_pages: b
     let mut page = start_page;
     let mut snapshots = Vec::new();
     let last_meta = loop {
-        let value = ctx.engine.api.snapshots(&game.id, page)?;
+        let value = ctx.engine.api.snapshots_with_status(&game.id, status, page)?;
         let parsed: SnapshotListPage = serde_json::from_value(value).map_err(CoreError::from)?;
         let total_pages = parsed.meta.total_pages;
         snapshots.extend(parsed.snapshots);
@@ -2001,6 +2174,7 @@ fn cmd_history(ctx: &AppContext, game_query: &str, start_page: u32, all_pages: b
         return ui::print_json(&json!({
             "gameId": game.id,
             "name": game.name,
+            "status": status,
             "latestSnapshotId": latest_id,
             "snapshots": snapshots,
             "meta": last_meta,
@@ -2008,10 +2182,20 @@ fn cmd_history(ctx: &AppContext, game_query: &str, start_page: u32, all_pages: b
     }
 
     if snapshots.is_empty() {
-        println!("遊戲「{}」尚無歷史版本。", game.name);
+        match status {
+            "conflicted" => println!("遊戲「{}」目前沒有尚未淘汰的衝突版本。", game.name),
+            "trashed" => println!("遊戲「{}」目前沒有寬限期內可救回的版本。", game.name),
+            _ => println!("遊戲「{}」尚無歷史版本。", game.name),
+        }
         return Ok(());
     }
-    println!("遊戲「{}」的版本歷史：", game.name);
+    match status {
+        "conflicted" => println!("遊戲「{}」的衝突版本：", game.name),
+        "trashed" => {
+            println!("遊戲「{}」的寬限期版本（可用 `savehub pin <SNAPSHOT_ID>` 救回）：", game.name);
+        }
+        _ => println!("遊戲「{}」的版本歷史：", game.name),
+    }
     for s in &snapshots {
         let mut tags = Vec::new();
         if latest_id == Some(s.id.as_str()) {
@@ -2022,6 +2206,9 @@ fn cmd_history(ctx: &AppContext, game_query: &str, start_page: u32, all_pages: b
         }
         if s.purge_at.is_some() {
             tags.push("[寬限期]".into());
+        }
+        if status == "conflicted" {
+            tags.push("[衝突]".into());
         }
         let tag_str = if tags.is_empty() {
             String::new()
@@ -3092,8 +3279,9 @@ mod tests {
             recover_remote: false,
             confirm_empty_token: None,
             interrupted: None,
+            start_token: None,
         };
-        let outcome = handle_sync_status(&ctx, &game, archived(), &intent, false).unwrap();
+        let outcome = handle_sync_status(&ctx, &game, archived(), &intent, false, true).unwrap();
         let err = outcome.err.unwrap();
         assert_eq!((outcome.status, err.code), (archived(), crate::cli::exit_code::ACTION_REQUIRED));
         assert!(err.message.contains("Hades") && err.message.contains("game unarchive g1"));

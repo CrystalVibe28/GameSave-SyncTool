@@ -29,6 +29,13 @@ class TransferTest {
   }
 
   @Test
+  fun cancelledTransferRejectsTheNextUploadStep() {
+    val transfer = Transfer("測試")
+    transfer.cancel()
+    assertThrows(TransferCancelled::class.java) { transfer.check() }
+  }
+
+  @Test
   fun cancellingStopsBeforeTheNextStepAndKeepsCopiedBytes() {
     val transfer = Transfer("測試")
     val source = ByteArray(200_000) { it.toByte() }

@@ -56,4 +56,19 @@ class UploadSafetyTest {
     assertFalse(liveGameAllowsClearingPending(deleted, "g1"))
     assertFalse(liveGameAllowsClearingPending(other, "g1"))
   }
+
+  @Test
+  fun pendingConfirmAndPlainResumeAreDistinguished() {
+    val confirm = UploadState("g1", operation = "op", pendingCreateDigest = "c")
+    val complete = UploadState("g1", operation = "op", pendingSnapshot = "v2")
+    val resume = UploadState("g1", operation = "op", digest = "d")
+    assertTrue(confirm.awaitingConfirm())
+    assertTrue(complete.awaitingConfirm())
+    assertFalse(resume.awaitingConfirm())
+    assertTrue(resume.resumableUpload())
+    assertFalse(confirm.resumableUpload())
+    assertTrue(pendingUploadWarning(true, false)!!.contains("待確認"))
+    assertTrue(pendingUploadWarning(false, true)!!.contains("續傳"))
+    assertNull(pendingUploadWarning(false, false))
+  }
 }

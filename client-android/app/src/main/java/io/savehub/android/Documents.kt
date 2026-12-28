@@ -1,12 +1,14 @@
 package io.savehub.android
 
 import android.content.ContentResolver
+import android.content.Context
 import android.content.Intent
 import android.net.Uri
 import android.os.Build
 import android.provider.DocumentsContract
 import android.provider.DocumentsContract.Document
 import android.webkit.MimeTypeMap
+import androidx.activity.result.contract.ActivityResultContracts.OpenDocumentTree
 import java.io.File
 import java.io.FileOutputStream
 import java.io.InputStream
@@ -33,6 +35,25 @@ fun childPath(parent: String, name: String) = if (parent.isEmpty()) name else "$
 fun releaseTreePermission(resolver: ContentResolver, uri: Uri) {
   val flags = Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_WRITE_URI_PERMISSION
   runCatching { resolver.releasePersistableUriPermission(uri, flags) }
+}
+
+/** 遊戲庫與清單共用：要求可持久的讀寫授權，避免只拿到一次性讀取。 */
+internal class PickLibraryTree : OpenDocumentTree() {
+  override fun createIntent(context: Context, input: Uri?): Intent {
+    val initial = input?.let {
+      runCatching {
+        if (DocumentsContract.isTreeUri(it)) {
+          DocumentsContract.buildDocumentUriUsingTree(it, DocumentsContract.getTreeDocumentId(it))
+        } else it
+      }.getOrDefault(it)
+    }
+    return super.createIntent(context, initial).addFlags(
+      Intent.FLAG_GRANT_READ_URI_PERMISSION or
+        Intent.FLAG_GRANT_WRITE_URI_PERMISSION or
+        Intent.FLAG_GRANT_PERSISTABLE_URI_PERMISSION or
+        Intent.FLAG_GRANT_PREFIX_URI_PERMISSION
+    )
+  }
 }
 
 class Documents(private val resolver: ContentResolver, val root: Uri) {

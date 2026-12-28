@@ -6,6 +6,7 @@ import androidx.work.Constraints
 import androidx.work.CoroutineWorker
 import androidx.work.ExistingPeriodicWorkPolicy
 import androidx.work.NetworkType
+import androidx.work.PeriodicWorkRequest
 import androidx.work.PeriodicWorkRequestBuilder
 import androidx.work.WorkManager
 import androidx.work.WorkerParameters
@@ -37,6 +38,7 @@ enum class Attention(val text: String) {
   REMOVES("上傳會從遠端移除檔案，請確認"),
   OVERWRITES("遠端有新進度，下載會取代或移除本機存檔，請確認"),
   CONFIG("同步設定已變更，請開啟 app 確認要保留的內容"),
+  QUOTA("已超過使用者儲存配額，自動上傳已暫停"),
   LARGE("傳輸量較大，請開啟 app 手動同步")
 }
 
@@ -78,6 +80,7 @@ internal fun attentionText(e: Exception): String = when (e) {
     "conflict_open", "snapshot_conflict" -> Attention.CONFLICT.text
     "target_link_required" -> Attention.FIRST_LINK.text
     "empty_target_unconfirmed" -> Attention.EMPTIES.text
+    "quota_exceeded" -> Attention.QUOTA.text
     else -> explainServerSettingsError(e) ?: e.message
   }
   is SecurityException, is FileNotFoundException -> Attention.ACCESS.text
@@ -93,7 +96,23 @@ data class BackgroundState(
 )
 
 /** 使用者明確開啟的背景同步設定與排程。沒有保存帳號範圍就代表關閉。 */
-class BackgroundSync(private val context: Context) {
+class BackgroundSync internal constructor(
+  private val context: Context,
+  private val enqueueWork: (String, PeriodicWorkRequest) -> Unit,
+  private val cancelWork: () -> Unit,
+  private val onAttention: (List<String>) -> Unit,
+  private val onClearAttention: () -> Unit
+) {
+  constructor(context: Context) : this(
+    context = context,
+    enqueueWork = { name, request ->
+      WorkManager.getInstance(context).enqueueUniquePeriodicWork(name, ExistingPeriodicWorkPolicy.UPDATE, request)
+    },
+    cancelWork = { WorkManager.getInstance(context).cancelAllWorkByTag(TAG) },
+    onAttention = { SyncNotices(context).attention(it) },
+    onClearAttention = { SyncNotices(context).clearAttention() }
+  )
+
   private companion object {
     const val TAG = "background-sync"
     const val SCOPE = "scope"
@@ -103,20 +122,29 @@ class BackgroundSync(private val context: Context) {
     const val RETRYING = "retrying"
     const val ATTENTION = "attention"
     const val PERIOD_HOURS = 6L
+    // 畫面與 BackgroundSyncWorker 會各自建立 BackgroundSync 實例，共用同一把鎖避免登出／換帳號與寫回狀態競態。
+    val lock = Any()
   }
 
   private val prefs = context.getSharedPreferences("background-sync", Context.MODE_PRIVATE)
-  private val work get() = WorkManager.getInstance(context)
-  val scope: String? get() = prefs.getString(SCOPE, null)
+  val scope: String? get() = synchronized(lock) { prefs.getString(SCOPE, null) }
 
-  fun state() = BackgroundState(
-    scope != null, prefs.getBoolean(UNMETERED, false), prefs.getBoolean(CHARGING, false),
-    prefs.getLong(LAST_RUN, 0).takeIf { it > 0 }?.let(Instant::ofEpochMilli),
-    prefs.getBoolean(RETRYING, false), prefs.getString(ATTENTION, null).orEmpty()
-  )
+  fun state() = synchronized(lock) {
+    BackgroundState(
+      prefs.getString(SCOPE, null) != null, prefs.getBoolean(UNMETERED, false), prefs.getBoolean(CHARGING, false),
+      prefs.getLong(LAST_RUN, 0).takeIf { it > 0 }?.let(Instant::ofEpochMilli),
+      prefs.getBoolean(RETRYING, false), prefs.getString(ATTENTION, null).orEmpty()
+    )
+  }
 
-  fun enable(account: Account, unmetered: Boolean, charging: Boolean) {
-    prefs.edit().putString(SCOPE, account.scope).putBoolean(UNMETERED, unmetered).putBoolean(CHARGING, charging).apply()
+  fun enable(account: Account, unmetered: Boolean, charging: Boolean) = synchronized(lock) {
+    val switched = prefs.getString(SCOPE, null) != account.scope
+    val editor = prefs.edit()
+    if (switched) {
+      editor.remove(LAST_RUN).remove(RETRYING).remove(ATTENTION)
+      onClearAttention()
+    }
+    editor.putString(SCOPE, account.scope).putBoolean(UNMETERED, unmetered).putBoolean(CHARGING, charging).apply()
     val constraints = Constraints.Builder()
       .setRequiredNetworkType(if (unmetered) NetworkType.UNMETERED else NetworkType.CONNECTED)
       .setRequiresBatteryNotLow(true)
@@ -124,28 +152,46 @@ class BackgroundSync(private val context: Context) {
       .build()
     val request = PeriodicWorkRequestBuilder<BackgroundSyncWorker>(PERIOD_HOURS, TimeUnit.HOURS)
       .setConstraints(constraints).setInputData(workDataOf(SCOPE to account.scope)).addTag(TAG).build()
-    work.enqueueUniquePeriodicWork("$TAG-${account.scope}", ExistingPeriodicWorkPolicy.UPDATE, request)
+    enqueueWork("$TAG-${account.scope}", request)
   }
 
   // 先清除設定，執行中的作業在下一個檢查點就會停下，不必等 WorkManager 送達取消。
-  fun disable() {
+  fun disable() = synchronized(lock) {
     prefs.edit().clear().apply()
-    work.cancelAllWorkByTag(TAG)
-    SyncNotices(context).clearAttention()
+    cancelWork()
+    onClearAttention()
   }
 
-  fun keepOnly(account: Account) {
-    if (scope != null && scope != account.scope) disable()
+  // 只在排程仍屬於預期帳號時停用並發通知，避免過期背景作業誤關新帳號排程或發出跨帳號通知。
+  internal fun disableFor(expectedScope: String, notice: String? = null): Boolean = synchronized(lock) {
+    if (prefs.getString(SCOPE, null) != expectedScope) return false
+    prefs.edit().clear().apply()
+    cancelWork()
+    if (notice != null) onAttention(listOf(notice)) else onClearAttention()
+    true
   }
 
-  // 相同的待處理事項只提醒一次，畫面上仍會持續顯示。
-  fun finish(attention: List<String>, retrying: Boolean) {
+  fun keepOnly(account: Account) = synchronized(lock) {
+    val current = prefs.getString(SCOPE, null)
+    if (current != null && current != account.scope) {
+      prefs.edit().clear().apply()
+      cancelWork()
+      onClearAttention()
+    } else if (current == null && (prefs.contains(LAST_RUN) || prefs.contains(RETRYING) || prefs.contains(ATTENTION))) {
+      prefs.edit().clear().apply()
+      onClearAttention()
+    }
+  }
+
+  // 相同的待處理事項只提醒一次，畫面上仍會持續顯示。若已登出或換帳號則不寫回狀態與通知。
+  fun finish(expectedScope: String, attention: List<String>, retrying: Boolean): Boolean = synchronized(lock) {
+    if (prefs.getString(SCOPE, null) != expectedScope) return false
     val text = attention.joinToString("\n")
     val changed = text != prefs.getString(ATTENTION, null).orEmpty()
     prefs.edit().putLong(LAST_RUN, System.currentTimeMillis()).putBoolean(RETRYING, retrying)
       .putString(ATTENTION, text).apply()
-    val notices = SyncNotices(context)
-    if (attention.isEmpty()) notices.clearAttention() else if (changed) notices.attention(attention)
+    if (attention.isEmpty()) onClearAttention() else if (changed) onAttention(attention)
+    true
   }
 }
 
@@ -197,8 +243,9 @@ class BackgroundSyncWorker(context: Context, params: WorkerParameters) : Corouti
     var retry = false
     try {
       val account = api.restore()
-      if (account?.scope != scope) {
-        settings.disable()
+      val activeScope = checkNotNull(scope)
+      if (account?.scope != activeScope) {
+        settings.disableFor(activeScope)
         return Result.success()
       }
       retry = syncAll(checkNotNull(account), transfer, attention)
@@ -206,14 +253,13 @@ class BackgroundSyncWorker(context: Context, params: WorkerParameters) : Corouti
       throw e
     } catch (e: Exception) {
       if (e is ApiError && e.status == 401) {
-        settings.disable()
-        notices.attention(listOf("登入已失效，背景同步已關閉。請重新登入後再開啟。"))
+        scope?.let { settings.disableFor(it, "登入已失效，背景同步已關閉。請重新登入後再開啟。") }
         return Result.failure()
       }
       if (isTransient(e)) retry = true else attention += attentionText(e)
     }
     transfer.check()
-    settings.finish(attention, retry)
+    scope?.let { settings.finish(it, attention, retry) }
     return if (retry && runAttemptCount < MAX_ATTEMPTS) Result.retry() else Result.success()
   }
 
@@ -253,19 +299,39 @@ class BackgroundSyncWorker(context: Context, params: WorkerParameters) : Corouti
   private fun syncGame(library: Library, documents: Documents, gameId: String) {
     // 必須先於任何會寫入伺服器的步驟；比對會重送待確認的上傳，因此待確認時也要在這裡停下。
     requireActive(gameId)
-    val pending = library.dao.upload(gameId)
-    if (pending?.pendingCreateDigest != null || pending?.pendingSnapshot != null) throw NeedsUser(Attention.PENDING)
     val game = library.refreshGame(gameId)
     if (library.dao.targets(gameId).none { it.hint != null }) return
     if (game.conflicts > 0) throw NeedsUser(Attention.CONFLICT)
 
     val upload = Upload(library, api, documents)
-    val review = upload.review(upload.scan(game), settleConfig = false)
+    val scan = upload.scan(game)
+    val pause = QuotaPause(applicationContext)
+    val fingerprint = quotaFingerprint(scan, library.dao.upload(gameId)?.base)
+    val paused = pause.stored(library.account.scope, gameId)
+    // 指紋未變就不再重送 POST 或 blob PUT，避免每 6 小時再撞一次配額。
+    if (paused != null && paused == fingerprint) throw NeedsUser(Attention.QUOTA)
+    val quotaLifted = paused != null && paused != fingerprint
+    if (quotaLifted) pause.clear(library.account.scope, gameId)
+
+    val pending = library.dao.upload(gameId)
+    if (pending?.pendingSnapshot != null) throw NeedsUser(Attention.PENDING)
+    if (pending?.pendingCreateDigest != null && !quotaLifted) throw NeedsUser(Attention.PENDING)
+
+    val review = upload.review(scan, settleConfig = false)
     when (autoStep(review)) {
-      AutoStep.NOTHING -> return
+      AutoStep.NOTHING -> {
+        pause.clear(library.account.scope, gameId)
+        return
+      }
       AutoStep.UPLOAD -> {
         requireActive(gameId)
-        upload.submit(review, settleConfig = false)
+        try {
+          upload.submit(review, settleConfig = false)
+          pause.clear(library.account.scope, gameId)
+        } catch (e: Exception) {
+          if (isQuotaExceeded(e)) pause.pause(library.account.scope, gameId, fingerprint)
+          throw e
+        }
       }
       AutoStep.DOWNLOAD -> {
         val restore = Restore(library, api, documents)
