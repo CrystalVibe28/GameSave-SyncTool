@@ -60,7 +60,6 @@ import androidx.compose.ui.window.DialogProperties
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
-import java.time.Instant
 import java.time.LocalDate
 import java.time.ZoneId
 import java.time.format.DateTimeFormatter
@@ -76,7 +75,7 @@ private sealed interface CatalogPage {
 }
 
 private fun catalogTimeText(value: String): String = runCatching {
-  val time = Instant.parse(value).atZone(ZoneId.systemDefault())
+  val time = instantOf(value).atZone(ZoneId.systemDefault())
   DateTimeFormatter.ofPattern("yyyy/MM/dd HH:mm").format(time)
 }.getOrDefault(value)
 
