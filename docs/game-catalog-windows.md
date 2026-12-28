@@ -79,7 +79,7 @@
 
 ## Linux CLI 可用的 API
 
-以下都在 `savehub-core`，不依賴 Tauri；Linux CLI 尚未呼叫這些 API。
+以下都在 `savehub-core`，不依賴 Tauri。`master` 的 Linux CLI 尚未呼叫這些 API；待審 `feat/linux-cli`（`7155ed5`）已呼叫，尚未合入。
 
 ```rust
 use savehub_core::catalog::Platform;

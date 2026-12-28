@@ -284,7 +284,7 @@ savehub-api catalog export [Catalog JSON 路徑或 -]
 - 檔案上限 4 MiB、10,000 筆。任何一筆不合格就整批拒絕，資料庫不變。
 - 檔案內的 `revision` 不會成為 NAS 的 `revision`，兩台 NAS 的數字不能互相比較。
 
-目前 Windows 桌面版與 Android 會查詢 NAS 清單並在 `revision` 改變時更新快取；Linux CLI 尚未串接，匯入後不會有變化。格式與驗證規則見[遊戲規則清單後端](game-catalog-server.md)，各端行為見 [Windows 遊戲規則清單](game-catalog-windows.md)與 [Android 自架遊戲清單介面](android-game-catalog.md)。
+目前 Windows 桌面版與 Android 會查詢 NAS 清單並在 `revision` 改變時更新快取。`master` 的 Linux CLI 尚未串接，匯入後不會有變化；待審 `feat/linux-cli`（`7155ed5`）會查詢清單，尚未合入。離線或舊版伺服器時，客戶端可改用內建 7 筆種子。格式與驗證規則見[遊戲規則清單後端](game-catalog-server.md)，各端行為見 [Windows 遊戲規則清單](game-catalog-windows.md)與 [Android 自架遊戲清單介面](android-game-catalog.md)。審核仍只能由 NAS 管理員在本機執行 `savehub-api catalog`。
 
 ## 審核使用者投稿
 
