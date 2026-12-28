@@ -1515,7 +1515,7 @@ fn handle_sync_status(
             Status::Error {
                 message: message.clone(),
             },
-            sync_error_cli(&game.name, message),
+            sync_error_cli(&game.name, &message),
         )),
         Status::Syncing { done, total } => Ok(SyncOutcome::ok(Status::Syncing { done, total }, None)),
         Status::Archived { pending } => Ok(SyncOutcome::with_err(
@@ -1917,7 +1917,7 @@ fn finish_followup_status(
             Status::Error {
                 message: message.clone(),
             },
-            sync_error_cli(&game.name, message),
+            sync_error_cli(&game.name, &message),
         )),
     }
 }
