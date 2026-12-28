@@ -1328,6 +1328,10 @@ fn retried_publish_keeps_the_latest_seen_the_first_time() {
         one.engine.publish(&one.game, &first, &latest),
         Err(Error::Network(_))
     ));
+    two.engine.api.delete_game(&two.game).unwrap();
+    assert!(one.engine.publish(&one.game, &first, &latest).is_err());
+    assert!(one.engine.publish_unsettled(&one.game, &first));
+    two.engine.api.restore_game(&two.game).unwrap();
     assert_eq!((two.sync(), two.read("a").as_str()), (Status::Synced, "1"));
     two.write("a", "newer");
     assert_eq!(two.sync(), Status::Synced);
@@ -1646,7 +1650,10 @@ fn repairing_missing_blobs_stops_once_archived() {
     let store = Store::open(&dir.path().join("client.db")).unwrap();
     store.set_setting("device_id", "d").unwrap();
     store.set_path("g", "t", save.to_str().unwrap(), "{}").unwrap();
-    store.set_target("t", "{}", Some(&entries)).unwrap();
+    let config = json!({
+        "id": "t", "key": "save", "kind": "directory", "includePatterns": [], "excludePatterns": [],
+    });
+    store.set_target("t", &config.to_string(), Some(&entries)).unwrap();
     store.set_base_id("g", "s").unwrap();
     store.set_config_version("g", 1).unwrap();
     let tokens = Memory(Mutex::new(Some("x".into())));
@@ -1752,6 +1759,7 @@ fn crash_during_swap_is_rolled_back_before_sync() {
     let local = scan(&target, &mut HashCache::new()).unwrap();
     let mut remote = local.clone();
     remote[0].hash = savehub_core::hashing::hash_bytes(b"half");
+    remote[0].size = 4;
     remote.pop();
     let change = [Change { target, local, remote }];
     let staged = restore::stage(&change, &mut |_, _, to| {

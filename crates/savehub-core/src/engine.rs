@@ -815,7 +815,7 @@ impl Engine {
         if matches!(error, Error::Api { status: 404, .. }) {
             let game = self.api.game(game_id)?;
             if game.id != game_id || game.deleted_at.is_some() || game.is_archived() {
-                return Err(Error::Invalid("遊戲目前不可用，已保留待確認上傳".into()));
+                return Err(Error::Invalid("遊戲目前不可用，已保留待確認操作".into()));
             }
         }
         Ok(())
@@ -1732,6 +1732,7 @@ impl Engine {
             if let Err(e) = self.api.snapshot(snapshot_id).and_then(|s| owned(game_id, s)) {
                 // 來源版本已不存在，重送也只會被拒絕，不必再等待先前的結果
                 if retried && rejected(&e) {
+                    self.confirm_live_on_missing(game_id, &e)?;
                     self.store.set_publishing(game_id, None)?;
                 }
                 return Err(e);
@@ -1744,6 +1745,9 @@ impl Engine {
                 Err(e) => rejected(e) || (paused(e) && !retried),
             };
             if settled {
+                if let Err(e) = &result {
+                    self.confirm_live_on_missing(game_id, e)?;
+                }
                 self.store.set_publishing(game_id, None)?;
             }
             result
