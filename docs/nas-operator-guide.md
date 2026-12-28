@@ -212,7 +212,7 @@ API 依 Caddy 寫入的來源 IP 限制登入次數。代理設定錯誤有兩�
 缺檔或損壞時：
 
 1. `dc exec savehub-api savehub-api verify --checksum` 找出範圍。有問題的 blob 會印在當下的終端機，並標記為遺失。不必停止 API，見[線上執行 `verify`](#建議設定)。
-2. 仍持有相同檔案的 Windows 用戶端會在同步時補傳；Android 要由使用者在遊戲頁手動補傳。
+2. 仍持有相同檔案的 Windows 與 Linux（`savehub`／`savehubd`）用戶端會在同步時補傳；Android 要由使用者在遊戲頁手動補傳。
 3. 無法補傳時，從備份把該 blob 複製回原路徑，修正擁有者，再跑一次 `verify --checksum` 清除標記。不加 `--checksum` 不會清除標記。
 
 補傳的條件與限制見[完整性檢查與缺檔補傳](../plan/05-production/observability-operations.md#完整性檢查與缺檔補傳)。

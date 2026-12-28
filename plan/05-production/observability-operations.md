@@ -27,7 +27,7 @@ error_code
 
 ## Metrics
 
-server 已提供 Prometheus 文字格式的 `GET /metrics`。預設停用，設定 `METRICS_ADDR` 後才在獨立的內網埠監聽，不經 Caddy 對外。主要指標：
+server 已提供 Prometheus 文字格式的 `GET /metrics`。預設停用，設定 `METRICS_ADDR` 後才在獨立的內網埠監聽，不經 Caddy 對外。主要指標如下（其餘空間與巡檢時間／數量指標見 [NAS 監控](../../docs/nas-monitoring.md#內網維運指標prometheus-text-format)）：
 
 ```text
 api_request_total
@@ -35,11 +35,19 @@ api_error_total
 blob_upload_bytes_total
 blob_download_bytes_total
 snapshot_created_total
+snapshot_deleted_total
 snapshot_conflict_total
 sync_job_failed_total
 storage_used_bytes
+storage_free_bytes
+storage_total_bytes
+storage_available
 db_query_duration_ms
 integrity_check_runs_total
+integrity_check_last_timestamp_seconds
+integrity_check_last_duration_seconds
+integrity_check_last_checked_blobs
+integrity_check_last_bad_blobs
 alert_webhook_total
 ```
 
@@ -96,9 +104,9 @@ blob 以 SHA-256 hash 去重共用。client 重新上傳缺少的 hash 後，**�
 
 server 仍保留 `createSnapshot` 對「相同內容但提交目標有缺檔」回 201 修復版本、`complete` 以原 latest 為 base 的相容能力（供一般上傳與舊 client 使用），並在 `complete` 時照常檢查 `missingBlobHashes`。本系統 client 的**正常使用者上傳**維持 `create → 上傳 missingBlobHashes → complete` 不變，純缺檔補傳則統一走下面的按 hash 流程。
 
-### Rust 核心與 Windows（自動同步）
+### Rust 核心（Windows 與 Linux CLI／`savehubd`）
 
-Windows 每 60 秒輪詢的 marker 除了 `latest.id`、`configVersion`、`openConflictCount`，也包含 `hasMissingBlobs`，因此即使最新版 id 未變，缺檔旗標出現或消失都會觸發一次同步。
+Windows 與 Linux（`savehub watch`／`savehubd`）輪詢的 marker 除了 `latest.id`、`configVersion`、`openConflictCount`（及封存狀態），也包含 `hasMissingBlobs`，因此即使最新版 id 未變，缺檔旗標出現或消失都會觸發一次同步。
 
 當三方比對為 `UpToDate`（本機無新進度、非衝突或只還原狀態）且 `hasMissingBlobs` 為 true 時：
 
@@ -106,9 +114,9 @@ Windows 每 60 秒輪詢的 marker 除了 `latest.id`、`configVersion`、`openC
 2. 逐一呼叫既有 `Api::upload` 按 hash 補傳：它先 `HEAD /blobs/{hash}`，已存在（200）直接略過，缺檔（404）才分段 `PUT`（單段固定 1 MiB，不超過 server `maxUploadBytes` 下限）。**全程不呼叫 createSnapshot、complete 或 fail，也不寫入本機 pending／base。**
 3. 完成後重新讀取 `GET /games/{id}`：若 `hasMissingBlobs` 已變 false，清除該遊戲的補傳嘗試記錄並回 `Synced`；若仍為 true：
    - 遇到過 409 `upload_in_progress` 表示其他裝置正在傳同一 blob，回 `MissingBlobs`（不計入同步失敗退避，也不記入略過快取，方便稍後手動再查），不當作錯誤或衝突。
-   - 其餘無法補齊情況回 `MissingBlobs`，並在記憶體記下 `(latest.id, local token, configVersion)`；同一版本、設定與本機內容尚未變化且旗標仍為 true 時，下次 `step` 直接回提示而**不再重發整批 HEAD**，避免每 10 分鐘完整掃描都對數萬檔案發 HEAD。一旦旗標變 false（其他裝置補齊），下一次 60 秒輪詢即因 marker 改變而同步並回到 `Synced`。
+   - 其餘無法補齊情況回 `MissingBlobs`，並在記憶體記下 `(latest.id, local token, configVersion)`；同一版本、設定與本機內容尚未變化且旗標仍為 true 時，下次 `step` 直接回提示而**不再重發整批 HEAD**，避免每 10 分鐘完整掃描都對數萬檔案發 HEAD。一旦旗標變 false（其他裝置補齊），下一次輪詢即因 marker 改變而同步並回到 `Synced`。
 
-`missingBlobs` 狀態在 Windows 顯示明確原因與「重新檢查並補傳」手動按鈕。按鈕會在取得同一遊戲鎖之後才讓 force 生效，並把 force 傳到 `skip_cached_repair`，因此即使背景剛重填快取也會重新讀取遊戲旗標並重試補傳；旗標已清除則回到已同步。背景輪詢與完整掃描呼叫時 force 維持 false，仍保留防重試：若版本、設定與本機內容都未變，且先前已確認這台裝置無法補齊，則不再重發整批 HEAD。補傳本身永不推進 `latest`、不改 base，也不產生衝突；只還原未上傳（held）、排除規則與 UpToDate 保護維持不變。
+`missingBlobs` 狀態在 Windows 顯示明確原因與「重新檢查並補傳」手動按鈕。按鈕會在取得同一遊戲鎖之後才讓 force 生效，並把 force 傳到 `skip_cached_repair`，因此即使背景剛重填快取也會重新讀取遊戲旗標並重試補傳；旗標已清除則回到已同步。背景輪詢與完整掃描呼叫時 force 維持 false，仍保留防重試：若版本、設定與本機內容都未變，且先前已確認這台裝置無法補齊，則不再重發整批 HEAD。Linux CLI 端共用同一套核心流程：單次 `savehub sync` 會在保有相同內容時直接補傳，`watch`／`savehubd` 遇到 `MissingBlobs` 則僅提示一次以避免洗版。補傳本身永不推進 `latest`、不改 base，也不產生衝突；只還原未上傳（held）、排除規則與 UpToDate 保護維持不變。
 
 ### Android（維持手動同步）
 
@@ -137,5 +145,11 @@ Client 可匯出診斷包：
 
 - app version。
 - platform。
-- 每款遊戲的同步狀態與最近的錯誤訊息。
+- 每款遊戲的同步狀態與最近的錯誤資訊。
 - 不包含 token、真實存檔內容、遊戲名稱、伺服器位址與完整本機路徑。
+
+目前各端現況（靜態盤點）：
+
+- **Windows GUI**：已實作，匯出脫敏後的錯誤訊息（替換存檔路徑、使用者目錄與伺服器主機）、同步狀態與遊戲／快照識別碼。
+- **Android**：已實作，由使用者預覽後自選位置儲存，採更嚴格的白名單輸出（只含已知錯誤代碼或例外行號、以清單序號取代遊戲名稱，不含任何識別碼或錯誤訊息原文）。
+- **Linux CLI**：尚未實作診斷匯出。
