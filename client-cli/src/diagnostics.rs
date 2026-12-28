@@ -498,7 +498,11 @@ fn is_unsupported_noreplace(err: &io::Error) -> bool {
     {
         matches!(
             err.raw_os_error(),
-            Some(libc::ENOSYS | libc::EINVAL | libc::EOPNOTSUPP | libc::ENOTSUP)
+            Some(code)
+                if code == libc::ENOSYS
+                    || code == libc::EINVAL
+                    || code == libc::EOPNOTSUPP
+                    || code == libc::ENOTSUP
         )
     }
     #[cfg(not(unix))]
