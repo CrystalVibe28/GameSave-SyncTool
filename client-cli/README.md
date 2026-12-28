@@ -78,6 +78,8 @@ savehub publish "Hollow Knight" <SNAPSHOT_ID>
 savehub pin <SNAPSHOT_ID> [--unpin]
 savehub note <SNAPSHOT_ID> "通關前" ; savehub note <SNAPSHOT_ID> --clear
 savehub export "Hollow Knight" [--snapshot <SNAPSHOT_ID>] --output ~/hollow-knight.zip
+savehub diagnostics                              # 只預覽，不寫檔
+savehub diagnostics --output ~/savehub-diagnostics.json --confirm
 
 # 衝突處理（顯示雙方最後存檔時間、上傳時間、裝置名稱並高亮伺服器最新版）
 savehub conflict list ["Hollow Knight"]
@@ -109,6 +111,16 @@ savehub watch ["Hollow Knight"...] [--interval 5] [--debounce 10] [--poll 60] [-
 - **單檔還原**：`restore --path` 只換掉一個檔案，流程與整版還原相同：先列出差異並確認，以核心的預覽權杖核對內容沒有變動，備份後才替換，之後進入 Held。不支援本機備份來源，也不可搭配 `--publish`。檔案已與本機相同時不做任何事。
 
 連到不支援備註、封存或匯出的舊版伺服器時，會提示更新伺服器；其他功能照常。
+
+## 診斷匯出
+
+`savehub diagnostics` 以唯讀方式整理去識別報告。第一次執行只把全部內容印出，不建立檔案、不建立資料目錄、不遷移舊資料庫，也不讀取金鑰圈或 token 檔。確認後須同時加上 `--output <檔案.json> --confirm` 才會寫入。`--confirm=false` 這類帶值寫法會被拒絕。`--yes` 不會代替這次同意。未登入、離線或舊資料目錄仍可匯出；過程不連線、不同步、不上傳。唯讀預覽不必停止 `savehubd`。
+
+SQLite 的 WAL 模式會記在資料庫檔頭。正常關閉後 `-wal`／`-shm` 通常已刪除，但一般唯讀開啟仍可能重建這兩個副檔。因此沒有 WAL、或 WAL 長度為 0 時，診斷以 `immutable=1` 的 URI 讀取主檔，讀完若發現 WAL 出現內容或主檔變更，會改讀 WAL 或在競態下拒絕。WAL 有內容時必須同時存在可讀的 `-shm`，並在單一讀取交易中查詢；缺 SHM、sidecar 是符號連結、或讀取期間 WAL 狀態改變，都會回報 `dbState: unreadable` 並拒絕寫檔。不會為了預覽新建 WAL/SHM，也不會用 `immutable=1` 忽略有內容的 WAL。路徑會做成百分比編碼的 `file:` URI。資料目錄唯讀時，只要主檔可讀且沒有未完成 WAL，仍可預覽。
+
+報告只含白名單欄位：`schema`、`version`、`platform`、`arch`、`loginState`（固定 `unknown`，因為不存取憑證）、`tokenStore`（`unset`／`secretService`／`file`／`unknown`）、`dbState`（`missing`／`unreadable`／`ready`）、遊戲與綁定／備份統計，以及每款遊戲的序號、本機狀態、自動同步、保留份數、設定版本與是否有 base／衝突／Held／等待首次同步／待完成上傳或發布／中斷替換。遊戲清單合併 `games`、`game_paths` 與 `backups`，以排序後的序號表示。不含帳號、裝置、遊戲名稱、任何識別碼、伺服器網址、絕對路徑、原始錯誤、權杖或存檔內容。CLI 沒有跨行程保存的 `lastError`，也不包含 `savehubd` 執行期記憶體狀態。
+
+寫檔時絕不覆寫既有檔案，拒絕目的地或任一祖先為符號連結，也不寫進資料目錄、`client.db` 與其 WAL／SHM、鎖定檔、token 檔或已綁定的存檔位置。單檔目標只阻擋同一個檔案；備份的 `dir` 一律視為目錄。換帳號後只剩備份的遊戲仍列入報告。若無法讀取資料庫而掌握不了綁定位置，會拒絕寫入。先寫入同目錄暫存檔並以不覆寫方式完成；檔案系統若不支援安全的不覆寫操作則明確失敗。失敗不留下半成品；新檔權限為 `0600`。`--json` 時預覽與寫入結果都包在 `written` 與 `diagnostics`；指定 `--output` 但未 `--confirm` 時仍只輸出一份含 `exitCode` 的 JSON。檢查與寫入之間仍可能有競態；無法取得一致唯讀內容時會拒絕，不會改用較寬鬆的開啟方式。
 
 ## JSON 輸出
 
