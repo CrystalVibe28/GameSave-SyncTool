@@ -1,6 +1,6 @@
 # 發行與封裝
 
-早期使用單一版本號，目前原始碼標示為 `0.1.0`。尚未建立 git tag，也還沒有對外 Release。
+早期使用單一版本號，目前原始碼標示為 `0.0.1`。尚未建立 git tag，也還沒有對外 Release。
 
 本文件說明各平台**預定**的封裝方式。撰寫當下沒有執行建置、沒有 runner，因此下列產物路徑都只是設定與慣例，**不是已驗證的發行檔**。
 
@@ -8,7 +8,7 @@
 
 ## 版本
 
-根目錄 [`VERSION`](../VERSION) 是早期單一版本號的基準來源（不含 `v` 前綴），目前為 `0.1.0`。所有元件版本都必須與 `VERSION` 一致：
+根目錄 [`VERSION`](../VERSION) 是早期單一版本號的基準來源（不含 `v` 前綴），目前為 `0.0.1`。所有元件版本都必須與 `VERSION` 一致：
 
 | 元件 | 版本來源 |
 | --- | --- |
@@ -26,7 +26,7 @@
 ```bash
 node .forgejo/scripts/check-version.mjs
 # 選填：同時比對預計發行版本號
-EXPECTED_VERSION=0.1.0 node .forgejo/scripts/check-version.mjs
+EXPECTED_VERSION=0.0.1 node .forgejo/scripts/check-version.mjs
 ```
 
 只跑測試的 `e2e.yml` 與只檢查設定的 `compose.yml` 不核對版本，其餘 workflow 都會執行同一份核對腳本，見 [CI 維護](ci.md)。
