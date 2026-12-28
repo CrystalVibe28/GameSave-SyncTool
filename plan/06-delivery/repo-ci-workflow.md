@@ -42,6 +42,8 @@ chore(deploy): 新增 postgres 服務
 
 ## CI
 
+自動 CI 與發行使用 GitHub Actions（`.github/workflows/`），觸發時機見 [CI 維護](../../docs/ci.md)。
+
 `.forgejo/workflows/` 目前有以下 workflow：
 
 | 檔案 | 用途 |
@@ -79,4 +81,4 @@ v0.0.2
 
 不分 server / client 各自版本，等 API 穩定後再拆。
 
-目前尚未建立 git tag，也沒有對外 Release。封裝方式與發行前檢查見[發行與封裝](../../docs/release.md)。
+推送 `v*` tag 後由 GitHub Actions 自動發布 Release。封裝方式與發行前檢查見[發行與封裝](../../docs/release.md)。

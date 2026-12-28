@@ -1,5 +1,20 @@
 # CI 維護
 
+自動 CI 與發行在 GitHub Actions（[`.github/workflows/`](../.github/workflows/)）執行；Forgejo 的 workflow 保留為手動備用。
+
+## GitHub Actions
+
+| 檔案 | 用途 | 觸發 |
+| --- | --- | --- |
+| [`ci.yml`](../.github/workflows/ci.yml) | 版本對齊、OpenAPI lint、Go server 測試、Rust workspace 測試、同步 E2E、Compose 設定檢查與 server 映像建置 | 推送到 `master`、PR（只改 `docs/`、`plan/` 或 Markdown 時略過）、手動 |
+| [`desktop.yml`](../.github/workflows/desktop.yml) | 在 Windows 上測試桌面端並建置 NSIS 安裝檔 | 推送到 `master` 或 PR 且改到 `client-desktop/`、`crates/`，手動 |
+| [`android.yml`](../.github/workflows/android.yml) | Android JVM 單元測試、debug APK，並組裝（不執行）裝置測試 | 推送到 `master` 或 PR 且改到 `client-android/`，手動 |
+| [`release.yml`](../.github/workflows/release.yml) | 重跑以上三者，建置 server 與 Linux CLI，再發布 GitHub Release | 推送 `v*` tag；手動觸發只演練，不發布 |
+
+Linux CLI 的測試包含在 `ci.yml` 的 `rust` job，不另設 workflow。發行步驟見 [發行與封裝](release.md#發布-github-release)。
+
+## Forgejo Actions
+
 SaveHub 的 Forgejo Actions 定義放在 [`.forgejo/workflows/`](../.forgejo/workflows/)。目前 Forgejo **沒有 runner**，所有 workflow 都只能手動觸發（`workflow_dispatch`），不會因 `push` 或 `pull_request` 自動執行。
 
 本文件只說明如何維護與手動觸發。這些 workflow **尚未在 runner 上跑過**，不能當成已驗證的建置結果。
@@ -84,10 +99,9 @@ SaveHub 的 Forgejo Actions 定義放在 [`.forgejo/workflows/`](../.forgejo/wor
 在補上 runner 之前：
 
 - 不要把 `on:` 改回 `push` 或 `pull_request`。
-- 不要為了「先跑起來」接外部 CI、套件庫或容器登錄。
 - 本機檢查指令見根目錄 `README.md`；本文件不取代那些指令。
 
-## 之後恢復自動觸發
+## 之後恢復 Forgejo 自動觸發
 
 確認已有可用 runner 後，才把需要的 workflow 加回自動觸發，並依計劃加上 path filter，避免只改文件也建置：
 
@@ -108,4 +122,4 @@ SaveHub 的 Forgejo Actions 定義放在 [`.forgejo/workflows/`](../.forgejo/wor
 - Linux 的 Cargo 套件名為 `savehub-cli`，執行檔為 `savehub` 與 `savehubd`（位於 `target/release/`）。
 - 不要把 secret、私鑰、keystore、`.env` 或真實存檔寫進 workflow 或倉庫。
 - `compose.yml` 只使用 `deploy/.env.example` 與檢查用佔位密碼；不要改成讀取 runner 或 NAS 上的真實 `deploy/.env`，也不要拿掉 `config -q`。
-- Windows Authenticode 程式碼簽章、自動對外發布與非 Windows 自動更新不在目前範圍。
+- Windows Authenticode 程式碼簽章、非 Windows 自動更新不在目前範圍。

@@ -1,10 +1,27 @@
 # 發行與封裝
 
-早期使用單一版本號，目前原始碼標示為 `0.0.1`。尚未建立 git tag，也還沒有對外 Release。
+早期使用單一版本號，目前原始碼標示為 `0.0.1`。推送 `v*` tag 後，GitHub Actions 會自動測試、建置並發布 Release。
 
-本文件說明各平台**預定**的封裝方式。撰寫當下沒有執行建置、沒有 runner，因此下列產物路徑都只是設定與慣例，**不是已驗證的發行檔**。
+## 發布 GitHub Release
 
-不要把未跑過的 workflow 或本機指令寫成已產出安裝包。不要在此流程上傳套件、推送映像或建立公開 Release。手動 workflow 若成功，產物只會留在 Forgejo 站內 artifact，供該次執行取回。
+1. 依下方「版本」更新 `VERSION`、所有元件版本與兩份鎖檔，並遞增 Android `versionCode`，合併回 `master`。
+2. 選用：在 GitHub 手動觸發 `release.yml` 演練。它會完整測試、建置並在執行摘要顯示發行說明，但不發布。
+3. 建立並推送與 `VERSION` 一致的 tag：
+
+   ```bash
+   git tag -a v0.0.1 -m 'SaveHub v0.0.1'
+   git push github v0.0.1
+   ```
+
+任一測試或建置失敗、或 tag 與 `VERSION` 不一致時，都不會發布。發行說明由 [`release-notes.sh`](../.github/scripts/release-notes.sh) 依前一個 tag 之後的 `feat`、`fix`、`perf` commit 標題產生。
+
+Release 附上未做 Authenticode 簽章的 Windows 安裝檔、debug 簽章的 Android APK、Linux CLI 壓縮檔與 server 執行檔，不推送容器映像，也不產生 Windows 簽章更新檔。Android debug 簽章每次建置都不同，新版無法直接覆蓋安裝舊版，須先解除安裝。
+
+以下各節是本機與 Forgejo 手動封裝的說明。
+
+Forgejo 目前沒有 runner，下列 Forgejo 流程尚未驗證。
+
+不要把未跑過的 workflow 或本機指令寫成已產出安裝包。Forgejo 手動 workflow 若成功，產物只會留在 Forgejo 站內 artifact，供該次執行取回。
 
 ## 版本
 
@@ -194,4 +211,4 @@ cargo build --release -p savehub-cli --locked
 8. 發行說明只描述實際產出並核對過的檔案。
 9. 一般 Rust 測試通過，不能代替已設定 `SAVEHUB_TEST_URL` 的 E2E。
 
-對外自動發布、商店上架、Windows Authenticode 憑證簽章與非 Windows 平台自動更新仍不在目前範圍。
+商店上架、Windows Authenticode 憑證簽章與非 Windows 平台自動更新仍不在目前範圍。
