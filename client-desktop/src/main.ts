@@ -1,11 +1,15 @@
 import { listen } from "@tauri-apps/api/event";
 import { api, type AppState, type Backup, type Conflict, type DeletedGame, type Device, type Diffs, type Game, type HistoryStatus, type Kind, type Source, type Status, type Storage, type Summary, type Target } from "./api";
 import { ask, edit, h, size, time } from "./dom";
+import { createCatalogController } from "./catalog";
+import { renderUpdater } from "./updater";
 
 let state: AppState;
 let selected: string | null = null;
 /** 顯示 SaveHub 設定而不是遊戲。 */
 let settings = false;
+/** 顯示遊戲規則清單（搜尋、自動偵測、套用與投稿）。 */
+let catalogOpen = false;
 /** 避免內容沒變時重建畫面而失去焦點。 */
 let shown = "";
 let detailShown = "";
@@ -20,10 +24,31 @@ const deviceBox = h("section");
 const storageBox = h("section");
 const deletedBox = h("section");
 const appBox = h("section");
+const updaterBox = h("section");
 const alertBox = h("p", { role: "alert", class: "error" });
+/** 匯出可能很久，期間版本清單會重建，因此結果另外保留。 */
+const exportBox = h("p", { role: "status", class: "hint" });
 const main = h("main");
+const catalogView = createCatalogController({
+  getGames: () => state.games,
+  refreshApp: () => refresh(),
+  openGame: (gameId) => {
+    selected = gameId;
+    settings = false;
+    catalogOpen = false;
+    shown = "";
+    void refresh();
+  },
+});
 
 const game = () => state.games.find((g) => g.id === selected);
+
+/** 輪詢結果與同步狀態可能差一次更新，任一方顯示封存就停用變更操作。 */
+const isArchived = (g: Game) => g.archivedAt !== null || g.status?.state === "archived";
+
+/** 封存時只有需要立即處理的狀態仍優先顯示。 */
+const showsArchived = (g: Game) =>
+  isArchived(g) && !["syncing", "interrupted", "error"].includes(g.status?.state ?? "");
 
 /** 執行按鈕動作：期間停用按鈕，失敗時顯示原因。 */
 function button(label: string, action: () => Promise<unknown>, props: { class?: string; "aria-label"?: string } = {}) {
@@ -83,12 +108,15 @@ function loginView() {
 // ── 狀態 ──────────────────────────────────────
 
 function statusText(g: Game): string {
+  if (showsArchived(g)) return "已封存";
   const s = g.status;
   switch (s?.state) {
     case undefined:
       return state.offline ? "離線" : g.autoSync ? "等待同步" : "自動同步已關閉";
     case "noTargets":
       return "尚未設定";
+    case "awaitingStart":
+      return "等待開始首次同步";
     case "synced":
       return state.offline ? "離線" : "已同步";
     case "syncing":
@@ -107,6 +135,8 @@ function statusText(g: Game): string {
       return "更新中斷，需要處理";
     case "missingBlobs":
       return "遠端缺檔待補";
+    case "archived":
+      return "已封存";
     case "error":
       return "同步失敗";
   }
@@ -118,9 +148,32 @@ function statusPanel(g: Game, s: Status | null): (Node | string)[] {
     h("div", { class: "actions" }, ...actions),
   ];
   const syncNow = button("立即同步", () => api.sync(g.id));
+  if (showsArchived(g)) {
+    const pending = (s?.state === "archived" || s?.state === "offline") && s.pending;
+    return line(
+      "已封存",
+      [
+        "同步已暫停，伺服器保留所有版本。仍可還原到這台電腦或匯出。",
+        g.held
+          ? "這台電腦目前是還原的版本，解除封存後仍會等你決定是否上傳。"
+          : pending && `這台電腦有還沒同步的存檔，會留在原處${g.autoSync ? "，解除封存後重新掃描再同步" : ""}。`,
+        !g.autoSync && "這款遊戲已關閉自動同步，解除封存後要按「立即同步」才會同步。",
+        g.hasMissingBlobs && "伺服器缺少部分存檔，要先解除封存才能補傳。",
+      ]
+        .filter(Boolean)
+        .join(""),
+      button("解除封存", () => api.setArchived(g.id, false), { class: "primary" }),
+    );
+  }
   switch (s?.state) {
     case "noTargets":
       return line("選擇存檔位置", "加入這款遊戲的存檔檔案或資料夾後，就會開始同步。");
+    case "awaitingStart":
+      return line(
+        "等待開始首次同步",
+        "已套用清單規則。確認存檔位置後由你開始，在那之前這款遊戲的所有位置都不會上傳或下載。",
+        button("檢視並開始首次同步…", () => startFirstSync(g), { class: "primary" }),
+      );
     case "syncing":
       return line(statusText(g), "可以繼續使用其他功能，完成後會自動更新。");
     case "offline":
@@ -167,7 +220,7 @@ function statusPanel(g: Game, s: Status | null): (Node | string)[] {
       );
     }
     case "missingBlobs":
-      return line("伺服器缺少部分存檔", s.message, button("重新檢查並補傳", () => api.sync(g.id), { class: "primary" }));
+      return line("伺服器缺少部分存檔", s.message, button("重新檢查並補傳", () => api.repair(g.id), { class: "primary" }));
     case "error":
       return line("同步失敗", s.message, button("再試一次", () => api.sync(g.id), { class: "primary" }));
     default: {
@@ -265,13 +318,91 @@ async function keepInterrupted(g: Game, source: Source | undefined, when: string
   if (answer) await api.keepInterrupted(g.id, preview.token);
 }
 
+/** 從版本中挑一個檔案，預覽後只還原它。 */
+async function restoreFile(g: Game, snapshot: Summary, when: string) {
+  const files = Object.entries(await api.snapshotFiles(snapshot.id)).flatMap(([targetKey, entries]) =>
+    entries.map((entry) => ({
+      source: { snapshotId: snapshot.id, targetKey, path: entry.path },
+      label: entry.path === "." ? targetKey : `${targetKey}/${entry.path}`,
+      size: entry.size,
+    })),
+  );
+  const limit = 200;
+  const list = h("ul", { class: "files" });
+  const count = h("p", { class: "hint", role: "status" });
+  const search = h("input", { type: "search", spellcheck: "false" });
+  const show = () => {
+    const text = search.value.trim().toLowerCase();
+    const found = files.map((file, index) => ({ ...file, index })).filter((f) => f.label.toLowerCase().includes(text));
+    count.textContent = found.length > limit ? `符合 ${found.length} 個檔案，只列出前 ${limit} 個，請輸入更多檔名。` : `符合 ${found.length} 個檔案。`;
+    list.replaceChildren(
+      ...found.slice(0, limit).map((f) => {
+        const choose = () => list.closest("dialog")?.close(String(f.index));
+        return h("li", {}, h("button", { type: "button", click: choose }, h("span", {}, f.label), h("span", { class: "quiet" }, size(f.size))));
+      }),
+    );
+  };
+  search.addEventListener("input", show);
+  show();
+  const picked = await ask(`從 ${when} 的版本選擇檔案`, [h("label", {}, "搜尋檔名", search), count, list], []);
+  if (!picked) return;
+  const { source, label } = files[Number(picked)];
+  const preview = await api.previewFile(g.id, source);
+  const changed = Object.values(preview.targets).some((d) => d.added.length + d.changed.length + d.removed.length > 0);
+  const answer = await ask(
+    `只還原「${label}」？`,
+    [
+      h("p", {}, changed ? "只會改變這台電腦上的這個檔案，目前的存檔會先備份。之後的存檔會等你決定才上傳。" : "這台電腦上的檔案已經相同，不需要還原。"),
+      changed && diffView(preview.targets),
+    ],
+    changed ? [{ value: "yes", label: "還原這個檔案", primary: true }] : [],
+  );
+  if (answer) await api.restoreFile(g.id, source, preview.token);
+}
+
+/** 匯出整個版本，核心驗證完成才會產生檔案。 */
+async function exportVersion(g: Game, snapshot: Summary) {
+  const stamp = (snapshot.completedAt ?? snapshot.createdAt).slice(0, 19).replaceAll(":", "-");
+  // Windows 檔名不允許的字元
+  const name = `${g.name.replace(/[<>:"/\\|?*\u0000-\u001f]/g, "_")}-${stamp}.zip`;
+  exportBox.textContent = `正在匯出「${g.name}」並驗證，請稍候…`;
+  let result = "";
+  try {
+    const keys = await api.exportSnapshot(snapshot.id, name);
+    if (!keys) return;
+    const targets = await api.targets(g.id).catch(() => []);
+    const missing = targets.map((t) => t.key).filter((key) => !keys.includes(key));
+    result = `「${g.name}」已匯出並驗證。` + (missing.length ? `這個版本不包含「${missing.join("」「")}」。` : "");
+  } finally {
+    exportBox.textContent = result;
+  }
+}
+
+async function archiveGame(g: Game) {
+  const answer = await ask(
+    `封存「${g.name}」？`,
+    [
+      h("p", {}, "所有裝置都會暫停同步這款遊戲，伺服器保留現有的所有版本，不再自動清理。各裝置上的存檔不會改變。"),
+      h("p", {}, "封存後仍可瀏覽歷史、還原到這台電腦與匯出，隨時可以解除封存。正在同步時會等它完成再封存。"),
+    ],
+    [{ value: "yes", label: "封存遊戲", primary: true }],
+  );
+  if (answer) await api.setArchived(g.id, true);
+}
+
 async function publish(g: Game, snapshot: Summary) {
   const answer = await ask(
     `把 ${time(snapshot.latestFileModifiedAt)} 的存檔發布為最新版？`,
     [h("p", {}, "所有裝置都會換成這個版本。目前的最新版仍會留在歷史中。")],
     [{ value: "yes", label: "發布為最新版", primary: true }],
   );
-  if (answer && g.latest) await api.publish(g.id, snapshot.id, g.latest.id);
+  if (!answer || !g.latest) return;
+  try {
+    await api.publish(g.id, snapshot.id, g.latest.id);
+  } finally {
+    // 失敗時結果可能不明，或最新版已改變，都要重新讀取版本清單
+    detailRevision++;
+  }
 }
 
 /** 放棄這台電腦的內容，改用伺服器最新版。 */
@@ -313,11 +444,61 @@ function slot(summary: Summary, title: string, latest: boolean, ...extra: Node[]
       h("dd", {}, time(summary.completedAt ?? summary.createdAt)),
       h("dt", {}, "檔案"),
       h("dd", {}, `${summary.fileCount} 個，共 ${size(summary.totalBytes)}`),
+      summary.note && h("dt", {}, "備註"),
+      summary.note && h("dd", {}, summary.note),
       h("dt", {}, "裝置 ID"),
       h("dd", { class: "quiet" }, summary.deviceId),
     ),
     ...extra,
   );
+}
+
+/** 套用清單規則後，由使用者看過每個位置會發生的事再開始首次同步。 */
+async function startFirstSync(g: Game) {
+  const preview = await api.firstSync(g.id);
+  const actions = {
+    none: preview.held ? "目前保留本機還原版本，解除等待後不會立即傳輸" : "已經相同或都沒有檔案，不會傳輸",
+    upload: "上傳這台電腦的存檔",
+    download: "下載伺服器的存檔到這台電腦，現有檔案會先備份",
+    choose: "兩邊的存檔不同，開始後會先請你選擇，選擇前不傳輸也不覆蓋任何一邊",
+    confirmEmpty: "這台電腦沒有符合規則的檔案但伺服器有存檔，開始後會先請你確認是否清空，確認前不會覆蓋",
+    conflict: "兩邊都有新進度，開始後會先上傳這台電腦的存檔建立衝突版本，再由你比較選擇（不覆蓋伺服器最新版）",
+  };
+  const answer = await ask(
+    `開始「${g.name}」的首次同步？`,
+    [
+      preview.held &&
+        h(
+          "p",
+          {},
+          "這台電腦目前保留著本機還原的版本。解除等待後不會立刻上傳或下載，會回到「目前是還原的舊版本」狀態，由你決定「上傳為最新版」或「改回最新版」。",
+        ),
+      h(
+        "ul",
+        { class: "slots" },
+        ...preview.targets.map((t) =>
+          h(
+            "li",
+            { class: "slot" },
+            h("strong", {}, t.key),
+            h("span", {}, actions[t.action]),
+            h("span", { class: "path quiet" }, `${t.path}（${t.files} 個檔案，共 ${size(t.bytes)}）`),
+          ),
+        ),
+      ),
+      preview.unbound.length > 0 &&
+        h("p", {}, `「${preview.unbound.join("」「")}」還沒設定這台電腦上的位置，不包含在這次同步。要一起同步請先取消，到「存檔位置」設定。`),
+      h(
+        "p",
+        {},
+        g.autoSync
+          ? "這款遊戲已開啟自動同步，開始後的新變更會自動同步。"
+          : "這款遊戲的自動同步是關閉的，這次只同步一次，不會改變這個設定。",
+      ),
+    ],
+    [{ value: "yes", label: preview.held ? "解除等待並前往處理還原版本" : "開始首次同步", primary: true }],
+  );
+  if (answer) await api.startFirstSync(g.id, preview.token);
 }
 
 async function chooseSide(g: Game, keys: string[]) {
@@ -449,7 +630,7 @@ function addTarget(g: Game, targets: Target[]) {
       ),
       h("p", { id: "key-hint", class: "hint" }, "其他裝置以這個名稱辨識同一份存檔。只能用小寫英文、數字、- 與 _，之後不能更改。"),
     ],
-    "加入並開始同步",
+    g.status?.state === "awaitingStart" ? "加入" : "加入並開始同步",
     (data) => api.addTarget(g.id, String(data.get("key")), kind.value as Kind, String(data.get("path"))),
   );
 }
@@ -476,7 +657,7 @@ async function removeTarget(g: Game, target: Target) {
     `停止同步「${target.key}」？`,
     [h("p", {}, "各裝置上的檔案與歷史版本都會保留。只停這台電腦時，其他裝置會繼續同步。")],
     [
-      { value: "all", label: "所有裝置都停止" },
+      ...(isArchived(g) ? [] : [{ value: "all", label: "所有裝置都停止" }]),
       ...(target.path ? [{ value: "here", label: "只停這台電腦", primary: true }] : []),
     ],
   );
@@ -495,8 +676,10 @@ function renderTargets(g: Game, targets: Target[]) {
       "使用這個位置",
       (data) => api.bindTarget(g.id, t, String(data.get("path"))),
     );
+  const archived = isArchived(g);
   targetBox.replaceChildren(
-    h("header", {}, h("h2", {}, "存檔位置"), button("加入位置", () => addTarget(g, targets))),
+    h("header", {}, h("h2", {}, "存檔位置"), !archived && button("加入位置", () => addTarget(g, targets))),
+    ...(archived ? [h("p", { class: "hint" }, "封存期間只能設定這台電腦的位置，供還原使用。")] : []),
     targets.length
       ? h(
           "ul",
@@ -511,8 +694,8 @@ function renderTargets(g: Game, targets: Target[]) {
                 "span",
                 { class: "actions" },
                 button(t.path ? "變更" : "設定位置", () => bind(t), { class: t.path ? undefined : "primary", "aria-label": `${t.path ? "變更" : "設定"} ${t.key} 的位置` }),
-                t.kind === "directory" && button("規則", () => editRules(g, t), { "aria-label": `${t.key} 的檔案規則` }),
-                button("停止", () => removeTarget(g, t), { "aria-label": `停止同步 ${t.key}` }),
+                !archived && t.kind === "directory" && button("規則", () => editRules(g, t), { "aria-label": `${t.key} 的檔案規則` }),
+                (!archived || t.path) && button("停止", () => removeTarget(g, t), { "aria-label": `停止同步 ${t.key}` }),
               ),
             ),
           ),
@@ -551,6 +734,23 @@ async function renderHistory(g: Game) {
   const content = h("div");
   const more = h("div", { class: "actions" });
   let seq = 0;
+  const archived = isArchived(g);
+
+  const editNote = (s: Summary) =>
+    edit(
+      "版本備註",
+      [
+        h("label", {}, "備註", h("textarea", { name: "note", rows: 3 }, s.note)),
+        h("p", { class: "hint" }, "最多 500 個字，留空可清除。備註不影響保留時間，要長期保留請使用釘選。"),
+      ],
+      "儲存備註",
+      async (data) => {
+        const text = String(data.get("note")).replaceAll("\r\n", "\n").trim();
+        if ([...text].length > 500) throw "備註最多 500 個字";
+        await api.setNote(s.id, text);
+        await reload();
+      },
+    );
 
   const item = (s: Summary) => {
     const latest = s.id === g.latest?.id;
@@ -573,6 +773,7 @@ async function renderHistory(g: Game) {
       h("strong", {}, when),
       h("span", {}, s.deviceName),
       h("span", { class: "quiet" }, `${s.fileCount} 個檔案，${size(s.totalBytes)}`),
+      s.note && h("span", { class: "note" }, s.note),
       latest && h("span", { class: "tag" }, "最新版"),
       s.status === "conflicted" && h("span", { class: "tag" }, "衝突版本"),
       s.pinned && h("span", { class: "tag" }, "已釘選"),
@@ -582,9 +783,13 @@ async function renderHistory(g: Game) {
       h(
         "span",
         { class: "actions" },
-        pin,
+        !archived && pin,
+        !archived && button("備註", () => editNote(s), { "aria-label": `編輯 ${when} 版本的備註` }),
+        button("匯出", () => exportVersion(g, s), { "aria-label": `匯出 ${when} 的版本` }),
+        g.status?.state !== "interrupted" &&
+          button("還原單一檔案", () => restoreFile(g, s, when), { "aria-label": `從 ${when} 的版本還原單一檔案` }),
         button("還原", () => restore(g, { type: "snapshot", id: s.id }, when), { "aria-label": `還原 ${when} 的版本` }),
-        !latest && s.status !== "conflicted" && button("發布為最新版", () => publish(g, s)),
+        !archived && !latest && s.status !== "conflicted" && button("發布為最新版", () => publish(g, s)),
       ),
     );
   };
@@ -662,7 +867,7 @@ async function renderHistory(g: Game) {
   }
 
   await reload();
-  return [h("h2", {}, "版本歷史"), tabs, desc, note, content, more];
+  return [h("h2", {}, "版本歷史"), tabs, desc, note, exportBox, content, more];
 }
 
 function renderBackups(g: Game, backups: Backup[]) {
@@ -697,10 +902,48 @@ function renderBackups(g: Game, backups: Backup[]) {
   );
 }
 
+/** 設定區塊顯示的是否為封存時的內容；改變時才需要重建，以免清掉未儲存的輸入。 */
+let optionsArchived = false;
+
 async function renderOptions(g: Game) {
-  const retention = await api.retention(g.id).catch(() => null);
+  const archived = isArchived(g);
+  // 封存期間不能修改保留設定
+  const retention = archived ? null : await api.retention(g.id).catch(() => null);
   const number = (label: string, name: string, value: number, min: number, max: number) =>
     h("label", {}, label, h("input", { type: "number", name, value, min, max, required: true }));
+  const nameDone = h("span", { role: "status" });
+  let currentName = g.name;
+  const nameInput = h("input", { name: "name", value: g.name, maxlength: 128, required: true, disabled: archived });
+  const nameForm = h(
+    "form",
+    { class: "options" },
+    h("label", {}, "遊戲名稱", nameInput),
+    h("p", { class: "hint" }, "只更新伺服器上的顯示名稱，不會改變這台電腦的存檔位置或開始同步。"),
+    h("div", { class: "actions" }, nameDone, h("button", { disabled: archived }, "更新名稱")),
+  );
+  nameForm.addEventListener("submit", async (event) => {
+    event.preventDefault();
+    nameDone.textContent = "";
+    alertBox.textContent = "";
+    const name = nameInput.value.trim();
+    if (!name) {
+      alertBox.textContent = "請輸入遊戲名稱";
+      return;
+    }
+    if (name === currentName) {
+      nameDone.textContent = "名稱沒有變更";
+      return;
+    }
+    try {
+      const updated = await api.updateGame(g.id, name);
+      currentName = updated.name;
+      nameInput.value = updated.name;
+      nameDone.textContent = "已更新名稱";
+    } catch (e) {
+      alertBox.textContent = String(e);
+    }
+    await refresh();
+  });
   const done = h("span", { role: "status" });
   const form = h(
     "form",
@@ -729,7 +972,20 @@ async function renderOptions(g: Game) {
     }
     await refresh();
   });
-  return [h("h2", {}, "設定"), form, h("div", {}, button("刪除遊戲", () => deleteGame(g)))];
+  return [
+    h("h2", {}, "設定"),
+    nameForm,
+    form,
+    ...(archived ? [h("p", { class: "hint" }, "要修改遊戲名稱、伺服器的保留設定或刪除遊戲，請先解除封存。")] : []),
+    h(
+      "div",
+      { class: "actions start" },
+      archived
+        ? button("解除封存", () => api.setArchived(g.id, false))
+        : button("封存遊戲", () => archiveGame(g)),
+      !archived && button("刪除遊戲", () => deleteGame(g)),
+    ),
+  ];
 }
 
 async function deleteGame(g: Game) {
@@ -788,7 +1044,21 @@ function renderStorage(s: Storage) {
     h("h2", {}, "伺服器空間"),
     h("p", {}, `你的存檔使用 ${size(s.usedBytes)}`, s.status !== "unavailable" && `，磁碟還有 ${size(s.freeBytes)} 可用，共 ${size(s.totalBytes)}`),
     h("p", { class: "error" }, problems[s.status]),
+    ...quota(s),
   );
+}
+
+/** 配額依去重後的實際容量計算，與磁碟空間分開。 */
+function quota(s: Storage): Node[] {
+  if (s.quotaUsedBytes === undefined) return [];
+  if (s.quotaBytes == null) return [h("p", {}, `帳號配額：無限制，計入配額的容量 ${size(s.quotaUsedBytes)}。`)];
+  const text = `帳號配額：已使用 ${size(s.quotaUsedBytes)}，上限 ${size(s.quotaBytes)}`;
+  return [
+    h("p", {}, text),
+    h("meter", { min: 0, max: Math.max(s.quotaBytes, 1), value: s.quotaUsedBytes, "aria-label": text }),
+    h("p", { class: "hint" }, "包含寬限期內的版本，因此可能大於上面的使用量。"),
+    h("p", { class: "error" }, s.quotaUsedBytes >= s.quotaBytes ? "已達配額上限，新的存檔無法上傳。請減少保留的版本，或請伺服器管理者調高配額。" : ""),
+  ];
 }
 
 function renderDeleted(games: DeletedGame[]) {
@@ -875,9 +1145,12 @@ async function renderSettings() {
   };
   await Promise.all([
     load(appBox, "這台電腦與帳號", api.autostart, renderApp),
+    renderUpdater(updaterBox, (message) => {
+      alertBox.textContent = message;
+    }),
     load(deviceBox, "裝置", api.devices, ({ devices }) => renderDevices(devices)),
     load(storageBox, "伺服器空間", api.storage, renderStorage),
-    load(deletedBox, "已刪除的遊戲", api.deletedGames, renderDeleted),
+    load(deletedBox, "已刪除的遊戲", async () => (await api.deletedGames()).filter((g) => g.deletedAt), renderDeleted),
   ]);
 }
 
@@ -889,13 +1162,14 @@ function renderSidebar() {
       const created = await api.createGame(String(data.get("name")).trim());
       selected = created.id;
       settings = false;
+      catalogOpen = false;
       await refresh();
     });
   sidebar.replaceChildren(
     h(
       "ul",
       {},
-      ...state.games.map((g) =>
+      ...[...state.games].sort((a, b) => Number(isArchived(a)) - Number(isArchived(b))).map((g) =>
         h(
           "li",
           {},
@@ -903,11 +1177,13 @@ function renderSidebar() {
             "button",
             {
               type: "button",
-              "aria-current": !settings && g.id === selected && "true",
-              "data-state": g.status?.state,
+              "aria-current": !settings && !catalogOpen && g.id === selected && "true",
+              "data-state": showsArchived(g) ? "archived" : g.status?.state,
               click: () => {
                 selected = g.id;
                 settings = false;
+                catalogOpen = false;
+                shown = "";
                 render();
               },
             },
@@ -918,6 +1194,20 @@ function renderSidebar() {
       ),
     ),
     button("新增遊戲", newGame),
+    h(
+      "button",
+      {
+        type: "button",
+        "aria-current": catalogOpen && "true",
+        click: () => {
+          catalogOpen = true;
+          settings = false;
+          shown = "";
+          render();
+        },
+      },
+      "遊戲規則清單",
+    ),
     h(
       "footer",
       {},
@@ -930,6 +1220,8 @@ function renderSidebar() {
           "aria-current": settings && "true",
           click: () => {
             settings = true;
+            catalogOpen = false;
+            shown = "";
             render();
           },
         },
@@ -948,8 +1240,10 @@ let detailRevision = 0;
 
 async function renderDetails(g: Game, first: boolean) {
   const turn = ++detailTurn;
+  const options = first || optionsArchived !== isArchived(g);
+  optionsArchived = isArchived(g);
   const load = async <T>(box: HTMLElement, work: () => Promise<T>, show: (value: T) => void) => {
-    // 較早開始的載入可能較晚完成，不可蓋掉新的；設定只在切換遊戲時載入一次
+    // 較早開始的載入可能較晚完成，不可蓋掉新的；設定只在切換遊戲、封存或解封時載入一次
     const current = () => (box === optionBox ? selected === g.id : turn === detailTurn);
     try {
       const value = await work();
@@ -962,7 +1256,7 @@ async function renderDetails(g: Game, first: boolean) {
     load(targetBox, () => api.targets(g.id), (targets) => renderTargets(g, targets)),
     load(historyBox, () => renderHistory(g), (nodes) => historyBox.replaceChildren(...nodes)),
     load(backupBox, () => api.backups(g.id), (backups) => renderBackups(g, backups)),
-    first && load(optionBox, () => renderOptions(g), (nodes) => optionBox.replaceChildren(...nodes)),
+    options && load(optionBox, () => renderOptions(g), (nodes) => optionBox.replaceChildren(...nodes)),
   ]);
 }
 
@@ -973,6 +1267,8 @@ function render() {
   shown = view;
   if (!state.loggedIn) {
     settings = false;
+    catalogOpen = false;
+    catalogView.reset();
     if (before?.loggedIn !== false) document.body.replaceChildren(loginView());
     return;
   }
@@ -984,11 +1280,16 @@ function render() {
     detailShown = "";
     if (!deviceBox.isConnected) {
       alertBox.textContent = "";
-      const boxes = [appBox, deviceBox, storageBox, deletedBox];
+      const boxes = [appBox, updaterBox, deviceBox, storageBox, deletedBox];
       for (const box of boxes) box.replaceChildren();
       main.replaceChildren(h("h1", {}, "SaveHub 設定"), alertBox, ...boxes);
       void renderSettings();
     }
+    return;
+  }
+  if (catalogOpen) {
+    detailShown = "";
+    catalogView.mount(main);
     return;
   }
   const g = game();
@@ -998,12 +1299,13 @@ function render() {
     return;
   }
   const panel = statusPanel(g, g.status);
-  statusBox.dataset.state = g.status?.state ?? "";
+  statusBox.dataset.state = showsArchived(g) ? "archived" : (g.status?.state ?? "");
   statusBox.replaceChildren(...panel);
   if (state.watcherError) {
     statusBox.append(h("p", { class: "hint" }, `檔案即時監看提示：${state.watcherError}（自動同步與定期掃描仍會運作）`));
   }
   if (
+    !isArchived(g) &&
     g.openConflictCount > 0 &&
     g.status?.state !== "conflict" &&
     g.status?.state !== "confirmEmpty" &&
@@ -1012,16 +1314,29 @@ function render() {
     statusBox.append(h("p", {}, "有尚未選擇的版本（可能來自其他裝置）。", button("比較並選擇", () => showConflicts(g))));
   }
   const settled = g.status?.state !== "syncing";
-  const detail = JSON.stringify([g.id, g.latest?.id, g.configVersion, g.status, g.openConflictCount, detailRevision]);
+  const detail = JSON.stringify([
+    g.id,
+    g.latest?.id,
+    g.configVersion,
+    g.status,
+    isArchived(g),
+    g.openConflictCount,
+    g.revision,
+    detailRevision,
+  ]);
   if (!detailShown.includes(g.id)) {
     alertBox.textContent = "";
     for (const box of [targetBox, historyBox, backupBox, optionBox]) box.replaceChildren();
     main.replaceChildren(h("h1", {}, g.name), alertBox, statusBox, targetBox, historyBox, backupBox, optionBox);
     detailShown = detail;
     void renderDetails(g, true);
-  } else if (settled && detail !== detailShown) {
-    detailShown = detail;
-    void renderDetails(g, false);
+  } else {
+    const heading = main.querySelector("h1");
+    if (heading) heading.textContent = g.name;
+    if (settled && detail !== detailShown) {
+      detailShown = detail;
+      void renderDetails(g, false);
+    }
   }
 }
 

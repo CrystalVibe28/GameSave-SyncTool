@@ -15,7 +15,6 @@ import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.unit.dp
-import java.time.Instant
 import java.time.ZoneId
 import java.time.format.DateTimeFormatter
 
@@ -69,7 +68,7 @@ private fun SettingsField(
 }
 
 private fun formatSettingsTime(value: String): String = runCatching {
-  val time = Instant.parse(value).atZone(ZoneId.systemDefault())
+  val time = instantOf(value).atZone(ZoneId.systemDefault())
   DateTimeFormatter.ofPattern("yyyy/MM/dd HH:mm:ss").format(time)
 }.getOrDefault(value)
 
@@ -143,6 +142,9 @@ fun TargetRuleSummary(target: Target) {
 fun TargetRulesDialog(
   target: Target,
   hasPendingUpload: Boolean,
+  awaitingConfirm: Boolean = false,
+  resumableUpload: Boolean = false,
+  recommendedHint: String? = null,
   onDismiss: () -> Unit,
   onSave: (List<String>, List<String>) -> Unit
 ) {
@@ -182,6 +184,15 @@ fun TargetRulesDialog(
     title = { Text("編輯「${target.key}」篩選規則") },
     text = {
       Column(Modifier.verticalScroll(rememberScrollState()), verticalArrangement = settingsSpacing) {
+        if (!recommendedHint.isNullOrBlank()) {
+          Surface(
+            modifier = Modifier.fillMaxWidth(),
+            shape = MaterialTheme.shapes.small,
+            color = MaterialTheme.colorScheme.secondaryContainer
+          ) {
+            Text(recommendedHint, Modifier.padding(10.dp), style = MaterialTheme.typography.bodySmall)
+          }
+        }
         SettingsHint("每行一條規則，相對於目標目錄且不分大小寫。支援一般名稱與 /、每段最多一個 *、開頭 **/ 與結尾 /**（例如 **/*、**/*.sav、cache/**、*.tmp）。")
         SettingsHint("不支援 ?、[]、{} 與 \\；例如 *.{sav,dat} 請拆成 *.sav 與 *.dat 兩行。新增排除規則只會停止同步符合的檔案，不會刪除本機存檔。")
         if (originalLegacyIncludes.isNotEmpty() || originalLegacyExcludes.isNotEmpty()) {
@@ -230,7 +241,8 @@ fun TargetRulesDialog(
           Row(verticalAlignment = Alignment.CenterVertically) {
             Checkbox(checked = pendingAcknowledged, onCheckedChange = { pendingAcknowledged = it })
             Text(
-              "此遊戲有未完成的上傳作業，儲存新規則會變更設定版本並中斷續傳進度，我確認仍要儲存",
+              pendingUploadWarning(awaitingConfirm, resumableUpload)
+                ?: "此遊戲有未完成的上傳作業，儲存新規則會變更設定版本，我確認仍要儲存",
               style = MaterialTheme.typography.bodySmall,
               color = MaterialTheme.colorScheme.error
             )
@@ -272,6 +284,8 @@ fun ServerSettingsScreen(
     }
     if (settings.pendingUploadGames.isNotEmpty()) {
       item {
+        val confirmNames = state.games.filter { it.id in state.pendingConfirmGameIds }.map { it.name }
+        val resumeNames = state.games.filter { it.id in state.resumableUploadGameIds }.map { it.name }
         Surface(
           modifier = Modifier.fillMaxWidth(),
           shape = MaterialTheme.shapes.medium,
@@ -279,7 +293,9 @@ fun ServerSettingsScreen(
         ) {
           Column(Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
             Text("偵測到尚未完成的上傳作業", style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.Bold)
-            SettingsHint("遊戲：${settings.pendingUploadGames.joinToString("、")}。撤銷目前裝置或刪除遠端遊戲會中斷續傳進度，建議先回到遊戲頁完成同步。")
+            pendingUploadWarning(confirmNames.isNotEmpty(), resumeNames.isNotEmpty())?.let { SettingsHint(it) }
+            if (confirmNames.isNotEmpty()) SettingsHint("待確認：${confirmNames.joinToString("、")}")
+            if (resumeNames.isNotEmpty()) SettingsHint("單純續傳：${resumeNames.joinToString("、")}")
           }
         }
       }
@@ -473,7 +489,10 @@ fun ServerSettingsScreen(
             )
             if (settings.pendingUploadGames.isNotEmpty()) {
               Text(
-                "注意：目前有尚未完成的上傳作業（${settings.pendingUploadGames.joinToString("、")}），撤銷後將無法續傳。",
+                pendingUploadWarning(
+                  state.pendingConfirmGameIds.isNotEmpty(),
+                  state.resumableUploadGameIds.isNotEmpty()
+                ) ?: "注意：目前有尚未完成的上傳作業（${settings.pendingUploadGames.joinToString("、")}）。",
                 color = MaterialTheme.colorScheme.error,
                 style = MaterialTheme.typography.bodySmall
               )
@@ -518,8 +537,10 @@ fun GameManagementScreen(
   settings: GameSettingsState
 ) {
   val expired = settings.sessionExpired || state.sessionExpired
-  val disabled = expired || state.busy != null
+  val disabled = expired || state.busy != null || game.isArchived
   val hasPendingUpload = settings.hasPendingUpload || (game.id in state.pendingUploadGameIds)
+  val awaitingConfirm = game.id in state.pendingConfirmGameIds
+  val resumableUpload = game.id in state.resumableUploadGameIds
 
   var gameName by rememberSaveable(game.id, game.name) { mutableStateOf(game.name) }
   var maxSnapshotsText by rememberSaveable(game.id, settings.retention?.maxSnapshots) {
@@ -552,8 +573,14 @@ fun GameManagementScreen(
           color = MaterialTheme.colorScheme.secondaryContainer
         ) {
           Column(Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-            Text("此遊戲有尚未完成的上傳作業", style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.Bold)
-            SettingsHint("若變更目標規則、移除遠端目標或刪除遠端遊戲，原上傳續傳進度將無法沿用。建議先返回遊戲頁完成或確認同步狀態。")
+            Text(
+              if (awaitingConfirm) "此遊戲有待確認的上傳結果" else "此遊戲有尚未完成的分段續傳",
+              style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.Bold
+            )
+            SettingsHint(
+              pendingUploadWarning(awaitingConfirm, resumableUpload)
+                ?: "建議先返回遊戲頁完成或確認同步狀態。"
+            )
           }
         }
       }
@@ -705,6 +732,8 @@ fun GameManagementScreen(
     TargetRulesDialog(
       target = target,
       hasPendingUpload = hasPendingUpload,
+      awaitingConfirm = awaitingConfirm,
+      resumableUpload = resumableUpload,
       onDismiss = { editingTarget = null },
       onSave = { includes, excludes ->
         editingTarget = null
@@ -727,7 +756,8 @@ fun GameManagementScreen(
           Text("既有歷史版本與各裝置上的本機存檔都不會被刪除。")
           if (hasPendingUpload) {
             Text(
-              "注意：此遊戲有尚未完成的上傳作業，移除目標會變更設定版本並中斷續傳進度。",
+              pendingUploadWarning(awaitingConfirm, resumableUpload)
+                ?: "注意：此遊戲有尚未完成的上傳作業，移除目標會變更設定版本。",
               color = MaterialTheme.colorScheme.error,
               style = MaterialTheme.typography.bodySmall
             )
@@ -776,7 +806,8 @@ fun GameManagementScreen(
           }
           if (hasPendingUpload) {
             Text(
-              "此遊戲有尚未完成的上傳作業，刪除後將無法續傳。",
+              pendingUploadWarning(awaitingConfirm, resumableUpload)
+                ?: "此遊戲有尚未完成的上傳作業。",
               color = MaterialTheme.colorScheme.error,
               style = MaterialTheme.typography.bodySmall
             )

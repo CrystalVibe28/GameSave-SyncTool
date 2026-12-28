@@ -408,9 +408,9 @@ data class CatalogSubmission(
         game = game,
         status = status,
         reviewNote = json.optString("reviewNote", ""),
-        catalogEntryId = if (json.isNull("catalogEntryId") || !json.has("catalogEntryId")) null else json.optString("catalogEntryId", null),
+        catalogEntryId = json.optNullableString("catalogEntryId"),
         createdAt = json.optString("createdAt", ""),
-        reviewedAt = if (json.isNull("reviewedAt") || !json.has("reviewedAt")) null else json.optString("reviewedAt", null)
+        reviewedAt = json.optNullableString("reviewedAt")
       )
     }
 
@@ -428,7 +428,7 @@ data class CatalogSubmission(
 // ── 驗證（對齊 Rust validate_* 與 server validateCatalogGame，只嚴不寬） ──
 
 private fun validateSlug(value: String, label: String, errors: MutableList<String>) {
-  if (value.utf8Bytes().size !in 1..64 || !catalogSlugRegex.matches(value)) {
+  if (value.utf8Bytes() !in 1..64 || !catalogSlugRegex.matches(value)) {
     errors.add("$label「$value」格式錯誤：需為 1–64 字元的小寫英數字 slug，以英數字開頭，其餘僅含小寫英數字或 -")
   }
 }
@@ -458,7 +458,7 @@ private fun validateMetadataText(value: String, maxRunes: Int, label: String, er
 }
 
 private fun validateCatalogUrl(raw: String, label: String, errors: MutableList<String>) {
-  if (!raw.startsWith("https://") || raw.utf8Bytes().size > 2048 || raw.runeCount() !in 9..2048 ||
+  if (!raw.startsWith("https://") || raw.utf8Bytes() > 2048 || raw.runeCount() !in 9..2048 ||
     raw.any { it.isUnicodeControl() } || raw.any { it.isWhitespace() }) {
     errors.add("$label 必須是以 https:// 開頭、9–2048 字元且不含空白或控制字元的網址")
     return
@@ -482,14 +482,14 @@ private fun validCatalogDate(value: String): Boolean {
 /** 與 server checkCatalogRelPath 對齊；空字串代表基底本身，不可填 "."，並拒絕 ~、$、%。 */
 fun checkCatalogRelativePath(path: String, allowEmpty: Boolean): String? {
   if (path.isEmpty()) return if (allowEmpty) null else "路徑不可為空"
-  if (path.startsWith('/') || path.endsWith('/') || path.contains('\\') || path.utf8Bytes().size > 1024) {
+  if (path.startsWith('/') || path.endsWith('/') || path.contains('\\') || path.utf8Bytes() > 1024) {
     return "路徑「$path」必須是正規化相對路徑（不可為絕對路徑、不可含反斜線、開頭或結尾 /，且不可超過 1024 bytes）"
   }
   for (segment in path.split('/')) {
     when {
       segment.isEmpty() || segment == "." || segment == ".." ->
         return "路徑「$path」不可包含空片段、. 或 .."
-      segment.utf8Bytes().size > 255 || segment.endsWith(' ') || segment.endsWith('.') || segment.any { it.isUnicodeControl() } ->
+      segment.utf8Bytes() > 255 || segment.endsWith(' ') || segment.endsWith('.') || segment.any { it.isUnicodeControl() } ->
         return "路徑「$path」的片段過長（上限 255 bytes）、以空白或 . 結尾，或含控制字元"
       segment.any { it in "\\<>:\"|?*" } ->
         return "路徑「$path」含有無法跨平台使用的字元（\\ < > : \" | ? *）"
@@ -525,7 +525,7 @@ private fun isSavehubExcludeAsciiCase(pattern: String): Boolean {
 
 /**
  * 與 Rust confirmation.rs 的 with_savehub_exclude 一致：
- * 保留原有排除規則順序；若沒有不分 ASCII 大小寫同值的 .savehub/** 則在結尾補上。
+ * 保留原有排除規則順序；若沒有不分 ASCII 大小寫同值的 `.savehub` 目錄排除規則則在結尾補上。
  * 只在套用為同步目標時補齊，不改變 Catalog JSON 本身的 excludePatterns 格式。
  */
 fun withSavehubExclude(excludePatterns: List<String>): List<String> {
@@ -638,7 +638,7 @@ fun validateCatalogGame(rawGame: CatalogGame): List<String> {
     val seenKeys = mutableSetOf<String>()
     p.targets.forEach { t ->
       val tLabel = "$label 的目標「${t.key}」"
-      if (t.key.utf8Bytes().size !in 1..64 || !catalogTargetKeyRegex.matches(t.key)) {
+      if (t.key.utf8Bytes() !in 1..64 || !catalogTargetKeyRegex.matches(t.key)) {
         errors.add("$tLabel key 格式錯誤（小寫英數字開頭，最多 64 字元，僅含小寫英數字、- 或 _）")
       }
       if (!seenKeys.add(t.key)) errors.add("$label 有重複的目標 key「${t.key}」")

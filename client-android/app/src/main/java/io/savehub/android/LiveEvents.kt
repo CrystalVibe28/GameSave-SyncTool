@@ -88,6 +88,10 @@ private suspend fun listen(
   // 重讀期間的多則提示會合併成一則，結束後再讀一次。
   val hints = Channel<Unit>(Channel.CONFLATED)
   val socket = sockets.newWebSocket(request, object : WebSocketListener() {
+    override fun onOpen(webSocket: WebSocket, response: Response) {
+      connected()
+    }
+
     override fun onMessage(webSocket: WebSocket, text: String) {
       hints.trySend(Unit)
     }

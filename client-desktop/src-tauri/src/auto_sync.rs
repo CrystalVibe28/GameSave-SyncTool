@@ -10,6 +10,10 @@ use notify::event::{EventKind, ModifyKind};
 use notify::{RecommendedWatcher, RecursiveMode, Watcher};
 use savehub_core::api::Game;
 use savehub_core::engine::{Engine, Status};
+use savehub_core::events::{
+    ConnectionState, DEFAULT_CONNECTED_POLL_INTERVAL, DEFAULT_MAX_PENDING_EVENTS, EventConfig, EventNotice,
+    EventReceiver, EventSubscriber, ReloadPlan,
+};
 use savehub_core::manifest::fold;
 use savehub_core::scanner::Kind;
 use savehub_core::{APP_DIR, Error};
@@ -40,6 +44,18 @@ pub enum Message {
     Due(String),
     /// 使用者改了設定或登入狀態，立即重新輪詢。
     Refresh,
+    /// 登入成功；先前停止的即時通知可以重新連線一次。
+    LoggedIn,
+    /// 手動同步或相關操作已完成，更新排程狀態，避免剛遇到配額上限又自動重試。
+    Synced(ManualSync),
+}
+
+pub struct ManualSync {
+    pub game_id: String,
+    pub started_at: Instant,
+    pub outcome: Outcome,
+    /// 本次操作是否主動解除封存，用於對齊輪詢後預期改變的封存旗標。
+    pub unarchived: bool,
 }
 
 /// 最近一次輪詢的結果與檔案監看狀態。
@@ -48,10 +64,67 @@ pub struct Remote {
     pub games: Vec<Game>,
     pub error: Option<String>,
     pub watcher_error: Option<String>,
+    /// 各遊戲的歷史版本或同步目標收到變更提示的次數，畫面據此重讀正在顯示的內容。
+    pub revisions: HashMap<String, u64>,
 }
 
-/// 缺檔旗標也放進標記：最新版 id 不變但開始或停止缺檔時都要重新觸發檢查。
-type Marker = (Option<String>, i64, i64, bool);
+/// 即時通知（ADR-019）只用來提早輪詢；重連、退避與換 token 由 core 的背景執行緒處理。
+#[derive(Default)]
+struct Realtime {
+    connection: Option<(EventSubscriber, EventReceiver)>,
+}
+
+impl Realtime {
+    fn state(&self) -> Option<ConnectionState> {
+        self.connection.as_ref().map(|(subscriber, _)| subscriber.state())
+    }
+
+    /// `allowed` 在程式啟動與每次登入時各給一次連線機會，用掉後清除。
+    fn connect(&mut self, engine: &Arc<Engine>, allowed: &mut bool) {
+        if !*allowed {
+            return;
+        }
+        let state = self.state();
+        if can_start(state.as_ref()) {
+            // 先等舊連線的執行緒結束並釋放每裝置唯一的名額
+            self.connection = None;
+            self.connection = EventSubscriber::start_for_engine(engine.clone(), EventConfig::default()).ok();
+            *allowed = false;
+        } else if state.is_some_and(|s| s.is_connected()) {
+            *allowed = false;
+        }
+    }
+
+    /// 取出已過合併窗口的提示；沒有時為空。
+    fn hints(&self) -> ReloadPlan {
+        let mut hints = ReloadPlan::default();
+        if let Some((_, receiver)) = &self.connection {
+            while let Some(notice) = receiver.try_recv() {
+                if let EventNotice::Reload(plan) = notice {
+                    hints.merge(plan, DEFAULT_MAX_PENDING_EVENTS);
+                }
+            }
+        }
+        hints
+    }
+}
+
+/// 進行中的連線會自行跟上新的 token，不需重建；登出、被取代（4409）或舊版 server 才會停止。
+fn can_start(state: Option<&ConnectionState>) -> bool {
+    state.is_none_or(ConnectionState::is_stopped)
+}
+
+/// 只有即時通知與上次輪詢都正常時才放寬輪詢。
+fn poll_interval(realtime: Option<&ConnectionState>, online: bool) -> Duration {
+    match realtime {
+        Some(state) if online => state.recommended_poll_interval(POLL, DEFAULT_CONNECTED_POLL_INTERVAL),
+        _ => POLL,
+    }
+}
+
+/// 缺檔與封存也放進標記：最新版 id 不變，但開始或停止缺檔、封存或解封時都要重新觸發檢查。
+/// 封存的遊戲仍會呼叫 `sync`，由 core 停在封存狀態，不會傳輸任何檔案。
+type Marker = (Option<String>, i64, i64, bool, bool);
 
 struct Dirty {
     first: Instant,
@@ -71,12 +144,16 @@ struct Last {
     at: Instant,
     failures: usize,
     writing: bool,
+    /// 配額超額後暫停自動重試，直到本機存檔或遠端標記／設定有實質變更，或使用者手動同步。
+    quota_paused: bool,
     next_retry: Instant,
 }
 
-struct Outcome {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Outcome {
     failed: bool,
     writing: bool,
+    quota_paused: bool,
 }
 
 fn marker(game: &Game) -> Marker {
@@ -85,7 +162,16 @@ fn marker(game: &Game) -> Marker {
         game.config_version,
         game.open_conflict_count,
         game.has_missing_blobs,
+        game.is_archived(),
     )
+}
+
+fn is_quota_exceeded_message(message: &str) -> bool {
+    message.contains("quota_exceeded")
+}
+
+pub fn is_quota_exceeded_error(err: &Error) -> bool {
+    err.code() == "quota_exceeded" || is_quota_exceeded_message(&err.to_string())
 }
 
 fn is_unsettled(message: &str) -> bool {
@@ -93,29 +179,54 @@ fn is_unsettled(message: &str) -> bool {
     message.contains("檔案持續變動") || message.contains("本機檔案剛被修改")
 }
 
-fn classify(result: &savehub_core::Result<Status>) -> Outcome {
+pub fn classify(result: &savehub_core::Result<Status>) -> Outcome {
     match result {
+        Ok(Status::Error { message }) if is_quota_exceeded_message(message) => Outcome {
+            failed: false,
+            writing: false,
+            quota_paused: true,
+        },
+        Err(err) if is_quota_exceeded_error(err) => Outcome {
+            failed: false,
+            writing: false,
+            quota_paused: true,
+        },
         Ok(Status::Offline { .. }) | Err(Error::Network(_)) => Outcome {
             failed: true,
             writing: false,
+            quota_paused: false,
         },
         Ok(Status::Error { message }) if is_unsettled(message) => Outcome {
             failed: true,
             writing: true,
+            quota_paused: false,
         },
         Err(Error::LocalChanged) => Outcome {
             failed: true,
             writing: true,
+            quota_paused: false,
         },
         Ok(Status::Error { .. }) | Err(_) => Outcome {
             failed: true,
             writing: false,
+            quota_paused: false,
+        },
+        Ok(Status::AwaitingStart) => Outcome {
+            failed: false,
+            writing: false,
+            quota_paused: false,
         },
         Ok(_) => Outcome {
             failed: false,
             writing: false,
+            quota_paused: false,
         },
     }
+}
+
+/// 只有從手動模式重新開啟自動同步時，才需要立即排入同步；原本就開啟自動同步時更改備份份數或保留設定不應重試配額暫停。
+pub fn should_enqueue_due_on_options_change(was_auto_sync: bool, auto_sync: bool) -> bool {
+    !was_auto_sync && auto_sync
 }
 
 fn retry_delay(failures: usize, writing: bool) -> Duration {
@@ -133,10 +244,90 @@ fn due_game(dirty: Option<&Dirty>, last: Option<&Last>, online: bool, current: &
     let Some(l) = last else {
         return true;
     };
+    if l.quota_paused {
+        // 配額超額不走退避重試，也不因定期完整掃描再試；只等本機變動或遠端標記改變
+        return online && l.marker != *current;
+    }
     if l.failures > 0 || l.writing {
         return online && now >= l.next_retry;
     }
     online && (l.marker != *current || now.saturating_duration_since(l.at) >= FULL_SCAN)
+}
+
+fn record_outcome(
+    last: &mut HashMap<String, Last>,
+    dirty: &mut HashMap<String, Dirty>,
+    game_id: &str,
+    marker: Marker,
+    outcome: &Outcome,
+    at: Instant,
+) {
+    let prev_failures = last.get(game_id).map_or(0, |l| l.failures);
+    let failures = if outcome.writing {
+        // 檔案仍在寫入不算累積失敗，不升級到一小時退避
+        prev_failures
+    } else if outcome.failed {
+        prev_failures + 1
+    } else {
+        0
+    };
+    if outcome.writing {
+        // 重新排入短 debounce，寫入穩定後就能儘快完成同步
+        dirty.insert(game_id.to_string(), Dirty { first: at, last: at });
+    }
+    last.insert(
+        game_id.to_string(),
+        Last {
+            marker,
+            at,
+            failures,
+            writing: outcome.writing,
+            quota_paused: outcome.quota_paused,
+            next_retry: at + retry_delay(failures, outcome.writing),
+        },
+    );
+}
+
+fn markers_by_id(games: &[Game]) -> HashMap<String, Marker> {
+    games.iter().map(|g| (g.id.clone(), marker(g))).collect()
+}
+
+fn apply_manual_syncs(
+    manuals: Vec<ManualSync>,
+    prev_markers: &HashMap<String, Marker>,
+    post_markers: &HashMap<String, Marker>,
+    last: &mut HashMap<String, Last>,
+    dirty: &mut HashMap<String, Dirty>,
+    at: Instant,
+) {
+    for manual in manuals {
+        if dirty
+            .get(&manual.game_id)
+            .is_some_and(|d| d.last <= manual.started_at)
+        {
+            dirty.remove(&manual.game_id);
+        }
+        let recorded_marker = if manual.outcome.quota_paused {
+            // 配額超額沒有改動遠端版本；若操作期間其他裝置更新了遠端，保留原本標記讓下一輪重評
+            match prev_markers.get(&manual.game_id).cloned() {
+                Some(mut expected) => {
+                    if manual.unarchived {
+                        expected.4 = false;
+                    }
+                    Some(expected)
+                }
+                None => post_markers.get(&manual.game_id).cloned(),
+            }
+        } else {
+            post_markers
+                .get(&manual.game_id)
+                .cloned()
+                .or_else(|| prev_markers.get(&manual.game_id).cloned())
+        };
+        if let Some(m) = recorded_marker {
+            record_outcome(last, dirty, &manual.game_id, m, &manual.outcome, at);
+        }
+    }
 }
 
 pub fn run(
@@ -155,10 +346,15 @@ pub fn run(
     // 同一個衝突只通知一次，未解決前每次完整掃描都會再遇到它
     let mut notified: HashSet<String> = HashSet::new();
     let mut next_poll = Instant::now();
+    // 監看的重掛與重建不隨輪詢放寬，外接碟接回後仍能在一分鐘內恢復
+    let mut next_watch = Instant::now();
+    let mut realtime = Realtime::default();
+    let mut connect_allowed = true;
     let mut rebuild_requested = false;
     let mut next_rebuild = Instant::now();
     loop {
         let mut removed_or_renamed: Vec<PathBuf> = Vec::new();
+        let mut manual_syncs: Vec<ManualSync> = Vec::new();
         let mut message = messages.recv_timeout(Duration::from_secs(1));
         loop {
             match message {
@@ -183,16 +379,37 @@ pub fn run(
                     }
                 }
                 Ok(Message::Due(game_id)) => {
+                    manual_syncs.retain(|m| m.game_id != game_id);
                     last.remove(&game_id);
                     next_poll = Instant::now();
                 }
                 Ok(Message::Refresh) => next_poll = Instant::now(),
+                Ok(Message::LoggedIn) => {
+                    manual_syncs.clear();
+                    last.clear();
+                    dirty.clear();
+                    connect_allowed = true;
+                    next_poll = Instant::now();
+                }
+                Ok(Message::Synced(manual)) => {
+                    manual_syncs.push(manual);
+                    next_poll = Instant::now();
+                }
                 Err(RecvTimeoutError::Timeout) => break,
                 Err(RecvTimeoutError::Disconnected) => return,
             }
             message = messages.recv_timeout(Duration::ZERO);
         }
+        realtime.connect(&engine, &mut connect_allowed);
+        let hints = realtime.hints();
+        let connection = realtime.state();
         let now = Instant::now();
+        if !hints.is_empty() {
+            next_poll = now;
+        } else if !connection.as_ref().is_some_and(ConnectionState::is_connected) {
+            // 斷線時不等放寬後的輪詢
+            next_poll = next_poll.min(now + POLL);
+        }
         let mut roots_reconcile = false;
         if !removed_or_renamed.is_empty() {
             // 目錄在兩次輪詢間被刪除又重建時，root.exists() 會恢復 true；收到根目錄本身的移除或改名事件必須先卸載舊監看
@@ -210,7 +427,8 @@ pub fn run(
         }
         let do_poll = now >= next_poll;
         let do_rebuild = should_rebuild(rebuild_requested, watcher.is_some(), now, next_rebuild);
-        if do_poll || do_rebuild || roots_reconcile {
+        if do_poll || do_rebuild || roots_reconcile || now >= next_watch {
+            next_watch = now + POLL;
             let wanted = engine.watch_paths().unwrap_or_default();
             if do_rebuild {
                 watcher = create_watcher(&sender).ok();
@@ -237,24 +455,52 @@ pub fn run(
             }
             watched = wanted;
 
+            let mut manual_markers = None;
             if do_poll {
-                next_poll = now + POLL;
-                let was_online = remote.lock().unwrap_or_else(|e| e.into_inner()).error.is_none();
+                let (was_online, prev_markers) = {
+                    let r = remote.lock().unwrap_or_else(|e| e.into_inner());
+                    let markers = if manual_syncs.is_empty() {
+                        HashMap::new()
+                    } else {
+                        markers_by_id(&r.games)
+                    };
+                    (r.error.is_none(), markers)
+                };
                 poll(&engine, &remote);
-                let online = remote.lock().unwrap_or_else(|e| e.into_inner()).error.is_none();
-                if !was_online && online {
-                    // 重連成功：清掉失敗退避（包含一小時的退避），下一輪立即重試
-                    last.retain(|_, l| l.failures == 0 && !l.writing);
+                let (online, post_markers) = {
+                    let mut r = remote.lock().unwrap_or_else(|e| e.into_inner());
+                    note_hints(&mut r, &hints);
+                    let markers = if manual_syncs.is_empty() {
+                        HashMap::new()
+                    } else {
+                        markers_by_id(&r.games)
+                    };
+                    (r.error.is_none(), markers)
+                };
+                next_poll = now + poll_interval(connection.as_ref(), online);
+                clear_backoff_on_reconnect(was_online, online, &mut last);
+                if !manual_syncs.is_empty() {
+                    manual_markers = Some((prev_markers, post_markers));
                 }
             }
             if do_rebuild {
-                // 完整重建只清除無失敗的基準以補掃描，保留一般失敗退避（B2）
+                // 完整重建只清除無失敗且未因配額暫停的基準以補掃描，保留一般失敗退避與配額暫停（B2）
                 clear_clean_after_rebuild(&mut last);
             } else if !reattached.is_empty() {
                 // 根目錄重新掛上（如外接碟接回）：相關遊戲立即到期同步，補上重掛前已存在的新存檔
-                for game_id in games_for_roots(&wanted, &reattached) {
+                for game_id in games_for_roots(&watched, &reattached) {
                     last.remove(&game_id);
                 }
+            }
+            if let Some((prev_markers, post_markers)) = manual_markers {
+                apply_manual_syncs(
+                    manual_syncs,
+                    &prev_markers,
+                    &post_markers,
+                    &mut last,
+                    &mut dirty,
+                    Instant::now(),
+                );
             }
             {
                 let mut r = remote.lock().unwrap_or_else(|e| e.into_inner());
@@ -282,33 +528,20 @@ pub fn run(
                 conflicted(&game);
             }
             let outcome = classify(&result);
-            let prev_failures = last.get(&game.id).map_or(0, |l| l.failures);
-            let failures = if outcome.writing {
-                // 檔案仍在寫入不算累積失敗，不升級到一小時退避
-                prev_failures
-            } else if outcome.failed {
-                prev_failures + 1
-            } else {
-                0
-            };
             let at = Instant::now();
-            if outcome.writing {
-                // 重新排入短 debounce，寫入穩定後就能儘快完成同步
-                dirty.insert(game.id.clone(), Dirty { first: at, last: at });
+            if !outcome.failed && !outcome.quota_paused {
+                next_poll = at;
             }
-            if !outcome.failed {
-                next_poll = Instant::now();
-            }
-            last.insert(
-                game.id.clone(),
-                Last {
-                    marker: marker(&game),
-                    at,
-                    failures,
-                    writing: outcome.writing,
-                    next_retry: at + retry_delay(failures, outcome.writing),
-                },
-            );
+            record_outcome(&mut last, &mut dirty, &game.id, marker(&game), &outcome, at);
+        }
+    }
+}
+
+/// 只記下畫面該重讀哪些遊戲；是否同步仍由輪詢結果與各遊戲的自動同步設定決定。
+fn note_hints(remote: &mut Remote, hints: &ReloadPlan) {
+    for game in &remote.games {
+        if hints.needs_targets_reload(&game.id) || hints.needs_snapshots_reload(&game.id) {
+            *remote.revisions.entry(game.id.clone()).or_default() += 1;
         }
     }
 }
@@ -317,9 +550,16 @@ fn should_rebuild(rebuild_requested: bool, watcher_alive: bool, now: Instant, ne
     (rebuild_requested || !watcher_alive) && now >= next_rebuild
 }
 
-/// 完整重建 watcher 後只讓原本沒有失敗的遊戲立即補掃描；失敗退避中的遊戲保留原退避。
+/// 重連成功時只清除失敗退避（包含一小時退避）與寫入中重試；配額暫停不可清掉，否則會立刻再次超額。
+fn clear_backoff_on_reconnect(was_online: bool, online: bool, last: &mut HashMap<String, Last>) {
+    if !was_online && online {
+        last.retain(|_, l| l.quota_paused || (l.failures == 0 && !l.writing));
+    }
+}
+
+/// 完整重建 watcher 後只讓原本沒有失敗或配額暫停的遊戲立即補掃描；失敗退避與配額暫停中的遊戲保留原狀態。
 fn clear_clean_after_rebuild(last: &mut HashMap<String, Last>) {
-    last.retain(|_, l| l.failures > 0);
+    last.retain(|_, l| l.failures > 0 || l.quota_paused);
 }
 
 fn is_remove_or_rename(kind: &EventKind) -> bool {
@@ -386,6 +626,10 @@ fn create_watcher(sender: &Sender<Message>) -> notify::Result<RecommendedWatcher
 
 fn poll(engine: &Engine, remote: &Mutex<Remote>) {
     let result = engine.api.games();
+    // 關閉自動同步的遊戲不會自行同步，被解封後由這裡清除過期的封存狀態
+    for game in result.iter().flatten().filter(|g| !g.is_archived()) {
+        engine.clear_archived_status(&game.id);
+    }
     let mut remote = remote.lock().unwrap_or_else(|e| e.into_inner());
     match result {
         Ok(games) => {
@@ -572,19 +816,20 @@ mod tests {
     #[test]
     fn offline_failure_backoff_does_not_block_due_after_clearing() {
         let base = Instant::now();
-        let current: Marker = (Some("snap".to_string()), 1, 0, false);
+        let current: Marker = (Some("snap".to_string()), 1, 0, false, false);
         let l = Last {
             marker: current.clone(),
             at: base,
             failures: 4,
             writing: false,
+            quota_paused: false,
             next_retry: base + Duration::from_secs(3600),
         };
         assert!(!due_game(None, Some(&l), true, &current, base + Duration::from_secs(30)));
         assert!(!due_game(None, Some(&l), false, &current, base + Duration::from_secs(3601)));
         // 重連清除退避後，從 map 移除即視為尚未同步過而立即到期
         let mut map = HashMap::from([("g".to_string(), l)]);
-        map.retain(|_, l| l.failures == 0 && !l.writing);
+        clear_backoff_on_reconnect(false, true, &mut map);
         assert!(!map.contains_key("g"));
     }
 
@@ -656,13 +901,15 @@ mod tests {
 
         let base = Instant::now();
         let failed = Last {
-            marker: (None, 0, 0, false),
+            marker: (None, 0, 0, false, false),
             at: base,
             failures: 3,
             writing: false,
+            quota_paused: false,
             next_retry: base + Duration::from_secs(600),
         };
         let clean = Last {
+            marker: (None, 0, 0, false, false),
             failures: 0,
             ..failed
         };
@@ -674,24 +921,356 @@ mod tests {
             None,
             last.get("failed"),
             true,
-            &(None, 0, 0, false),
+            &(None, 0, 0, false, false),
             base + Duration::from_secs(60)
         ));
     }
 
-    #[test]
-    fn missing_blob_flag_change_updates_marker() {
-        let game = |missing: bool| Game {
-            id: "g1".into(),
+    fn game(id: &str, missing: bool, archived: bool) -> Game {
+        Game {
+            id: id.into(),
             name: "game".into(),
             config_version: 1,
             latest: None,
             open_conflict_count: 0,
             has_missing_blobs: missing,
             deleted_at: None,
-            archived_at: None,
+            archived_at: archived.then(|| "2026-12-27T00:00:00Z".parse().unwrap()),
+        }
+    }
+
+    #[test]
+    fn missing_blob_or_archive_change_updates_marker() {
+        let game = |missing, archived| game("g1", missing, archived);
+        assert_ne!(marker(&game(false, false)), marker(&game(true, false)));
+        assert_ne!(marker(&game(false, false)), marker(&game(false, true)));
+        assert_eq!(marker(&game(true, true)), marker(&game(true, true)));
+    }
+
+    #[test]
+    fn archived_status_is_not_a_failure_to_retry() {
+        let outcome = classify(&Ok(Status::Archived { pending: true }));
+        assert!(!outcome.failed && !outcome.writing);
+    }
+
+    #[test]
+    fn polling_relaxes_only_while_realtime_and_rest_both_work() {
+        use savehub_core::events::{DisconnectReason, StopReason};
+        let connected = ConnectionState::Connected;
+        let dropped = ConnectionState::Reconnecting {
+            reason: DisconnectReason::Network,
+            retry_after: Duration::from_secs(1),
+            attempt: 0,
         };
-        assert_ne!(marker(&game(false)), marker(&game(true)));
-        assert_eq!(marker(&game(true)), marker(&game(true)));
+        let replaced = ConnectionState::Stopped(StopReason::ReplacedByNewerConnection);
+        assert_eq!(poll_interval(Some(&connected), true), DEFAULT_CONNECTED_POLL_INTERVAL);
+        assert_eq!(poll_interval(Some(&connected), false), POLL);
+        assert_eq!(poll_interval(Some(&dropped), true), POLL);
+        assert_eq!(poll_interval(Some(&replaced), true), POLL);
+        assert_eq!(poll_interval(None, true), POLL);
+
+        // 進行中的連線不重建；停止後要等使用者再次登入
+        assert!(can_start(None));
+        assert!(can_start(Some(&replaced)));
+        assert!(!can_start(Some(&connected)));
+        assert!(!can_start(Some(&dropped)));
+    }
+
+    #[test]
+    fn hints_only_refresh_views_and_never_make_a_game_due() {
+        use savehub_core::events::ChangeEvent;
+        let mut remote = Remote {
+            games: vec![game("g1", false, false), game("g2", false, false)],
+            ..Remote::default()
+        };
+        let mut hints = ReloadPlan::default();
+        hints.push(ChangeEvent::SnapshotChanged { game_id: "g1".into() }, 8);
+        note_hints(&mut remote, &hints);
+        assert_eq!(remote.revisions.get("g1"), Some(&1));
+        assert_eq!(remote.revisions.get("g2"), None);
+
+        hints.push(ChangeEvent::Resync, 8);
+        note_hints(&mut remote, &hints);
+        assert_eq!(remote.revisions.get("g1"), Some(&2));
+        assert_eq!(remote.revisions.get("g2"), Some(&1));
+
+        // 標記沒變就不同步：提示本身不能觸發下載或上傳
+        let now = Instant::now();
+        let current = marker(&remote.games[0]);
+        let last = Last {
+            marker: current.clone(),
+            at: now,
+            failures: 0,
+            writing: false,
+            quota_paused: false,
+            next_retry: now,
+        };
+        assert!(!due_game(None, Some(&last), true, &current, now));
+    }
+
+    #[test]
+    fn quota_exceeded_is_classified_as_quota_paused_without_failure_backoff() {
+        let from_status = classify(&Ok(Status::Error {
+            message: "已超過使用者儲存配額（quota_exceeded）".into(),
+        }));
+        assert!(!from_status.failed && !from_status.writing && from_status.quota_paused);
+
+        let from_api_err = classify(&Err(Error::Api {
+            status: 403,
+            code: "quota_exceeded".into(),
+            message: "已超過使用者儲存配額".into(),
+            conflict_id: None,
+        }));
+        assert!(!from_api_err.failed && !from_api_err.writing && from_api_err.quota_paused);
+
+        let from_wrapped = classify(&Err(Error::Invalid("上傳失敗：quota_exceeded".into())));
+        assert!(!from_wrapped.failed && !from_wrapped.writing && from_wrapped.quota_paused);
+
+        let regular_err = classify(&Ok(Status::Error {
+            message: "伺服器暫時無法回應".into(),
+        }));
+        assert!(regular_err.failed && !regular_err.writing && !regular_err.quota_paused);
+
+        let writing = classify(&Ok(Status::Error {
+            message: "檔案持續變動，稍後會再試".into(),
+        }));
+        assert!(writing.failed && writing.writing && !writing.quota_paused);
+
+        let offline = classify(&Ok(Status::Offline { pending: true }));
+        assert!(offline.failed && !offline.writing && !offline.quota_paused);
+
+        let archived = classify(&Ok(Status::Archived { pending: true }));
+        assert!(!archived.failed && !archived.writing && !archived.quota_paused);
+    }
+
+    #[test]
+    fn quota_paused_skips_periodic_full_scan_and_reevaluates_on_substantive_changes() {
+        let base = Instant::now();
+        let current: Marker = (Some("snap-1".into()), 1, 0, false, false);
+        let quota = classify(&Ok(Status::Error {
+            message: "已超過使用者儲存配額（quota_exceeded）".into(),
+        }));
+        let mut last = HashMap::new();
+        let mut dirty = HashMap::new();
+        record_outcome(&mut last, &mut dirty, "g1", current.clone(), &quota, base);
+
+        let entry = last.get("g1").unwrap();
+        assert_eq!(entry.failures, 0);
+        assert!(!entry.writing);
+        assert!(entry.quota_paused);
+        assert!(dirty.is_empty());
+
+        // 超過一般退避與定期完整掃描時間仍不可自動重試
+        assert!(!due_game(None, Some(entry), true, &current, base + Duration::from_secs(30)));
+        assert!(!due_game(None, Some(entry), true, &current, base + FULL_SCAN + Duration::from_secs(1)));
+        assert!(!due_game(None, Some(entry), true, &current, base + Duration::from_secs(7200)));
+
+        // 本機存檔有實質變更：靜止未滿 debounce 仍等待，滿 debounce 後重新評估
+        let local_edit = Dirty { first: base, last: base };
+        assert!(!due_game(
+            Some(&local_edit),
+            Some(entry),
+            true,
+            &current,
+            base + Duration::from_secs(5),
+        ));
+        assert!(due_game(
+            Some(&local_edit),
+            Some(entry),
+            true,
+            &current,
+            base + DEBOUNCE,
+        ));
+
+        // 遠端標記有實質變更（版本、設定、衝突、缺檔、封存）：離線等待，線上立即重新評估
+        let remote_changes: [Marker; 5] = [
+            (Some("snap-2".into()), 1, 0, false, false),
+            (Some("snap-1".into()), 2, 0, false, false),
+            (Some("snap-1".into()), 1, 1, false, false),
+            (Some("snap-1".into()), 1, 0, true, false),
+            (Some("snap-1".into()), 1, 0, false, true),
+        ];
+        for changed in remote_changes {
+            assert!(!due_game(None, Some(entry), false, &changed, base + Duration::from_secs(1)));
+            assert!(due_game(None, Some(entry), true, &changed, base + Duration::from_secs(1)));
+        }
+    }
+
+    #[test]
+    fn reconnect_rebuild_and_unrelated_hints_keep_quota_pause() {
+        use savehub_core::events::ChangeEvent;
+        let base = Instant::now();
+        let current: Marker = (None, 1, 0, false, false);
+        let mk = |failures, writing, quota_paused| Last {
+            marker: current.clone(),
+            at: base,
+            failures,
+            writing,
+            quota_paused,
+            next_retry: base + Duration::from_secs(600),
+        };
+        let mut last = HashMap::from([
+            ("failed".to_string(), mk(3, false, false)),
+            ("writing".to_string(), mk(0, true, false)),
+            ("clean".to_string(), mk(0, false, false)),
+            ("quota".to_string(), mk(0, false, true)),
+        ]);
+
+        // 重連只清一般失敗與寫入中重試，不可清掉配額暫停
+        clear_backoff_on_reconnect(false, true, &mut last);
+        assert!(!last.contains_key("failed"));
+        assert!(!last.contains_key("writing"));
+        assert!(last.contains_key("clean"));
+        assert!(last.get("quota").is_some_and(|l| l.quota_paused));
+
+        // watcher 重建只清一般乾淨基準，保留失敗退避與配額暫停
+        last.insert("failed".to_string(), mk(2, false, false));
+        clear_clean_after_rebuild(&mut last);
+        assert!(!last.contains_key("clean"));
+        assert!(last.contains_key("failed"));
+        assert!(last.get("quota").is_some_and(|l| l.quota_paused));
+
+        // 收到 resync、其他遊戲或同遊戲但標記未變的即時通知時，僅刷新畫面且不重試配額暫停
+        let mut remote = Remote {
+            games: vec![game("quota", false, false), game("other", false, false)],
+            ..Remote::default()
+        };
+        let mut hints = ReloadPlan::default();
+        hints.push(ChangeEvent::Resync, 8);
+        hints.push(ChangeEvent::GameChanged { game_id: "other".into() }, 8);
+        hints.push(ChangeEvent::SnapshotChanged { game_id: "quota".into() }, 8);
+        note_hints(&mut remote, &hints);
+        assert_eq!(remote.revisions.get("quota"), Some(&1));
+        assert!(!due_game(
+            None,
+            last.get("quota"),
+            true,
+            &marker(&remote.games[0]),
+            base + FULL_SCAN + Duration::from_secs(60),
+        ));
+    }
+
+    #[test]
+    fn manual_sync_updates_quota_pause_and_preserves_newer_local_changes() {
+        let base = Instant::now();
+        let m1: Marker = (Some("snap-1".into()), 1, 0, false, false);
+        let m2: Marker = (Some("snap-2".into()), 1, 0, false, false);
+        let m1_archived: Marker = (Some("snap-1".into()), 1, 0, false, true);
+        let quota = classify(&Ok(Status::Error {
+            message: "已超過使用者儲存配額（quota_exceeded）".into(),
+        }));
+        let synced = classify(&Ok(Status::Synced));
+
+        let mut last = HashMap::new();
+        let mut dirty = HashMap::from([
+            ("g1".to_string(), Dirty { first: base, last: base }),
+            (
+                "g2".to_string(),
+                Dirty {
+                    first: base,
+                    last: base + Duration::from_secs(5),
+                },
+            ),
+        ]);
+        let prev = HashMap::from([
+            ("g1".to_string(), m1.clone()),
+            ("g2".to_string(), m1.clone()),
+            ("unarch".to_string(), m1_archived),
+            ("race".to_string(), m1.clone()),
+        ]);
+        let post = HashMap::from([
+            ("g1".to_string(), m1.clone()),
+            ("g2".to_string(), m1.clone()),
+            ("unarch".to_string(), m1.clone()),
+            ("race".to_string(), m2.clone()),
+        ]);
+
+        let started = base + Duration::from_secs(2);
+        let finished = base + Duration::from_secs(3);
+        apply_manual_syncs(
+            vec![
+                ManualSync {
+                    game_id: "g1".into(),
+                    started_at: started,
+                    outcome: quota,
+                    unarchived: false,
+                },
+                ManualSync {
+                    game_id: "g2".into(),
+                    started_at: started,
+                    outcome: quota,
+                    unarchived: false,
+                },
+                ManualSync {
+                    game_id: "unarch".into(),
+                    started_at: started,
+                    outcome: quota,
+                    unarchived: true,
+                },
+                ManualSync {
+                    game_id: "race".into(),
+                    started_at: started,
+                    outcome: quota,
+                    unarchived: false,
+                },
+            ],
+            &prev,
+            &post,
+            &mut last,
+            &mut dirty,
+            finished,
+        );
+
+        // 手動同步前就存在的變更已被本次手動同步檢查，清掉 dirty 且維持配額暫停不重試
+        assert!(!dirty.contains_key("g1"));
+        assert!(!due_game(dirty.get("g1"), last.get("g1"), true, &m1, finished + FULL_SCAN));
+
+        // 手動同步開始後的新本機變更必須保留，待 debounce 後重新評估
+        assert!(dirty.contains_key("g2"));
+        assert!(due_game(
+            dirty.get("g2"),
+            last.get("g2"),
+            true,
+            &m1,
+            base + Duration::from_secs(5) + DEBOUNCE,
+        ));
+
+        // 手動解除封存後立刻遇到配額超額：封存旗標對齊後不會立刻重試第二次
+        assert!(!due_game(None, last.get("unarch"), true, &m1, finished + FULL_SCAN));
+        // 若同時有其他裝置上傳新版，仍會依遠端標記變化重新評估
+        assert!(due_game(None, last.get("unarch"), true, &m2, finished + Duration::from_secs(1)));
+
+        // 手動同步期間若其他裝置更新了遠端版本，保留舊標記讓排程重評
+        assert!(due_game(None, last.get("race"), true, &m2, finished + Duration::from_secs(1)));
+
+        // 手動重試成功後（即使遠端標記沒變），清除配額暫停
+        apply_manual_syncs(
+            vec![ManualSync {
+                game_id: "g1".into(),
+                started_at: finished + Duration::from_secs(10),
+                outcome: synced,
+                unarchived: false,
+            }],
+            &post,
+            &post,
+            &mut last,
+            &mut dirty,
+            finished + Duration::from_secs(11),
+        );
+        assert!(last.get("g1").is_some_and(|l| !l.quota_paused && l.failures == 0));
+    }
+
+    #[test]
+    fn options_change_only_enqueues_due_when_reenabling_auto_sync() {
+        assert!(should_enqueue_due_on_options_change(false, true));
+        assert!(!should_enqueue_due_on_options_change(true, true));
+        assert!(!should_enqueue_due_on_options_change(true, false));
+        assert!(!should_enqueue_due_on_options_change(false, false));
+    }
+
+    #[test]
+    fn awaiting_start_is_not_a_failure_or_quota_pause() {
+        let outcome = classify(&Ok(Status::AwaitingStart));
+        assert!(!outcome.failed && !outcome.writing && !outcome.quota_paused);
     }
 }

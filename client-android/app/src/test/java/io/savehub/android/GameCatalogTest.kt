@@ -271,6 +271,14 @@ class GameCatalogTest {
       name = "  My Game  ",
       aliasesText = "MG, MyGame",
       kind = "game",
+      sources = listOf(
+        CatalogSourceDraft(
+          url = "https://example.com/docs/save",
+          title = "官方說明",
+          kind = "official_wiki",
+          verifiedAt = "2026-12-27"
+        )
+      ),
       profiles = listOf(
         CatalogProfileDraft(
           platforms = listOf("windows"),
@@ -284,6 +292,19 @@ class GameCatalogTest {
     assertEquals(listOf("**/*"), built.game.profiles.first().targets.first().includePatterns)
     assertFalse(built.game.toJson().has("status"))
     assertTrue(built.sizeBytes <= MAX_CATALOG_SUBMISSION_BYTES)
+
+    val pendingSub = CatalogSubmission.fromJson(
+      JSONObject()
+        .put("id", "sub-1")
+        .put("game", built.game.toJson())
+        .put("status", "pending")
+        .put("reviewNote", "")
+        .put("catalogEntryId", JSONObject.NULL)
+        .put("createdAt", "2026-12-27T00:00:00Z")
+        .put("reviewedAt", JSONObject.NULL)
+    )
+    assertNull(pendingSub.catalogEntryId)
+    assertNull(pendingSub.reviewedAt)
 
     val absoluteDraft = draft.copy(profiles = listOf(draft.profiles.first().copy(
       targets = listOf(CatalogTargetDraft(key = "save", relativePath = "/storage/emulated/0/Games/save"))
@@ -365,6 +386,12 @@ class GameCatalogTest {
     // 同名既有遊戲只提示，不自動合併也不改變使用者的 NewGame 選擇。
     assertTrue(okPathMissingMarker.gameWarnings.isNotEmpty())
     assertTrue(okPathMissingMarker.gameNameError == null)
+
+    // 選單濾掉封存的遊戲後，仍要提醒同名並說明須先解封。
+    val archivedSameName = planCatalogTargets("GameA", targets, setOf("save"))
+      .withInspection(emptyMap(), choice, listOf(CatalogExistingGame("g1", "same name", archived = true)))
+    assertEquals(2, archivedSameName.gameWarnings.size)
+    assertTrue("解封" in archivedSameName.gameWarnings.last())
 
     val blankName = planCatalogTargets("GameA", targets, setOf("save"))
       .withInspection(emptyMap(), CatalogGameChoice.NewGame("   "), existingGames)

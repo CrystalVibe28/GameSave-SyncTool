@@ -107,7 +107,8 @@ func TestAlertNotifierDeliveryDedupeAndSanitization(t *testing.T) {
 	if !n.notify(AlertStorageLowSpace, "warning", "可用空間不足", map[string]any{"freeBytes": int64(1024)}) {
 		t.Fatal("different event type should be dispatched")
 	}
-	// 超過冷卻期後可再次告警
+	// 超過冷卻期後可再次告警；先等前兩則送完，否則會被並發上限丟棄
+	n.wait()
 	now = now.Add(time.Hour + time.Second)
 	if !n.notify(AlertBlobCorruption, "critical", "cooldown expired", map[string]any{"badBlobs": 1}) {
 		t.Fatal("alert after cooldown should be dispatched")

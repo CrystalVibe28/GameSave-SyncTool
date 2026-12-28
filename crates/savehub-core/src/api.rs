@@ -2,7 +2,8 @@ use std::collections::HashSet;
 use std::fs::{self, File};
 use std::io::{Read, Seek, SeekFrom};
 use std::path::Path;
-use std::sync::{Mutex, MutexGuard};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, Weak};
 use std::time::{Duration, Instant};
 
 use jiff::Timestamp;
@@ -181,11 +182,26 @@ struct Session {
     access: Option<(String, Instant)>,
 }
 
+type AuthListener = Weak<dyn Fn() + Send + Sync>;
+
+/// 確保同一個 `Api` 實例（每台裝置）同時至多只有一條進行中的即時通知連線。
+pub(crate) struct EventSlotGuard(Arc<AtomicBool>);
+
+impl Drop for EventSlotGuard {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::Release);
+    }
+}
+
 pub struct Api {
     agent: Agent,
     tokens: Box<dyn TokenStore>,
     /// refresh 會同時換掉兩個 token，持有此鎖才能送出，避免同時換發而被登出。
     session: Mutex<Session>,
+    /// 每次登入、換新或登出遞增，供即時通知連線偵測認證狀態改變。
+    auth_generation: AtomicU64,
+    auth_listeners: Mutex<Vec<AuthListener>>,
+    event_slot: Arc<AtomicBool>,
 }
 
 const JSON_LIMIT: u64 = 64 << 20;
@@ -238,6 +254,9 @@ impl Api {
             agent,
             tokens,
             session: Mutex::new(Session { server, access: None }),
+            auth_generation: AtomicU64::new(0),
+            auth_listeners: Mutex::new(Vec::new()),
+            event_slot: Arc::new(AtomicBool::new(false)),
         }
     }
 
@@ -247,6 +266,61 @@ impl Api {
 
     pub fn logged_in(&self) -> bool {
         self.tokens.load().is_some()
+    }
+
+    /// 目前連線的伺服器位址（尚未設定時為空字串）。
+    pub fn server(&self) -> String {
+        self.session().server.clone()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_test_access_token(&self, token: &str) {
+        self.session().access = Some((token.into(), Instant::now() + Duration::from_secs(300)));
+    }
+
+    /// 每次登入、refresh 換新或登出後遞增；不含任何機密內容，可供即時通知偵測 token 異動。
+    pub fn auth_generation(&self) -> u64 {
+        self.auth_generation.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn event_access(&self, rejected: Option<&str>) -> Result<(String, String, u64)> {
+        self.access_with_generation(rejected)
+    }
+
+    pub(crate) fn acquire_event_slot(&self) -> Result<EventSlotGuard> {
+        self.event_slot
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .map_err(|_| Error::Invalid("此裝置已存在進行中的即時通知連線".into()))?;
+        Ok(EventSlotGuard(Arc::clone(&self.event_slot)))
+    }
+
+    pub(crate) fn subscribe_auth_changes(&self, listener: AuthListener) {
+        let mut listeners = self.auth_listeners.lock().unwrap_or_else(|e| e.into_inner());
+        listeners.retain(|weak| weak.strong_count() > 0);
+        listeners.push(listener);
+    }
+
+    fn bump_auth_generation(&self) -> u64 {
+        self.auth_generation.fetch_add(1, Ordering::AcqRel) + 1
+    }
+
+    fn notify_auth_changed(&self) {
+        let callbacks: Vec<Arc<dyn Fn() + Send + Sync>> = {
+            let mut listeners = self.auth_listeners.lock().unwrap_or_else(|e| e.into_inner());
+            let mut live = Vec::with_capacity(listeners.len());
+            listeners.retain(|weak| {
+                if let Some(cb) = weak.upgrade() {
+                    live.push(cb);
+                    true
+                } else {
+                    false
+                }
+            });
+            live
+        };
+        for cb in callbacks {
+            cb();
+        }
     }
 
     fn keep(&self, session: &mut Session, t: Tokens) -> Result<()> {
@@ -272,58 +346,95 @@ impl Api {
             "username": username, "password": password, "installationId": installation_id,
             "deviceName": device_name, "platform": platform,
         });
-        let mut session = self.session();
-        let response = self.send(&server, Method::POST, "/auth/login", None, Some(&body))?;
-        let login: LoginResponse = read(response)?;
-        session.server = server;
-        self.keep(&mut session, login.tokens)?;
-        Ok(login.device.id)
+        let device_id = {
+            let mut session = self.session();
+            let response = self.send(&server, Method::POST, "/auth/login", None, Some(&body))?;
+            let login: LoginResponse = read(response)?;
+            session.server = server;
+            self.keep(&mut session, login.tokens)?;
+            self.bump_auth_generation();
+            login.device.id
+        };
+        self.notify_auth_changed();
+        Ok(device_id)
     }
 
     pub fn logout(&self) -> Result<()> {
-        let mut session = self.session();
-        if let Some(token) = self.tokens.load() {
-            // 離線時仍可登出；伺服器上的 session 會自行過期或由其他裝置撤銷
-            let _ = self.send(
-                &session.server,
-                Method::POST,
-                "/auth/logout",
-                None,
-                Some(&json!({ "refreshToken": token })),
-            );
-        }
-        session.access = None;
-        self.tokens.save(None).map_err(Error::Invalid)
+        let result = {
+            let mut session = self.session();
+            if let Some(token) = self.tokens.load() {
+                // 離線時仍可登出；伺服器上的 session 會自行過期或由其他裝置撤銷
+                let _ = self.send(
+                    &session.server,
+                    Method::POST,
+                    "/auth/logout",
+                    None,
+                    Some(&json!({ "refreshToken": token })),
+                );
+            }
+            session.access = None;
+            let saved = self.tokens.save(None).map_err(Error::Invalid);
+            self.bump_auth_generation();
+            saved
+        };
+        self.notify_auth_changed();
+        result
     }
 
     /// 取得可用的 access token；`rejected` 是剛被 server 拒絕的那個。
     fn access(&self, rejected: Option<&str>) -> Result<(String, String)> {
-        let mut session = self.session();
-        if let Some((token, expires)) = &session.access
-            && *expires > Instant::now()
-            && rejected != Some(token)
-        {
-            return Ok((session.server.clone(), token.clone()));
-        }
-        let refresh = self.tokens.load().ok_or(Error::LoggedOut)?;
-        let response = self.send(
-            &session.server,
-            Method::POST,
-            "/auth/refresh",
-            None,
-            Some(&json!({ "refreshToken": refresh })),
-        )?;
-        match read::<Tokens>(response) {
-            Ok(tokens) => self.keep(&mut session, tokens)?,
-            Err(Error::Api { status: 401, .. }) => {
-                session.access = None;
-                self.tokens.save(None).map_err(Error::Invalid)?;
-                return Err(Error::LoggedOut);
+        let (server, token, _) = self.access_with_generation(rejected)?;
+        Ok((server, token))
+    }
+
+    /// 取得可用的 access token 與目前的 session 世代；`rejected` 是剛被 server 拒絕的那個。
+    fn access_with_generation(&self, rejected: Option<&str>) -> Result<(String, String, u64)> {
+        let mut notify = false;
+        let result = {
+            let mut session = self.session();
+            if session.server.trim().is_empty() {
+                Err(Error::LoggedOut)
+            } else if let Some((token, expires)) = &session.access
+                && *expires > Instant::now()
+                && rejected != Some(token)
+            {
+                Ok((
+                    session.server.clone(),
+                    token.clone(),
+                    self.auth_generation.load(Ordering::Acquire),
+                ))
+            } else {
+                let refresh = self.tokens.load().ok_or(Error::LoggedOut)?;
+                let response = self.send(
+                    &session.server,
+                    Method::POST,
+                    "/auth/refresh",
+                    None,
+                    Some(&json!({ "refreshToken": refresh })),
+                )?;
+                match read::<Tokens>(response) {
+                    Ok(tokens) => {
+                        self.keep(&mut session, tokens)?;
+                        let generation = self.bump_auth_generation();
+                        notify = true;
+                        let token = session.access.as_ref().map(|a| a.0.clone()).ok_or(Error::LoggedOut)?;
+                        Ok((session.server.clone(), token, generation))
+                    }
+                    Err(Error::Api { status: 401, .. }) => {
+                        session.access = None;
+                        self.tokens.save(None).map_err(Error::Invalid)?;
+                        self.bump_auth_generation();
+                        notify = true;
+                        Err(Error::LoggedOut)
+                    }
+                    Err(e) => Err(e),
+                }
             }
-            Err(e) => return Err(e),
+        };
+        if notify {
+            self.notify_auth_changed();
         }
-        let token = session.access.as_ref().map(|a| a.0.clone()).ok_or(Error::LoggedOut)?;
-        Ok((session.server.clone(), token))
+        result
     }
 
     fn send(
@@ -392,8 +503,13 @@ impl Api {
     }
 
     /// 已刪除、仍在寬限期內可救回的遊戲。
+    /// 舊版 server 若忽略 `deleted=true` 而回傳現存遊戲，只保留帶有刪除時間的項目。
     pub fn deleted_games(&self) -> Result<Vec<Game>> {
-        self.list_games(true)
+        Ok(self
+            .list_games(true)?
+            .into_iter()
+            .filter(|game| game.deleted_at.is_some())
+            .collect())
     }
 
     fn list_games(&self, deleted: bool) -> Result<Vec<Game>> {
@@ -420,6 +536,16 @@ impl Api {
 
     pub fn create_game(&self, name: &str) -> Result<Game> {
         self.call(Method::POST, "/games", Some(json!({ "name": name })))
+    }
+
+    /// 更新遊戲名稱。只送 `name`，其餘欄位、本機綁定與同步狀態都不改。
+    pub fn update_game(&self, id: &str, name: &str) -> Result<Game> {
+        let name = normalize_game_name(name)?;
+        let game: Game = self.call(Method::PUT, &format!("/games/{id}"), Some(json!({ "name": name })))?;
+        if game.id != id {
+            return Err(Error::Invalid("伺服器回傳的遊戲資料不符，請重新整理".into()));
+        }
+        Ok(game)
     }
 
     pub fn delete_game(&self, id: &str) -> Result<()> {
@@ -824,6 +950,21 @@ impl Api {
     }
 }
 
+/// 與 server `checkText`、Android `validateGameName` 對齊：去掉前後空白後 1 到 128 個字，且不含 NUL。
+fn normalize_game_name(name: &str) -> Result<String> {
+    let name = name.trim();
+    if name.is_empty() {
+        return Err(Error::Invalid("請輸入遊戲名稱".into()));
+    }
+    if name.chars().count() > 128 {
+        return Err(Error::Invalid("遊戲名稱最多 128 個字元".into()));
+    }
+    if name.contains('\0') {
+        return Err(Error::Invalid("遊戲名稱含有無效字元".into()));
+    }
+    Ok(name.to_string())
+}
+
 /// 白名單限制歷史查詢的 status 參數，避免未知值直接拼進 query。
 fn snapshot_status(status: &str) -> &'static str {
     match status {
@@ -977,7 +1118,7 @@ mod tests {
     use serde_json::json;
 
     use super::{
-        Api, Game, MAX_UPLOAD_CONFLICT_RETRIES, TokenStore, normalize_server, page_done,
+        Api, Game, MAX_UPLOAD_CONFLICT_RETRIES, TokenStore, normalize_game_name, normalize_server, page_done,
         parse_content_range_206, parse_content_range_416, snapshot_status,
     };
     use crate::Error;
@@ -997,6 +1138,7 @@ mod tests {
 
     struct RecordedRequest {
         method: String,
+        path: String,
         headers: Vec<(String, String)>,
         body: Vec<u8>,
     }
@@ -1020,7 +1162,9 @@ mod tests {
                 let mut reader = BufReader::new(stream.try_clone().unwrap());
                 let mut req_line = String::new();
                 reader.read_line(&mut req_line).unwrap();
-                let method = req_line.split_whitespace().next().unwrap_or_default().to_string();
+                let mut parts = req_line.split_whitespace();
+                let method = parts.next().unwrap_or_default().to_string();
+                let path = parts.next().unwrap_or_default().to_string();
                 let mut headers = Vec::new();
                 let mut content_length = 0usize;
                 loop {
@@ -1043,7 +1187,7 @@ mod tests {
                 if content_length > 0 {
                     reader.read_exact(&mut body).unwrap();
                 }
-                recorded.push(RecordedRequest { method, headers, body });
+                recorded.push(RecordedRequest { method, path, headers, body });
                 stream.write_all(&reply).unwrap();
                 stream.flush().unwrap();
             }
@@ -1078,6 +1222,93 @@ mod tests {
             r#"{{"error":{{"code":"{code}","message":"{code}","requestId":"00000000-0000-0000-0000-000000000001"}}}}"#
         )
         .into_bytes()
+    }
+
+    fn game_json(id: &str, name: &str, deleted_at: Option<&str>) -> serde_json::Value {
+        json!({
+            "id": id,
+            "name": name,
+            "configVersion": 3,
+            "latest": null,
+            "openConflictCount": 0,
+            "deletedAt": deleted_at,
+            "archivedAt": null
+        })
+    }
+
+    fn json_list_reply(games: serde_json::Value) -> Vec<u8> {
+        let body = json!({ "games": games, "meta": { "total": 1, "page": 1, "perPage": 100, "totalPages": 1 } });
+        http_reply(
+            "200 OK",
+            &[("Content-Type", "application/json")],
+            body.to_string().as_bytes(),
+        )
+    }
+
+    #[test]
+    fn deleted_games_keeps_only_entries_with_deleted_at() {
+        let (url, handle) = spawn_mock(vec![json_list_reply(json!([
+            game_json("live", "仍在使用", None),
+            game_json("gone", "已刪除", Some("2026-12-27T09:00:00Z")),
+        ]))]);
+        let games = api_for(url).deleted_games().unwrap();
+        assert_eq!(games.len(), 1);
+        assert_eq!(games[0].id, "gone");
+        assert!(games[0].deleted_at.is_some());
+        let reqs = handle.join().unwrap();
+        assert_eq!(reqs.len(), 1);
+        assert_eq!(reqs[0].method, "GET");
+        assert!(reqs[0].path.contains("deleted=true"));
+    }
+
+    #[test]
+    fn game_name_trims_and_rejects_invalid_values() {
+        assert_eq!(normalize_game_name("  新名稱  ").unwrap(), "新名稱");
+        assert!(normalize_game_name("").is_err());
+        assert!(normalize_game_name("   ").is_err());
+        assert!(normalize_game_name(&"字".repeat(129)).is_err());
+        assert!(normalize_game_name("ok\0no").is_err());
+        assert_eq!(normalize_game_name(&"字".repeat(128)).unwrap().chars().count(), 128);
+    }
+
+    #[test]
+    fn update_game_sends_only_name_and_keeps_error_codes() {
+        let body = game_json("g1", "新名稱", None).to_string();
+        let (url, handle) = spawn_mock(vec![http_reply(
+            "200 OK",
+            &[("Content-Type", "application/json")],
+            body.as_bytes(),
+        )]);
+        let game = api_for(url).update_game("g1", "  新名稱  ").unwrap();
+        assert_eq!(game.name, "新名稱");
+        assert_eq!(game.config_version, 3);
+        let reqs = handle.join().unwrap();
+        assert_eq!(reqs.len(), 1);
+        assert_eq!(reqs[0].method, "PUT");
+        assert_eq!(reqs[0].path, "/api/v1/games/g1");
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(&reqs[0].body).unwrap(),
+            json!({ "name": "新名稱" })
+        );
+
+        let (url, handle) = spawn_mock(vec![http_reply(
+            "409 Conflict",
+            &[("Content-Type", "application/json")],
+            &error_json("game_archived"),
+        )]);
+        let err = api_for(url).update_game("g1", "新名稱").unwrap_err();
+        assert!(matches!(err, Error::Api { status: 409, .. }));
+        assert_eq!(err.code(), "game_archived");
+        assert_eq!(handle.join().unwrap().len(), 1);
+
+        let (url, handle) = spawn_mock(vec![http_reply(
+            "404 Not Found",
+            &[("Content-Type", "application/json")],
+            &error_json("game_not_found"),
+        )]);
+        let err = api_for(url).update_game("missing", "新名稱").unwrap_err();
+        assert_eq!(err.code(), "game_not_found");
+        assert_eq!(handle.join().unwrap().len(), 1);
     }
 
     #[test]
@@ -1354,6 +1585,49 @@ mod tests {
         let err = api_for(url).download(&entry, &corrupt).unwrap_err();
         assert!(matches!(err, Error::Network(_)));
         assert!(!corrupt.exists());
+        handle.join().unwrap();
+    }
+
+    #[test]
+    fn event_slot_allows_only_one_active_connection_per_api() {
+        let api = api_for("http://127.0.0.1:9".into());
+        let first = api.acquire_event_slot().unwrap();
+        assert!(api.acquire_event_slot().is_err());
+        drop(first);
+        let second = api.acquire_event_slot().unwrap();
+        drop(second);
+    }
+
+    #[test]
+    fn auth_generation_and_listeners_notify_on_refresh_and_logout() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let (url, handle) = spawn_mock(vec![
+            http_reply(
+                "200 OK",
+                &[("Content-Type", "application/json")],
+                br#"{"accessToken":"new-access","refreshToken":"new-refresh","expiresIn":900}"#,
+            ),
+            http_reply("204 No Content", &[], b""),
+        ]);
+        let api = api_for(url);
+        let hits = Arc::new(AtomicUsize::new(0));
+        let hits_cb = Arc::clone(&hits);
+        let listener: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
+            hits_cb.fetch_add(1, Ordering::SeqCst);
+        });
+        api.subscribe_auth_changes(Arc::downgrade(&listener));
+
+        let g0 = api.auth_generation();
+        let (_, token, g1) = api.event_access(Some("test-token")).unwrap();
+        assert_eq!(token, "new-access");
+        assert!(g1 > g0);
+        assert_eq!(hits.load(Ordering::SeqCst), 1);
+
+        api.logout().unwrap();
+        assert!(api.auth_generation() > g1);
+        assert_eq!(hits.load(Ordering::SeqCst), 2);
         handle.join().unwrap();
     }
 }

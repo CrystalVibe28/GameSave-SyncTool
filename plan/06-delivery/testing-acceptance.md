@@ -42,6 +42,10 @@
 - refreshed / expired / revoked token closes the event connection。
 - slow event subscriber never blocks others and collapses into one resync。
 - polling clients work unchanged without the event connection。
+- 版本備註只接受 completed／conflicted 版本與非 null 字串（最多 500 個 Unicode 碼點）；封存與軟刪除不可並存，封存期間上傳、complete、發布、釘選、備註、解決衝突與改名回 409 `game_archived` 且暫停寬限期與清理，解封後重新起算寬限期。
+- 整版 ZIP 匯出只讀取，不改變最新版、綁定或任何裝置的 base；其他使用者的快照沿用 404 隔離規則。
+- 配額預設無限制；`quotaUsedBytes` 按單一使用者去重後的 blob 計算（含寬限期資料與 `missing` 記錄），不同使用者互不分攤也不互相影響。
+- 超過配額回 403 `quota_exceeded`（非 507 `storage_full`）；並發預留與 `.part` 部分檔計入控管，不因重試或重啟突破上限。配額只能由 NAS 本機管理指令設定、查詢與清除，並寫入稽核日誌。
 
 ## Windows Tests
 
@@ -53,6 +57,51 @@
 - restoring one file changes only that file, keeps the base, and waits for the user before uploading。
 - lost create / complete / publish response is retried with the original request, also after restart, without overwriting newer remote progress。
 - conflict shows both versions.
+- 封存期間不上傳、下載、發布或補傳，本機變更與結果不明的上傳都保留；仍可還原到本機。
+- 解封後重新掃描，以新的 `operationId` 上傳；封存前未完成的版本不會被完成，封存期間還原的內容不會自動上傳。
+- 遺失回應的發布在封存期間再次發布被拒後，解封再發布仍得到第一次的結果。
+- 關閉自動同步的遊戲解封時不同步，封存狀態立即消失。
+- 補傳途中被封存時停止後續上傳。
+- 以其他遊戲的版本還原、選版或發布時拒絕，本機與 server 都不變。
+- 離線而沒有執行的操作回報失敗。
+- 匯出到任何已綁定的存檔位置（含子資料夾與連結）時拒絕。
+- 套用清單規則的途中與之後，輪詢、即時通知、手動同步、選邊、上傳還原版本與重新啟動都不上傳或繞過；使用者開始後，第一版就包含所有已綁定的目標。
+- 清單規則只套用一部分時不恢復同步；既有遊戲處於封存、衝突、待復原或 `Held` 時拒絕套用；加入既有遊戲時，既有位置一起等待，自動同步設定不變。
+- 預覽首次同步後內容、連結或保留狀態改變時，或已解除等待後重放，都不能用舊 token 開始；等待期間還原舊版可經由 `Held` 恢復無死路；封存與中斷狀態優先於等待狀態；混合目標的衝突與清空預覽與實際計劃一致。
+- 自動同步遇到配額超額（`quota_exceeded`）後不走失敗退避，也不會因斷線重連、定期完整掃描、watcher 重建、儲存保留設定或無關即時通知重試；手動重試或本機存檔、遠端版本標記與同步目標設定有實質變更後才會重新評估，且保留封存、手動模式與錯誤呈現。
+- 遊戲設定可重新命名；只改名稱，不啟動同步。封存中的遊戲不能改名。
+- WebSocket 提示只提早輪詢並重讀畫面，不繞過輪詢結果或遊戲的自動同步設定；斷線、停止或輪詢失敗時恢復原本輪詢週期，登出或切換帳號後關閉連線。
+
+## Linux CLI Tests
+
+下列為一般驗收項目，撰寫時未執行。
+
+- 拒絕命令列傳密碼；無金鑰圈時不靜默改存明文檔。`logout` 後 token 清除，後續命令以未登入結束。
+- `history --status completed|conflicted|trashed` 只列出對應狀態；寬限期版本可釘選救回，取消釘選後可再進入寬限期。
+- 本機為空而遠端仍有檔案時，須提供當次 `--confirm-empty-token`；舊 token 或內容已變時拒絕。
+- 替換中斷後須明確選擇 `--interrupted restore` 或 `--interrupted keep`，未選擇前不同步。
+- 整版 ZIP 匯出不覆寫既有檔案，也不寫進已綁定存檔位置；整版還原在沒有可套用目標時拒絕。`restore --path` 只換一個檔案。
+- 衝突列出時間、裝置並高亮最新版；未選擇前不覆寫本機或遠端。
+- `game rename` 只改名稱，不啟動同步；封存中拒絕改名。
+- 清單搜尋、偵測與預覽不寫入設定。套用須 `--confirm --apply`；之後遊戲等待首次同步。`sync <遊戲>` 先列出預覽與 token，非互動須另一次 `--start-token`。`--yes`、`watch` 與 `savehubd` 不代替開始。等待期間 `upload --from-held` 拒絕上傳還原版本。
+- 投稿檔若不是一般檔案（例如目錄或 FIFO）會在開啟前拒絕。
+- 可經外網 HTTPS 登入並同步使用者自選的檔案與目錄；離線累積的本機變更在恢復連線後同步。
+- 可顯示帳號配額用量與上限；上傳遇 `quota_exceeded` 時明確回報配額錯誤且不產生新的 completed 版本。
+- `watch` 的 WebSocket 提示只提早輪詢；連線中斷或輪詢失敗時恢復原輪詢週期，輪詢仍為正確性來源。
+- `savehub diagnostics` 不帶 `--output` 或只帶 `--output`（含搭配 `--yes`）只輸出預覽，不建立檔案或資料目錄；單獨 `--confirm` 或 `--confirm=false`／`--confirm=true` 以參數錯誤（退出碼 2）拒絕。只有 `--output <檔案.json> --confirm` 才寫檔；`--json` 時結果含 `written`／`diagnostics`，未確認的 `--output` 只輸出一份含 `exitCode` 的 JSON。
+- 診斷隱私白名單：未登入、離線時均可使用且不連線、不同步；不讀金鑰圈或 token 檔，`loginState` 恆為 `unknown`，`tokenStore` 與 `dbState` 只取白名單列舉值。`savehubd` 執行期間仍可唯讀預覽。輸出只有版本／平台／架構、統計與各遊戲狀態及布林旗標，不含帳號、裝置或遊戲名稱、任何識別碼、伺服器網址、絕對路徑、錯誤原文、權杖或存檔內容，也不含跨行程 `lastError` 或 `savehubd` 記憶體狀態；換帳號後只剩備份的遊戲仍以序號列出。
+- 診斷 SQLite 唯讀與 WAL 一致性：不建立資料目錄、不遷移 DB、不新建 WAL／SHM；無 WAL 或零長度 WAL 以 `immutable=1` 讀取並於讀後複核，有內容 WAL 必須有既有可讀 `-shm` 且在單一唯讀交易查詢。缺 SHM、sidecar 為符號連結或讀取期間 WAL 狀態改變時回 `dbState: unreadable` 並拒絕寫檔；主檔可讀且無未完成 WAL 時，資料目錄唯讀仍可預覽。
+- 診斷寫檔安全：不覆寫既有檔案，拒絕目的地或任一祖先為符號連結；拒寫進資料目錄、`client.db` 及其 WAL／SHM、鎖定檔、token 檔或已綁定存檔位置（單檔目標只擋同一檔案，備份 `dir` 視為目錄）；DB 不可讀而無法確認綁定位置時拒絕寫檔。以同目錄暫存檔完成不覆寫寫入，權限 `0600`，失敗不留半成品。
+
+## Linux Daemon Tests
+
+- 從乾淨的 checkout 可建置 `savehub` 與 `savehubd`，封裝檔包含兩者與 systemd user unit。
+- 配額超額後斷線再連線不會重試上傳；本機存檔或遠端版本改變，或手動同步時才會。
+- 對關閉自動同步的遊戲執行 `savehub daemon sync` 並下載新版後，`savehubd` 閒置時不會每秒掃描。
+- `savehubd --json` 在正常停止與登入失效時，最後一行都是 `finished`。
+- 停止時等進行中的同步與 token 換發結束，重新啟動後不需重新登入。
+- 封存的遊戲在一般與具名同步時都不上傳也不下載。
+- 可由 systemd user service 啟動；離線、未解決衝突、首次連結、清空確認或登入失效時不覆寫本機或遠端存檔，需要使用者選擇時暫停該遊戲並提示以 CLI 處理。
 
 ## Android Tests
 
@@ -61,12 +110,56 @@
 - manual upload / download works。
 - app does not require `/Android/data`。
 - restoring one historical file changes only that `(targetKey, path)`, keeps the base, and does not publish。
+- 版本備註可新增、修改與清空；連到舊版伺服器或遊戲已封存時顯示原因，不誤報成功。
+- 匯出 ZIP 在截斷、雜湊不符、路徑不安全、取消或空間不足時不留下可誤認為完整的檔案，也不覆寫既有檔案；救回的衝突版本會提示未包含的目標。
+- 選到既有的 0 位元組 `savehub-*.zip` 後，在開始寫入前取消、位置被拒絕或程序重啟，該檔都不會被刪除，且會提示可能留有空檔；開始寫入後取消則清除未完成的輸出檔。
+- 匯出到同一供應者的已綁定目錄或其子目錄時拒絕寫入，且已下載的內容可改存他處；點對話框外部不會清掉下載。
+- 備註送出失敗（例如離線）後，輸入的內容仍在編輯視窗中，可直接重送。
+- 編輯備註期間遊戲被其他裝置封存時，停用儲存且草稿仍在；封存的遊戲仍可匯出歷史版本。離線歷史會顯示備註，但沒有匯出與編輯按鈕。
 - 未開啟背景同步時沒有排程；開啟、重開、改條件後仍只有一個；登出或換帳號後為零。
 - 背景作業遇到封存、衝突、首次連結、移除、清空或覆寫時不寫入，且相同事項只通知一次。
 - 背景與前景同時需要換發 token 時，不會重複使用同一枚 refresh token。
 - 大量上傳與下載可從畫面及通知取消，再次同步可接續；還原寫入途中終止程序後可復原。
 - 從背景無法啟動前景服務時改為通知；Android 15 的 dataSync 時限到達時停止且不當機。
 - 離開前景時 WebSocket 關閉；提示不觸發掃描或傳輸。
+- 遊戲庫與清單套用頁共用 SAF 選擇器並顯示授權結果。
+- 配額超額後暫停背景重送，並保留未完成的建立請求與結果不明的 `complete`；手動上傳或內容有實質變更後才重新評估。
+- 掃描存檔期間取消，會在連結目標、建立版本或送出 `complete` 之前生效。
+- 背景排程的網路條件（連線網路與選用的 Wi-Fi only／unmetered）、低電量不執行與選用充電條件均與設定一致；條件未滿足時不執行背景同步。
+下列依引擎建議驗收項目撰寫時未執行；裝置端 SAF 授權與掃描情境須於實機或模擬器驗證，未實測不代表通過。
+
+- 授權與掃描邊界：未授權或 SAF 授權失效時不探查本機資料夾；掃描只在已授權 SAF 根目錄內唯讀列必要項目（有深度／項目數上限、略過 `.savehub` 與系統／虛擬項目）並可取消，不讀存檔內容或雜湊，不存取 `/Android/data`。只針對 Winlator／mtool 結構（含 `drive_c` 與 `MTool/Games/`）及 MV／MZ／VX Ace 標記與已核准 `game_root` 規則建議，未確認位置不虛構；直接授權 `drive_c` 根目錄時，符合「有 `users` 加任一核心目錄（`windows`／`Program Files`／`Program Files (x86)`／`ProgramData`）」、「`windows` 加任一 `Program Files`／`Program Files (x86)`／`ProgramData`（無 `users` 亦可）」或「`users` 下使用者目錄有 profile 標記」任一條件才辨識為 `drive_c`；只有單獨 `windows` 或單獨 `users`（無上述搭配或標記）須維持一般遊戲庫掃描，不得當成 `drive_c`。
+- 清單來源與明確確認：優先讀 NAS 已核准清單（按伺服器與帳號隔離快取），離線或舊版伺服器回退帳號快取或內建種子且不上傳本機資訊。建議須列出相對路徑、信心、依據、重疊與歧義（多規則、同名副本、僅檔名推測、大小寫衝突）；不自動綁定、不改檔、不改寫既有篩選、不啟動同步：清單入口須勾選確認且維持 `linked = false`，目標瀏覽器入口須於確認預覽對話框確認。
+- 根目錄篩選防護與手動退路：目錄目標建議位於遊戲根目錄（`base = game_root`、相對路徑為空、建議包含規則非 `**/*`）且既有目標包含規則與之不同（如預設 `**/*` 或空陣列）時，確認預覽對話框與瀏覽器「使用此資料夾」皆阻擋綁定，並導向「編輯篩選規則」或清單套用；其他一般手動選路不受影響。未比對清單的資料夾與存檔留在 Winlator 容器內部等情境，提供結構說明、手動瀏覽、清單搜尋與投稿退路。
+
+## NAS 巡檢與告警 Tests
+
+下列為營運驗收項目，撰寫時未執行。
+
+- 巡檢設為關閉時不執行背景排程；啟用時前一輪未完成則略過新觸發，正在上傳或清理的 blob 略過而不誤標。
+- 儲存區標記不符、卸載或權限異常時中止巡檢且不批次標記 `missing`；確認檔案遺失或大小／SHA-256 不符才標記，重新驗證正確後自動清除標記；暫時性讀取錯誤（如 `EIO`）不變更標記而計入 `unreadable`。
+- Webhook 預設停用；非 `https://` 或含帳號密碼的網址拒絕啟用，且不跟隨轉址。同一事件在冷卻期內只成功送達一次，傳送逾時或失敗不阻塞 API 或巡檢；payload 與日誌不含檔案路徑、使用者或遊戲名稱、權杖與 webhook 網址。
+- `/metrics` 預設停用；啟用後只綁定設定的獨立位址、僅回應 `GET`／`HEAD`，不經 Caddy 對外提供，且標籤不含個資或檔案路徑。
+
+## 封裝與發行驗收
+
+下列項目須在對應 CI runner 或本機主機驗證；撰寫本文未執行任何 CI 或本機建置，也不聲稱已在 runner 實測、建立 tag 或發布 Release。
+
+- 所有元件版本與 `VERSION` 一致；推送 `v*` tag 與 `VERSION` 不符時 GitHub `release.yml` 的 `version` job 失敗且不發布。Linux 封裝內容沿用「Linux Daemon Tests」首項（含 `savehub`、`savehubd` 與 `savehubd.service`）。
+- GitHub PR 與推送 `master`：觸發 `ci.yml`（含版本核對與 E2E）及符合路徑過濾的 `desktop.yml`／`android.yml`；只產生測試結果與 GitHub Actions artifacts（NSIS、debug APK），不建立 tag、不建立 GitHub Release、不推送容器映像。
+- GitHub 發行與演練：推送 `v*` tag 觸發 `release.yml` 時，須待 `version` 與 `ci`、`desktop`、`android`、`server`、`cli` 全數成功後，才由 `publish` job 建立正式 Release，附上 `*-setup.exe`（無 Authenticode）、`savehub-android-debug.apk`、`savehub-cli-linux-amd64.tar.gz` 與 `savehub-api-linux-amd64`；任一 job 失敗不發布，也不產生 `.sig`／`latest.json` 或容器映像。手動 `workflow_dispatch` 觸發 `release.yml` 只產生 artifacts 與執行摘要說明，不發布 Release。
+- Forgejo 手動封裝與產物衛生：Forgejo `package.yml` 僅手動觸發，產物只留在 Forgejo 站內 artifact，不建立 tag 或公開 Release；所有管線產物均不含 `.env`、私鑰、keystore 或 token。
+- Windows NSIS 與選用簽章更新界線：GitHub `desktop.yml`／`release.yml` 在 `windows-latest` 建置未啟用 updater 的 NSIS；只有 Forgejo `package.yml` 或本機手動建置能啟用選用簽章更新，啟用時須產出安裝檔、`.sig` 與 `latest.json`，且版本、`https://` 下載網址與簽章彼此對應；未提供有效端點與公鑰時執行期 updater 維持停用。
+- Android debug 界線與安裝安全：GitHub 與 Forgejo 流程（含 GitHub Release 附件）均只產生 `assembleDebug` 的 debug 簽章 APK（`applicationId` 固定為 `io.savehub.android`），僅供側載測試，不包含 release keystore 簽章或商店上架。相同 debug 簽章且 `versionCode` 可相容升級時可直接覆蓋安裝，不需解除安裝；只有跨 runner／本機導致 debug keystore 不同或版本不相容時才無法直接覆蓋。解除安裝會清除 app 私有資料、設定、已持久化的 SAF 授權、未完成同步／還原紀錄與 app 內本機備份，任何需要移除舊版的驗收都必須先確認存檔已同步完成或另存至 app 私有目錄外，不得把卸載當成預設升級步驟。
+- 選用更新遇非 `https://`、本機或範例網域端點、無效公鑰，或任何 `dangerous*`／`allowDowngrades` 設定時保持停用；只在使用者主動檢查並確認後安裝，同步或還原進行中不安裝，轉址至非 `https://` 時中止。
+
+## 跨端案例
+
+- NAS 管理員以本機指令匯入清單或核准投稿後，Windows、Android 與 Linux CLI 在 `revision` 改變時更新快取；未審內容不進入搜尋。
+- 離線或舊版伺服器時，Windows、Android 與 Linux CLI 可改用內建 7 筆種子或上次通過驗證的快取，手動同步不受阻擋。
+- Windows 與 Linux CLI 套用清單後須由使用者開始首次同步；其他裝置照常同步。Linux 非互動須另一次 token 才開始。
+- 任一端改名後，其他端下次讀取遊戲清單應看到新名稱；改名本身不觸發同步。
+- E2EE 僅有評估文件，跨端案例不包含加密傳輸或金鑰交換。
 
 ## Large File Scenario
 

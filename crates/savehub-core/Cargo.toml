@@ -1,6 +1,6 @@
 [package]
 name = "savehub-core"
-version = "0.1.0"
+version = "0.0.1"
 edition = "2024"
 
 [lib]
@@ -9,12 +9,17 @@ path = "src/lib.rs"
 [dependencies]
 globset = "0.4"
 jiff = { version = "1.1", features = ["serde"] }
+# tungstenite 會以 trace 等級印出含 Authorization 的握手請求；在編譯期移除 trace，權杖才不可能進入日誌
+log = { version = "0.4", features = ["max_level_debug"] }
 rusqlite = { version = "0.44", features = ["bundled"] }
+rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "std", "tls12"] }
+rustls-platform-verifier = "0.7"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha2 = "0.11"
 tempfile = "3"
 thiserror = "2"
+tungstenite = { version = "0.30", features = ["rustls-tls-webpki-roots"] }
 ureq = { version = "3.6", features = ["json", "platform-verifier"] }
 uuid = { version = "1", features = ["v4"] }
-zip = { version = "9.10.1", default-features = false, features = ["deflate-flate2", "flate2/rust_backend"] }
+zip = { version = "9.10.1", default-features = false, features = ["deflate-flate2-zlib-rs"] }

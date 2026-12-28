@@ -19,9 +19,18 @@ data class Review(
   val remoteChanges: Set<String>,
   val downloadOnly: Boolean,
   val remoteRemoved: Map<String, List<String>> = emptyMap(),
-  val excluded: Map<String, List<JSONObject>> = emptyMap()
+  val excluded: Map<String, List<JSONObject>> = emptyMap(),
+  val changedPaths: List<String> = emptyList(),
+  val configChanged: Boolean = false
 ) {
   val willConflict get() = remoteChanges.isNotEmpty() && !downloadOnly
+
+  // 首次選本機，或其他已連結目標的遠端內容沒變，才可採用已確認的最新版。
+  // 任一舊目標有未同步進度就保留原基準，讓伺服器保存兩個版本；原基準已是最新版時伺服器會直接接受，因此改送 null。
+  val uploadBase: String? get() {
+    val latestId = scan.game.latestId
+    return if (willConflict) previousBase.takeIf { it != latestId } else latestId
+  }
   val downloadKeys: Set<String> get() {
     val emptyFirst = first.intersect(emptied)
     return emptyFirst.ifEmpty { first.ifEmpty { remoteChanges } }
@@ -30,17 +39,18 @@ data class Review(
     downloadKeys.flatMap { remoteRemoved[it].orEmpty() }.sorted()
 }
 
-class Upload(private val library: Library, private val api: Api, private val documents: Documents) {
-  private companion object {
-    const val MAX_UPLOAD_CONFLICT_RETRIES = 5
-  }
+internal const val MAX_UPLOAD_CONFLICT_RETRIES = 5
+
+// open 只供測試替換本機掃描結果。
+open class Upload(private val library: Library, private val api: Api, private val documents: Documents) {
 
   private val dao = library.dao
 
-  fun scan(game: Game) = Scan(game, Scanner(documents).scan(dao.targets(game.id), dao.bindings()))
+  open fun scan(game: Game): Scan = Scan(game, Scanner(documents).scan(dao.targets(game.id), dao.bindings()))
 
   private fun verify(scan: Scan): SyncConfig {
     val config = library.refreshConfig(scan.game.id)
+    config.game.requireActive()
     val bound = dao.targets(scan.game.id).filter { it.hint != null }
     check(config.game.configVersion == scan.game.configVersion && bound == scan.targets.map { it.target }) {
       "同步目標已變更，請重新掃描"
@@ -51,7 +61,7 @@ class Upload(private val library: Library, private val api: Api, private val doc
     return config
   }
 
-  fun review(scan: Scan): Review {
+  fun review(scan: Scan, settleConfig: Boolean = true): Review {
     library.reconcilePendingUpload(scan.game.id)
     val (game, unlinked) = verify(scan)
     val upload = dao.upload(game.id)
@@ -78,8 +88,10 @@ class Upload(private val library: Library, private val api: Api, private val doc
     val removed = mutableListOf<String>()
     val remoteRemoved = mutableMapOf<String, List<String>>()
     val excluded = mutableMapOf<String, List<JSONObject>>()
+    val changedPaths = mutableListOf<String>()
     var changed = 0
     var localChanges = false
+    val configChanged = !isConfigSettled(library.confirmedConfigVersion(game.id), game.configVersion, base)
     for (part in scan.targets) {
       val key = part.target.key
       val ours = part.entries.associate { it.path to it.hash }
@@ -91,7 +103,9 @@ class Upload(private val library: Library, private val api: Api, private val doc
       if (ours == theirs) continue
       val localOnly = (ours.keys - theirs.keys).sorted().map { "$key/$it" }
       if (localOnly.isNotEmpty()) remoteRemoved[key] = localOnly
-      changed += ours.count { (path, hash) -> theirs[path] != hash }
+      val diffs = ours.filter { (path, hash) -> theirs[path] != hash }.keys.sorted().map { "$key/$it" }
+      changed += diffs.size
+      changedPaths += diffs
       removed += (theirs.keys - ours.keys).map { "$key/$it" }
       if (ours.isEmpty()) emptied += key
       if (rows.isNotEmpty() && (key in unlinked || base == null || part.target.id in linking)) {
@@ -106,16 +120,23 @@ class Upload(private val library: Library, private val api: Api, private val doc
         remoteFiles(part.target, previous?.get(key).orEmpty()).mapValues { it.value.hash }
       if (previous == null || old != ours) localChanges = true
       if (previous == null || old != theirs) remoteChanges += key
+      // 設定版本未確認時，本機缺少或不同的遠端檔案可能從未同步過，不能當成已確認的更動去覆寫。
+      // 首次連結與遠端沒有的目標已在前面處理；只新增遠端沒有的檔案不會覆寫任何內容。
+      if (configChanged && theirs.any { (path, hash) -> ours[path] != hash }) remoteChanges += key
     }
+    val allSame = changed == 0 && removed.isEmpty()
+    if (settleConfig && (!configChanged || allSame)) library.confirmConfig(game.id, game.configVersion)
     // 遠端缺少本機現有檔案（例如先前排除、現已重新納入同步規則的檔案）時，不強制僅下載，保留上傳選擇。
     val downloadWillRemove = remoteChanges.any { it in remoteRemoved }
     val downloadOnly = first.any { it in emptied } ||
-      (first.isEmpty() && remoteChanges.isNotEmpty() && !localChanges && !downloadWillRemove)
+      (first.isEmpty() && remoteChanges.isNotEmpty() && !localChanges && !downloadWillRemove && !configChanged)
     return Review(scan.copy(game = game), removed.sorted(), changed, emptied, latest?.let(::versionOf),
-      base, unlinked, first, remoteChanges, downloadOnly, remoteRemoved, excluded)
+      base, unlinked, first, remoteChanges, downloadOnly, remoteRemoved, excluded, changedPaths.sorted(),
+      configChanged)
   }
 
-  fun submit(review: Review) {
+  // 背景同步必須傳入 settleConfig = false，只有使用者操作才能確認設定版本。
+  fun submit(review: Review, settleConfig: Boolean = true) {
     check(!review.downloadOnly) { "請先下載遠端存檔" }
     val expected = review.scan
     val (game, unlinked) = verify(expected)
@@ -124,16 +145,15 @@ class Upload(private val library: Library, private val api: Api, private val doc
     }
     val current = scan(game)
     check(current.targets == expected.targets) { "本機存檔已變更，請重新掃描" }
+    // 掃描可能很久；取消後不可再連結、建立版本或送出 complete。
+    api.transfer.value?.check()
 
     val state = dao.upload(game.id) ?: UploadState(game.id)
     check(state.pendingSnapshot == null && state.pendingCreateDigest == null && state.base == review.previousBase) {
       "同步基準已變更，請重新比對"
     }
-    // 首次選本機，或其他已連結目標的遠端內容沒變，才可採用已確認的最新版。
-    // 任一舊目標有未同步進度就保留原基準，讓伺服器保存兩個版本。
-    val base = if (review.willConflict) state.base else expected.game.latestId
     val body = JSONObject().put("configVersion", game.configVersion)
-      .put("baseSnapshotId", base ?: JSONObject.NULL)
+      .put("baseSnapshotId", review.uploadBase ?: JSONObject.NULL)
     val targets = JSONArray()
     val blobs = mutableMapOf<String, Entry>()
     for (part in current.targets) {
@@ -165,20 +185,28 @@ class Upload(private val library: Library, private val api: Api, private val doc
     val linkingIds = linking.takeIf { it.isNotEmpty() }?.joinToString(",") { it.target.id }
     val prepared = state.copy(operation = operation, digest = digest, linkingIds = linkingIds)
     dao.saveUpload(prepared)
+    api.transfer.value?.check()
     if (linking.isNotEmpty()) library.link(linking)
 
     // 送出前先保存完整請求。即使內容無變更而回應遺失，且其他裝置已推進最新版，也能原樣重送。
     val pending = prepared.copy(pendingCreateDigest = library.savePendingCreate(game.id, payload))
     dao.saveUpload(pending)
+    api.transfer.value?.check()
     val created = library.create(pending, body)
     when (created.getString("status")) {
-      "completed" -> return
+      "completed" -> {
+        if (settleConfig) library.confirmConfig(game.id, game.configVersion)
+        return
+      }
       "failed" -> error("上傳已逾時，請重新比較後再上傳")
       "conflicted" -> throw ApiError(409, "snapshot_conflict", "兩個版本都已保存，請先處理同步衝突")
     }
     val hashes = created.getJSONArray("missingBlobHashes")
-    val missing = List(hashes.length()) { i ->
-      checkNotNull(blobs[hashes.getString(i)]) { "伺服器缺少本機未同步的檔案，無法完成上傳" }
+    val missingHashes = List(hashes.length()) { hashes.getString(it) }
+    val missing = missingLocalUploads(missingHashes, blobs)
+    if (missing == null) {
+      abandonMissingRemoteBlobs(game.id, created.getString("snapshotId"))
+      error("伺服器缺少這台裝置沒有的檔案，請讓持有這些檔案的裝置補傳")
     }
     val limit = created.getLong("maxUploadBytes").coerceAtMost(2L * 1024 * 1024)
     check(limit > 0)
@@ -187,12 +215,28 @@ class Upload(private val library: Library, private val api: Api, private val doc
     check(scan(game).targets == current.targets) { "上傳期間存檔已變更，請重新掃描" }
     // 送出 complete 前先保存 snapshotId，回應遺失時才能確認結果。
     val ready = prepared.copy(pendingSnapshot = created.getString("snapshotId"))
+    // 若成為衝突，使用者選擇採用本機後才能確認這次的設定。
+    if (settleConfig) library.rememberSubmission(game.id, created.getString("snapshotId"), game.configVersion)
     dao.saveUpload(ready)
+    api.transfer.value?.check()
     library.complete(ready)
+    if (settleConfig) library.confirmConfig(game.id, game.configVersion)
+  }
+
+  private fun abandonMissingRemoteBlobs(gameId: String, snapshotId: String) {
+    try {
+      api.json("POST", "/snapshots/$snapshotId/fail")
+    } catch (_: Exception) {
+      // 通知失敗時仍保留原基準；未確認的 complete 不可在這裡清掉。
+    }
+    val state = dao.upload(gameId) ?: return
+    if (state.pendingSnapshot != null) return
+    dao.saveUpload(state.settled(linkingIds = state.linkingIds))
   }
 
   private fun transfer(entry: Entry, limit: Long) {
     var conflicts = 0
+    var progressed = false
     while (true) {
       var offset = api.offset(entry.hash, entry.size) ?: return
       check(offset == 0L || offset in 1 until entry.size) { "伺服器續傳位置異常" }
@@ -211,13 +255,17 @@ class Upload(private val library: Library, private val api: Api, private val doc
             stream.readFully(chunk)
             if (api.putBlob(entry.hash, chunk, offset, entry.size)) return
             offset += chunk.size
+            progressed = true
+            conflicts = uploadConflictRetriesAfterProgress(conflicts, true)
           } while (offset < entry.size)
         }
         error("伺服器未確認檔案上傳完成")
       } catch (e: ApiError) {
         val retryable = e.status == 409 &&
           (e.code == "upload_offset_mismatch" || e.code == "upload_in_progress")
-        if (!retryable || ++conflicts > MAX_UPLOAD_CONFLICT_RETRIES) throw e
+        val next = nextUploadConflictRetry(conflicts, progressed, retryable) ?: throw e
+        conflicts = next
+        progressed = false
         if (e.code == "upload_in_progress") {
           try {
             Thread.sleep(minOf(500L * conflicts, 2_000L))
@@ -230,3 +278,22 @@ class Upload(private val library: Library, private val api: Api, private val doc
     }
   }
 }
+
+internal fun missingLocalUploads(missingHashes: List<String>, blobs: Map<String, Entry>): List<Entry>? {
+  val missing = missingHashes.map { blobs[it] }
+  return if (missing.any { it == null }) null else missing.filterNotNull()
+}
+
+internal fun uploadConflictRetriesAfterProgress(conflicts: Int, progressed: Boolean) =
+  if (progressed) 0 else conflicts
+
+internal fun nextUploadConflictRetry(conflicts: Int, progressed: Boolean, retryable: Boolean): Int? {
+  if (!retryable) return null
+  val next = uploadConflictRetriesAfterProgress(conflicts, progressed) + 1
+  return next.takeIf { it <= MAX_UPLOAD_CONFLICT_RETRIES }
+}
+
+internal fun canPreviewRemote(review: Review) = review.latest != null
+
+internal fun isConfigSettled(confirmed: Int?, current: Int, base: String?) =
+  confirmed == current || (confirmed == null && base == null)

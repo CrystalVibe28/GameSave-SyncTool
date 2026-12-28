@@ -45,7 +45,7 @@ class DiagnosticsTest {
     assertEquals(
       setOf(
         "number", "configVersion", "hasRemoteVersion", "baseIsLatest", "openConflictCount", "hasMissingBlobs",
-        "pendingUpload", "pendingPublish", "targets", "boundTargets", "backups", "lastError"
+        "pendingUpload", "pendingPublish", "quotaPaused", "targets", "boundTargets", "backups", "lastError"
       ),
       data.keys().asSequence().toSet()
     )
@@ -54,6 +54,7 @@ class DiagnosticsTest {
     assertFalse(data.getBoolean("baseIsLatest"))
     assertTrue(data.getBoolean("pendingUpload"))
     assertTrue(data.getBoolean("pendingPublish"))
+    assertFalse(data.getBoolean("quotaPaused"))
     assertTrue(data.isNull("lastError"))
   }
 

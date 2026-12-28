@@ -7,15 +7,16 @@
 - 已確認決策：清單內建於自架 NAS 的 PostgreSQL 與 Go API server；由 NAS 管理者以本機指令匯入更新；使用者投稿一律預設 `pending`，由 NAS 管理員在本機審核（核准或駁回）。
 - 契約基準：OpenAPI `game-catalog` tag 與 `docs/game-catalog-server.md`（基準 commit `682124836e4cea2a513ec9519f057fd0b56cb021`，已隨 `t3/game-catalog-server` 合入 `master`）。
 - 種子與規則語義：`crates/savehub-core/src/catalog.rs` 與 `game-catalog.json`（基準 commit `565b1591eb44486ff31ed722f4fe1f5ec31df8c6`）。Android 內建備援種子放在 `client-android/app/src/main/assets/game-catalog.json`，與 server 種子逐位元組相同（SHA-256 `08f18debdc96cea9cc6afd87b19b0962bd79d5b0e8222edd0e41d13c85018180`）。
-- 本次只實作 Android 端；未合入或修改 server、Rust crate 或 Room schema。
+- 本文件涵蓋 Android 端自架遊戲清單實作；清單快取獨立存放在應用私有檔案，不依賴 Room schema 欄位。遊戲庫與清單套用頁共用同一個可持久讀寫的 SAF 選擇器，畫面會顯示授權結果。
 
 ## 2. 入口與畫面結構
 
-登入並在遊戲庫首頁（未處於中斷還原狀態）時，點選「我的遊戲」列右側的「遊戲清單」按鈕開啟全螢幕 Dialog。清單內分三個頁籤：
+登入並在遊戲庫首頁（未處於中斷還原狀態）時，點選「我的遊戲」列右側的「遊戲清單」按鈕開啟全螢幕 Dialog。頂部有四個篩選頁籤（原始碼已實作「依引擎建議」，驗收尚未執行）：
 
-1. **搜尋規則**：以名稱、別名、清單 ID（slug）或引擎搜尋，不分大小寫；排序採用與 Rust `Catalog::search` 相同的語義（完全相符 > 前綴 > 子字串 > 引擎相符），並可勾選只看含 `game_root` profile 的規則。搜尋範圍只有已核准內容，不會混入待審或已駁回投稿。
-2. **我的投稿**：以狀態篩選（全部／待審／已核准／已駁回）查看本人投稿、管理員備註或駁回原因，並支援分頁與檢視完整 JSON。
-3. **投稿新規則**：填寫 `CatalogGame` metadata 表單（也可在任一規則詳細頁按「以此規則為範本投稿新規則」帶入既有內容修改），先產生預覽再明確確認送出。
+1. **依引擎建議**：掃描已授權 SAF 遊戲庫內的引擎標記與 Winlator／mtool 結構以建議存檔路徑（完整規則見 [Android 客戶端計劃](../plan/03-platforms/client-android.md#依引擎建議路徑)）。遊戲庫選路引導的「依引擎自動建議存檔位置」按鈕會直接開到此頁（標題顯示「依引擎建議路徑」），既有目標的「指定位置」瀏覽器另有針對單一目標的建議區塊。
+2. **搜尋規則**：以名稱、別名、清單 ID（slug）或引擎搜尋，不分大小寫；排序採用與 Rust `Catalog::search` 相同的語義（完全相符 > 前綴 > 子字串 > 引擎相符），並可勾選只看含 `game_root` profile 的規則。搜尋範圍只有已核准內容，不會混入待審或已駁回投稿。
+3. **我的投稿**：以狀態篩選（全部／待審／已核准／已駁回）查看本人投稿、管理員備註或駁回原因，並支援分頁與檢視完整 JSON。
+4. **投稿新規則**：填寫 `CatalogGame` metadata 表單（也可在任一規則詳細頁按「以此規則為範本投稿新規則」帶入既有內容修改），先產生預覽再明確確認送出。
 
 ## 3. 清單來源、快取與舊伺服器相容
 
@@ -37,6 +38,7 @@
 5. **絕不轉送絕對路徑或檔案**：所有套用與投稿路徑都必須通過 `checkCatalogRelativePath`（拒絕開頭 `/`、反斜線、`..`、`.` 空片段、`~`、`$`、`%`、磁碟機路徑字元、`.savehub` 片段、控制字元等）。投稿只送 `CatalogGame` JSON metadata，不附任何檔案或本機 URI。
 6. **直接綁定根目錄保護**：若目標完整相對路徑為空（會直接綁定整個 SAF 遊戲庫根目錄），列為阻擋原因，不允許直接套用。
 7. **識別標記（markers）與唯讀統計**：預覽會在 IO 執行緒、且在主模型共用的 `operations` 鎖內唯讀檢查 marker 是否存在、目標路徑是否存在及類型（資料夾／檔案）是否相符，並估算符合 glob 的檔案數與大小（上限 5,000 個項目／2,000 個檔案／16 層深度；超過或遇 incomplete/virtual 項目會標示為部分估算）。不計算 hash、不修改任何檔案。缺少 marker 只顯示警示（對齊 Rust `preview_anchor`），不阻擋使用者確認非標準部署；但目標位置不存在、類型不符或有格式／重疊問題的目標必須修正或取消勾選才能確認。
+8. **與「依引擎建議」分頁的分工**：第 3 點的「其他 `base` 不自動對應」規範的是「搜尋規則」預覽套用時的錨點選擇；「依引擎建議」則實際掃描已授權 SAF 內現存的 Winlator `drive_c`／Windows 基底或 mtool 目錄結構提出相對位置。兩者都必須由使用者預覽確認，且不自動連結（`linked = false`）或開始同步；目標瀏覽器對「遊戲根目錄且篩選規則不一致」的建議另有阻擋綁定保護。
 
 ## 5. 套用安全保證、重複項與部分失敗
 
@@ -45,7 +47,7 @@
 - **預設排除 `.savehub/**` 與 Rust 一致**：Catalog 規則格式中的 `excludePatterns` 允許為 `[]`（內建種子皆為 `[]`），但 server 建立同步目標時只有省略該欄才會寫入預設排除 `[".savehub/**"]`，明確 POST／PUT 空陣列會清掉預設值。因此比照 Rust `1dde804` `with_savehub_exclude`，在 `planCatalogTargets` 產生計畫時即以 `withSavehubExclude` 補齊（保留原規則順序；若無不分 ASCII 大小寫同值的 `.savehub/**` 則附加於結尾），並在 `inspectCatalogTargets` 預覽統計、POST `create_target`、PUT `update_rules`（執行前雙重保險）與本機 Room DAO `Target` 寫入全部使用同一份補齊後清單，預覽畫面也直接顯示補齊後的排除規則。投稿用的 `CatalogGame` JSON 仍維持規則格式本身定義，不強行改寫 metadata。
 
 - **不靜默覆寫**：遠端遊戲上已存在的 `key` 會標為「重複項」，自動取消勾選且不可勾選，完全不會呼叫其 `PUT /sync-targets/{id}` 或修改其綁定。套用執行前仍會再即時拉取一次 `GET /games/{id}/sync-targets` 預檢；若途中遇到 `409` 也歸類為「重複略過」，不覆寫內容。
-- **同名遊戲不靜默合併**：預設選項為建立新遊戲，若帳號下已有同名遊戲會明確警示；使用者也可主動改選套用至某一款既有遊戲（只新增不存在的 `key`）。
+- **同名遊戲不靜默合併**：預設選項為建立新遊戲，若帳號下已有同名遊戲會明確警示；使用者也可主動改選套用至某一款既有遊戲（只新增不存在的 `key`）。已封存的遊戲不列入選項，同名時會提示須先解封；套用前也會重新確認未被封存。
 - **重疊保護**：與本機其他已綁定位置重疊（含大小寫與祖孫目錄關係）的目標會列為阻擋原因；勾選目標彼此之間也不允許重疊。
 - **絕不自動連結或觸發同步**：每個綁定都明確以 `PUT /sync-targets/{id}/binding` 傳送 `"linked": false`。改綁前與 `Library.bind` 一樣先執行 `library.reconcilePendingUpload(gameId)` 協調未完成的上傳重送。套用完成後只刷新遊戲快取，結果頁清楚引導使用者回遊戲頁執行既有「掃描存檔 → 比對進度」首次連結流程；若本機為空目標則提醒選擇採用遠端，避免清空遠端。
 - **部分失敗與不重刪回滾**：套用階段分成 `create_game`、`list_targets`、`create_target`、`update_rules`、`bind_target`。每個目標獨立歸類為：
@@ -84,12 +86,11 @@ docker compose -f deploy/compose.yaml exec -T savehub-api savehub-api catalog im
 | `client-android/app/src/main/assets/game-catalog.json` | 與 `565b159` 種子相同的內建備援 JSON |
 | `client-android/app/src/test/java/io/savehub/android/GameCatalogTest.kt` | 純 JVM 回歸測試原始碼（不依賴 Robolectric） |
 
-對既有檔案的接線保持最小：
+既有檔案的整合點：
 
-- `SaveHubModel.kt`：只新增一個 `internal suspend fun <T> catalogSession(...)` 方法（14 行），提供共用 `Api`（避免 refresh token 重複輪換）、`Library` 與 `applicationContext`，並沿用 `operations` Mutex 與 `dao.pending()` 還原鎖檢查；未改動 `Screen` 或任何既有方法。
-- `MainActivity.kt`：只在 `Games` 增加 `catalogOpen` 狀態、「遊戲清單」`TextButton` 與 `GameCatalogScreen` 呼叫（共 6 行）；未改動 `GameDetail`、設定、備份或復原畫面。
-- `build.gradle.kts`：只新增一行 `testImplementation("org.json:json:20240303")`（JUnit 4 已由 `master` 提供）。
-- 不修改 Room entity、migration 或資料庫版本。
+- `SaveHubModel.kt`：透過 `internal suspend fun <T> catalogSession(...)` 提供共用 `Api`（避免 refresh token 重複輪換）、`Library` 與 `applicationContext`，並沿用 `operations` Mutex 與 `dao.pending()` 還原鎖檢查。
+- `MainActivity.kt`：在 `Games` 畫面以 `catalogOpen` 狀態與「遊戲清單」`TextButton` 開啟 `GameCatalogScreen`。
+- `build.gradle.kts`：單元測試依賴 `org.json:json:20240303` 與 JUnit 4；清單快取不佔用 Room entity 或資料庫遷移。
 
 ## 8. 驗證狀態與後續測試指引（尚未執行）
 
