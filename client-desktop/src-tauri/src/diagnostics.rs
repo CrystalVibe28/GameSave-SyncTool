@@ -68,6 +68,7 @@ pub fn report(engine: &Engine, remote: &Mutex<Remote>, version: &str) -> Result<
             "baseSnapshotId": row.base_id,
             "conflictId": row.conflict_id,
             "restoredLocally": row.held.is_some(),
+            "awaitingStart": row.awaiting_start,
             "pendingUpload": row.pending.is_some(),
             "interruptedReplace": row.journal.is_some(),
             "boundTargets": store.paths(&game.id)?.len(),

@@ -211,6 +211,11 @@ pub fn classify(result: &savehub_core::Result<Status>) -> Outcome {
             writing: false,
             quota_paused: false,
         },
+        Ok(Status::AwaitingStart) => Outcome {
+            failed: false,
+            writing: false,
+            quota_paused: false,
+        },
         Ok(_) => Outcome {
             failed: false,
             writing: false,
@@ -1261,5 +1266,11 @@ mod tests {
         assert!(!should_enqueue_due_on_options_change(true, true));
         assert!(!should_enqueue_due_on_options_change(true, false));
         assert!(!should_enqueue_due_on_options_change(false, false));
+    }
+
+    #[test]
+    fn awaiting_start_is_not_a_failure_or_quota_pause() {
+        let outcome = classify(&Ok(Status::AwaitingStart));
+        assert!(!outcome.failed && !outcome.writing && !outcome.quota_paused);
     }
 }
