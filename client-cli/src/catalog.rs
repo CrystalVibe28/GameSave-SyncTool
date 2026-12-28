@@ -915,6 +915,14 @@ fn apply_confirmation_token(
 }
 
 fn read_submission_game(path: &Path) -> Result<CatalogGame, CliError> {
+    let preview_meta = fs::metadata(path)
+        .map_err(|e| CliError::general(format!("無法讀取投稿檔資訊 {}：{e}", path.display())))?;
+    if !preview_meta.is_file() {
+        return Err(CliError::usage(format!(
+            "投稿檔必須是一般檔案：{}",
+            path.display()
+        )));
+    }
     let file = File::open(path)
         .map_err(|e| CliError::general(format!("無法開啟投稿檔 {}：{e}", path.display())))?;
     let meta = file
