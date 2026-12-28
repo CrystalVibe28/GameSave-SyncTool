@@ -65,7 +65,7 @@
 ```json
 {
   "service": "savehub-api",
-  "version": "0.1.0",
+  "version": "0.0.1",
   "event": "blob_corruption",
   "severity": "critical",
   "timestamp": "2026-12-27T12:00:00Z",

@@ -73,8 +73,8 @@ tests/fixtures/rpgmaker-vxace-small/
 早期單一版本：
 
 ```text
-v0.1.0
-v0.2.0
+v0.0.1
+v0.0.2
 ```
 
 不分 server / client 各自版本，等 API 穩定後再拆。
