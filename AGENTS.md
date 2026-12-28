@@ -61,6 +61,7 @@
 - `t3/windows-signed-updater`：接續本機 `master` 手動交付流程，實作 Windows Tauri 選用簽章更新、單一版本對齊與發行維運文件。
 - `t3/rust-sync-restore-safety`：Rust core 的建立、完成與發布在回應遺失後沿用原請求確認結果，並新增歷史版本的單檔預覽與本機還原 API。
 - `fix/missing-blob-repair`：實作跨端最新版遺失 blob 的安全補傳、輪詢標記與手動提示。
+- `t3/android-archive-history-cache`：實作 Android Room v5／v6 無損遷移、遊戲封存與解封、按帳號與遊戲隔離的離線歷史摘要快取，以及本機備份保留數設定與釘選保護。
 - `feat/storage-quota`：實作 Phase 6 使用者儲存配額（獨立 migration、去重容量與並行預留控管、本機管理命令、OpenAPI 契約、回歸測試與維運文件）。
 - `t3/game-catalog-detection`：實作公共遊戲清單資料格式、平台存檔偵測、規則建議與使用者確認核心（不含自動綁定）。
 - `t3/android-single-file-restore`：在 Android 歷史快照中選擇單一 `(targetKey, path)`，只還原該檔到本機。

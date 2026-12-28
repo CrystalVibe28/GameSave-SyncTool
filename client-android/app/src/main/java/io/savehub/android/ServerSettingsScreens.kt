@@ -518,7 +518,7 @@ fun GameManagementScreen(
   settings: GameSettingsState
 ) {
   val expired = settings.sessionExpired || state.sessionExpired
-  val disabled = expired || state.busy != null
+  val disabled = expired || state.busy != null || game.isArchived
   val hasPendingUpload = settings.hasPendingUpload || (game.id in state.pendingUploadGameIds)
 
   var gameName by rememberSaveable(game.id, game.name) { mutableStateOf(game.name) }
