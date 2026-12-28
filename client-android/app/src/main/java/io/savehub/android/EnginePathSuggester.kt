@@ -37,6 +37,14 @@ private val WINLATOR_GAME_CONTAINER_DIRS = setOf(
   "downloads", "documents", "my documents", "rpg", "shared"
 )
 
+private val DRIVE_C_CORE_DIRS = setOf(
+  "windows", "program files", "program files (x86)", "programdata"
+)
+
+private val WINE_USER_PROFILE_MARKERS = setOf(
+  "documents", "my documents", "appdata", "saved games", "desktop", "downloads", "ntuser.dat"
+)
+
 private val WINDOWS_BASE_NAMES = setOf("documents", "user_profile", "app_data", "local_app_data")
 
 data class SafEntry(
@@ -433,6 +441,35 @@ private fun isWinlatorDriveCPath(path: String): Boolean {
   return parts.any { it == "drive_c" }
 }
 
+/**
+ * 只依已授權 SAF 根目錄內實際存在的目錄結構判定該根目錄是否本身即為映射後的 Winlator／Wine `drive_c`。
+ * 絕不假設所有 SAF 根目錄都是 `drive_c`，且只透過受上限與取消控制的 [CachedSafScanner] 唯讀檢查。
+ */
+private fun looksLikeAuthorizedDriveCRoot(
+  scanner: CachedSafScanner,
+  rootDirEntries: List<SafEntry>
+): Boolean {
+  val folds = rootDirEntries.map { catalogFold(it.name) }.toSet()
+  val hasUsers = "users" in folds
+  val hasCoreWinDir = folds.any { it in DRIVE_C_CORE_DIRS }
+  if (hasUsers && hasCoreWinDir) return true
+  if ("windows" in folds && folds.any { it in setOf("program files", "program files (x86)", "programdata") }) {
+    return true
+  }
+  if (!hasUsers) return false
+  val usersDir = rootDirEntries.singleOrNull { catalogFold(it.name) == "users" } ?: return false
+  val userDirs = scanner.listDir(usersDir.name)?.filter { it.directory }
+    ?.sortedBy { it.name.lowercase(Locale.ROOT) }
+    ?.take(MAX_WINE_USERS).orEmpty()
+  for (user in userDirs) {
+    val userChildren = scanner.listDir(joinCatalogPath(usersDir.name, user.name)) ?: continue
+    if (userChildren.any { catalogFold(it.name) in WINE_USER_PROFILE_MARKERS }) {
+      return true
+    }
+  }
+  return false
+}
+
 private fun folderNameOf(path: String, fallback: String): String {
   val last = path.trim('/').substringAfterLast('/', "")
   return last.ifEmpty { fallback }
@@ -481,7 +518,6 @@ fun suggestEnginePaths(
 
   fun registerDriveCRoot(driveCPath: String) {
     val clean = driveCPath.trim('/')
-    if (clean.isEmpty()) return
     discoveredDriveCRoots.add(clean)
     enqueueCandidate(CandidateDir(clean, depth = 0, fromMtoolOrGames = false, fromWinlatorDriveC = true))
     val usersOutcome = scanner.resolve(clean, "users")
@@ -496,7 +532,13 @@ fun suggestEnginePaths(
     }
   }
 
-  enqueueCandidate(CandidateDir("", 0, false))
+  val rootEntries = scanner.listDir("")
+  val rootDirEntries = rootEntries?.filter { it.directory }?.sortedBy { it.name.lowercase(Locale.ROOT) }.orEmpty()
+  if (rootEntries != null && looksLikeAuthorizedDriveCRoot(scanner, rootDirEntries)) {
+    registerDriveCRoot("")
+  } else {
+    enqueueCandidate(CandidateDir("", 0, false))
+  }
 
   while (queue.isNotEmpty()) {
     scanner.checkCancelled()
@@ -877,13 +919,14 @@ private fun collectAuthorizedWindowsPrefixes(
     if (found.directory) inspectDriveCUsers(found.fullSafPath)
   }
 
+  val rootIsDriveC = "" in discoveredDriveCRoots
   for (driveC in discoveredDriveCRoots) {
     inspectDriveCUsers(driveC)
   }
   inspectDriveC("")
   for (entry in rootEntries.filter { it.directory }) {
     val folded = catalogFold(entry.name)
-    if (folded in WINLATOR_SHARED_WRAPPER_DIRS && folded != "drive_c") {
+    if (folded in WINLATOR_SHARED_WRAPPER_DIRS && folded != "drive_c" && !(rootIsDriveC && folded == "users")) {
       if (seen.add(folded)) {
         prefixes.add(WindowsPrefix(entry.name, "已授權共享子目錄（${entry.name}）", true))
       }
