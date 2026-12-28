@@ -49,10 +49,10 @@
 
 ### 2.5 備份與還原
 
-> 註：NAS 備份實作與 `plan/05-production/deployment.md` 的備份／還原演練程序目前正由其他分支修正中，以下敘述刻意不綁定特定實作版本的指令先後順序、產物檔名、複製旗標或還原步驟編號，只列出與版本無關的不變量。
+> 註：NAS 備份與還原演練的完整步驟以現行 `deploy/backup.sh`、`plan/05-production/deployment.md` 與 `docs/nas-operator-guide.md` 為準；以下僅列出與 E2EE 評估相關的核心不變量。
 
-- **NAS 備份**：備份流程（`deploy/backup.sh`）會保存 PostgreSQL 資料庫匯出與 NAS blob 目錄副本，並依部署規劃將部署環境設定（含 `POSTGRES_PASSWORD`、使用 Tunnel 時的 `TUNNEL_TOKEN` 等設定值）納入備份範圍。備份的一致性仰賴「資料庫匯出所引用的 blob 在複製完成前不會被清理」，也就是受 blob 寬限期（`PURGE_GRACE_DAYS`，預設 7 天）保護；至於新舊備份如何置換、是否保留先前檔案，取決於當時生效的備份實作。
-- **Restore Drill**（以 `plan/05-production/deployment.md` 當時生效的版本為準）：版本無關的核心不變量是「在隔離環境還原環境設定、blob 目錄（含儲存區識別標記 `.savehub-storage`）與資料庫匯出，完成必要的 schema migration 與 `savehub-api verify --checksum` 完整性檢查後，再以真實 client 登入並下載 snapshot 驗證可用性」。在現行明文架構下，這整段驗證都由 server 與一般帳密登入 client 獨立完成，不需任何外部加密金鑰。
+- **NAS 備份**：`deploy/backup.sh` 會保存 PostgreSQL 資料庫匯出（`savehub.dump`）、NAS blob 目錄副本（`blobs/`，含 `.savehub-storage`）與部署環境設定（`env`，含 `POSTGRES_PASSWORD`、使用 Tunnel 時的 `TUNNEL_TOKEN` 等設定值）。備份一致性仰賴「資料庫匯出所引用的 blob 在複製完成前不會被清理」，即受 blob 寬限期（`PURGE_GRACE_DAYS`，預設 7 天）保護；新備份完整落盤後才原子置換舊項目。
+- **Restore Drill**（詳見 `plan/05-production/deployment.md`）：核心不變量是「在隔離環境還原環境設定、blob 目錄（含儲存區識別標記 `.savehub-storage`）與資料庫匯出，完成必要的 schema migration 與 `savehub-api verify --checksum` 完整性檢查後，再以真實 client 登入並下載 snapshot 驗證可用性」。在現行明文架構下，這整段驗證都由 server 與一般帳密登入 client 獨立完成，不需任何外部加密金鑰。
 - **本地備份**：還原遠端 snapshot 前會先備份本機同步目標（預設每款遊戲保留 5 份）。無論是 Rust 核心（`crates/savehub-core/src/backup_restore.rs`）或 Android（`client-android/.../Backups.kt`），本地備份目錄與本機 manifest（如明文 `manifest.json`、journal）目前都以明文保存在本機磁碟，只靠 SHA-256 檢查檔案未損壞，並以本機 SQLite／Room 記錄路徑與雜湊。
 
 ### 2.6 多端登入、裝置撤銷與密碼重設

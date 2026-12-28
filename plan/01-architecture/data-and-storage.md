@@ -49,19 +49,26 @@ target_bindings
 ## PostgreSQL 表
 
 ```text
-users
+schema_migrations        已套用的 migration 紀錄
+instance                 blob 儲存區 ID
+users                    含可選儲存配額 quota_bytes（0014）
 devices
 sessions
-games            含保留設定、config_version、latest_snapshot_id
+games                    含保留設定、config_version、latest_snapshot_id、archived_at（0010）
 sync_targets
-target_bindings
-snapshots
+target_bindings          含 revision（0002）
+snapshots                含 note（0010）
 snapshot_files
+unchanged_operations     內容與最新版相同的操作去重紀錄（0003）
 blobs
-blob_deletions   磁碟上可能有檔案、但 blobs 沒有對應列的待回收項目
+blob_deletions           磁碟上可能有檔案、但 blobs 沒有對應列的待回收項目（0004）
 conflicts
-instance         blob 儲存區 ID
+game_catalog_state       自架遊戲規則清單的全域 revision 與種子版本（0012）
+game_catalog_entries     已核准的遊戲規則清單（0012）
+game_catalog_submissions 使用者投稿與審核紀錄（0012）
 ```
+
+另有 `NOTIFY` 觸發器掛載於 `games`、`sync_targets`、`target_bindings`、`conflicts`、`snapshots` 與 `sessions`（`0016`），供 WebSocket 即時通知（ADR-019）在 commit 後推送變更提示。
 
 ## Storage
 
