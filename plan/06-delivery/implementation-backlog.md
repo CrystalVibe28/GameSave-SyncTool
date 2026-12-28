@@ -102,5 +102,5 @@
 - 定期完整性巡檢、NAS 通知與指標（程式碼已合入 `master`：`integrity.go`、`alerts.go`、`metrics.go`；沿用 Milestone 1 `verify` 與儲存區檢查）；待驗收見「NAS 巡檢與告警 Tests」。
 - 使用者儲存配額（程式碼已合入 `master`：`migrations/0014_storage_quota.sql`、server `quota.go`、本機管理指令與三端顯示／暫停）；待驗收見「Server Tests」配額項目與 Windows／Linux／Android 既有 `quota_exceeded` 項目。
 - E2EE 僅評估（`docs/e2ee-evaluation.md`）：不含加密實作、金鑰交換或加密傳輸驗收；跨端邊界見「跨端案例」E2EE 條目。
-- 手動封裝與選用更新（程式碼已合入 `master`：`.forgejo/workflows/package.yml`、`client-desktop/src-tauri/src/updater.rs`、`.forgejo/scripts/windows-updater.mjs`）；待驗收見「封裝與發行驗收」與「Linux Daemon Tests」封裝項目，須在 runner／Windows 主機實建。
+- 封裝與更新管線（程式碼與設定已合入 `master`，不代表已在 runner 實建或已發布）：GitHub Actions `.github/workflows/ci.yml`、`desktop.yml`、`android.yml` 於 PR 與推送 `master` 做測試與建置（NSIS、debug APK 等 GitHub Actions artifacts，不建 Release）；`release.yml` 於 `v*` tag 發布 GitHub Release（手動觸發只演練），產物含無 Authenticode 的 NSIS 與 debug 簽章 APK，不含 `.sig`／`latest.json`。Forgejo `.forgejo/workflows/package.yml` 僅手動產生站內 artifact；Windows 選用簽章更新（`client-desktop/src-tauri/src/updater.rs`、`.forgejo/scripts/windows-updater.mjs`）只在 Forgejo `package.yml` 或本機手動建置且預設停用。待驗收見「封裝與發行驗收」與「Linux Daemon Tests」封裝項目。
 - 規劃追蹤：Android 依引擎建議存檔路徑（後期方向，見 [Android 客戶端計劃](../03-platforms/client-android.md)「後期」；驗收準則見「Android Tests」，未以完成項目計入）。
