@@ -16,7 +16,7 @@ use crate::detection::{
     ExistingBinding, GameSuggestion, Measurement, bindability_error, local_existing_bindings, measure_target,
     overlaps_with_existing, paths_overlap,
 };
-use crate::engine::Engine;
+use crate::engine::{Engine, LockedGame};
 use crate::hashing::hash_bytes;
 use crate::scanner::Kind;
 use crate::{Error, Result};
@@ -271,6 +271,8 @@ impl ConfirmedPlan {
     /// 在使用者按下「確認套用」後由呼叫端（背景執行緒）呼叫。
     ///
     /// - `existing_game_id` 為 `None` 時建立新遊戲；為 `Some` 時加入既有遊戲（不可有同名 key）。
+    /// - 全程持有 `Engine` 的執行鎖（對應 `Engine::pause()`），且在每遊戲互斥鎖內完成既有遊戲預檢與目標綁定，
+    ///   避免與更新重啟或背景自動同步競態，也不會巢狀取鎖。
     /// - 建立目標後立刻更新 include / exclude 再綁定，避免把預設 `**/*` 留在本機設定。
     /// - 所有綁定保持 server 預設 `linked = false`，之後必須走既有首次連結流程。
     /// - 整款遊戲（含既有目標）進入 `Status::AwaitingStart`，套用途中與之後的背景同步都不會傳輸；
@@ -280,155 +282,139 @@ impl ConfirmedPlan {
         engine: &Engine,
         existing_game_id: Option<&str>,
     ) -> std::result::Result<ApplyReport, ApplyError> {
+        let session = engine.begin_apply();
         let pending_keys = || self.targets.iter().map(|target| target.key.clone()).collect::<Vec<_>>();
-        let local_existing = match local_existing_bindings(&engine.store) {
-            Ok(bindings) => bindings,
-            Err(error) => return Err(ApplyError::preflight(None, pending_keys(), ApplyStage::Validate, error)),
-        };
-        if let Err(error) = self.verify().and_then(|_| validate_plan_inputs(&self.game_name, &self.targets, &local_existing)) {
-            return Err(ApplyError::preflight(
-                existing_game_id.map(str::to_string),
-                pending_keys(),
-                ApplyStage::Validate,
-                error,
-            ));
-        }
+        let apply_targets = |locked: &LockedGame<'_>, game_id: String, created_game: bool| {
+            let mut created_target_ids = Vec::new();
+            let mut applied = Vec::new();
+            for (index, target) in self.targets.iter().enumerate() {
+                let path_text = target.local_path.to_str().unwrap_or_default();
+                // 新遊戲在有任何目標之前就先等待；之後不論成敗都只有使用者能開始首次同步
+                let ready = if created_game {
+                    locked.set_awaiting_start()
+                } else {
+                    Ok(())
+                };
+                let created = match ready.and_then(|()| engine.api.create_target(&game_id, &target.key, target.kind)) {
+                    Ok(created) => created,
+                    Err(error) => {
+                        return Err(ApplyError::target_failure(
+                            game_id,
+                            created_game,
+                            applied,
+                            created_target_ids,
+                            &self.targets,
+                            index,
+                            target,
+                            None,
+                            ApplyStage::CreateTarget,
+                            error,
+                        ));
+                    }
+                };
+                created_target_ids.push(created.id.clone());
 
-        let mut created_target_ids = Vec::new();
-        if let Some(game_id) = existing_game_id {
-            // Engine::configure 會拒絕有未解決衝突、未確認上傳或中斷 journal 的設定變更；
-            // 在建立任何遠端目標前先檢查，避免建立一堆無法綁定的遠端目標。
-            match engine.store.game(game_id) {
-                Ok(state)
-                    if state.conflict_id.is_some()
-                        || state.pending.is_some()
-                        || state.journal.is_some() =>
-                {
-                    return Err(ApplyError::preflight(
-                        Some(game_id.to_string()),
-                        pending_keys(),
-                        ApplyStage::Validate,
-                        Error::Invalid("既有遊戲有未解決衝突、未確認上傳或待復原狀態，請先處理後再套用建議".into()),
-                    ));
-                }
-                Ok(_) => {}
-                Err(error) => {
-                    return Err(ApplyError::preflight(
-                        Some(game_id.to_string()),
-                        pending_keys(),
-                        ApplyStage::Validate,
+                // 雙重保險：即使未來有其他內部路徑建立 ConfirmedPlan，也不把空排除清單寫到 server。
+                let exclude_patterns = with_savehub_exclude(&target.exclude_patterns);
+                // 既有遊戲在第一個目標建立成功時開始等待；目標還沒綁定，在此之前的同步不會包含它。
+                // 建立前就失敗時什麼都沒改變，不可讓既有遊戲停止同步
+                let waiting = locked.set_awaiting_start();
+                let configured: SyncTarget = match waiting.and_then(|()| {
+                    engine
+                        .api
+                        .update_target(&created.id, &target.include_patterns, &exclude_patterns)
+                }) {
+                    Ok(configured) => configured,
+                    Err(error) => {
+                        return Err(ApplyError::target_failure(
+                            game_id,
+                            created_game,
+                            applied,
+                            created_target_ids,
+                            &self.targets,
+                            index,
+                            target,
+                            Some(created.id),
+                            ApplyStage::UpdateRules,
+                            error,
+                        ));
+                    }
+                };
+
+                if let Err(error) = locked.bind_awaiting_start(&configured, path_text) {
+                    return Err(ApplyError::target_failure(
+                        game_id,
+                        created_game,
+                        applied,
+                        created_target_ids,
+                        &self.targets,
+                        index,
+                        target,
+                        Some(configured.id),
+                        ApplyStage::BindTarget,
                         error,
                     ));
                 }
+
+                applied.push(AppliedTarget {
+                    target_id: configured.id,
+                    key: target.key.clone(),
+                    local_path: target.local_path.clone(),
+                });
             }
 
-            let remote_targets = match engine.api.targets(game_id) {
-                Ok(targets) => targets,
-                Err(error) => {
-                    return Err(ApplyError::preflight(
+            Ok(ApplyReport {
+                game_id,
+                created_game,
+                applied,
+                requires_first_link_confirmation: true,
+            })
+        };
+
+        if let Some(game_id) = existing_game_id {
+            return session.with_game(game_id, |locked| {
+                let local_existing = local_existing_bindings(&engine.store).map_err(|error| {
+                    ApplyError::preflight(Some(game_id.to_string()), pending_keys(), ApplyStage::Validate, error)
+                })?;
+                self.verify()
+                    .and_then(|_| validate_plan_inputs(&self.game_name, &self.targets, &local_existing))
+                    .map_err(|error| {
+                        ApplyError::preflight(Some(game_id.to_string()), pending_keys(), ApplyStage::Validate, error)
+                    })?;
+                locked.check_existing_for_apply().map_err(|error| {
+                    ApplyError::preflight(Some(game_id.to_string()), pending_keys(), ApplyStage::Validate, error)
+                })?;
+                let remote_targets = engine.api.targets(game_id).map_err(|error| {
+                    ApplyError::preflight(
                         Some(game_id.to_string()),
                         pending_keys(),
                         ApplyStage::ListExistingTargets,
                         error,
-                    ));
-                }
-            };
-            ensure_keys_available(&self.targets, &remote_targets).map_err(|error| {
-                ApplyError::preflight(Some(game_id.to_string()), pending_keys(), ApplyStage::Validate, error)
-            })?;
-        }
-
-        let (game_id, created_game) = match existing_game_id {
-            Some(game_id) => (game_id.to_string(), false),
-            None => match engine.api.create_game(&self.game_name) {
-                Ok(game) => (game.id, true),
-                Err(error) => return Err(ApplyError::preflight(None, pending_keys(), ApplyStage::CreateGame, error)),
-            },
-        };
-
-        let mut applied = Vec::new();
-        for (index, target) in self.targets.iter().enumerate() {
-            let path_text = target.local_path.to_str().unwrap_or_default();
-            // 新遊戲在有任何目標之前就先等待；之後不論成敗都只有使用者能開始首次同步
-            let ready = if created_game {
-                engine.store.set_awaiting_start(&game_id, true)
-            } else {
-                Ok(())
-            };
-            let created = match ready.and_then(|()| engine.api.create_target(&game_id, &target.key, target.kind)) {
-                Ok(created) => created,
-                Err(error) => {
-                    return Err(ApplyError::target_failure(
-                        game_id,
-                        created_game,
-                        applied,
-                        created_target_ids,
-                        &self.targets,
-                        index,
-                        target,
-                        None,
-                        ApplyStage::CreateTarget,
-                        error,
-                    ));
-                }
-            };
-            created_target_ids.push(created.id.clone());
-
-            // 雙重保險：即使未來有其他內部路徑建立 ConfirmedPlan，也不把空排除清單寫到 server。
-            let exclude_patterns = with_savehub_exclude(&target.exclude_patterns);
-            // 既有遊戲在第一個目標建立成功時開始等待；目標還沒綁定，在此之前的同步不會包含它。
-            // 建立前就失敗時什麼都沒改變，不可讓既有遊戲停止同步
-            let waiting = engine.store.set_awaiting_start(&game_id, true);
-            let configured: SyncTarget = match waiting.and_then(|()| {
-                engine
-                    .api
-                    .update_target(&created.id, &target.include_patterns, &exclude_patterns)
-            }) {
-                Ok(configured) => configured,
-                Err(error) => {
-                    return Err(ApplyError::target_failure(
-                        game_id,
-                        created_game,
-                        applied,
-                        created_target_ids,
-                        &self.targets,
-                        index,
-                        target,
-                        Some(created.id),
-                        ApplyStage::UpdateRules,
-                        error,
-                    ));
-                }
-            };
-
-            if let Err(error) = engine.bind_awaiting_start(&game_id, &configured, path_text) {
-                return Err(ApplyError::target_failure(
-                    game_id,
-                    created_game,
-                    applied,
-                    created_target_ids,
-                    &self.targets,
-                    index,
-                    target,
-                    Some(configured.id),
-                    ApplyStage::BindTarget,
-                    error,
-                ));
-            }
-
-            applied.push(AppliedTarget {
-                target_id: configured.id,
-                key: target.key.clone(),
-                local_path: target.local_path.clone(),
+                    )
+                })?;
+                ensure_keys_available(&self.targets, &remote_targets).map_err(|error| {
+                    ApplyError::preflight(Some(game_id.to_string()), pending_keys(), ApplyStage::Validate, error)
+                })?;
+                apply_targets(locked, game_id.to_string(), false)
             });
         }
 
-        Ok(ApplyReport {
-            game_id,
-            created_game,
-            applied,
-            requires_first_link_confirmation: true,
-        })
+        let local_existing = match local_existing_bindings(&engine.store) {
+            Ok(bindings) => bindings,
+            Err(error) => return Err(ApplyError::preflight(None, pending_keys(), ApplyStage::Validate, error)),
+        };
+        if let Err(error) = self
+            .verify()
+            .and_then(|_| validate_plan_inputs(&self.game_name, &self.targets, &local_existing))
+        {
+            return Err(ApplyError::preflight(None, pending_keys(), ApplyStage::Validate, error));
+        }
+
+        let game_id = match engine.api.create_game(&self.game_name) {
+            Ok(game) => game.id,
+            Err(error) => return Err(ApplyError::preflight(None, pending_keys(), ApplyStage::CreateGame, error)),
+        };
+        session.with_game(&game_id, |locked| apply_targets(locked, game_id.clone(), true))
     }
 }
 
@@ -736,6 +722,67 @@ mod tests {
         assert!(error.applied.is_empty());
         assert!(error.created_target_ids.is_empty());
         assert!(!engine.store.game("game-1").unwrap().awaiting_start, "什麼都沒改變時不可停止既有同步");
+    }
+
+    #[test]
+    fn apply_preflight_blocks_held_game_and_respects_pause_lock() {
+        struct NoTokens;
+        impl crate::api::TokenStore for NoTokens {
+            fn load(&self) -> Option<String> {
+                None
+            }
+            fn save(&self, _token: Option<&str>) -> std::result::Result<(), String> {
+                Ok(())
+            }
+        }
+
+        let temp = tempfile::tempdir().unwrap();
+        let local = temp.path().join("local-save");
+        std::fs::create_dir_all(&local).unwrap();
+        let store = crate::store::Store::open(&temp.path().join("client.db")).unwrap();
+        let api = crate::api::Api::new("https://127.0.0.1:1".into(), Box::new(NoTokens));
+        let engine = Engine::new(store, api, Box::new(|| {}));
+        let held_files = crate::manifest::Files::new();
+        engine.store.set_held("game-held", Some(&held_files)).unwrap();
+
+        let plan = ConfirmationDraft {
+            catalog_id: "custom".into(),
+            catalog_revision: 1,
+            game_name: "既有遊戲".into(),
+            targets: vec![DraftTarget {
+                key: "save".into(),
+                kind: Kind::Directory,
+                local_path: local,
+                include_patterns: vec!["**/*".into()],
+                exclude_patterns: vec![],
+                selected: true,
+            }],
+        }
+        .confirm(&[])
+        .unwrap();
+
+        let error = plan.apply(&engine, Some("game-held")).unwrap_err();
+        assert_eq!(error.stage, ApplyStage::Validate);
+        assert!(error.applied.is_empty());
+        assert!(!engine.store.game("game-held").unwrap().awaiting_start);
+
+        let paused = engine.pause().expect("沒有操作時可以暫停");
+        let finished = std::sync::atomic::AtomicBool::new(false);
+        std::thread::scope(|s| {
+            let job = s.spawn(|| {
+                let res = plan.apply(&engine, Some("game-held"));
+                finished.store(true, std::sync::atomic::Ordering::SeqCst);
+                res
+            });
+            std::thread::sleep(std::time::Duration::from_millis(80));
+            assert!(
+                !finished.load(std::sync::atomic::Ordering::SeqCst),
+                "引擎暫停期間不可進入 apply"
+            );
+            drop(paused);
+            assert_eq!(job.join().unwrap().unwrap_err().stage, ApplyStage::Validate);
+        });
+        assert!(engine.pause().is_some(), "apply 結束後必須釋放執行鎖");
     }
 
     #[test]

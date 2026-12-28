@@ -1792,15 +1792,6 @@ impl Engine {
         self.configure(game_id, || self.bind_locked(game_id, target, path))
     }
 
-    /// 供套用清單規則使用：綁定後等使用者明確開始才同步，不會只上傳先綁定好的部分目標。
-    /// 在同一個鎖內重新設下旗標，套用途中有人先開始了同步時，之後才綁定的目標仍要再等一次。
-    pub(crate) fn bind_awaiting_start(&self, game_id: &str, target: &SyncTarget, path: &str) -> Result<()> {
-        self.configure(game_id, || {
-            self.store.set_awaiting_start(game_id, true)?;
-            self.bind_locked(game_id, target, path)
-        })
-    }
-
     fn bind_locked(&self, game_id: &str, target: &SyncTarget, path: &str) -> Result<()> {
         self.check_path(&target.id, target.kind, path)?;
         // 先更新 server；中斷時兩邊路徑不同，會要求重新選擇而不會誤同步
