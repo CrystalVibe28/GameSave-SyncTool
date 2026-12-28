@@ -104,6 +104,46 @@ class SafProviderTest {
     }
   }
 
+  @Test
+  fun engineSuggesterReadsAuthorizedSafReadOnlyWithoutWriting() {
+    app.contentResolver.releasePersistableUriPermission(treeUri, Intent.FLAG_GRANT_WRITE_URI_PERMISSION)
+    grant(write = false)
+    val documents = Documents(app.contentResolver, treeUri)
+    assertEquals(RootAccess.READ_ONLY, documents.accessState())
+    val tree = FakeDocumentsProvider.tree
+    val mvDir = tree.add(FakeDocumentsProvider.ROOT_ID, "MyMV", true)
+    val wwwDir = tree.add(mvDir.id, "www", true)
+    val jsDir = tree.add(wwwDir.id, "js", true)
+    tree.add(jsDir.id, "rpg_core.js", false, bytes = "// mv".toByteArray())
+    val saveDir = tree.add(wwwDir.id, "save", true)
+    tree.add(saveDir.id, "file1.rpgsave", false, bytes = "save-data".toByteArray())
+    val beforeChildren = tree.children(saveDir.id).map { it.name }
+
+    val builtin = loadBuiltinCatalog(app)
+    val reader = DocumentsSafDirectoryReader(documents)
+    val report = suggestEnginePaths(reader, builtin.games, CatalogOrigin.BUILTIN, builtin.revision)
+
+    val mv = report.suggestions.single { it.game.id == "rpg-maker-mv" }
+    assertEquals(SuggestionConfidence.HIGH, mv.confidence)
+    assertEquals("MyMV/www/save", mv.targets.single().fullSafPath)
+    assertEquals(1, mv.targets.single().matchedFiles)
+    assertEquals("唯讀建議掃描不可建立或修改任何檔案", beforeChildren, tree.children(saveDir.id).map { it.name })
+  }
+
+  @Test
+  fun engineSuggesterRefusesRevokedSafPermission() {
+    app.contentResolver.releasePersistableUriPermission(
+      treeUri,
+      Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_WRITE_URI_PERMISSION
+    )
+    try {
+      DocumentsSafDirectoryReader(Documents(app.contentResolver, treeUri))
+      fail("授權失效時不得探查目錄")
+    } catch (e: IllegalStateException) {
+      assertTrue(e.message!!.contains("讀取權限已失效"))
+    }
+  }
+
   private fun assertScanStops(fragment: String) {
     try {
       Scanner(Documents(app.contentResolver, treeUri)).scan(listOf(directoryTarget()), listOf(directoryBinding()))
