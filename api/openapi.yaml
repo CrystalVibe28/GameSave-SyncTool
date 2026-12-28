@@ -3470,7 +3470,7 @@ components:
             - native
             - proton
           default: native
-          description: `proton` 時必須 `base=proton_user`、`platforms=["linux"]` 且遊戲帶有 `steamAppId`；`native` 不可使用 `proton_user`
+          description: '`proton` 時必須 `base=proton_user`、`platforms=["linux"]` 且遊戲帶有 `steamAppId`；`native` 不可使用 `proton_user`'
         base:
           type: string
           enum:
