@@ -1406,6 +1406,12 @@ fn sync_single_game(
     } else if matches!(intent, SyncIntent::Upload { from_held: true, .. })
         && ctx.engine.store.game(&game.id)?.held.is_some()
     {
+        if ctx.engine.store.game(&game.id)?.awaiting_start {
+            return Err(CliError::action_required(format!(
+                "遊戲「{}」正在等待開始首次同步，不會上傳還原版本。請先執行 `savehub sync {}` 檢視預覽，再以 `--start-token <TOKEN>` 明確開始。",
+                game.name, game.id
+            )));
+        }
         (ctx.engine.upload_held(&game.id)?, false)
     } else {
         (ctx.engine.sync_repair(&game.id)?, false)
