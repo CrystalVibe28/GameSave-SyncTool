@@ -78,6 +78,8 @@ savehub publish "Hollow Knight" <SNAPSHOT_ID>
 savehub pin <SNAPSHOT_ID> [--unpin]
 savehub note <SNAPSHOT_ID> "通關前" ; savehub note <SNAPSHOT_ID> --clear
 savehub export "Hollow Knight" [--snapshot <SNAPSHOT_ID>] --output ~/hollow-knight.zip
+savehub diagnostics                              # 只預覽，不寫檔
+savehub diagnostics --output ~/savehub-diagnostics.json --confirm
 
 # 衝突處理（顯示雙方最後存檔時間、上傳時間、裝置名稱並高亮伺服器最新版）
 savehub conflict list ["Hollow Knight"]
@@ -109,6 +111,14 @@ savehub watch ["Hollow Knight"...] [--interval 5] [--debounce 10] [--poll 60] [-
 - **單檔還原**：`restore --path` 只換掉一個檔案，流程與整版還原相同：先列出差異並確認，以核心的預覽權杖核對內容沒有變動，備份後才替換，之後進入 Held。不支援本機備份來源，也不可搭配 `--publish`。檔案已與本機相同時不做任何事。
 
 連到不支援備註、封存或匯出的舊版伺服器時，會提示更新伺服器；其他功能照常。
+
+## 診斷匯出
+
+`savehub diagnostics` 只讀本機狀態，整理去識別報告。第一次執行只把全部內容印出，不建立檔案。確認後須同時加上 `--output <檔案.json> --confirm` 才會寫入。`--yes` 不會代替這次同意。未登入、離線或舊資料目錄仍可匯出；過程不連線、不同步、不上傳。
+
+報告只含白名單欄位：`schema`、`version`、`platform`、`arch`、`loggedIn`、`tokenStore`、遊戲與綁定／備份統計，以及每款遊戲的序號、本機狀態、自動同步、保留份數、設定版本與是否有 base／衝突／Held／等待首次同步／待完成上傳或發布／中斷替換。遊戲以排序後的清單序號表示。不含帳號、裝置、遊戲名稱、任何識別碼、伺服器網址、絕對路徑、原始錯誤、權杖或存檔內容。
+
+寫檔時絕不覆寫既有檔案，拒絕目的地或所在目錄為符號連結，也不寫進已綁定的存檔位置。先寫入同目錄暫存檔並以不覆寫方式完成，失敗不留下半成品；新檔權限為 `0600`。`--json` 時預覽與寫入結果都包在 `written` 與 `diagnostics`。`savehubd` 執行期間須先停止，因為本命令需要獨占資料目錄。
 
 ## JSON 輸出
 
