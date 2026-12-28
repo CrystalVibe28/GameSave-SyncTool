@@ -8,9 +8,10 @@ SaveHub 是個人自架的遊戲存檔同步管理系統，目標是讓使用者
 - `server/`：Go API server。
 - `crates/savehub-core/`：Rust 共用 client core。
 - [`client-cli/`](client-cli/README.md)：Linux CLI `savehub` 與常駐同步 `savehubd`。
-- `client-desktop/`：Windows/Tauri client。
-- [`client-android/`](client-android/README.md)：Android/Kotlin 客戶端，支援手動同步、歷史還原與本機備份。
+- [`client-desktop/`](client-desktop/README.md)：Windows/Tauri 桌面客戶端，支援自動同步、衝突處理、歷史還原、版本管理與選用簽章更新。
+- [`client-android/`](client-android/README.md)：Android/Kotlin 客戶端，支援手動同步、選用背景同步、版本管理、本機備份、伺服器設定與自架遊戲清單。
 - `deploy/`：Docker Compose 與 Caddy。
+- [`docs/`](docs/README.md)：維運指南、實作文件與發行／CI 維護說明。
 - `plan/`：產品、架構、平台與交付計劃。
 
 ## 本機檢查

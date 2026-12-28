@@ -22,8 +22,8 @@
 - `api/`：OpenAPI 契約，server 與 client 共用。
 - `server/`：Go API server。
 - `crates/`：Rust 共用 client core。
-- `client-cli/`：Rust CLI。
-- `client-desktop/`：Windows/Tauri client 規劃入口。
+- `client-cli/`：Linux Rust CLI（`savehub`）與常駐同步（`savehubd`）。
+- `client-desktop/`：Windows/Tauri 桌面客戶端。
 - `client-android/`：Kotlin、Jetpack Compose 與 Room 的 Android 客戶端。
 - `deploy/`：Docker Compose、Caddy 與部署設定。
 - `docs/`：實作文件；產品與架構計劃放在 `plan/`。
