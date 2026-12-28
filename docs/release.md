@@ -17,7 +17,7 @@
 
 Release 附上未做 Authenticode 簽章的 Windows 安裝檔、debug 簽章的 Android APK、Linux CLI 壓縮檔與 server 執行檔，不推送容器映像，也不產生 Windows 簽章更新檔。
 
-Android 的 `applicationId` 固定為 `io.savehub.android`，未自訂 `signingConfigs`，各建置環境使用自己的 debug keystore 簽章：只要簽章相同且 `versionCode` 可相容升級，即可直接覆蓋安裝，不需解除安裝；只有不同 runner 或本機的 debug keystore 不一致（或版本不相容）時才無法直接覆蓋。解除安裝會一併刪除 app 私有資料、設定、已持久化的 SAF 授權、Room 內未完成的上傳／還原紀錄，以及存放於 app 內的本機備份，可能造成資料遺失與中斷後無法復原。非必要不要解除安裝；確需移除前，必須先確認重要存檔已同步到伺服器或複製到 app 私有目錄外的安全位置，並確認沒有未完成的上傳／還原操作。自動發行說明範本（`.github/scripts/release-notes.sh`）若含固定「先解除安裝」提示，仍以本節原則為準。
+Android 的 `applicationId` 固定為 `io.savehub.android`，未自訂 `signingConfigs`，各建置環境使用自己的 debug keystore 簽章：只要簽章相同且 `versionCode` 可相容升級，即可直接覆蓋安裝，不需解除安裝；只有不同 runner 或本機的 debug keystore 不一致（或版本不相容）時才無法直接覆蓋。解除安裝會一併刪除 app 私有資料、設定、已持久化的 SAF 授權、Room 內未完成的上傳／還原紀錄，以及存放於 app 內的本機備份，可能造成資料遺失與中斷後無法復原。非必要不要解除安裝；確需移除前，必須先確認重要存檔已同步到伺服器或複製到 app 私有目錄外的安全位置，並確認沒有未完成的上傳／還原操作。
 
 以下各節是本機與 Forgejo 手動封裝的說明。
 
