@@ -104,3 +104,18 @@
 - E2EE 僅評估（`docs/e2ee-evaluation.md`）：不含加密實作、金鑰交換或加密傳輸驗收；跨端邊界見「跨端案例」E2EE 條目。
 - 封裝與更新管線（程式碼與設定已合入 `master`，不代表已在 runner 實建或已發布）：GitHub Actions `.github/workflows/ci.yml`、`desktop.yml`、`android.yml` 於 PR 與推送 `master` 做測試與建置（NSIS、debug APK 等 GitHub Actions artifacts，不建 Release）；`release.yml` 於 `v*` tag 發布 GitHub Release（手動觸發只演練），產物含無 Authenticode 的 NSIS 與 debug 簽章 APK，不含 `.sig`／`latest.json`。Forgejo `.forgejo/workflows/package.yml` 僅手動產生站內 artifact；Windows 選用簽章更新（`client-desktop/src-tauri/src/updater.rs`、`.forgejo/scripts/windows-updater.mjs`）只在 Forgejo `package.yml` 或本機手動建置且預設停用。待驗收見「封裝與發行驗收」與「Linux Daemon Tests」封裝項目。
 - Android 依引擎建議存檔路徑（原始碼已實作：`EnginePathSuggester.kt`、`GameCatalogScreen.kt`、`SavePathGuide.kt`；介面見 [Android 客戶端計劃](../03-platforms/client-android.md#依引擎建議路徑) 與 [Android 自架遊戲清單介面](../../docs/android-game-catalog.md)）：Winlator／mtool 結構與引擎標記比對、根目錄篩選保護與手動退路。驗收尚未執行，見「Android Tests」依引擎建議條目。
+
+## 存檔安全與操作體驗
+
+以下為[後續提案](save-safety.md)的建議順序。括號中的 P0-1 至 P0-6 沿用審查問題編號。每項完成時核對[同編號驗收案例](testing-acceptance.md#存檔安全與操作體驗)，並保留既有跨端回歸測試。
+
+- [ ] 01（P0）定義跨端狀態、來源版本、同步基準與重送規則，建立 Rust／Kotlin 共用的輸入與預期結果。
+- [ ] 02（P0-1）驗證檔案穩定性、暫存副本、覆寫前後內容及空間，處理檔案占用與退避。
+- [ ] 03（P0-2）處理遊玩開始／結束、離線接續、逾時與接管，分開預先下載和實際套用。
+- [ ] 04（P0-3、P0-4、P0-5）統一還原保留，區分固定本機版與釘選，加入 NAS 回退保護與還原演練。
+- [ ] 05（P0-6）隔離復原暫存檔，補齊中斷、退出、重新啟動及未完成復原的保護。
+- [ ] 06（P0）優先提供 Android 離線本機備份 ZIP 匯出、驗證與匯入，處理撤銷裝置後的備份找回。
+- [ ] 07（P0）Windows 備份移至本機應用程式資料目錄或自訂位置，支援舊資料遷移、索引重建及唯一副本保護。
+- [ ] 08（P1）簡化遊戲庫、首次設定、雙端選版、分級確認與通知。
+- [ ] 09（P1）優化事件過濾、雜湊快取、增量備份、資源上限與失敗重試。
+- [ ] 10（P1）完成跨端、安裝升級、中斷復原、效能與操作體驗的實機驗收，記錄限制和未通過項目。
