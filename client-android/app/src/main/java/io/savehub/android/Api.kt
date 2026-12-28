@@ -85,6 +85,7 @@ open class Api(private val store: SessionStore) {
     }
   }
 
+  // open 只供測試模擬伺服器回應。
   open fun json(method: String, path: String, body: JSONObject? = null): JSONObject =
     request(method, path, body?.toString()?.toByteArray()).checked().json()
 
