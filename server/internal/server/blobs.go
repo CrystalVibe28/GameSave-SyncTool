@@ -348,7 +348,12 @@ func (s *Server) putBlob(w http.ResponseWriter, r *request) error {
 	if !ok {
 		return fail(409, "upload_in_progress", "同一 blob 正在上傳")
 	}
-	defer unlock()
+	var quotaRes *quotaReservation
+	defer func() {
+		// 先放開 TryLock 再釋放記憶體預留，避免觀察到 inFlight=0 時部分檔仍被鎖住而無法回收。
+		unlock()
+		quotaRes.release()
+	}()
 	f, _, err := s.openBlob(r.Context(), k, true)
 	if err == nil {
 		f.Close()
@@ -370,14 +375,13 @@ func (s *Server) putBlob(w http.ResponseWriter, r *request) error {
 		return fail(503, "server_busy", "同時上傳數已滿，請稍後再試")
 	}
 
-	quotaRes, err := s.reserveBlobQuota(r.Context(), k, total)
+	quotaRes, err = s.reserveBlobQuota(r.Context(), k, total)
 	if err != nil {
 		if errors.Is(err, errQuotaExceeded) {
 			s.blobs.Discard(k)
 		}
 		return err
 	}
-	defer quotaRes.release()
 
 	uploadBody := &slowReader{
 		Reader: r.Body,
