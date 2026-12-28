@@ -1081,11 +1081,13 @@ func TestQuotaSnapshotPrecheckDoesNotDoubleCountInFlight(t *testing.T) {
 }
 
 func TestQuotaReleaseDoesNotDropNewerSameHashReservation(t *testing.T) {
-	u := &userQuotaState{inFlight: map[string]int64{}}
+	u := &userQuotaState{inFlight: map[string]int64{}, holders: map[string]*quotaReservation{}}
 	first := &quotaReservation{user: u, hash: "aa"}
 	u.inFlight["aa"] = 80
+	u.holders["aa"] = first
 	second := &quotaReservation{user: u, hash: "aa"}
 	u.inFlight["aa"] = 60
+	u.holders["aa"] = second
 
 	var nilRes *quotaReservation
 	nilRes.release()
