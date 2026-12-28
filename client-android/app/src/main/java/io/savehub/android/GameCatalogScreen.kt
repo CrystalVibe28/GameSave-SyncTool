@@ -413,7 +413,7 @@ private fun CatalogDetailPage(
   var profileId by remember { mutableStateOf((game.profiles.firstOrNull { it.base == "game_root" } ?: game.profiles.first()).id) }
   val profile = game.profiles.firstOrNull { it.id == profileId } ?: game.profiles.first()
 
-  var existingGames by remember { mutableStateOf(state.games.map { CatalogExistingGame(it.id, it.name) }) }
+  var existingGames by remember { mutableStateOf(state.games.map { CatalogExistingGame(it.id, it.name, it.isArchived) }) }
   var existingBindings by remember { mutableStateOf(emptyList<CatalogExistingBinding>()) }
   var refreshNonce by remember { mutableIntStateOf(0) }
 
@@ -421,7 +421,7 @@ private fun CatalogDetailPage(
     try {
       val pair = model.catalogSession { _, lib, _ ->
         runCatching { lib.refreshGames() }
-        val games = lib.dao.games().map { CatalogExistingGame(it.id, it.name) }
+        val games = lib.dao.games().map { CatalogExistingGame(it.id, it.name, it.isArchived) }
         val bindings = lib.dao.bindings().map { CatalogExistingBinding(it.targetId, it.relativePath, it.documentId) }
         Pair(games, bindings)
       }
@@ -748,8 +748,10 @@ private fun CatalogDetailPage(
             Text(if (showExistingPicker) "收合既有遊戲選單" else "改套用到既有遊戲（不修改既有目標）")
           }
           if (showExistingPicker || gameChoice is CatalogGameChoice.ExistingGame) {
-            if (existingGames.isEmpty()) CatalogHint("尚無既有遊戲。")
-            existingGames.take(100).forEach { g ->
+            val applicable = existingGames.filterNot { it.archived }
+            if (applicable.isEmpty()) CatalogHint("尚無可套用的既有遊戲。")
+            if (applicable.size < existingGames.size) CatalogHint("已封存的遊戲未列出，須先解封才能套用。")
+            applicable.take(100).forEach { g ->
               Row(verticalAlignment = Alignment.CenterVertically) {
                 RadioButton(
                   selected = (gameChoice as? CatalogGameChoice.ExistingGame)?.gameId == g.id,
@@ -761,7 +763,7 @@ private fun CatalogDetailPage(
                 )
               }
             }
-            if (existingGames.size > 100) CatalogHint("僅列出前 100 款；其餘遊戲請先從主畫面手動新增對應遊戲。")
+            if (applicable.size > 100) CatalogHint("僅列出前 100 款；其餘遊戲請先從主畫面手動新增對應遊戲。")
           }
           plan.gameWarnings.forEach { CatalogInfoBanner(it) }
         }

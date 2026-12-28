@@ -2,7 +2,7 @@ package io.savehub.android
 
 /** 以下型別與規劃函式皆為純 Kotlin，不存取網路或檔案系統，方便回歸測試與預覽共用。 */
 
-data class CatalogExistingGame(val id: String, val name: String)
+data class CatalogExistingGame(val id: String, val name: String, val archived: Boolean = false)
 data class CatalogExistingTarget(val id: String, val key: String, val directory: Boolean)
 data class CatalogExistingBinding(val targetId: String, val relativePath: String, val documentId: String)
 
@@ -164,6 +164,8 @@ fun CatalogPlan.withInspection(
   val gameWarnings = mutableListOf<String>()
   if (gameChoice is CatalogGameChoice.NewGame && sameName.isNotEmpty()) {
     gameWarnings.add("遊戲清單中已有同名遊戲（${sameName.joinToString("、") { it.name }}）。系統不會自動合併；若你按下確認，將另建一款新遊戲。若要套用到既有遊戲，請改選下方的既有遊戲選項。")
+    // 選單不列出封存的遊戲，但仍要提醒同名，避免誤建第二款。
+    if (sameName.any { it.archived }) gameWarnings.add("同名遊戲已封存，須先在遊戲頁解封才能套用到該遊戲。")
   }
   if (gameChoice is CatalogGameChoice.ExistingGame) {
     gameWarnings.add("將只新增尚未存在的目標代號到既有遊戲「$targetName」，不會修改任何既有目標，也不會改變其他裝置的設定。")

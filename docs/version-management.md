@@ -45,6 +45,8 @@
 5. `archivedAt` 有值且 `hasMissingBlobs` 為 true 時不可自動修復，也不得建立修復 snapshot（`createSnapshot` 會得到 `game_archived`）。顯示缺檔警告並提示使用者先解封，
    解封後再依一般修復流程按 hash 補傳 blob（不建立新 snapshot）。封存期間匯出或下載也可能發現損壞，使 `hasMissingBlobs` 變成 true。
 
+Android 的實作與限制見 [Android README](../client-android/README.md#遊戲封存與解封)。
+
 ### Rust core 與 Windows 桌面版
 
 ```rust

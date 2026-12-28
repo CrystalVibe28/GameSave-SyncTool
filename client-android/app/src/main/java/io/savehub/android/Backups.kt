@@ -244,7 +244,7 @@ class Backups(private val library: Library, private val documents: Documents, pr
 
   private fun cleanup() {
     stage.deleteRecursively()
-    for (old in dao.backups(gameId).drop(5)) {
+    for (old in backupsToPrune(dao.backups(gameId), library.backupLimit)) {
       if (File(copies, old.id).deleteRecursively()) dao.forgetBackup(old.id)
     }
   }

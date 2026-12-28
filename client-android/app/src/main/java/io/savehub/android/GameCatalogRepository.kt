@@ -408,16 +408,18 @@ fun executeCatalogApply(
   }
 
   val remoteTargets = try {
+    // 選取後可能被其他裝置封存，以剛讀到的狀態為準。
+    if (!createdGame) library.refreshGame(gameId).requireActive()
     fetchCatalogExistingTargets(api, gameId)
   } catch (ce: CancellationException) {
     throw ce
   } catch (e: Exception) {
     val msg = explainCatalogError(e)
-    for (t in selected) outcomeByKey[t.key] = CatalogApplyOutcome.NotRun(t.key, "因無法讀取遊戲既有目標而未執行")
+    for (t in selected) outcomeByKey[t.key] = CatalogApplyOutcome.NotRun(t.key, "因套用前檢查未通過而未執行")
     return CatalogApplyResult(
       gameId = gameId, gameName = gameName, createdGame = createdGame,
       outcomes = items.mapNotNull { outcomeByKey[it.key] },
-      gameError = "套用前無法讀取遊戲「$gameName」的既有同步目標：$msg（尚未建立任何目標）"
+      gameError = "無法套用到遊戲「$gameName」：$msg（尚未建立任何目標）"
     )
   }
 
@@ -485,7 +487,7 @@ fun executeCatalogApply(
     } catch (ce: CancellationException) {
       throw ce
     } catch (e: Exception) {
-      if (e is ApiError && e.status == 409) {
+      if (e is ApiError && e.status == 409 && e.code != "game_archived") {
         outcomeByKey[item.key] = CatalogApplyOutcome.DuplicateSkipped(
           item.key, "目標代號「${item.key}」已被建立，未覆寫既有目標（${e.message}）"
         )

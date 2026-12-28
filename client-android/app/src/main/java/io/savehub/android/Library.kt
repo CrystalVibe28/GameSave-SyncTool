@@ -11,8 +11,6 @@ import androidx.room.PrimaryKey
 import androidx.room.Query
 import androidx.room.Room
 import androidx.room.RoomDatabase
-import androidx.room.migration.Migration
-import androidx.sqlite.db.SupportSQLiteDatabase
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
@@ -29,7 +27,9 @@ data class Game(
   val latestAt: String?,
   val fileCount: Int,
   // 舊版伺服器未回傳此欄位時維持 false，不影響原本手動同步。
-  @ColumnInfo(defaultValue = "0") val hasMissingBlobs: Boolean = false
+  @ColumnInfo(defaultValue = "0") val hasMissingBlobs: Boolean = false,
+  // 有值代表已封存。舊版伺服器沒有此欄位，視為未封存。
+  val archivedAt: String? = null
 )
 
 @Entity
@@ -78,7 +78,9 @@ data class Backup(
   val gameId: String,
   val created: Long,
   val files: Int,
-  val digest: String
+  val digest: String,
+  // 釘選的備份不會自動清理，也不佔用保留份數。
+  @ColumnInfo(defaultValue = "0") val pinned: Boolean = false
 )
 
 @Entity
@@ -150,46 +152,23 @@ interface LibraryDao {
   @Query("SELECT * FROM Backup WHERE gameId = :gameId ORDER BY created DESC, id DESC")
   fun backups(gameId: String): List<Backup>
 
+  @Query("UPDATE Backup SET pinned = :pinned WHERE id = :id")
+  fun pinBackup(id: String, pinned: Boolean): Int
+
   @Query("DELETE FROM Backup WHERE id = :id")
   fun forgetBackup(id: String)
 }
 
-private val restoreMigration = object : Migration(1, 2) {
-  override fun migrate(db: SupportSQLiteDatabase) {
-    db.execSQL("""
-      CREATE TABLE Backup (id TEXT NOT NULL PRIMARY KEY, gameId TEXT NOT NULL,
-        created INTEGER NOT NULL, files INTEGER NOT NULL, digest TEXT NOT NULL)
-    """)
-    db.execSQL("""
-      CREATE TABLE RestoreJob (slot INTEGER NOT NULL PRIMARY KEY, gameId TEXT NOT NULL,
-        backupId TEXT NOT NULL, root TEXT NOT NULL, digest TEXT NOT NULL, started INTEGER NOT NULL,
-        writing INTEGER NOT NULL)
-    """)
-  }
-}
-
-private val linkMigration = object : Migration(2, 3) {
-  override fun migrate(db: SupportSQLiteDatabase) {
-    db.execSQL("ALTER TABLE UploadState ADD COLUMN linkingIds TEXT")
-  }
-}
-
-private val pendingOperationsMigration = object : Migration(3, 4) {
-  override fun migrate(db: SupportSQLiteDatabase) {
-    db.execSQL("ALTER TABLE UploadState ADD COLUMN pendingSnapshot TEXT")
-    db.execSQL("ALTER TABLE UploadState ADD COLUMN pendingCreateDigest TEXT")
-    db.execSQL("ALTER TABLE UploadState ADD COLUMN pendingPublishSource TEXT")
-    db.execSQL("ALTER TABLE UploadState ADD COLUMN pendingPublishExpected TEXT")
-    db.execSQL("ALTER TABLE Game ADD COLUMN hasMissingBlobs INTEGER NOT NULL DEFAULT 0")
-  }
-}
-
 @Database(
-  entities = [Game::class, Target::class, Binding::class, UploadState::class, Backup::class, RestoreJob::class],
-  version = 4, exportSchema = false
+  entities = [
+    Game::class, Target::class, Binding::class, UploadState::class, Backup::class, RestoreJob::class,
+    CachedSnapshot::class, HistoryCacheMeta::class
+  ],
+  version = LIBRARY_DB_VERSION, exportSchema = false
 )
 abstract class LibraryDatabase : RoomDatabase() {
   abstract fun dao(): LibraryDao
+  abstract fun historyCacheDao(): HistoryCacheDao
 }
 
 fun ByteArray.hex() = joinToString("") { (it.toInt() and 255).toString(16).padStart(2, '0') }
@@ -198,12 +177,12 @@ fun String.sha256() = MessageDigest.getInstance("SHA-256").digest(toByteArray())
 
 fun JSONArray.objects() = List(length()) { getJSONObject(it) }
 
-private fun parseGame(data: JSONObject): Game {
+internal fun parseGame(data: JSONObject): Game {
   val latest = data.optJSONObject("latest")
   return Game(
     data.getString("id"), data.getString("name"), data.getInt("configVersion"), data.getInt("openConflictCount"),
     latest?.getString("id"), latest?.getString("deviceName"), latest?.getString("completedAt"),
-    latest?.getInt("fileCount") ?: 0, data.optBoolean("hasMissingBlobs", false)
+    latest?.getInt("fileCount") ?: 0, data.optBoolean("hasMissingBlobs", false), data.optNullableString("archivedAt")
   )
 }
 
@@ -220,11 +199,13 @@ val Account.scope: String get() = "$server/$userId/$deviceId".sha256()
 class Library(context: Context, val account: Account, private val api: Api) {
   private val scope = account.scope
   private val db = Room.databaseBuilder(context, LibraryDatabase::class.java, "library-$scope.db")
-    .addMigrations(restoreMigration, linkMigration, pendingOperationsMigration).build()
+    .addMigrations(*ALL_LIBRARY_MIGRATIONS).build()
   private val storage = File(context.noBackupFilesDir, scope)
   private val settings = context.getSharedPreferences("library-$scope", Context.MODE_PRIVATE)
   val dao = db.dao()
+  private val historyCache = HistoryCache(db, account)
   val root: String? get() = settings.getString("root", null)
+  val backupLimit: Int get() = settings.getInt("backupLimit", DEFAULT_BACKUP_LIMIT)
 
   // 確認過的設定版本放在既有 SharedPreferences，避免與 Room 快取代理搶 schema。
   fun confirmedConfigVersion(gameId: String): Int? =
@@ -281,9 +262,14 @@ class Library(context: Context, val account: Account, private val api: Api) {
   private fun isFinal(e: ApiError) = e.status == 413 ||
     (e.status in 400..499 && e.status !in setOf(401, 408, 429) && e.code.isNotEmpty())
 
+  // 封存期間伺服器一律先回 game_archived，連已有結果的請求也不例外，因此不能當成原請求未生效。
+  private fun outcomeKnown(e: ApiError) = isFinal(e) && e.code != "game_archived"
+
   // 回應遺失時，在下次比對、下載或改綁前重送同一請求以取得原結果，避免和自己的版本衝突。
+  // 封存期間不重送也不報錯，讓詳細頁、下載與還原照常；待確認的結果留到解封後。
   // 請求可能以舊設定建立，而快取的遊戲已是新設定，因此重送成功只更新基準，不確認設定版本。
   fun reconcilePendingUpload(gameId: String) {
+    if (dao.games().any { it.id == gameId && it.isArchived }) return
     val state = dao.upload(gameId) ?: return
     try {
       when {
@@ -291,15 +277,19 @@ class Library(context: Context, val account: Account, private val api: Api) {
           val body = pendingCreateFile(gameId).takeIf { it.isFile }?.readText()
             ?.takeIf { it.sha256() == state.pendingCreateDigest }
           // 請求檔損毀就無法原樣重送。保留舊基準，最壞只會成為衝突，不會覆寫其他裝置的進度。
-          if (body == null) dao.saveUpload(state.settled(linkingIds = state.linkingIds))
-          else create(state, JSONObject(body))
+          if (body == null) {
+            dao.saveUpload(state.settled(linkingIds = state.linkingIds))
+            pendingCreateFile(gameId).delete()
+          } else create(state, JSONObject(body))
         }
         state.pendingSnapshot != null -> complete(state)
       }
     } catch (e: ApiError) {
       // 明確拒絕時作業記錄已清除，後續依伺服器現況重新比對。
+      // 剛被其他裝置封存時記錄仍在，但不可擋住後續重新整理。
       // 遊戲軟刪除造成的 404 會保留 pending，必須把錯誤交回呼叫端。
       if (!isFinal(e)) throw e
+      if (e.code == "game_archived") return
       val leftover = dao.upload(gameId)
       if (leftover?.pendingSnapshot != null || leftover?.pendingCreateDigest != null) throw e
     }
@@ -325,8 +315,10 @@ class Library(context: Context, val account: Account, private val api: Api) {
     } catch (e: ApiError) {
       if (isFinal(e)) {
         // 遊戲可能只是暫時刪除，還原後仍須確認原請求。
+        // 封存會使未完成建立請求失效，因此 game_archived 亦清除建立請求與暫存檔，避免解封後誤重送。
         confirmLiveGameOrKeepPending(gameId, e)
         dao.saveUpload(state.settled(linkingIds = state.linkingIds))
+        pendingCreateFile(gameId).delete()
       }
       throw e
     }
@@ -349,7 +341,7 @@ class Library(context: Context, val account: Account, private val api: Api) {
     val completed = try {
       api.json("POST", "/snapshots/$snapshot/complete")
     } catch (e: ApiError) {
-      if (isFinal(e)) {
+      if (outcomeKnown(e)) {
         confirmLiveGameOrKeepPending(state.gameId, e)
         dao.saveUpload(state.settled(linkingIds = state.linkingIds.takeIf { e.code != "snapshot_conflict" }))
       }
@@ -382,8 +374,13 @@ class Library(context: Context, val account: Account, private val api: Api) {
       versions += data.getJSONArray("snapshots").objects().map(::versionOf)
       page++
     } while (page <= data.getJSONObject("meta").getInt("totalPages"))
-    return versions.distinctBy { it.id }
+    // 全部分頁都讀到才更新快取，離線時不會看到不完整的清單。
+    return versions.distinctBy { it.id }.also { historyCache.save(gameId, filter, it) }
   }
+
+  fun cachedHistory(gameId: String, filter: HistoryFilter) = historyCache.load(gameId, filter)
+
+  fun clearHistoryCache() = historyCache.clear()
 
   fun pin(snapshotId: String, pinned: Boolean): Version {
     val result = api.json("PUT", "/snapshots/$snapshotId/pin", JSONObject().put("pinned", pinned))
@@ -406,7 +403,10 @@ class Library(context: Context, val account: Account, private val api: Api) {
     val result = try {
       api.json("POST", "/snapshots/${source.id}/publish", body)
     } catch (e: ApiError) {
-      if (isFinal(e)) dao.saveUpload(settled)
+      if (outcomeKnown(e)) {
+        confirmLiveGameOrKeepPending(game.id, e)
+        dao.saveUpload(settled)
+      }
       throw e
     }
     check(result.getString("status") == "completed" && result.getString("gameId") == game.id &&
@@ -421,6 +421,12 @@ class Library(context: Context, val account: Account, private val api: Api) {
     check(settings.edit().putString("root", uri).commit()) { "無法保存遊戲庫位置" }
   }
 
+  // 只記下設定。調低後到下次還原前備份完成才會清理，不會立即刪除既有備份。
+  fun setBackupLimit(limit: Int) {
+    require(limit in BACKUP_LIMITS) { "保留份數必須為 ${BACKUP_LIMITS.first} 到 ${BACKUP_LIMITS.last}" }
+    check(settings.edit().putInt("backupLimit", limit).commit()) { "無法保存備份保留份數" }
+  }
+
   fun refreshGames() {
     val games = mutableListOf<Game>()
     var page = 1
@@ -431,8 +437,41 @@ class Library(context: Context, val account: Account, private val api: Api) {
     } while (page <= data.getJSONObject("meta").getInt("totalPages"))
     db.runInTransaction {
       dao.clearGames()
-      dao.saveGames(games)
+      saveGames(games)
+      historyCache.prune()
     }
+  }
+
+  // 每次得知遊戲已封存就清除未完成的建立請求，之後不論由哪台裝置解封，都會重新掃描並使用新的 operationId。
+  internal fun saveGames(games: List<Game>) {
+    dao.saveGames(games)
+    for (game in games) if (game.isArchived) abandonUpload(game.id)
+  }
+
+  private fun abandonUpload(gameId: String) {
+    val state = dao.upload(gameId) ?: return
+    val next = state.abandoned()
+    if (next == state) return
+    dao.saveUpload(next)
+    pendingCreateFile(gameId).delete()
+  }
+
+  fun setArchived(gameId: String, archived: Boolean): Game {
+    // 先取得待確認上傳的結果，才不會把已完成的版本當成未送出。
+    if (archived) reconcilePendingUpload(gameId)
+    val game = try {
+      parseGame(api.json("POST", "/games/$gameId/${if (archived) "archive" else "unarchive"}"))
+    } catch (e: ApiError) {
+      // 遊戲不存在會回報 game_not_found，一般的 not_found 代表舊版伺服器沒有這個端點。
+      if (e.code == "not_found") error("伺服器版本尚未支援遊戲封存，請先更新伺服器")
+      throw e
+    }
+    check(game.id == gameId && game.isArchived == archived) { "無法確認封存狀態，請重新整理" }
+    db.runInTransaction {
+      saveGames(listOf(game))
+      abandonUpload(gameId)
+    }
+    return game
   }
 
   fun createGame(name: String): Game {
@@ -467,7 +506,7 @@ class Library(context: Context, val account: Account, private val api: Api) {
       removed.forEach { dao.unbind(it) }
       dao.clearTargets(id)
       dao.saveTargets(targets)
-      dao.saveGames(listOf(game))
+      saveGames(listOf(game))
     }
     return SyncConfig(game, unlinked)
   }
