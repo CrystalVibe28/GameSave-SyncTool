@@ -1,6 +1,6 @@
 # CI 維護
 
-自動 CI 與發行在 GitHub Actions（[`.github/workflows/`](../.github/workflows/)）執行；Forgejo 的 workflow 保留為手動備用。
+Forgejo 是主倉庫，GitHub 是鏡像站。自動 CI 與發行在 GitHub Actions（[`.github/workflows/`](../.github/workflows/)）執行；Forgejo 的 workflow 保留為手動備用。
 
 ## GitHub Actions
 

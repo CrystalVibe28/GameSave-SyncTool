@@ -10,7 +10,8 @@
 
    ```bash
    git tag -a v0.0.1 -m 'SaveHub v0.0.1'
-   git push github v0.0.1
+   git push origin v0.0.1   # Forgejo 主倉庫
+   git push github v0.0.1   # 觸發 GitHub Release
    ```
 
 任一測試或建置失敗、或 tag 與 `VERSION` 不一致時，都不會發布。發行說明由 [`release-notes.sh`](../.github/scripts/release-notes.sh) 依前一個 tag 之後的 `feat`、`fix`、`perf` commit 標題產生。
