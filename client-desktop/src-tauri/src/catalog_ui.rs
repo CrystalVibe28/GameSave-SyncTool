@@ -237,6 +237,11 @@ fn check_existing_game_state(engine: &Engine, game_id: &str) -> Reply<Option<Str
             "此既有遊戲有未解決衝突、未確認上傳或待復原狀態，請先回到遊戲頁面處理後再套用規則。".into(),
         ));
     }
+    if state.held.is_some() {
+        return Ok(Some(
+            "此既有遊戲目前保留著本機還原版本（Held），請先回到遊戲頁面決定上傳或改回最新版後再套用規則。".into(),
+        ));
+    }
     Ok(None)
 }
 
@@ -504,6 +509,19 @@ pub(crate) async fn catalog_inspect_draft(
                 existing_game_blocked = Some(reason.clone());
                 game_warnings.push(reason);
             }
+            match engine.api.game(gid) {
+                Ok(game) if game.is_archived() => {
+                    let reason = "此既有遊戲已封存，封存期間不可變更規則或新增目標；請先解除封存後再套用。".to_string();
+                    existing_game_blocked.get_or_insert_with(|| reason.clone());
+                    game_warnings.push(reason);
+                }
+                Ok(_) => {}
+                Err(err) => {
+                    game_warnings.push(format!(
+                        "目前無法從伺服器讀取既有遊戲狀態（套用時仍會強制驗證，不會修改已封存遊戲）：{err}"
+                    ));
+                }
+            }
             match engine.api.targets(gid) {
                 Ok(remote_targets) => {
                     let remote_keys: HashSet<&str> = remote_targets.iter().map(|t| t.key.as_str()).collect();
@@ -574,6 +592,10 @@ pub(crate) async fn catalog_confirm_draft(
         if let Some(gid) = existing_id.as_deref() {
             if let Some(reason) = check_existing_game_state(&engine, gid)? {
                 return Err(reason);
+            }
+            let game = engine.api.game(gid).map_err(|e| e.to_string())?;
+            if game.is_archived() {
+                return Err("此既有遊戲已封存，封存期間不可變更規則或新增目標；請先解除封存後再套用。".into());
             }
             let remote_targets = engine.api.targets(gid).map_err(|e| e.to_string())?;
             let remote_keys: HashSet<&str> = remote_targets.iter().map(|t| t.key.as_str()).collect();

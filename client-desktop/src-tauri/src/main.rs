@@ -460,7 +460,8 @@ async fn first_sync(app: State<'_, App>, game_id: String) -> Reply<FirstSync> {
 /// 使用者看過 `first_sync` 後明確按下開始。`token` 過期時拒絕。
 #[tauri::command]
 async fn start_first_sync(app: State<'_, App>, game_id: String, token: String) -> Reply<Status> {
-    blocking(&app, move |e| e.start_first_sync(&game_id, &token)).await
+    let id = game_id.clone();
+    sync_blocking(&app, game_id, move |e| e.start_first_sync(&id, &token)).await
 }
 
 #[tauri::command]
