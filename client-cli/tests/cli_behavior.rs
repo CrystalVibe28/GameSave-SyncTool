@@ -3,7 +3,7 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use savehub_cli::app::AppContext;
+use savehub_cli::app::{execute, AppContext};
 use savehub_cli::cli::{
     CatalogCommand, ChooseSide, Command, ConflictChoice, ConflictCommand, GameCommand, GlobalOptions,
     InterruptedAction, RestoreSource, TargetCommand, exit_code, help_text, parse_args,
@@ -43,6 +43,7 @@ fn covers_all_planned_cli_commands_and_help_topics() {
         Some("daemon"),
         Some("savehubd"),
         Some("catalog"),
+        Some("diagnostics"),
     ];
     for topic in topics {
         let text = help_text(topic);
@@ -329,4 +330,188 @@ fn catalog_commands_require_explicit_confirm_apply_and_start_token() {
         parse_args(["upload", "g1", "--from-held"]).unwrap().command,
         Command::Upload { from_held: true, .. }
     ));
+}
+
+#[test]
+fn diagnostics_requires_explicit_confirm_and_help_lists_privacy() {
+    let inv = parse_args(["diagnostics"]).unwrap();
+    assert_eq!(
+        inv.command,
+        Command::Diagnostics {
+            output: None,
+            confirm: false,
+        }
+    );
+    let inv = parse_args(["diagnostics", "--output", "savehub-diagnostics.json"]).unwrap();
+    assert_eq!(
+        inv.command,
+        Command::Diagnostics {
+            output: Some("savehub-diagnostics.json".into()),
+            confirm: false,
+        }
+    );
+    assert!(parse_args(["diagnostics", "--confirm"]).is_err());
+    assert!(parse_args(["diagnostics", "--output", "a.json", "--confirm=false"]).is_err());
+    let help = help_text(Some("diagnostics"));
+    assert!(help.contains("--confirm"));
+    assert!(help.contains("不寫入任何檔案") || help.contains("只預覽"));
+    assert!(help.contains("0600"));
+    assert!(help.contains("unknown"));
+}
+
+#[cfg(unix)]
+#[test]
+fn diagnostics_preview_via_execute_is_readonly_and_private() {
+    use savehub_cli::cli::Invocation;
+    use savehub_cli::diagnostics;
+
+    let temp = tempfile::tempdir().unwrap();
+    let missing = temp.path().join("missing-data");
+    execute(Invocation {
+        global: GlobalOptions {
+            data_dir: Some(missing.clone()),
+            json: true,
+            yes: false,
+        },
+        command: Command::Diagnostics {
+            output: None,
+            confirm: false,
+        },
+    })
+    .unwrap();
+    assert!(!missing.exists(), "預覽不可建立資料目錄");
+
+    let data_dir = temp.path().join("savehub-data");
+    let save_dir = temp.path().join("private-saves");
+    fs::create_dir_all(&save_dir).unwrap();
+    {
+        let ctx = AppContext::open(
+            GlobalOptions {
+                data_dir: Some(data_dir.clone()),
+                json: true,
+                yes: true,
+            },
+            Some(TokenBackend::File),
+        )
+        .unwrap();
+        ctx.engine
+            .store
+            .set_path(
+                "private-game-id",
+                "private-target-id",
+                save_dir.to_str().unwrap(),
+                r#"{"id":"private-target-id","key":"save","kind":"directory","includePatterns":[],"excludePatterns":[],"bindings":[]}"#,
+            )
+            .unwrap();
+        ctx.engine.store.game("unbound-state").unwrap();
+    }
+    let db_path = data_dir.join("client.db");
+    let before = fs::read(&db_path).unwrap();
+    let wal_before = fs::read(data_dir.join("client.db-wal")).ok();
+
+    execute(Invocation {
+        global: GlobalOptions {
+            data_dir: Some(data_dir.clone()),
+            json: true,
+            yes: false,
+        },
+        command: Command::Diagnostics {
+            output: None,
+            confirm: false,
+        },
+    })
+    .unwrap();
+    assert_eq!(fs::read(&db_path).unwrap(), before);
+    assert_eq!(fs::read(data_dir.join("client.db-wal")).ok(), wal_before);
+    assert!(!data_dir.join("client.db-wal").exists());
+    assert!(!data_dir.join("client.db-shm").exists());
+
+    let prepared = diagnostics::prepare(&GlobalOptions {
+        data_dir: Some(data_dir.clone()),
+        json: true,
+        yes: false,
+    })
+    .unwrap();
+    let value = serde_json::to_value(&prepared.report).unwrap();
+    let text = value.to_string();
+    assert_eq!(value["loginState"], "unknown");
+    assert_eq!(value["gameCount"], 2);
+    assert_eq!(value["dbState"], "ready");
+    for secret in [
+        "private-game-id",
+        "private-target-id",
+        "unbound-state",
+        "private-saves",
+        data_dir.to_str().unwrap(),
+        save_dir.to_str().unwrap(),
+    ] {
+        assert!(!text.contains(secret), "診斷報告不可含 {secret}");
+    }
+
+    let output = temp.path().join("savehub-diagnostics.json");
+    let denied = execute(Invocation {
+        global: GlobalOptions {
+            data_dir: Some(data_dir.clone()),
+            json: true,
+            yes: false,
+        },
+        command: Command::Diagnostics {
+            output: Some(output.to_str().unwrap().into()),
+            confirm: false,
+        },
+    })
+    .unwrap_err();
+    assert_eq!(denied.code, exit_code::ACTION_REQUIRED);
+    assert!(denied.json_emitted);
+    assert!(!output.exists());
+
+    execute(Invocation {
+        global: GlobalOptions {
+            data_dir: Some(data_dir.clone()),
+            json: true,
+            yes: false,
+        },
+        command: Command::Diagnostics {
+            output: Some(output.to_str().unwrap().into()),
+            confirm: true,
+        },
+    })
+    .unwrap();
+    let written = fs::read_to_string(&output).unwrap();
+    assert!(!written.contains("private-saves"));
+    assert!(!written.contains("private-game-id"));
+
+    let db_out = data_dir.join("leak.json");
+    let blocked = execute(Invocation {
+        global: GlobalOptions {
+            data_dir: Some(data_dir.clone()),
+            json: true,
+            yes: false,
+        },
+        command: Command::Diagnostics {
+            output: Some(db_out.to_str().unwrap().into()),
+            confirm: true,
+        },
+    });
+    assert!(blocked.is_err());
+    assert!(!db_out.exists());
+
+    let real = temp.path().join("real-out");
+    fs::create_dir_all(real.join("nested")).unwrap();
+    let link = temp.path().join("link-out");
+    std::os::unix::fs::symlink(&real, &link).unwrap();
+    let nested = link.join("nested").join("diag.json");
+    assert!(execute(Invocation {
+        global: GlobalOptions {
+            data_dir: Some(data_dir),
+            json: true,
+            yes: false,
+        },
+        command: Command::Diagnostics {
+            output: Some(nested.to_str().unwrap().into()),
+            confirm: true,
+        },
+    })
+    .is_err());
+    assert!(!real.join("nested").join("diag.json").exists());
 }
