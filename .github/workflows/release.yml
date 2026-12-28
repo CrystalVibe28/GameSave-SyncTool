@@ -1,0 +1,87 @@
+name: release
+
+# 推送 v* tag 時測試、建置並發布 Release；手動觸發只演練到產出 artifact 與說明，不發布
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  version:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - name: 核對 tag 與 VERSION 一致
+        run: |
+          if [ "$GITHUB_REF_TYPE" = tag ]; then export EXPECTED_VERSION="${GITHUB_REF_NAME#v}"; fi
+          node .forgejo/scripts/check-version.mjs
+
+  ci:
+    needs: version
+    uses: ./.github/workflows/ci.yml
+
+  desktop:
+    needs: version
+    uses: ./.github/workflows/desktop.yml
+
+  android:
+    needs: version
+    uses: ./.github/workflows/android.yml
+
+  server:
+    needs: version
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: server/go.mod
+          cache-dependency-path: server/go.sum
+      - run: CGO_ENABLED=0 go build -trimpath -o ../savehub-api-linux-amd64 ./cmd/savehub-api
+        working-directory: server
+      - uses: actions/upload-artifact@v7
+        with:
+          name: savehub-api
+          path: savehub-api-linux-amd64
+          if-no-files-found: error
+
+  cli:
+    needs: version
+    runs-on: ubuntu-latest
+    # 以較舊的 glibc 建置，讓執行檔也能在 Debian 12 等發行版執行
+    container: rust:1-bookworm
+    steps:
+      - uses: actions/checkout@v7
+      - run: cargo build --release -p savehub-cli --locked
+      - run: |
+          cp client-cli/systemd/savehubd.service target/release/
+          tar -C target/release -czf savehub-cli-linux-amd64.tar.gz savehub savehubd savehubd.service
+      - uses: actions/upload-artifact@v7
+        with:
+          name: savehub-cli-linux
+          path: savehub-cli-linux-amd64.tar.gz
+          if-no-files-found: error
+
+  publish:
+    needs: [ci, desktop, android, server, cli]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+      - uses: actions/download-artifact@v8
+        with:
+          path: dist
+          merge-multiple: true
+      - run: |
+          ls -l dist
+          .github/scripts/release-notes.sh | tee notes.md "$GITHUB_STEP_SUMMARY"
+      - if: github.ref_type == 'tag'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release create "$GITHUB_REF_NAME" dist/* --verify-tag --title "SaveHub $GITHUB_REF_NAME" --notes-file notes.md

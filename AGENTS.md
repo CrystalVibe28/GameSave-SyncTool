@@ -79,3 +79,4 @@
 - `t3/nas-operator-guide`：撰寫 NAS 管理員操作指南（`docs/nas-operator-guide.md`）、補齊文件索引，並修正計劃與清單文件中已合入功能仍寫成未做的舊描述。
 - `t3/websocket-realtime-reconnect`：實作 Rust 共用核心的 WebSocket 即時通知接收、去重背壓、安全連線與重連機制，串接 Windows 自動同步，並提供 Linux daemon 可用的介面。
 - `t3/android-version-export-notes`：實作 Android 歷史版本備註編輯（`PUT /snapshots/{id}/note`）與指定版本 ZIP 串流驗證及 SAF 匯出。
+- `ci/github-actions`：新增 GitHub Actions 的 CI 與 tag 觸發 Release，並將版本定為 0.0.1。
