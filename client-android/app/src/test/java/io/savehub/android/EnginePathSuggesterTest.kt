@@ -466,4 +466,102 @@ class EnginePathSuggesterTest {
     assertTrue(vxMatched.bindableNow)
     assertNull(blockedGameRootCandidateForPath(rankedMatched, "MyVXAce"))
   }
+
+  @Test
+  fun detectsGamesAndDocumentsWhenAuthorizedRootItselfIsMappedDriveC() {
+    val tree = FakeSafTree().apply {
+      addFile("windows/system32/kernel32.dll", 1024)
+      addFile("Program Files (x86)/MyVXAce/Data/System.rvdata2", 200)
+      addFile("Program Files (x86)/MyVXAce/Save01.rvdata2", 512)
+      addFile("Games/MyMV/www/js/rpg_core.js", 200)
+      addFile("Games/MyMV/www/save/file1.rpgsave", 512)
+      addFile("users/xuser/Games/MyMZ/js/rmmz_core.js", 200)
+      addFile("users/xuser/Games/MyMZ/save/file1.rmmzsave", 512)
+      addFile("users/xuser/Documents/My Games/Terraria/Players/Hero.plr", 1024)
+      addFile("users/xuser/Documents/The Witcher 3/gamesaves/AutoSave.sav", 2048)
+      addFile("users/xuser/Games/UnknownUserGame/game.exe", 2048)
+    }
+    val bundle = seedBundle()
+    val report = suggestEnginePaths(tree, bundle.games, CatalogOrigin.BUILTIN, bundle.revision)
+
+    assertEquals(5, report.suggestions.size)
+    assertEquals(5, report.suggestions.map { it.id }.toSet().size)
+
+    val mv = report.suggestions.single { it.game.id == "rpg-maker-mv" }
+    assertEquals(SuggestionLayoutKind.WINLATOR_GAME_ROOT, mv.layoutKind)
+    assertEquals("Games/MyMV/www/save", mv.targets.single().fullSafPath)
+
+    val mz = report.suggestions.single { it.game.id == "rpg-maker-mz" }
+    assertEquals(SuggestionLayoutKind.WINLATOR_GAME_ROOT, mz.layoutKind)
+    assertEquals("users/xuser/Games/MyMZ/save", mz.targets.single().fullSafPath)
+
+    val vx = report.suggestions.single { it.game.id == "rpg-maker-vx-ace" }
+    assertEquals(SuggestionLayoutKind.WINLATOR_GAME_ROOT, vx.layoutKind)
+    assertEquals("Program Files (x86)/MyVXAce", vx.targets.single().fullSafPath)
+
+    val terraria = report.suggestions.single { it.game.id == "terraria" }
+    assertEquals(SuggestionLayoutKind.WINLATOR_SHARED_WINDOWS_BASE, terraria.layoutKind)
+    assertEquals(
+      "users/xuser/Documents/My Games/Terraria/Players",
+      terraria.targets.first { it.key == "players" }.fullSafPath
+    )
+
+    val witcher = report.suggestions.single { it.game.id == "the-witcher-3" }
+    assertEquals(SuggestionLayoutKind.WINLATOR_SHARED_WINDOWS_BASE, witcher.layoutKind)
+    assertEquals("users/xuser/Documents/The Witcher 3/gamesaves", witcher.targets.single().fullSafPath)
+
+    assertTrue(report.unmatchedFolders.any { it.relativePath == "users/xuser/Games/UnknownUserGame" })
+    assertFalse(report.unmatchedFolders.any { "windows" in it.relativePath.lowercase() })
+
+    // 直接授權 drive_c 下的 VX Ace 遊戲根目錄同樣受預設 **/* 防誤綁保護
+    val defaultTarget = Target("t-1", "g-1", "save", true, """["**/*"]""", """[".savehub/**"]""", null)
+    val ranked = rankSuggestionsForTarget(report, "MyVXAce", defaultTarget, emptyList(), "content://root")
+    val vxCand = ranked.first { it.fullSafPath == "Program Files (x86)/MyVXAce" }
+    assertTrue(vxCand.requiresFilterAdjustmentBeforeBind)
+    assertFalse(vxCand.bindableNow)
+    assertEquals(vxCand.id, blockedGameRootCandidateForPath(ranked, "Program Files (x86)/MyVXAce")?.id)
+  }
+
+  @Test
+  fun detectsMinimalMappedDriveCRootWithUsersProfileMarkers() {
+    val tree = FakeSafTree().apply {
+      addFile("users/xuser/Games/MyMV/www/js/rpg_core.js", 200)
+      addFile("users/xuser/Games/MyMV/www/save/file1.rpgsave", 512)
+      addFile("users/xuser/Documents/The Witcher 3/gamesaves/AutoSave.sav", 2048)
+    }
+    val bundle = seedBundle()
+    val report = suggestEnginePaths(tree, bundle.games, CatalogOrigin.BUILTIN, bundle.revision)
+
+    assertEquals(setOf("rpg-maker-mv", "the-witcher-3"), report.suggestions.map { it.game.id }.toSet())
+    assertEquals("users/xuser/Games/MyMV/www/save", report.suggestions.single { it.game.id == "rpg-maker-mv" }.targets.single().fullSafPath)
+    assertEquals("users/xuser/Documents/The Witcher 3/gamesaves", report.suggestions.single { it.game.id == "the-witcher-3" }.targets.single().fullSafPath)
+  }
+
+  @Test
+  fun doesNotTreatOrdinarySafRootAsDriveCEvenWithUsersSubdir() {
+    val bundle = seedBundle()
+
+    // 僅有非 Wine 的 users 子目錄（無 Windows 核心目錄或使用者設定檔結構），不可誤判為 drive_c
+    val withUsersOnly = FakeSafTree().apply {
+      addFile("MyMV/www/js/rpg_core.js", 200)
+      addFile("MyMV/www/save/file1.rpgsave", 512)
+      addFile("users/alice/notes/readme.txt", 64)
+    }
+    val reportUsers = suggestEnginePaths(withUsersOnly, bundle.games, CatalogOrigin.BUILTIN, bundle.revision)
+    val mv1 = reportUsers.suggestions.single()
+    assertEquals("rpg-maker-mv", mv1.game.id)
+    assertEquals(SuggestionLayoutKind.GAME_ROOT, mv1.layoutKind)
+    assertEquals("MyMV/www/save", mv1.targets.single().fullSafPath)
+
+    // 僅有名為 windows 的一般資料夾（無 users 或 Program Files），亦不可誤判為 drive_c
+    val withWindowsOnly = FakeSafTree().apply {
+      addFile("MyMV/www/js/rpg_core.js", 200)
+      addFile("MyMV/www/save/file1.rpgsave", 512)
+      addFile("windows/custom_note.txt", 64)
+    }
+    val reportWin = suggestEnginePaths(withWindowsOnly, bundle.games, CatalogOrigin.BUILTIN, bundle.revision)
+    val mv2 = reportWin.suggestions.single()
+    assertEquals(SuggestionLayoutKind.GAME_ROOT, mv2.layoutKind)
+    assertEquals("MyMV/www/save", mv2.targets.single().fullSafPath)
+  }
 }

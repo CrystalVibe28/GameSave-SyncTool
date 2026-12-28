@@ -167,6 +167,36 @@ class SafProviderTest {
     assertEquals(SuggestionConfidence.HIGH, mv.confidence)
   }
 
+  @Test
+  fun engineSuggesterDetectsDirectMappedDriveCRootViaSaf() {
+    val tree = FakeDocumentsProvider.tree
+    tree.add(FakeDocumentsProvider.ROOT_ID, "windows", true)
+    val users = tree.add(FakeDocumentsProvider.ROOT_ID, "users", true)
+    val xuser = tree.add(users.id, "xuser", true)
+    val games = tree.add(xuser.id, "Games", true)
+    val mzDir = tree.add(games.id, "MyMZ", true)
+    val jsDir = tree.add(mzDir.id, "js", true)
+    tree.add(jsDir.id, "rmmz_core.js", false, bytes = "// mz".toByteArray())
+    val saveDir = tree.add(mzDir.id, "save", true)
+    tree.add(saveDir.id, "file1.rmmzsave", false, bytes = "mz-save".toByteArray())
+    val docs = tree.add(xuser.id, "Documents", true)
+    val w3 = tree.add(docs.id, "The Witcher 3", true)
+    val w3Saves = tree.add(w3.id, "gamesaves", true)
+    tree.add(w3Saves.id, "AutoSave.sav", false, bytes = "w3".toByteArray())
+
+    val builtin = loadBuiltinCatalog(app)
+    val reader = DocumentsSafDirectoryReader(Documents(app.contentResolver, treeUri))
+    val report = suggestEnginePaths(reader, builtin.games, CatalogOrigin.BUILTIN, builtin.revision)
+
+    val mz = report.suggestions.single { it.game.id == "rpg-maker-mz" }
+    assertEquals(SuggestionLayoutKind.WINLATOR_GAME_ROOT, mz.layoutKind)
+    assertEquals("users/xuser/Games/MyMZ/save", mz.targets.single().fullSafPath)
+
+    val witcher = report.suggestions.single { it.game.id == "the-witcher-3" }
+    assertEquals(SuggestionLayoutKind.WINLATOR_SHARED_WINDOWS_BASE, witcher.layoutKind)
+    assertEquals("users/xuser/Documents/The Witcher 3/gamesaves", witcher.targets.single().fullSafPath)
+  }
+
   private fun assertScanStops(fragment: String) {
     try {
       Scanner(Documents(app.contentResolver, treeUri)).scan(listOf(directoryTarget()), listOf(directoryBinding()))
