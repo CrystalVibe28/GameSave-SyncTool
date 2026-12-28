@@ -800,6 +800,24 @@ fn cmd_game(ctx: &AppContext, sub: GameCommand) -> Result<(), CliError> {
             }
             Ok(())
         }
+        GameCommand::Rename { game, name } => {
+            let resolved = resolve_game(ctx, &game)?;
+            if resolved.is_archived() {
+                return Err(archived_error(&resolved));
+            }
+            let updated = ctx.engine.api.update_game(&resolved.id, &name)?;
+            if ctx.global.json {
+                ui::print_json(&updated)
+            } else {
+                println!(
+                    "已將遊戲「{}」重新命名為「{}」（{}）。本機綁定與同步狀態未改變。",
+                    ui::single_line(&resolved.name),
+                    ui::single_line(&updated.name),
+                    updated.id
+                );
+                Ok(())
+            }
+        }
         GameCommand::Archive { game } => {
             let resolved = resolve_game(ctx, &game)?;
             let prompt = format!(

@@ -309,6 +309,7 @@ pub enum DeviceCommand {
 pub enum GameCommand {
     Add { name: String },
     List { deleted: bool },
+    Rename { game: String, name: String },
     Archive { game: String },
     Unarchive { game: String },
     Delete { game: String },
@@ -683,7 +684,7 @@ fn parse_device(args: &[String]) -> Result<DeviceCommand, CliError> {
 fn parse_game(args: &[String]) -> Result<GameCommand, CliError> {
     let Some((first, rest)) = args.split_first() else {
         return Err(CliError::usage(
-            "請指定 game 子命令：add、list、archive、unarchive、delete、restore、options、retention",
+            "請指定 game 子命令：add、list、rename、archive、unarchive、delete、restore、options、retention",
         ));
     };
     match first.as_str() {
@@ -725,6 +726,41 @@ fn parse_game(args: &[String]) -> Result<GameCommand, CliError> {
                 }
             }
             Ok(GameCommand::List { deleted })
+        }
+        "rename" => {
+            let mut game = None;
+            let mut name = None;
+            let mut i = 0;
+            while i < rest.len() {
+                let (flag, inline) = split_flag(&rest[i]);
+                match flag {
+                    "--name" | "-n" => name = Some(take_val(rest, &mut i, "--name", inline)?.to_string()),
+                    other if other.starts_with('-') => {
+                        return Err(CliError::usage(format!("`savehub game rename` 不認識參數「{other}」")));
+                    }
+                    pos => {
+                        if game.is_none() {
+                            game = Some(pos.to_string());
+                        } else if name.is_none() {
+                            name = Some(pos.to_string());
+                        } else {
+                            return Err(CliError::usage(
+                                "用法：savehub game rename <遊戲> <新名稱>",
+                            ));
+                        }
+                    }
+                }
+                i += 1;
+            }
+            let game = game.ok_or_else(|| CliError::usage("用法：savehub game rename <遊戲> <新名稱>"))?;
+            let name = name
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| CliError::usage("用法：savehub game rename <遊戲> <新名稱>"))?;
+            if name.chars().count() > 128 {
+                return Err(CliError::usage("遊戲名稱不可超過 128 個字元"));
+            }
+            Ok(GameCommand::Rename { game, name })
         }
         "archive" | "unarchive" => {
             if rest.len() != 1 || rest[0].starts_with('-') {
@@ -2159,6 +2195,7 @@ pub fn help_text(topic: Option<&str>) -> &'static str {
         Some("game")
         | Some("game add")
         | Some("game list")
+        | Some("game rename")
         | Some("game archive")
         | Some("game unarchive")
         | Some("game delete")
@@ -2226,7 +2263,7 @@ SaveHub Linux CLI — 個人自架遊戲存檔同步管理工具
   storage               檢視伺服器儲存空間狀態
 
 遊戲與同步目標：
-  game add|list|archive|unarchive|delete|restore|options|retention
+  game add|list|rename|archive|unarchive|delete|restore|options|retention
                         管理遊戲、本機備份與自動同步選項、伺服器保留策略
   target add|list|bind|unbind|rules|remove
                         管理遊戲的檔案與目錄同步目標、本機綁定與過濾規則
@@ -2315,6 +2352,7 @@ const HELP_GAME: &str = "\
 用法：
   savehub game add <遊戲名稱>
   savehub game list [--deleted]
+  savehub game rename <遊戲> <新名稱>
   savehub game archive <遊戲> [--yes]
   savehub game unarchive <遊戲>
   savehub game delete <遊戲> [--yes]
@@ -2325,6 +2363,8 @@ const HELP_GAME: &str = "\
 說明：
   <遊戲> 可輸入完整 UUID、唯一 UUID 前綴或完整遊戲名稱。
   刪除遊戲採軟刪除（預設 7 天寬限期內可用 game restore 救回），不會刪除本機存檔。
+  `game list --deleted` 只列出仍帶有刪除時間、可救回的遊戲；舊版伺服器若忽略 deleted 查詢，不會把現存遊戲當成可救回。
+  `game rename` 只更新伺服器上的遊戲名稱，不改本機綁定、不同步，也不啟動首次同步。封存中的遊戲不能改名。
   封存後遊戲變成唯讀，並停止自動清理版本：所有裝置都不能上傳、發布、釘選、加備註或刪除，
   這台裝置也不會自動下載；歷史、匯出與還原到本機照常。解封後才恢復同步，CLI 不會自動解封。
   解封時會接著重新比對並同步；已用 game options 關閉自動同步的遊戲只解封，需自行執行 savehub sync。";
