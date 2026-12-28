@@ -144,6 +144,7 @@ export const api = {
   setAutostart: (enabled: boolean) => invoke<void>("set_autostart", { enabled }),
   exportDiagnostics: () => invoke<boolean>("export_diagnostics"),
   createGame: (name: string) => invoke<Game>("create_game", { name }),
+  updateGame: (gameId: string, name: string) => invoke<Game>("update_game", { gameId, name }),
   deleteGame: (gameId: string) => invoke<void>("delete_game", { gameId }),
   deletedGames: () => invoke<DeletedGame[]>("deleted_games"),
   restoreGame: (gameId: string) => invoke<void>("restore_game", { gameId }),

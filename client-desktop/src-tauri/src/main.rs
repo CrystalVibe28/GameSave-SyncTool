@@ -188,6 +188,18 @@ async fn create_game(app: State<'_, App>, name: String) -> Reply<Game> {
 }
 
 #[tauri::command]
+async fn update_game(app: State<'_, App>, game_id: String, name: String) -> Reply<Game> {
+    let id = game_id.clone();
+    // 只改名稱；用 blocking 重新整理畫面，不排入同步。
+    let game = blocking(&app, move |e| e.api.update_game(&id, &name)).await?;
+    let mut remote = app.remote.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(existing) = remote.games.iter_mut().find(|g| g.id == game.id) {
+        existing.name = game.name.clone();
+    }
+    Ok(game)
+}
+
+#[tauri::command]
 async fn delete_game(app: State<'_, App>, game_id: String) -> Reply<()> {
     let id = game_id.clone();
     blocking(&app, move |e| e.api.delete_game(&id)).await?;
@@ -715,6 +727,7 @@ fn main() {
             login,
             logout,
             create_game,
+            update_game,
             delete_game,
             deleted_games,
             restore_game,
