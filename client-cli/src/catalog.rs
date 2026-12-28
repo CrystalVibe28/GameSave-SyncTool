@@ -5,7 +5,7 @@
 //! 不提供遠端審核或匯入。
 
 use std::collections::HashSet;
-use std::fs::File;
+use std::fs::{self, File};
 use std::io::Read;
 use std::path::Path;
 
