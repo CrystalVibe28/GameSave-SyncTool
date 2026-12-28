@@ -911,6 +911,39 @@ async function renderOptions(g: Game) {
   const retention = archived ? null : await api.retention(g.id).catch(() => null);
   const number = (label: string, name: string, value: number, min: number, max: number) =>
     h("label", {}, label, h("input", { type: "number", name, value, min, max, required: true }));
+  const nameDone = h("span", { role: "status" });
+  let currentName = g.name;
+  const nameInput = h("input", { name: "name", value: g.name, maxlength: 128, required: true, disabled: archived });
+  const nameForm = h(
+    "form",
+    { class: "options" },
+    h("label", {}, "遊戲名稱", nameInput),
+    h("p", { class: "hint" }, "只更新伺服器上的顯示名稱，不會改變這台電腦的存檔位置或開始同步。"),
+    h("div", { class: "actions" }, nameDone, h("button", { disabled: archived }, "更新名稱")),
+  );
+  nameForm.addEventListener("submit", async (event) => {
+    event.preventDefault();
+    nameDone.textContent = "";
+    alertBox.textContent = "";
+    const name = nameInput.value.trim();
+    if (!name) {
+      alertBox.textContent = "請輸入遊戲名稱";
+      return;
+    }
+    if (name === currentName) {
+      nameDone.textContent = "名稱沒有變更";
+      return;
+    }
+    try {
+      const updated = await api.updateGame(g.id, name);
+      currentName = updated.name;
+      nameInput.value = updated.name;
+      nameDone.textContent = "已更新名稱";
+    } catch (e) {
+      alertBox.textContent = String(e);
+    }
+    await refresh();
+  });
   const done = h("span", { role: "status" });
   const form = h(
     "form",
@@ -941,8 +974,9 @@ async function renderOptions(g: Game) {
   });
   return [
     h("h2", {}, "設定"),
+    nameForm,
     form,
-    ...(archived ? [h("p", { class: "hint" }, "要修改伺服器的保留設定或刪除遊戲，請先解除封存。")] : []),
+    ...(archived ? [h("p", { class: "hint" }, "要修改遊戲名稱、伺服器的保留設定或刪除遊戲，請先解除封存。")] : []),
     h(
       "div",
       { class: "actions start" },
@@ -1116,7 +1150,7 @@ async function renderSettings() {
     }),
     load(deviceBox, "裝置", api.devices, ({ devices }) => renderDevices(devices)),
     load(storageBox, "伺服器空間", api.storage, renderStorage),
-    load(deletedBox, "已刪除的遊戲", api.deletedGames, renderDeleted),
+    load(deletedBox, "已刪除的遊戲", async () => (await api.deletedGames()).filter((g) => g.deletedAt), renderDeleted),
   ]);
 }
 
@@ -1296,9 +1330,13 @@ function render() {
     main.replaceChildren(h("h1", {}, g.name), alertBox, statusBox, targetBox, historyBox, backupBox, optionBox);
     detailShown = detail;
     void renderDetails(g, true);
-  } else if (settled && detail !== detailShown) {
-    detailShown = detail;
-    void renderDetails(g, false);
+  } else {
+    const heading = main.querySelector("h1");
+    if (heading) heading.textContent = g.name;
+    if (settled && detail !== detailShown) {
+      detailShown = detail;
+      void renderDetails(g, false);
+    }
   }
 }
 
