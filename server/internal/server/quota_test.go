@@ -1079,3 +1079,113 @@ func TestQuotaSnapshotPrecheckDoesNotDoubleCountInFlight(t *testing.T) {
 	dev2.do("POST", "/snapshots/"+created.str("snapshotId")+"/complete", nil).want(200)
 	wantStorageQuota(t, dev2.do("GET", "/storage", nil).want(200), int64Ptr(100), 100, 100)
 }
+
+func TestQuotaReleaseDoesNotDropNewerSameHashReservation(t *testing.T) {
+	u := &userQuotaState{inFlight: map[string]int64{}, holders: map[string]*quotaReservation{}}
+	first := &quotaReservation{user: u, hash: "aa"}
+	u.inFlight["aa"] = 80
+	u.holders["aa"] = first
+	second := &quotaReservation{user: u, hash: "aa"}
+	u.inFlight["aa"] = 60
+	u.holders["aa"] = second
+
+	var nilRes *quotaReservation
+	nilRes.release()
+	first.release()
+	first.release()
+	if got := u.inFlight["aa"]; got != 60 {
+		t.Fatalf("newer same-hash reservation lost: inFlight=%d, want 60", got)
+	}
+	second.release()
+	second.release()
+	if _, ok := u.inFlight["aa"]; ok {
+		t.Fatal("second reservation was not released")
+	}
+}
+
+func TestQuotaSameHashRetryKeepsReservationAfterUnlock(t *testing.T) {
+	e := newEnv(t)
+	ctx := context.Background()
+	e.user("alice")
+	e.user("bob")
+	if _, err := e.SetUserQuota(ctx, "alice", 100); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := e.SetUserQuota(ctx, "bob", 100); err != nil {
+		t.Fatal(err)
+	}
+	alice := e.userID("alice")
+	bob := e.userID("bob")
+	hash := strings.Repeat("ab", 32)
+	k := blobstore.Key{User: alice, Hash: hash}
+
+	unlock, ok := e.blobs.TryLock(k)
+	if !ok {
+		t.Fatal("first TryLock failed")
+	}
+	first, err := e.reserveBlobQuota(ctx, k, 80)
+	if err != nil {
+		unlock()
+		t.Fatal(err)
+	}
+	if got := e.quota.inFlightBytes(alice); got != 80 {
+		first.release()
+		unlock()
+		t.Fatalf("first inFlight=%d, want 80", got)
+	}
+
+	// 對齊 putBlob 結束順序：先放開 TryLock，同 hash 重試即可建立新預留，舊預留稍後才 release。
+	unlock()
+	unlockRetry, ok := e.blobs.TryLock(k)
+	if !ok {
+		first.release()
+		t.Fatal("same-hash retry could not TryLock after unlock")
+	}
+	second, err := e.reserveBlobQuota(ctx, k, 80)
+	if err != nil {
+		unlockRetry()
+		first.release()
+		t.Fatal(err)
+	}
+	first.release()
+	if got := e.quota.inFlightBytes(alice); got != 80 {
+		second.release()
+		unlockRetry()
+		t.Fatalf("old release dropped retry reservation: inFlight=%d, want 80", got)
+	}
+
+	kb := blobstore.Key{User: bob, Hash: hash}
+	unlockBob, ok := e.blobs.TryLock(kb)
+	if !ok {
+		second.release()
+		unlockRetry()
+		t.Fatal("bob TryLock failed")
+	}
+	bobRes, err := e.reserveBlobQuota(ctx, kb, 50)
+	if err != nil {
+		unlockBob()
+		second.release()
+		unlockRetry()
+		t.Fatal(err)
+	}
+	if got := e.quota.inFlightBytes(bob); got != 50 {
+		t.Fatalf("bob inFlight=%d, want 50", got)
+	}
+	if got := e.quota.inFlightBytes(alice); got != 80 {
+		t.Fatalf("alice inFlight changed to %d", got)
+	}
+
+	c := e.login("alice", "pc")
+	c.put(strings.Repeat("k", 30)).want(403, "quota_exceeded")
+
+	second.release()
+	unlockRetry()
+	bobRes.release()
+	unlockBob()
+	if got := e.quota.inFlightBytes(alice); got != 0 {
+		t.Fatalf("alice inFlight=%d, want 0", got)
+	}
+	if got := e.quota.inFlightBytes(bob); got != 0 {
+		t.Fatalf("bob inFlight=%d, want 0", got)
+	}
+}
