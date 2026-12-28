@@ -67,11 +67,13 @@
 
 ## Phase 6：後期強化
 
-- Linux daemon（`savehubd`，見 [Linux 客戶端計劃](../03-platforms/client-linux.md)）。
-- Android WorkManager。
-- WebSocket 即時通知（server 與契約見 ADR-019；Rust core、Windows、Android 前景與 Linux `watch`／`savehubd` 已串接，輪詢仍須保留）。
-- Snapshot 備註、單檔還原、遊戲封存、整款匯出。
-- 定期完整性巡檢、NAS 通知。
-- quota。
-- E2EE 評估。
-- 安裝包與自動更新。
+> 下列標示「程式碼已合入 `master`」僅代表靜態確認已實作，不代表已在各目標環境或 CI runner 完成實測，亦不代表已對外發布。
+
+- Linux daemon（`savehubd`，程式碼已合入 `master`，見 [Linux 客戶端計劃](../03-platforms/client-linux.md)）。
+- Android WorkManager（選用背景同步與前景服務，程式碼已合入 `master`，見 [Android 客戶端計劃](../03-platforms/client-android.md)）。
+- WebSocket 即時通知（server 與契約見 ADR-019；Rust core、Windows、Android 前景與 Linux `watch`／`savehubd` 程式碼已合入 `master`，輪詢仍須保留）。
+- Snapshot 備註、單檔還原、遊戲封存、整款匯出（server、Rust core、Windows、Android 與 Linux CLI 程式碼已合入 `master`，見 [版本管理](../../docs/version-management.md)）。
+- 定期完整性巡檢、NAS 通知（Webhook 告警、稽核與指標，程式碼已合入 `master`，見 [NAS 監控](../../docs/nas-monitoring.md)）。
+- quota（server 與本機管理指令、Android、Linux CLI 及 Windows 設定程式碼已合入 `master`，見 [使用者儲存配額](../../docs/storage-quota.md)）。
+- E2EE 評估（僅完成[評估文件](../../docs/e2ee-evaluation.md)，尚未決定實作）。
+- 安裝包與自動更新（手動封裝 workflow 與 Windows 選用簽章更新程式碼已合入 `master`，預設停用，尚未於 runner 實建或對外發布，見 [發行與封裝](../../docs/release.md)）。
