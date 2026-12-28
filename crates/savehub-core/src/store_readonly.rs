@@ -697,6 +697,7 @@ mod tests {
         }));
     }
 
+    #[cfg(unix)]
     #[test]
     fn uri_encoding_opens_paths_with_reserved_characters() {
         let temp = tempfile::tempdir().unwrap();
@@ -713,5 +714,21 @@ mod tests {
         assert_eq!(snapshot.games.len(), 1);
         assert!(!sidecar(&db_path, "-wal").exists());
         assert!(!sidecar(&db_path, "-shm").exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn sqlite_uri_percent_encodes_query_and_space() {
+        let uri = sqlite_file_uri(Path::new("/tmp/data?x y/client.db"), true).unwrap();
+        assert_eq!(uri, "file:/tmp/data%3Fx%20y/client.db?mode=ro&immutable=1");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn sqlite_uri_windows_drive_uses_file_slash_form() {
+        assert_eq!(sqlite_uri_path(r"C:\data dir\client.db"), "/C:/data dir/client.db");
+        let uri = sqlite_file_uri(Path::new(r"C:\data dir\client.db"), false).unwrap();
+        assert!(uri.starts_with("file:///C:/data%20dir/client.db?mode=ro"));
+        assert!(!uri.contains('\\'));
     }
 }
