@@ -268,6 +268,16 @@ impl Api {
         self.tokens.load().is_some()
     }
 
+    /// 目前連線的伺服器位址（尚未設定時為空字串）。
+    pub fn server(&self) -> String {
+        self.session().server.clone()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_test_access_token(&self, token: &str) {
+        self.session().access = Some((token.into(), Instant::now() + Duration::from_secs(300)));
+    }
+
     /// 每次登入、refresh 換新或登出後遞增；不含任何機密內容，可供即時通知偵測 token 異動。
     pub fn auth_generation(&self) -> u64 {
         self.auth_generation.load(Ordering::Acquire)

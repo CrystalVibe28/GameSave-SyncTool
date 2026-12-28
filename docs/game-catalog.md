@@ -9,10 +9,10 @@
 - 遵循 ADR-005 的原始精神擴充後期 Phase 5：自選同步目標仍是基礎，清單與自動偵測只提供**建議**，不取代使用者選擇。
 - **不會自動綁定**：`detect`、`preview_anchor`、`confirm` 全部是純記憶體或唯讀檔案系統操作；即使呼叫 `ConfirmedPlan::apply`，也只在使用者明確確認後才由 UI / CLI 主動呼叫。
 - **不改寫遊戲檔**：整個流程不建立、改名、覆寫或刪除任何遊戲存檔；`apply` 也不會觸發上傳、下載或 `sync`。
-- **保留首次連結確認**：`apply` 建立的目標沿用 server 預設 `linked = false`，必須由使用者再走既有「首次連結方向選擇與預覽」流程後才會同步。
+- **保留首次連結確認**：`apply` 建立的目標沿用 server 預設 `linked = false`，整款遊戲停在 `Status::AwaitingStart`，使用者以 `Engine::start_first_sync` 明確開始前，任何背景或手動同步都不會上傳或下載。開始後走既有首次連結流程，遠端與本機都有且不同時必須由使用者選擇方向，不會自動覆寫。
 - **平台範圍**：Rust core 支援 `windows` 與 `linux`（含 Linux Steam Proton prefix）。依 ADR-002、ADR-006 與 `plan/03-platforms/shared-client-core.md`，Android 以 Kotlin + SAF 獨立實作，本階段不提供 Android 原生遊戲路徑，也不導入 UniFFI。
 - **無外部查詢依賴**：`detect` / `preview_anchor` 只讀取本機檔案系統與 `DetectionContext` 給定的環境路徑；`sources[].url` 只是給 UI 顯示的出處文字，Rust core **絕不**自動請求這些 URL。
-- **目前狀態**：Rust core 的清單格式、偵測、建議與確認核心，以及 server 的 `/api/v1/game-catalog/*` 端點與 `savehub-api catalog` 指令都已在 `master`。Android 已用 Kotlin 獨立串接（見 [Android 自架遊戲清單介面](android-game-catalog.md)）；`savehub-core` 的 `api.rs`、Windows 與 Linux CLI 在 `master` 上尚未串接。
+- **目前狀態**：Rust core 的清單格式、偵測、建議與確認核心，以及 server 的 `/api/v1/game-catalog/*` 端點與 `savehub-api catalog` 指令都已在 `master`。Rust core（`catalog_client`）與 Windows 桌面版已串接（見 [Windows 遊戲規則清單與 Rust 串接](game-catalog-windows.md)），Android 已用 Kotlin 獨立串接（見 [Android 自架遊戲清單介面](android-game-catalog.md)）；Linux CLI 尚未串接。
 - **正式契約**：以 [遊戲規則清單後端](game-catalog-server.md)、OpenAPI 的 `game-catalog` tag 與 ADR-018 為準；NAS 管理員的操作步驟見 [NAS 管理員操作指南](nas-operator-guide.md)。
 
 ## 2. 版本化資料格式與驗證
@@ -159,9 +159,9 @@ use savehub_core::detection::{Detector, DetectionContext, local_existing_binding
 
 1. `let hits = catalog.search(&query);`
 2. 使用者選擇 `CatalogGame` 與其 `profiles` 中的一個 `RuleProfile`。
-3. 使用者透過系統資料夾選擇器選出 **anchor 目錄**：
-   - 對 `anchorPath` 非空的 profile（例如 Cyberpunk），anchor 是該存檔資料夾本身。
-   - 對 `anchorPath == ""` 且 `base == game_root` 的 profile（例如 MV / MZ / VX Ace），anchor 是遊戲根目錄。
+3. 使用者透過系統資料夾選擇器選出目錄，該選哪一層由 `base` 決定：
+   - `base == game_root`（例如 MV / MZ / VX Ace）：一律選**遊戲根目錄**，`preview_anchor` 會接上 `anchorPath`，結果與自動偵測一致。
+   - 其他 `base`（例如 Cyberpunk）：選**存檔基準資料夾本身**，也就是 `anchorPath` 所指的那一層，不會再接上 `anchorPath`。
 4. 呼叫：
 
 ```rust
@@ -169,7 +169,7 @@ let suggestion = detector.preview_anchor(
     &game.id,
     &profile.id,
     context.platform, // 必須是 profile.platforms 允許的平台
-    selected_anchor_dir,
+    selected_dir,
     &existing,
 )?;
 ```
@@ -183,7 +183,7 @@ let suggestion = detector.preview_anchor(
 - `draft.game_name`：預設為 `suggested_name`（商業遊戲為清單名稱，引擎 helper 預設為遊戲根目錄名稱）；長度限制 1..=128 字元且不可含控制字元（與 server `readGameName` 相同上限）。
 - `draft.set_target_selected(key, bool)?`：勾選或取消某個目標。
 - `draft.update_target(key, local_path, include, exclude)?`：立即驗證 glob 語法與限制並更新路徑、patterns；會自動確保 `exclude` 含有預設 `.savehub/**`。`update_target` 不因目前路徑不存在而拒絕編輯（方便使用者先貼路徑或建立資料夾），路徑存在性由 `inspect` 與 `confirm` 檢查。
-- `draft.inspect(&existing) -> Vec<TargetInspection>`：提供 UI 即時顯示每列是否可用、重疊路徑與錯誤訊息。
+- `draft.inspect(&existing) -> Vec<TargetInspection>`：提供 UI 即時顯示每列是否可用、重疊路徑與錯誤訊息（`messages`），並依草稿**目前**的路徑與規則重新統計 `matched_files`、`matched_bytes`、`scan_truncated`。`warnings` 只是提醒（例如沒有符合規則的檔案），不阻擋確認。使用者修改後不可再顯示 `SuggestedTarget` 的舊統計。
 - `draft.confirm(&existing) -> Result<ConfirmedPlan>`：
   - 只把 `selected == true` 的目標放進計劃；未勾選的目標即使路徑不存在或 patterns 尚未修好也不影響確認。
   - **保留預設排除規則**：種子的 `excludePatterns` 是 `[]`（語意為「無額外排除」，不是清掉 server 預設），因此 `from_suggestion`、`update_target` 與 `confirm` 都會在缺少 `.savehub/**`（不分大小寫判斷）時自動補上 `.savehub/**`。這確保 `apply` 呼叫 `api.update_target` 時不會把 server 預設的 `[".savehub/**"]` 覆寫成 `[]`（scanner 本身也永遠忽略 `.savehub`）。若使用者原本就有 100 筆自訂排除且未含 `.savehub/**`，補上後超過 server 100 筆上限會在驗證階段明確報錯，請先減少一筆。
@@ -195,26 +195,47 @@ let suggestion = detector.preview_anchor(
 `ConfirmedPlan::apply(&self, engine: &Engine, existing_game_id: Option<&str>)`：
 
 - `existing_game_id = None`：以 `game_name` 建立新遊戲，再加入所有確認目標。
-- `existing_game_id = Some(id)`：加入既有的遊戲；先檢查本機 `engine.store.game(id)` 沒有未解決衝突、未確認上傳或待復原 journal（與 `Engine::configure` 一致），再呼叫 `api.targets(id)` 做 preflight，只要有任一 `key` 已存在就整批拒絕（在任何建立動作之前），不會自動覆寫既有目標或 patterns。也不會自動刪除或替換既有綁定。
-- 會在背景使用 `engine.api` 與 `engine.bind`，因此**必須**與其他同步/設定操作一樣放在背景 worker 執行（例如 Tauri 的 blocking command helper），不要直接在 UI async runtime 執行緒上阻塞。
+- `existing_game_id = Some(id)`：加入既有的遊戲；在執行鎖（對應 `Engine::pause()`）與該遊戲互斥鎖內先檢查本機沒有未解決衝突、未確認上傳、待復原 journal 或本機還原保留（`Held`），並向 server 確認未封存且無本裝置未解衝突，再呼叫 `api.targets(id)` 做 preflight，只要有任一 `key` 已存在就整批拒絕（在任何建立動作之前），不會自動覆寫既有目標或 patterns。也不會自動刪除或替換既有綁定。
+- 會在背景使用 `engine.api` 並綁定路徑，因此**必須**與其他同步/設定操作一樣放在背景 worker 執行（例如 Tauri 的 blocking command helper），不要直接在 UI async runtime 執行緒上阻塞。
 
 #### 為什麼 `apply` 不用單一 `engine.add_target`？
 
 現有 `Engine::add_target` 只呼叫 `api.create_target`（server 預設 `include = ["**/*"]`、`exclude = [".savehub/**"]`）並立即綁定，沒有設定自訂 patterns；單獨呼叫 `engine.update_target` 也只改 server 端 patterns，本機 `game_paths.target` 快取未必立即更新。
 
-`ConfirmedPlan::apply` 對每個目標的順序是：
+`ConfirmedPlan::apply` 全程持有 `Engine` 的執行鎖（避免與 `Engine::pause()` 更新重啟競態），並在該遊戲的單一互斥鎖內依序完成所有目標（絕不巢狀取鎖）：
 
-1. `api.create_target(game_id, key, kind)`：先建立尚未在本機綁定的遠端目標。
+1. `api.create_target(game_id, key, kind)`：先建立尚未在本機綁定的遠端目標。新遊戲在這之前、既有遊戲在這之後，將本機的 `awaiting_start` 設為 true。
 2. `api.update_target(target_id, include, exclude)`：寫入自訂 include 與「已含 `.savehub/**` 的 exclude」（`apply` 在送出前也會再保證一次），取得已套用正確 patterns 的 `SyncTarget`。
-3. `engine.bind(game_id, &configured, path_str)`：在 Engine 的設定鎖、路徑重疊檢查與本地 store 寫入中，使用正確的 `SyncTarget` 設定綁定本機路徑；server 端 `linked` 維持 `false`。
+3. 在同一把遊戲鎖內再次確認 `awaiting_start`、檢查路徑重疊、更新 server 並寫入本機路徑；server 端 `linked` 維持 `false`。
 
-由於新目標在第 3 步前沒有本機路徑綁定、且 server 端 `linked = false`，中途背景輪詢或同步都不會把這個目標當成已連結目標上傳或下載。
+套用期間背景同步會等待遊戲鎖釋放；鎖釋放後無論全部成功或中途部分失敗，背景同步看到 `awaiting_start` 就會直接回傳 `Status::AwaitingStart`，不連線也不傳輸，因此不會先上傳只含部分目標的版本。
 
-#### 首次連結與 UI 狀態更新（必接）
+#### 開始首次同步（必接）
 
-- `ApplyReport.requires_first_link_confirmation` 固定為 `true`。呼叫端在 `apply` 成功後應：
-  1. 重新取得遠端遊戲清單與目標（例如 `api.games()` 或觸發現有輪詢），更新 Tauri `app.remote` 或 CLI 顯示快取。`apply` 不會自動更新 UI 的 remote 記憶體清單。
-  2. 帶使用者進入既有的首次連結預覽（`Engine` 既有的首次連結比較、方向選擇流程）。在完成該步驟前不得把目標標為 `linked = true`，也不應直接呼叫 `sync` 期待上傳。
+`ApplyReport.requires_first_link_confirmation` 固定為 `true`。使用者按下「套用」只同意建立設定，不代表同意同步。呼叫端在 `apply` 之後（成功或部分失敗都一樣）應：
+
+1. 重新取得遠端遊戲清單與目標（例如 `api.games()` 或觸發現有輪詢），更新 Tauri `app.remote` 或 CLI 顯示快取。`apply` 不會自動更新 UI 的 remote 記憶體清單。
+2. 呼叫 `engine.first_sync(game_id) -> FirstSync` 並顯示全部內容。它不改變狀態：
+   - `targets`：每個位置的 `key`、`path`、`files`、`bytes` 與 `action`（`none`、`upload`、`download`、`choose`、`confirmEmpty`、`conflict`）。
+     - `choose`：首次連結或規則變更使兩邊不同，開始後先由使用者選擇，選擇前不傳輸也不覆蓋。
+     - `confirmEmpty`：本機目標為空而遠端有檔案，開始後先要求清空確認，確認前不覆蓋。
+     - `conflict`：既有目標落後且有本機變更，開始後會先上傳本機內容建立衝突版本，再由使用者比較選擇（不覆蓋遠端最新版）。
+   - `unbound`：這台裝置還沒設定位置的目標（已排序），不包含在這次同步。部分失敗後特別需要提醒。
+   - `held`：布林值；為 `true` 代表目前是本機還原保留狀態（例如等待期間執行過本機還原），此時所有目標 `action` 皆為 `none`，開始後只解除等待並進入 `Status::Held` 由使用者決定上傳或改回最新版，不立刻傳輸。
+   - `token`：跨程序確定性雜湊（含版本前綴 `first-sync-v2`、遠端最新快照、設定版本與 `settled`、`held`、base 與各目標位置／`linked`／動作、未綁定目標與本機內容）；任何一項改變或已開始後就不能再用來開始。
+3. 使用者以獨立的動作同意後，呼叫 `engine.start_first_sync(game_id, &token) -> Status`。若遊戲已非等待狀態（避免重放）或內容已改變，回傳錯誤並維持原狀；成功解除等待後即同步一次。
+
+行為保證：
+
+- `awaiting_start` 存在本機 `client.db`，重新啟動後仍有效；只有 `start_first_sync` 可以清除。`sync`、輪詢、即時通知、檔案變動、`set_options`、`restore` 與手動綁定都不會清除；等待期間呼叫 `upload_held` 與 `choose` 會被拒絕，不會靜默清除 `held` 或繞過下載／連結。
+- 狀態優先序：`Syncing` > `Interrupted`（含重啟後從資料庫讀出）> `Archived` > `Conflict`（含重啟後從資料庫讀出）> `AwaitingStart`。對等待中的遊戲執行 `set_archived(game_id, true)` 會正確停在 `Status::Archived` 且保留等待旗標，解封後仍回到 `Status::AwaitingStart`。
+- 等待期間整款遊戲暫停，包含既有位置：server 要求一次提交這台裝置所有已綁定的目標，不能只上傳其中幾個。其他裝置不受影響。
+- 自動同步等既有設定不會被改動。自動同步關閉時，`start_first_sync` 只同步這一次。
+- 使用者以 `Engine::add_target` 或 `bind` 自行設定的位置維持原本行為，不會進入等待；遊戲已在等待時，手動綁定也不算開始。
+- 封存、替換存檔中斷、未解決衝突或上次上傳結果未確認時不能開始，要先處理。等待期間若曾執行本機還原進入 `Held`，`first_sync` 會以 `held = true` 與 `none` 誠實預覽，解除等待後直接進入 `Status::Held` 讓使用者決定去留，不會產生死路。
+
+補充：
+
 - 若目標位置本來就是空目錄或 0 個匹配檔案，確認後仍然成立，但 UI 應清楚提示首次連結時若遠端有檔案要選「下載/採用遠端」，避免以空目錄刪除遠端檔案；既有 server 的 `empty_target_unconfirmed` 保護仍會在同步階段生效。
 
 #### `ApplyError` 與部分完成處理
@@ -228,13 +249,15 @@ let suggestion = detector.preview_anchor(
 - `created_target_ids: Vec<String>`：這次在 server 上已建立的 target ID（包含已建立但規則更新或綁定失敗的目標）。
 - `failed_target: Option<FailedTarget>`：失敗當下的 `key`、`local_path`、`remote_target_id`（`create_target` 失敗時為 `None`）。
 - `pending: Vec<String>`：尚未完整套用的 `key`（包含失敗當下那一項）。
-- `source: Error`：原始錯誤。
+- `source: Error`：原始錯誤。`create_game` 或 `create_target` 階段若是網路錯誤或 5xx，請求可能已在 server 生效，此時 `created_game`、`created_target_ids` 不會包含該項目；呼叫端必須標示「結果不明」並重新讀取，不可宣稱沒有變更。
+
+失敗時不會解除 `awaiting_start`，已綁定的位置繼續等待使用者開始。唯一的例外是既有遊戲連第一個目標都沒有建立成功：這次沒有綁定任何位置，也就不會進入等待，原本的同步照常。呼叫端以 `engine.store.game(game_id)?.awaiting_start` 判斷，不可自行假設。
 
 為了安全，**`apply` 不會在失敗時自動刪除已建立的遊戲或遠端目標**。呼叫端應重新載入 `api.targets(game_id)` 與本機 `store.paths(game_id)` 顯示目前真實狀態，讓使用者決定要補綁（例如針對 `remote_target_id` 呼叫 `engine.bind`）或手動刪除未使用的遠端目標後重試。特別注意 `bind_target` 階段若 `engine.bind` 回傳錯誤，有可能是遠端 `api.bind` 已成功但本機 store 寫入失敗，因此重試前務必重新讀取目標與本機綁定狀態。
 
 ## 5. 各端串接狀態與清單
 
-### Windows Tauri GUI（尚未串接）
+### Windows Tauri GUI（已串接，見 [game-catalog-windows.md](game-catalog-windows.md)）
 
 1. 在 Tauri command 層包裝三組唯讀操作（或回傳給前端 JS）：
    - `catalog_search(query) -> Vec<CatalogGame>`（`CatalogGame` 已實作 `Serialize`，也可只回傳 UI 需要的摘要）。
@@ -244,15 +267,17 @@ let suggestion = detector.preview_anchor(
 3. 最終「確認建立並綁定」Tauri command 內：
    - 從 state 取出 `ConfirmedPlan`（用完即清或明確要求重新產生，避免重複點擊建立多個遊戲；`apply` 對既有遊戲有 key 檢查，但對 `NewGame` 重複點擊仍會建立新遊戲，UI 需在執行期間鎖住按鈕）。
    - 以 `blocking` worker 呼叫 `plan.apply(&engine, existing_game_id)`。
-   - 成功後刷新 `app.remote.games` 快取與 UI 遊戲列表，接著開啟首次連結預覽畫面。
+   - 成功後刷新 `app.remote.games` 快取與 UI 遊戲列表，並提供前往該遊戲開始首次同步的按鈕。遊戲頁的「檢視並開始首次同步…」依序呼叫 `first_sync` 與 `start_first_sync` 命令。
 4. 顯示 `sources` 連結（使用者點擊才開瀏覽器，背景不自動抓取）、`note`、`warnings` 與 `requires_first_link_confirmation`，並提供「重設為內建清單 / 重新拉取自架伺服器已批准清單」選項。
 
-### Linux CLI（尚未串接）
+### Linux CLI（尚未串接，可用 API 見 [game-catalog-windows.md](game-catalog-windows.md#linux-cli-可用的-api)）
 
 1. `catalog search <關鍵字>`：顯示名稱、別名、引擎與平台。
 2. `catalog detect`：顯示 `DetectionReport`，預設只列出計劃摘要，不寫任何設定。
 3. `catalog suggest <catalog_id> --anchor <path>`：呼叫 `preview_anchor` 印出目標與 patterns。
-4. 明確互動或加 `--confirm` 旗標才產生 `ConfirmationDraft` 並 `confirm`；真正建立與綁定需要另一個明確旗標（例如 `--apply`），不可在 `detect` 預設執行。完成後提示使用者執行既有首次連結流程。
+4. 明確互動或加 `--confirm` 旗標才產生 `ConfirmationDraft` 並 `confirm`；真正建立與綁定需要另一個明確旗標（例如 `--apply`），不可在 `detect` 預設執行。
+5. 開始首次同步與 `--apply` 分開，不可合成同一個旗標。建議沿用 `--confirm-empty-token` 的作法：`savehub sync <遊戲>` 遇到 `AwaitingStart` 時印出 `Engine::first_sync` 的內容與 token，並以需要處理的退出碼結束；互動模式可直接詢問，非互動模式要求 `--start-token <token>` 才呼叫 `Engine::start_first_sync`。
+6. `savehub watch` 與 `savehubd` 只提示一次，不代替使用者開始。`AwaitingStart` 的狀態輸出、警示與 `--once` 退出碼已處理，只差上述命令。
 
 ### 自架伺服器清單與客戶端快取
 
@@ -267,7 +292,7 @@ let suggestion = detector.preview_anchor(
 
 ## 6. 已知限制與驗證狀態
 
-- 已撰寫單元測試原始碼（`catalog.rs`、`detection.rs`、`confirmation.rs` 的 `#[cfg(test)] mod tests`），涵蓋內建資料驗證、版本/未知欄位/危險路徑拒絕、跨平台 glob 子集、搜尋排序、MV/MZ/VX Ace 過濾規則、VDF 次要 Steam 庫 Proton 路徑、symlink 不跟隨、重疊阻擋、計劃竄改偵測、既有 key 不覆寫、衝突遊戲 preflight 不連網，以及確認／更新時保留 `.savehub/**` 預設排除規則。
+- 已撰寫單元測試原始碼（`catalog.rs`、`detection.rs`、`confirmation.rs` 的 `#[cfg(test)] mod tests`），涵蓋內建資料驗證、版本/未知欄位/危險路徑拒絕、跨平台 glob 子集、搜尋排序、MV/MZ/VX Ace 過濾規則、VDF 次要 Steam 庫 Proton 路徑、symlink 不跟隨、重疊阻擋、計劃竄改偵測、既有 key 不覆寫、衝突遊戲 preflight 不連網、手動選遊戲根目錄時接上 `anchorPath`、編輯後重新統計，以及確認／更新時保留 `.savehub/**` 預設排除規則。
 - 撰寫這些模組時**未執行編譯、`cargo test`、lint 或任何測試**，本文件也沒有後續的測試結果；串接 UI 前需先跑 `cargo test -p savehub-core`。
 
 ## 7. 自架伺服器清單正式契約與本機審核
@@ -375,7 +400,7 @@ docker compose -f deploy/compose.yaml exec -T savehub-api savehub-api catalog ex
 
 ### 7.7 客戶端拉取、快取 `revision` 與投稿串接
 
-Android 已依下列規則串接；`savehub-core` 的 `api.rs`、桌面 GUI 與 Rust CLI 在 `master` 上尚未呼叫這些端點，串接時同樣適用：
+Rust core（`catalog_client`）、桌面 GUI 與 Android 已依下列規則串接；Linux CLI 尚未呼叫，串接時同樣適用：
 
 1. **拉取完整清單**：呼叫 `GET /api/v1/game-catalog/bundle` 取得 body 文字，先執行 `let catalog = Catalog::from_json_str(&text)?;` 驗證通過後，才將 `text` 寫入本機快取檔。不要直接信任未驗證的字串。
 2. **`revision` 比較規則（與種子 `revision` 不同！）**：

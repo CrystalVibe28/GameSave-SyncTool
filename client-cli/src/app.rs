@@ -1390,6 +1390,7 @@ fn handle_sync_status(
             }
             Ok(SyncOutcome::ok(Status::NoTargets, Some("尚未設定同步目標".into())))
         }
+        Status::AwaitingStart => Ok(awaiting_start_outcome(game)),
         Status::Offline { pending } => Ok(SyncOutcome::with_err(
             Status::Offline { pending },
             CliError::offline(if pending {
@@ -1463,6 +1464,18 @@ fn handle_sync_status(
             archived_error(game),
         )),
     }
+}
+
+/// CLI 還沒有套用清單規則的命令，正常不會產生這個狀態；一般同步命令絕不代替使用者開始。
+/// 串接清單時改為顯示 `Engine::first_sync` 並提供明確的開始旗標，見 docs/game-catalog.md。
+fn awaiting_start_outcome(game: &Game) -> SyncOutcome {
+    SyncOutcome::with_err(
+        Status::AwaitingStart,
+        CliError::action_required(format!(
+            "遊戲「{}」已套用清單規則，等待你確認後才開始首次同步；在那之前不會上傳或下載。",
+            game.name
+        )),
+    )
 }
 
 fn report_missing_blobs_status(
@@ -1715,6 +1728,7 @@ fn finish_followup_status(
             }
             Ok(SyncOutcome::ok(Status::NoTargets, Some(note.into())))
         }
+        Status::AwaitingStart => Ok(awaiting_start_outcome(game)),
         Status::Syncing { done, total } => {
             if !ctx.global.json {
                 println!("[{}] {note}（同步中 {done}/{total}）", game.name);

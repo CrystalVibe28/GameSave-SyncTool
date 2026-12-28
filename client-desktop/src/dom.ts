@@ -17,6 +17,21 @@ export function h<K extends keyof HTMLElementTagNameMap>(
   return el;
 }
 
+/** 替換全部內容，並把焦點與游標放回同一順位的同類控制項，鍵盤操作不會中斷。 */
+export function replaceKeepingFocus(root: HTMLElement, ...children: Child[]) {
+  const controls = () => [...root.querySelectorAll<HTMLElement>("button, input, select, textarea, summary")];
+  const active = document.activeElement;
+  const index = controls().findIndex((el) => el === active);
+  const isText = (el: unknown) => el instanceof HTMLInputElement || el instanceof HTMLTextAreaElement;
+  const caret = isText(active) ? [active.selectionStart, active.selectionEnd] : null;
+  root.replaceChildren(...children.filter((c): c is Node | string => !!c));
+  const next = index < 0 ? undefined : controls()[index];
+  if (!next || next.tagName !== active?.tagName) return;
+  next.focus();
+  // checkbox、number 等欄位沒有游標，selectionStart 為 null
+  if (caret && caret[0] !== null && isText(next)) next.setSelectionRange(caret[0], caret[1]);
+}
+
 const dateFormat = new Intl.DateTimeFormat("zh-TW", { dateStyle: "medium", timeStyle: "short" });
 
 export function time(value: string | null): string {

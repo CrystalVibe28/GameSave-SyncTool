@@ -26,7 +26,8 @@ CREATE TABLE IF NOT EXISTS games (
   pending TEXT,
   journal TEXT,
   config_version INTEGER,
-  publishing TEXT
+  publishing TEXT,
+  awaiting_start INTEGER NOT NULL DEFAULT 0
 );
 CREATE TABLE IF NOT EXISTS game_paths (
   target_id TEXT PRIMARY KEY,
@@ -75,6 +76,8 @@ pub struct GameRow {
     pub config_version: Option<i64>,
     /// 還不知道結果的發布：來源版本，以及使用者當時看到的最新版。
     pub publishing: Option<(String, String)>,
+    /// 套用過清單規則，使用者還沒明確開始首次同步。只有 `Engine::start_first_sync` 可以清除。
+    pub awaiting_start: bool,
 }
 
 /// 結果不明的上傳。送出前先保存，之後原樣重送，server 才會回傳原本的結果而不是再做一次。
@@ -136,6 +139,9 @@ impl Store {
         if db.prepare("SELECT publishing FROM games").is_err() {
             db.execute_batch("ALTER TABLE games ADD COLUMN publishing TEXT")?;
         }
+        if db.prepare("SELECT awaiting_start FROM games").is_err() {
+            db.execute_batch("ALTER TABLE games ADD COLUMN awaiting_start INTEGER NOT NULL DEFAULT 0")?;
+        }
         Ok(Store(Mutex::new(db)))
     }
 
@@ -160,7 +166,7 @@ impl Store {
         let db = self.db();
         db.execute("INSERT OR IGNORE INTO games (id) VALUES (?)", [id])?;
         let sql = "SELECT auto_sync, backup_keep, base_id, held, conflict_id, pending, journal,
-            config_version, publishing FROM games WHERE id = ?";
+            config_version, publishing, awaiting_start FROM games WHERE id = ?";
         type Row = (
             bool,
             u32,
@@ -171,6 +177,7 @@ impl Store {
             Option<String>,
             Option<i64>,
             Option<String>,
+            bool,
         );
         let row: Row = db.query_row(sql, [id], |r| {
             Ok((
@@ -183,6 +190,7 @@ impl Store {
                 r.get(6)?,
                 r.get(7)?,
                 r.get(8)?,
+                r.get(9)?,
             ))
         })?;
         Ok(GameRow {
@@ -195,7 +203,17 @@ impl Store {
             journal: from_json(row.6)?,
             config_version: row.7,
             publishing: from_json(row.8)?,
+            awaiting_start: row.9,
         })
+    }
+
+    pub fn set_awaiting_start(&self, id: &str, awaiting: bool) -> Result<()> {
+        self.game(id)?;
+        self.db().execute(
+            "UPDATE games SET awaiting_start = ? WHERE id = ?",
+            params![awaiting, id],
+        )?;
+        Ok(())
     }
 
     /// 清除所有綁定與同步狀態；備份記錄保留。

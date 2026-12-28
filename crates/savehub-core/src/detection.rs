@@ -251,7 +251,10 @@ impl<'a> Detector<'a> {
         report
     }
 
-    /// 使用者在搜尋清單後手動指定 anchor 目錄時產生預覽；缺少 marker 只顯示警告，不阻擋預覽。
+    /// 使用者在搜尋清單後手動指定目錄時產生預覽；缺少 marker 只顯示警告，不阻擋預覽。
+    ///
+    /// `game_root` 規則的 `anchor` 是遊戲資料夾，會接上 `anchorPath`，與自動偵測一致；
+    /// 其他 base 的 `anchor` 就是存檔基準資料夾本身。
     pub fn preview_anchor(
         &self,
         game_id: &str,
@@ -274,6 +277,10 @@ impl<'a> Detector<'a> {
             return Err(Error::Invalid("Proton profile 只能用於 Linux".into()));
         }
 
+        if profile.base == LocationBase::GameRoot {
+            let resolved = join_rel(anchor, &profile.anchor_path);
+            return build_suggestion(game, self.catalog.revision, profile, platform, &resolved, Some(anchor), existing);
+        }
         build_suggestion(game, self.catalog.revision, profile, platform, anchor, None, existing)
     }
 
@@ -531,36 +538,17 @@ fn build_suggestion(
             target_warnings.push(format!("缺少識別標記：{}", missing_markers.join("、")));
         }
 
-        let mut matched_files = 0;
-        let mut matched_bytes = 0;
-        let mut scan_truncated = false;
-        if available {
-            let rules = Rules::new(&template.include_patterns, &template.exclude_patterns)?;
-            match template.kind {
-                Kind::Directory if local_path.is_dir() => {
-                    let measured = measure_directory(&local_path, &rules);
-                    matched_files = measured.files;
-                    matched_bytes = measured.bytes;
-                    scan_truncated = measured.truncated;
-                    target_warnings.extend(measured.warnings);
-                }
-                Kind::File => {
-                    if let Ok(meta) = fs::metadata(&local_path) {
-                        if meta.is_file() {
-                            matched_files = 1;
-                            matched_bytes = meta.len();
-                        }
-                    }
-                }
-                Kind::Directory => {}
-            }
-            if matched_files == 0 {
-                target_warnings.push("目前沒有符合規則的檔案，確認前請先檢查路徑與過濾條件".into());
-            }
-            if scan_truncated {
-                target_warnings.push("檔案數量或深度超過預估上限，匹配統計僅供參考".into());
-            }
-        }
+        let measured = if available {
+            measure_target(
+                &local_path,
+                template.kind,
+                &template.include_patterns,
+                &template.exclude_patterns,
+            )?
+        } else {
+            Measurement::default()
+        };
+        target_warnings.extend(measured.warnings);
 
         let overlap_paths = overlaps_with_existing(&local_path, existing);
         if !overlap_paths.is_empty() {
@@ -575,9 +563,9 @@ fn build_suggestion(
             exclude_patterns: template.exclude_patterns.clone(),
             available,
             selected: available && overlap_paths.is_empty(),
-            matched_files,
-            matched_bytes,
-            scan_truncated,
+            matched_files: measured.files,
+            matched_bytes: measured.bytes,
+            scan_truncated: measured.truncated,
             overlap_paths,
             warnings: target_warnings,
         });
@@ -603,25 +591,37 @@ fn build_suggestion(
     })
 }
 
-struct Measurement {
-    files: u64,
-    bytes: u64,
+#[derive(Default)]
+pub(crate) struct Measurement {
+    pub(crate) files: u64,
+    pub(crate) bytes: u64,
     visited: usize,
-    truncated: bool,
-    warnings: Vec<String>,
+    pub(crate) truncated: bool,
+    pub(crate) warnings: Vec<String>,
 }
 
 /// 只計算統計資訊，不保留檔名清單、不 hash 檔案，並限制數量與深度避免卡死。
-fn measure_directory(root: &Path, rules: &Rules) -> Measurement {
-    let mut result = Measurement {
-        files: 0,
-        bytes: 0,
-        visited: 0,
-        truncated: false,
-        warnings: Vec::new(),
-    };
-    walk_measure(root, "", 0, rules, &mut result);
-    result
+pub(crate) fn measure_target(path: &Path, kind: Kind, include: &[String], exclude: &[String]) -> Result<Measurement> {
+    let rules = Rules::new(include, exclude)?;
+    let mut result = Measurement::default();
+    match kind {
+        Kind::Directory => walk_measure(path, "", 0, &rules, &mut result),
+        Kind::File => {
+            if let Ok(meta) = fs::metadata(path)
+                && meta.is_file()
+            {
+                result.files = 1;
+                result.bytes = meta.len();
+            }
+        }
+    }
+    if result.files == 0 {
+        result.warnings.push("目前沒有符合規則的檔案，確認前請先檢查路徑與過濾條件".into());
+    }
+    if result.truncated {
+        result.warnings.push("檔案數量或深度超過預估上限，匹配統計僅供參考".into());
+    }
+    Ok(result)
 }
 
 fn walk_measure(dir: &Path, prefix: &str, depth: usize, rules: &Rules, out: &mut Measurement) {
@@ -929,6 +929,37 @@ mod tests {
 
         let parsed = parse_library_vdf("\"path\" \"D:\\\\SteamLibrary\" // comment\n\"apps\" { \"1\" \"2\" }");
         assert_eq!(parsed, vec![PathBuf::from("D:\\SteamLibrary")]);
+    }
+
+    #[test]
+    fn manual_game_root_preview_joins_anchor_path_like_detection() {
+        let temp = tempfile::tempdir().unwrap();
+        let game_dir = temp.path().join("MyGame");
+        write(&game_dir.join("save/marker.txt"), "m");
+        write(&game_dir.join("save/slot1.sav"), "123");
+
+        let mut catalog = Catalog::builtin().unwrap().clone();
+        catalog.games.retain(|game| game.id == "rpg-maker-mv");
+        let profile = &mut catalog.games[0].profiles[0];
+        profile.anchor_path = "save".into();
+        profile.markers = vec!["marker.txt".into()];
+        profile.targets[0].relative_path = String::new();
+        profile.targets[0].include_patterns = vec!["*.sav".into()];
+        let profile_id = profile.id.clone();
+
+        let detector = Detector::new(&catalog).unwrap();
+        let manual = detector
+            .preview_anchor("rpg-maker-mv", &profile_id, Platform::Windows, &game_dir, &[])
+            .unwrap();
+        assert_eq!(manual.targets[0].local_path, game_dir.join("save"));
+        assert_eq!(manual.targets[0].matched_files, 1);
+        assert!(manual.missing_markers.is_empty());
+        assert_eq!(manual.suggested_name, "MyGame");
+
+        let mut ctx = DetectionContext::for_platform(Platform::Windows);
+        ctx.steam_roots.clear();
+        ctx.game_roots = vec![game_dir];
+        assert_eq!(detector.detect(&ctx, &[]).suggestions, vec![manual]);
     }
 
     #[cfg(unix)]

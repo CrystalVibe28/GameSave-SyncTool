@@ -287,7 +287,7 @@ let detector = Detector::new(&catalog)?;
 ```
 
 - **離線與失敗**：拉取或驗證失敗時沿用最後一份通過驗證的快取，沒有快取則用 `Catalog::builtin()`。清單問題不可擋住手動同步。
-- **判斷更新**：以 `GET /game-catalog/entries?perPage=1` 的 `revision` 與快取比較，**不同就整份取代**，不要用「較大才取代」。快取須以 server 位址區分。原因：
+- **判斷更新**：以 `GET /game-catalog/entries?perPage=1` 的 `revision` 與快取比較，**不同就整份取代**，不要用「較大才取代」。快取須以 server 位址區分（Rust 實作另以帳號區分）。原因：
   - server 的 `revision` 是該台 NAS 自己的計數（全新安裝補入種子後為 2），與 Rust 內建清單的 `revision` 是兩套編號，不可互相比較；
   - NAS 從備份還原後，`revision` 可能變小。
 - **搜尋**：離線用 `Catalog::search`；線上可用 `GET /game-catalog/entries?q=`。兩者比對的欄位相同（名稱、別名、`id`、引擎），但排序不同：Rust 依相符程度，server 依名稱。
@@ -315,6 +315,6 @@ let detector = Detector::new(&catalog)?;
 
 1. **種子有兩份**：`server/internal/server/seed/game-catalog.json` 必須與 `crates/savehub-core/data/game-catalog.json` 逐位元組相同（Go 無法嵌入 module 外的檔案）。`TestCatalogSeedMatchesRust` 會比對兩者。更新種子時兩份一起改，並遞增檔內 `revision`，否則既有安裝不會補入新規則。
 2. **migration 編號**：`Migrate` 依檔名套用尚未執行的檔案，編號較小的檔案較晚加入也能正常套用。已套用 `0012` 的資料庫不可再用不含它的舊版程式啟動。曾以 `t3/game-catalog-server` 較早的 commit 建立的測試資料庫需重建，因為 `0012` 在合入前仍有修改。
-3. **Client 串接狀態**：Android 已串接；Rust `api.rs`、Windows 與 CLI 在 `master` 上尚未呼叫這些端點。
+3. **Client 串接狀態**：Rust core 與 Windows 桌面版見 [game-catalog-windows.md](game-catalog-windows.md)，Android 見 [android-game-catalog.md](android-game-catalog.md)；Linux CLI 尚未呼叫這些端點。
 4. **驗證狀態**：撰寫時沒有編譯、執行測試或跑 OpenAPI 驗證器，本文件也沒有後續的測試結果。需在可執行的環境跑 `go vet ./...` 與 `go test ./...`（須設定 `TEST_DATABASE_URL`）。
 5. **沒有刪除指令**：已核准的規則可用匯入覆寫，但無法移除。
