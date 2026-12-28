@@ -492,6 +492,8 @@ mod tests {
         assert_eq!(state.bound_targets, 0);
         assert!(state.awaiting_start);
         assert_eq!(fs::read(&db_path).unwrap(), before);
+        assert!(!sidecar(&db_path, "-wal").exists());
+        assert!(!sidecar(&db_path, "-shm").exists());
     }
 
     #[test]
@@ -537,12 +539,155 @@ mod tests {
     }
 
     fn column_names(db_path: &Path) -> Vec<String> {
-        let db = Connection::open_with_flags(db_path, OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();
+        let uri = sqlite_file_uri(db_path, true).unwrap();
+        let db = Connection::open_with_flags(
+            uri,
+            OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_URI,
+        )
+        .unwrap();
         let mut query = db.prepare("PRAGMA table_info(games)").unwrap();
         query
             .query_map([], |r| r.get::<_, String>(1))
             .unwrap()
             .map(|c| c.unwrap())
             .collect()
+    }
+
+    #[test]
+    fn closed_wal_database_does_not_create_sidecars() {
+        let temp = tempfile::tempdir().unwrap();
+        let db_path = temp.path().join("client.db");
+        {
+            let store = Store::open(&db_path).unwrap();
+            store.game("g1").unwrap();
+        }
+        assert!(!sidecar(&db_path, "-wal").exists());
+        assert!(!sidecar(&db_path, "-shm").exists());
+        let ReadOnlyInspect::Ready(_) = inspect_readonly(&db_path).unwrap() else {
+            panic!("關閉後的 WAL 庫應可唯讀");
+        };
+        assert!(!sidecar(&db_path, "-wal").exists(), "預覽不可新建 WAL");
+        assert!(!sidecar(&db_path, "-shm").exists(), "預覽不可新建 SHM");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn readonly_directory_can_still_inspect_without_sidecars() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path().join("data");
+        fs::create_dir(&dir).unwrap();
+        let db_path = dir.join("client.db");
+        {
+            let store = Store::open(&db_path).unwrap();
+            store.game("g1").unwrap();
+        }
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o555)).unwrap();
+        let result = inspect_readonly(&db_path).unwrap();
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(matches!(result, ReadOnlyInspect::Ready(_)));
+        assert!(!sidecar(&db_path, "-wal").exists());
+        assert!(!sidecar(&db_path, "-shm").exists());
+    }
+
+    #[test]
+    fn live_wal_content_is_not_ignored() {
+        let temp = tempfile::tempdir().unwrap();
+        let db_path = temp.path().join("client.db");
+        let store = Store::open(&db_path).unwrap();
+        store
+            .set_path(
+                "live-game",
+                "t1",
+                "/saves/live",
+                r#"{"id":"t1","key":"save","kind":"directory","includePatterns":[],"excludePatterns":[],"bindings":[]}"#,
+            )
+            .unwrap();
+        assert!(sidecar(&db_path, "-wal").exists());
+        assert!(fs::metadata(sidecar(&db_path, "-wal")).unwrap().len() > 0);
+        let ReadOnlyInspect::Ready(snapshot) = inspect_readonly(&db_path).unwrap() else {
+            panic!("使用中的 WAL 應讀到已提交內容");
+        };
+        assert!(snapshot.games.iter().any(|g| g.id == "live-game" && g.bound_targets == 1));
+        drop(store);
+    }
+
+    #[test]
+    fn wal_without_shm_is_refused_and_shm_is_not_created() {
+        let temp = tempfile::tempdir().unwrap();
+        let db_path = temp.path().join("client.db");
+        {
+            let store = Store::open(&db_path).unwrap();
+            store.game("g1").unwrap();
+        }
+        fs::write(sidecar(&db_path, "-wal"), b"not-empty-wal").unwrap();
+        assert!(!sidecar(&db_path, "-shm").exists());
+        assert!(matches!(
+            inspect_readonly(&db_path).unwrap(),
+            ReadOnlyInspect::Unreadable
+        ));
+        assert!(!sidecar(&db_path, "-shm").exists());
+    }
+
+    #[test]
+    fn backup_only_games_stay_readable_after_forget_games() {
+        let temp = tempfile::tempdir().unwrap();
+        let db_path = temp.path().join("client.db");
+        let store = Store::open(&db_path).unwrap();
+        store.game("backup-only").unwrap();
+        store
+            .begin_apply(
+                "backup-only",
+                Some(&crate::store::Backup {
+                    id: "b1".into(),
+                    created_at: "2026-01-01T00:00:00Z".parse().unwrap(),
+                    reason: "restore".into(),
+                    pinned: false,
+                    targets: vec![crate::store::BackupTarget {
+                        key: "save".into(),
+                        kind: Kind::File,
+                        dir: "/saves/backup-dir".into(),
+                        entries: vec![],
+                    }],
+                }),
+                &crate::backup_restore::Journal {
+                    targets: vec![],
+                    backup_id: "b1".into(),
+                    paused: None,
+                },
+            )
+            .unwrap();
+        store.forget_games().unwrap();
+        drop(store);
+
+        let ReadOnlyInspect::Ready(snapshot) = inspect_readonly(&db_path).unwrap() else {
+            panic!("只剩備份的遊戲應可讀");
+        };
+        let game = snapshot.games.iter().find(|g| g.id == "backup-only").unwrap();
+        assert!(game.readable);
+        assert_eq!(game.backups, 1);
+        assert_eq!(game.bound_targets, 0);
+        assert!(snapshot.locations.iter().any(|loc| {
+            loc.path == Path::new("/saves/backup-dir") && loc.kind == Some(Kind::Directory)
+        }));
+    }
+
+    #[test]
+    fn uri_encoding_opens_paths_with_reserved_characters() {
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path().join("data?x y");
+        fs::create_dir(&dir).unwrap();
+        let db_path = dir.join("client.db");
+        {
+            let store = Store::open(&db_path).unwrap();
+            store.game("g1").unwrap();
+        }
+        let ReadOnlyInspect::Ready(snapshot) = inspect_readonly(&db_path).unwrap() else {
+            panic!("含保留字元的路徑應能以 URI 開啟");
+        };
+        assert_eq!(snapshot.games.len(), 1);
+        assert!(!sidecar(&db_path, "-wal").exists());
+        assert!(!sidecar(&db_path, "-shm").exists());
     }
 }

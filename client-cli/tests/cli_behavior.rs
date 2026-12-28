@@ -423,6 +423,8 @@ fn diagnostics_preview_via_execute_is_readonly_and_private() {
     .unwrap();
     assert_eq!(fs::read(&db_path).unwrap(), before);
     assert_eq!(fs::read(data_dir.join("client.db-wal")).ok(), wal_before);
+    assert!(!data_dir.join("client.db-wal").exists());
+    assert!(!data_dir.join("client.db-shm").exists());
 
     let prepared = diagnostics::prepare(&GlobalOptions {
         data_dir: Some(data_dir.clone()),
