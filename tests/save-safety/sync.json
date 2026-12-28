@@ -13,6 +13,8 @@
     {"name":"exclude", "exclude":"*.log", "linked":false, "local":{}, "remote":{"x.log":"1111"}, "expect":"adopt"},
     {"name":"exclude-first", "exclude":"*.log", "linked":false, "local":{"a":"1111"}, "remote":{"x.log":"1111"}, "expect":"choose"},
     {"name":"widen-removes", "configChanged":true, "base":{"a":"1111"}, "local":{"a":"1111"}, "remote":{}, "expect":"choose"},
+    {"name":"rules-local-replace", "configChanged":true, "base":{"a":"1111"}, "local":{"a":"2222"}, "remote":{"a":"1111"}, "expect":"choose"},
+    {"name":"rules-remote-replace", "configChanged":true, "base":{"a":"1111"}, "local":{"a":"1111"}, "remote":{"a":"2222"}, "expect":"choose"},
     {"name":"case-only", "base":{"a":"1111"}, "local":{"A":"1111"}, "remote":{"a":"1111"}, "expect":"synced"},
     {"name":"case-replace", "base":{"A":"1111"}, "local":{"A":"1111"}, "remote":{"a":"2222"}, "expect":"download"},
     {"name":"case-first", "linked":false, "local":{"A":"1111"}, "remote":{"a":"1111"}, "expect":"adopt"}

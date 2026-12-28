@@ -241,7 +241,7 @@ class UploadFlowTest {
       val direction = with(review) {
         when {
           downloadOnly -> "download"
-          first.isNotEmpty() || (configChanged && downloadRemoved.isNotEmpty()) -> "choose"
+          first.isNotEmpty() || (configChanged && willConflict) -> "choose"
           emptied.isNotEmpty() -> "confirmEmpty"
           willConflict -> "conflict"
           changed > 0 || removed.isNotEmpty() -> "upload"
