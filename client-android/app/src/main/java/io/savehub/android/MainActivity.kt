@@ -468,8 +468,11 @@ private fun GameDetail(model: SaveHubModel, state: Screen, game: Game, pickRoot:
     text = {
       Column(verticalArrangement = spacing) {
         Text("所有裝置都會停止同步這款遊戲，直到解封為止。歷史版本會全部保留，本機存檔不會變更。")
-        if (game.id in state.pendingUploadGameIds) {
-          Text("尚未完成的上傳會作廢，解封後需重新掃描並上傳。", color = MaterialTheme.colorScheme.error)
+        if (game.id in state.pendingConfirmGameIds) {
+          Text("結果尚未確認的上傳會保留，解封後會先確認原結果，不會當成未送出。", color = MaterialTheme.colorScheme.error)
+        }
+        if (game.id in state.resumableUploadGameIds) {
+          Text("尚未完成的分段續傳會中斷；解封後可用相同內容接續，不必當成待確認結果。", color = MaterialTheme.colorScheme.error)
         }
       }
     },
@@ -488,6 +491,8 @@ private fun GameDetail(model: SaveHubModel, state: Screen, game: Game, pickRoot:
     TargetRulesDialog(
       target = target,
       hasPendingUpload = game.id in state.pendingUploadGameIds,
+      awaitingConfirm = game.id in state.pendingConfirmGameIds,
+      resumableUpload = game.id in state.resumableUploadGameIds,
       onDismiss = { editingTarget = null },
       onSave = { includes, excludes ->
         editingTarget = null

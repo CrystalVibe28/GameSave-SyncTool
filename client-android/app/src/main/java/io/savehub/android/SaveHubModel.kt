@@ -54,6 +54,8 @@ data class Screen(
   val serverSettings: ServerSettingsState? = null,
   val gameSettings: GameSettingsState? = null,
   val pendingUploadGameIds: Set<String> = emptySet(),
+  val pendingConfirmGameIds: Set<String> = emptySet(),
+  val resumableUploadGameIds: Set<String> = emptySet(),
   val sessionExpired: Boolean = false,
   val backupLimit: Int = DEFAULT_BACKUP_LIMIT
 )
@@ -121,7 +123,9 @@ class SaveHubModel(application: Application) : AndroidViewModel(application) {
             val pendingUploads = if (result.account != null) currentPendingUploadIds() else emptySet()
             result.copy(
               storage = if (result.account != null) result.storage ?: lastStorage else null,
-              pendingUploadGameIds = pendingUploads
+              pendingUploadGameIds = pendingUploads,
+              pendingConfirmGameIds = if (result.account != null) currentPendingConfirmIds() else emptySet(),
+              resumableUploadGameIds = if (result.account != null) currentResumableUploadIds() else emptySet()
             )
           } catch (cancelled: CancellationException) {
             throw cancelled
@@ -136,6 +140,12 @@ class SaveHubModel(application: Application) : AndroidViewModel(application) {
               message = explain(e),
               storage = if (fallback.account != null) fallback.storage ?: lastStorage else null,
               pendingUploadGameIds = pendingUploads,
+              pendingConfirmGameIds = if (fallback.account != null) {
+                runCatching { currentPendingConfirmIds() }.getOrDefault(fallback.pendingConfirmGameIds)
+              } else emptySet(),
+              resumableUploadGameIds = if (fallback.account != null) {
+                runCatching { currentResumableUploadIds() }.getOrDefault(fallback.resumableUploadGameIds)
+              } else emptySet(),
               sessionExpired = isSessionExpiredError(e)
             )
           }
@@ -737,6 +747,16 @@ class SaveHubModel(application: Application) : AndroidViewModel(application) {
         state != null && (state.operation != null || state.pendingSnapshot != null || state.pendingCreateDigest != null)
       }
     }.toSet()
+  }
+
+  private fun currentPendingConfirmIds(): Set<String> {
+    val lib = library ?: return emptySet()
+    return lib.dao.games().mapNotNull { game -> game.id.takeIf { lib.dao.upload(game.id)?.awaitingConfirm() == true } }.toSet()
+  }
+
+  private fun currentResumableUploadIds(): Set<String> {
+    val lib = library ?: return emptySet()
+    return lib.dao.games().mapNotNull { game -> game.id.takeIf { lib.dao.upload(game.id)?.resumableUpload() == true } }.toSet()
   }
 
   private fun pendingUploadGames(): List<String> =
