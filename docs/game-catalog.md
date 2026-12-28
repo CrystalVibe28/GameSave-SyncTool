@@ -195,20 +195,20 @@ let suggestion = detector.preview_anchor(
 `ConfirmedPlan::apply(&self, engine: &Engine, existing_game_id: Option<&str>)`：
 
 - `existing_game_id = None`：以 `game_name` 建立新遊戲，再加入所有確認目標。
-- `existing_game_id = Some(id)`：加入既有的遊戲；先檢查本機 `engine.store.game(id)` 沒有未解決衝突、未確認上傳或待復原 journal（與 `Engine::configure` 一致），再呼叫 `api.targets(id)` 做 preflight，只要有任一 `key` 已存在就整批拒絕（在任何建立動作之前），不會自動覆寫既有目標或 patterns。也不會自動刪除或替換既有綁定。
+- `existing_game_id = Some(id)`：加入既有的遊戲；在執行鎖（對應 `Engine::pause()`）與該遊戲互斥鎖內先檢查本機沒有未解決衝突、未確認上傳、待復原 journal 或本機還原保留（`Held`），並向 server 確認未封存且無本裝置未解衝突，再呼叫 `api.targets(id)` 做 preflight，只要有任一 `key` 已存在就整批拒絕（在任何建立動作之前），不會自動覆寫既有目標或 patterns。也不會自動刪除或替換既有綁定。
 - 會在背景使用 `engine.api` 並綁定路徑，因此**必須**與其他同步/設定操作一樣放在背景 worker 執行（例如 Tauri 的 blocking command helper），不要直接在 UI async runtime 執行緒上阻塞。
 
 #### 為什麼 `apply` 不用單一 `engine.add_target`？
 
 現有 `Engine::add_target` 只呼叫 `api.create_target`（server 預設 `include = ["**/*"]`、`exclude = [".savehub/**"]`）並立即綁定，沒有設定自訂 patterns；單獨呼叫 `engine.update_target` 也只改 server 端 patterns，本機 `game_paths.target` 快取未必立即更新。
 
-`ConfirmedPlan::apply` 對每個目標的順序是：
+`ConfirmedPlan::apply` 全程持有 `Engine` 的執行鎖（避免與 `Engine::pause()` 更新重啟競態），並在該遊戲的單一互斥鎖內依序完成所有目標（絕不巢狀取鎖）：
 
 1. `api.create_target(game_id, key, kind)`：先建立尚未在本機綁定的遠端目標。新遊戲在這之前、既有遊戲在這之後，將本機的 `awaiting_start` 設為 true。
 2. `api.update_target(target_id, include, exclude)`：寫入自訂 include 與「已含 `.savehub/**` 的 exclude」（`apply` 在送出前也會再保證一次），取得已套用正確 patterns 的 `SyncTarget`。
-3. `engine.bind_awaiting_start(game_id, &configured, path_str)`（crate 內部）：在同一個遊戲鎖內重新設定 `awaiting_start`、檢查路徑重疊、更新 server 並寫入本機路徑；server 端 `linked` 維持 `false`。
+3. 在同一把遊戲鎖內再次確認 `awaiting_start`、檢查路徑重疊、更新 server 並寫入本機路徑；server 端 `linked` 維持 `false`。
 
-每次綁定後都會放開遊戲鎖，背景同步可能插進兩次綁定之間。它看到 `awaiting_start` 就直接回傳 `Status::AwaitingStart`，不連線也不傳輸，因此不會先上傳只含部分目標的版本。
+套用期間背景同步會等待遊戲鎖釋放；鎖釋放後無論全部成功或中途部分失敗，背景同步看到 `awaiting_start` 就會直接回傳 `Status::AwaitingStart`，不連線也不傳輸，因此不會先上傳只含部分目標的版本。
 
 #### 開始首次同步（必接）
 
@@ -216,18 +216,23 @@ let suggestion = detector.preview_anchor(
 
 1. 重新取得遠端遊戲清單與目標（例如 `api.games()` 或觸發現有輪詢），更新 Tauri `app.remote` 或 CLI 顯示快取。`apply` 不會自動更新 UI 的 remote 記憶體清單。
 2. 呼叫 `engine.first_sync(game_id) -> FirstSync` 並顯示全部內容。它不改變狀態：
-   - `targets`：每個位置的 `key`、`path`、`files`、`bytes` 與 `action`（`none`、`upload`、`download`、`choose`）。
-   - `unbound`：這台裝置還沒設定位置的目標，不包含在這次同步。部分失敗後特別需要提醒。
-   - `token`：代表使用者看到的位置、本機內容、同步設定與遠端版本。
-3. 使用者以獨立的動作同意後，呼叫 `engine.start_first_sync(game_id, &token) -> Status`。內容已改變時回傳錯誤並繼續等待，必須重新顯示預覽。回傳值與一般同步相同，兩邊不同的位置會是 `Status::Choose`，沿用既有的選擇流程。
+   - `targets`：每個位置的 `key`、`path`、`files`、`bytes` 與 `action`（`none`、`upload`、`download`、`choose`、`confirmEmpty`、`conflict`）。
+     - `choose`：首次連結或規則變更使兩邊不同，開始後先由使用者選擇，選擇前不傳輸也不覆蓋。
+     - `confirmEmpty`：本機目標為空而遠端有檔案，開始後先要求清空確認，確認前不覆蓋。
+     - `conflict`：既有目標落後且有本機變更，開始後會先上傳本機內容建立衝突版本，再由使用者比較選擇（不覆蓋遠端最新版）。
+   - `unbound`：這台裝置還沒設定位置的目標（已排序），不包含在這次同步。部分失敗後特別需要提醒。
+   - `held`：布林值；為 `true` 代表目前是本機還原保留狀態（例如等待期間執行過本機還原），此時所有目標 `action` 皆為 `none`，開始後只解除等待並進入 `Status::Held` 由使用者決定上傳或改回最新版，不立刻傳輸。
+   - `token`：跨程序確定性雜湊（含版本前綴 `first-sync-v2`、遠端最新快照、設定版本與 `settled`、`held`、base 與各目標位置／`linked`／動作、未綁定目標與本機內容）；任何一項改變或已開始後就不能再用來開始。
+3. 使用者以獨立的動作同意後，呼叫 `engine.start_first_sync(game_id, &token) -> Status`。若遊戲已非等待狀態（避免重放）或內容已改變，回傳錯誤並維持原狀；成功解除等待後即同步一次。
 
 行為保證：
 
-- `awaiting_start` 存在本機 `client.db`，重新啟動後仍有效；只有 `start_first_sync` 可以清除。`sync`、輪詢、即時通知、檔案變動、`set_options`、`upload_held`、`restore` 與手動綁定都不會清除。
+- `awaiting_start` 存在本機 `client.db`，重新啟動後仍有效；只有 `start_first_sync` 可以清除。`sync`、輪詢、即時通知、檔案變動、`set_options`、`restore` 與手動綁定都不會清除；等待期間呼叫 `upload_held` 與 `choose` 會被拒絕，不會靜默清除 `held` 或繞過下載／連結。
+- 狀態優先序：`Syncing` > `Interrupted`（含重啟後從資料庫讀出）> `Archived` > `Conflict`（含重啟後從資料庫讀出）> `AwaitingStart`。對等待中的遊戲執行 `set_archived(game_id, true)` 會正確停在 `Status::Archived` 且保留等待旗標，解封後仍回到 `Status::AwaitingStart`。
 - 等待期間整款遊戲暫停，包含既有位置：server 要求一次提交這台裝置所有已綁定的目標，不能只上傳其中幾個。其他裝置不受影響。
 - 自動同步等既有設定不會被改動。自動同步關閉時，`start_first_sync` 只同步這一次。
 - 使用者以 `Engine::add_target` 或 `bind` 自行設定的位置維持原本行為，不會進入等待；遊戲已在等待時，手動綁定也不算開始。
-- 封存、替換存檔中斷或上次上傳結果未確認時不能開始，要先處理。遊戲原本停在 `Held` 時，開始後仍等使用者決定是否上傳。
+- 封存、替換存檔中斷、未解決衝突或上次上傳結果未確認時不能開始，要先處理。等待期間若曾執行本機還原進入 `Held`，`first_sync` 會以 `held = true` 與 `none` 誠實預覽，解除等待後直接進入 `Status::Held` 讓使用者決定去留，不會產生死路。
 
 補充：
 
