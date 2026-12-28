@@ -341,8 +341,7 @@ pub fn execute(inv: Invocation) -> Result<(), CliError> {
             cmd_conflict(&ctx, sub)
         }
         Command::Diagnostics { output, confirm } => {
-            let ctx = AppContext::open(inv.global, None)?;
-            cmd_diagnostics(&ctx, output.as_deref(), confirm)
+            cmd_diagnostics(&inv.global, output.as_deref(), confirm)
         }
         Command::Watch {
             games,
@@ -2824,18 +2823,18 @@ fn cmd_export(
     Ok(())
 }
 
-fn cmd_diagnostics(ctx: &AppContext, output: Option<&str>, confirm: bool) -> Result<(), CliError> {
-    let report = diagnostics::report(ctx)?;
-    let body = diagnostics::render(&report)?;
+fn cmd_diagnostics(global: &GlobalOptions, output: Option<&str>, confirm: bool) -> Result<(), CliError> {
+    let prepared = diagnostics::prepare(global)?;
+    let body = diagnostics::render(&prepared.report)?;
     if !confirm {
         if output.is_some() {
             let err = CliError::action_required(
                 "已顯示診斷預覽，尚未寫檔。請確認內容後加上 --confirm 再執行。",
             );
-            if ctx.global.json {
+            if global.json {
                 ui::print_json(&json!({
                     "written": false,
-                    "diagnostics": report,
+                    "diagnostics": prepared.report,
                     "error": err.message,
                     "exitCode": err.code,
                 }))?;
@@ -2846,10 +2845,10 @@ fn cmd_diagnostics(ctx: &AppContext, output: Option<&str>, confirm: bool) -> Res
             println!("尚未寫入任何檔案。確認後請執行 `savehub diagnostics --output <檔案.json> --confirm`。");
             return Err(err);
         }
-        if ctx.global.json {
+        if global.json {
             return ui::print_json(&json!({
                 "written": false,
-                "diagnostics": report,
+                "diagnostics": prepared.report,
             }));
         }
         println!("以下是即將匯出的全部內容（不含帳號、伺服器網址、遊戲名稱、路徑、原始錯誤或金鑰）：");
@@ -2858,12 +2857,11 @@ fn cmd_diagnostics(ctx: &AppContext, output: Option<&str>, confirm: bool) -> Res
         return Ok(());
     }
     let output = output.ok_or_else(|| CliError::usage("寫入診斷檔必須指定 --output <檔案.json>"))?;
-    let roots = diagnostics::save_roots(ctx)?;
-    diagnostics::write_new_file(output, &format!("{body}\n"), &roots)?;
-    if ctx.global.json {
+    prepared.write(output, &format!("{body}\n"))?;
+    if global.json {
         ui::print_json(&json!({
             "written": true,
-            "diagnostics": report,
+            "diagnostics": prepared.report,
         }))
     } else {
         println!("{}", ui::ok_badge("已儲存診斷檔。程式不會自動傳送，是否分享由你決定。"));

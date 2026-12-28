@@ -2150,7 +2150,12 @@ fn parse_diagnostics(args: &[String]) -> Result<Command, CliError> {
                 }
                 output = Some(raw.to_string());
             }
-            "--confirm" => confirm = true,
+            "--confirm" => {
+                if inline.is_some() {
+                    return Err(CliError::usage("`--confirm` 不接受值；確認寫檔請只加 `--confirm`"));
+                }
+                confirm = true;
+            }
             other => {
                 return Err(CliError::usage(format!(
                     "`savehub diagnostics` 不認識參數「{other}」。請執行 `savehub diagnostics --help`。"
@@ -2623,10 +2628,12 @@ const HELP_DIAGNOSTICS: &str = "\
   整理本機去識別診斷資料。第一次執行只預覽全部內容，不寫入任何檔案。
   確認預覽後，須同時指定 --output 與 --confirm 才會建立新檔。
   `--yes` 不會代替 `--confirm`。非互動或 --json 模式同樣必須明確確認。
-  未登入、離線或舊資料目錄仍可匯出；只讀本機狀態，不連線、不同步、不上傳。
+  未登入、離線或舊資料目錄仍可匯出；只讀本機狀態，不建立目錄、不遷移資料庫、
+  不讀取憑證、不連線、不同步、不上傳。登入狀態固定為 unknown。
   內容不含帳號、裝置、遊戲名稱、識別碼、伺服器網址、絕對路徑、原始錯誤、權杖或存檔。
-  遊戲以清單序號表示。絕不覆寫既有檔案，拒絕符號連結，也不寫進已綁定的存檔位置。
-  新檔權限為 0600。`savehubd` 執行期間須先停止，因為本命令需要獨占資料目錄。";
+  遊戲以清單序號表示，含未綁定但仍有本機狀態或備份的遊戲。不含跨行程 lastError。
+  絕不覆寫既有檔案，拒絕路徑上任一層符號連結，也不寫進資料目錄、資料庫或已綁定存檔。
+  單檔目標只阻擋同一個檔名。新檔權限為 0600。唯讀預覽不必停止 savehubd。";
 
 #[cfg(test)]
 mod tests {
@@ -2854,6 +2861,8 @@ mod tests {
         );
         assert!(parse(&["diagnostics", "--confirm"]).is_err());
         assert!(parse(&["diagnostics", "--output"]).is_err());
+        assert!(parse(&["diagnostics", "--output", "a.json", "--confirm=false"]).is_err());
+        assert!(parse(&["diagnostics", "--output", "a.json", "--confirm=true"]).is_err());
         let yes_preview = parse(&["--yes", "diagnostics", "--output", "a.json"]).unwrap();
         assert!(yes_preview.global.yes);
         assert_eq!(
