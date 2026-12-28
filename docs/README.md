@@ -12,6 +12,7 @@
 - [遊戲清單、存檔偵測與規則確認](game-catalog.md)：版本化清單格式、公開來源、平台偵測、建議確認 API 與後續 UI / CLI 串接說明。
 - [Windows 遊戲規則清單與 Rust 串接](game-catalog-windows.md)：桌面版操作、離線快取、投稿，以及 Linux CLI 可用的 API。
 - [Android 自架遊戲清單介面](android-game-catalog.md)：搜尋、離線快取、套用預覽、投稿與舊版 server 相容行為。
+- [Linux CLI 自架遊戲清單](game-catalog-linux.md)：搜尋、偵測預覽、確認套用、首次同步 token 與投稿查詢。
 - [端對端加密（E2EE）評估](e2ee-evaluation.md)：只有評估與建議，尚未決定實作。
 - Android 單檔還原：見 [client-android/README.md](../client-android/README.md) 的「單檔還原」。
 - Linux CLI：見 [client-cli/README.md](../client-cli/README.md)，含安全確認、JSON 輸出與 daemon 交接。
