@@ -1209,9 +1209,19 @@ mod tests {
         assert_eq!(reqs.len(), 3);
         assert!(reqs[0].target.contains("platform=windows"));
         assert!(reqs[0].target.contains("%26"));
+        assert!(reqs[0].body.is_empty());
         assert_eq!(reqs[1].method, "POST");
         assert_eq!(reqs[1].target, "/api/v1/game-catalog/submissions");
+        let posted: serde_json::Value = serde_json::from_slice(&reqs[1].body).unwrap();
+        assert_eq!(posted["id"], "rpg-test");
+        assert_eq!(posted["name"], "RPG 測試");
+        let posted_text = String::from_utf8(reqs[1].body.clone()).unwrap();
+        assert!(!posted_text.contains("refresh"));
+        assert!(!posted_text.contains("access"));
+        assert!(!posted_text.to_ascii_lowercase().contains("token="));
+        assert!(!posted_text.contains("/home/"));
         assert_eq!(reqs[2].target, "/api/v1/game-catalog/submissions?status=pending&page=1&perPage=20");
+        assert!(reqs[2].body.is_empty());
     }
 
     #[test]
