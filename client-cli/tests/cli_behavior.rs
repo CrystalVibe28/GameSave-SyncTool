@@ -304,4 +304,25 @@ fn catalog_commands_require_explicit_confirm_apply_and_start_token() {
             confirm: false,
         })
     );
+
+    let inv = parse_args(["history", "g1", "--status", "conflicted", "--page", "2"]).unwrap();
+    assert!(matches!(
+        inv.command,
+        Command::History {
+            status,
+            page: 2,
+            ..
+        } if status == "conflicted"
+    ));
+    assert!(parse_args(["history", "g1", "--status", "deleted"]).is_err());
+
+    let inv = parse_args(["game", "rename", "g1", "新名稱"]).unwrap();
+    assert_eq!(
+        inv.command,
+        Command::Game(GameCommand::Rename {
+            game: "g1".into(),
+            name: "新名稱".into(),
+        })
+    );
+    assert!(parse_args(["sync", "g1", "--start-token", "a", "--confirm-empty-token", "b"]).is_err());
 }
