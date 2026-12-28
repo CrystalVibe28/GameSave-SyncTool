@@ -163,7 +163,7 @@ app 在前景且已登入時，會以 WebSocket 接收變更提示並重新讀�
 
 在「本機遊戲庫」點選「依引擎自動建議存檔位置」（會直接開啟自架遊戲清單的「依引擎建議」分頁），或在遊戲目標的「指定位置」瀏覽器中展開「依引擎建議位置」，皆可手動觸發唯讀建議掃描：
 
-- **規則與線索來源**：兩個入口（清單「依引擎建議」分頁與目標「指定位置」瀏覽器）皆會先透過 `loadCatalogFromSource` 向 NAS 檢查已核准遊戲清單（依伺服器與帳號隔離快取；離線或舊版伺服器自動回退帳號快取或內建種子，不上傳任何本機資訊），涵蓋 RPG Maker MV（`www/js/rpg_core.js` → `www/save/*.rpgsave`）、RPG Maker MZ（`js/rmmz_core.js` → `save/*.rmmzsave`）、RPG Maker VX Ace（`Data/System.rvdata2` → `Save*.rvdata2`）、NAS 管理員核准的 `game_root` 規則，以及實際出現在已授權共享目錄內的 Winlator `drive_c`／`drive_c/users/<user>` 遊戲與 Windows 基底結構（`Documents`、`Saved Games`、`AppData`）與 mtool `MTool/Games/` 結構。
+- **規則與線索來源**：兩個入口（清單「依引擎建議」分頁與目標「指定位置」瀏覽器）皆會先透過 `loadCatalogFromSource` 向 NAS 檢查已核准遊戲清單（依伺服器與帳號隔離快取；離線或舊版伺服器自動回退帳號快取或內建種子，不上傳任何本機資訊），涵蓋 RPG Maker MV（`www/js/rpg_core.js` → `www/save/*.rpgsave`）、RPG Maker MZ（`js/rmmz_core.js` → `save/*.rmmzsave`）、RPG Maker VX Ace（`Data/System.rvdata2` → `Save*.rvdata2`）、NAS 管理員核准的 `game_root` 規則，以及實際出現在已授權共享目錄（含直接授權映射後的 `drive_c` 根目錄，僅依實際目錄結構線索辨識）內的 Winlator `drive_c`／`users/<user>` 遊戲與 Windows 基底結構（`Documents`、`Saved Games`、`AppData`）與 mtool `MTool/Games/` 結構。
 - **權限、上限與取消控制**：只在已授權且權限有效的 SAF 目錄樹內唯讀列出必要項目（設深度、目錄與檔案上限、略過 `.savehub`、Windows 系統目錄與虛擬／未完整項目，掃描過程可隨時取消）；未授權或授權失效時不探查任何本機路徑，不存取 `/Android/data`，不讀取存檔內容或計算雜湊，也不會猜測或虛構未確認位置。
 - **依據、歧義與防誤綁確認**：每筆建議都列出具體 SAF 相對位置、信心等級、判斷依據、既有綁定重疊狀態與可能歧義（例如同資料夾符合多規則、同名重複副本、僅依檔名推測缺引擎標記、或目錄大小寫衝突）。絕不自動綁定、不改動檔案、不默改目標篩選、不啟動同步：從「依引擎建議」進入規則預覽頁仍須勾選確認（綁定維持 `linked = false`）；從「指定位置」選擇建議會先開確認預覽對話框。若建議目標直接位於遊戲根目錄（如 VX Ace）且其狹窄包含規則與目前目標篩選不一致（例如仍為預設 `**/*`），預覽對話框與經「前往檢視資料夾」進入該目錄後的「使用此資料夾」皆會禁止確認綁定，改提供「編輯篩選規則」或「改由清單套用規則」兩條安全路徑（不影響一般手動綁定）。
 - **不支援時手動退路**：未比對到清單規則的資料夾會另外列出，並提供 Winlator 容器磁碟對應、mtool 選路、手動目錄瀏覽、清單搜尋與投稿新規則等退路。
