@@ -71,6 +71,6 @@ Rust `savehub-core` 提供三個模組（`catalog`、`detection`、`confirmation
 | Rust 偵測、建議、確認與清單 API 客戶端 | 已實作，見[對接文件](../../docs/game-catalog.md) |
 | Android 搜尋、套用與投稿 | 已實作，見 [Android 自架遊戲清單介面](../../docs/android-game-catalog.md) |
 | Windows GUI 搜尋、套用、投稿與首次同步 | 已實作，見 [Windows 遊戲規則清單](../../docs/game-catalog-windows.md)。套用後進入等待，須由使用者開始首次同步 |
-| Linux CLI | `master` 尚未串接。待審 `feat/linux-cli`（`7155ed5`）已有 `savehub catalog` 與首次同步 token，尚未合入 |
+| Linux CLI 搜尋、套用、投稿與首次同步 | 已實作，見 [Linux CLI 自架遊戲清單](../../docs/game-catalog-linux.md)。套用後須另以首次同步 token 開始；投稿檔須為一般檔案 |
 
-「已實作」指程式碼已合入，不代表已完成測試或發布。待審分支的內容不得寫成已合入。
+「已實作」指程式碼已合入，不代表已完成測試或發布。

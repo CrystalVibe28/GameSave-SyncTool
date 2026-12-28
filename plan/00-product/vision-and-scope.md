@@ -46,7 +46,7 @@ SaveHub 要做成個人自架的遊戲存檔同步管理工具。第一版不假
 
 以下項目不屬於 MVP；其中標註「程式碼已合入 `master`」者係靜態確認已實作，不代表已完成全平台實測或正式發布：
 
-- 自架遊戲規則清單庫（ADR-018）：內建於自架 NAS server，儲存遊戲名稱、引擎、存檔位置與建議 patterns，支援使用者投稿並由 NAS 管理員本機審核與匯入更新（server、Rust 偵測核心、Windows 與 Android 介面程式碼已合入 `master`；Linux CLI 清單命令仍在待審 `feat/linux-cli`，尚未合入；不另建公有社群服務）。
+- 自架遊戲規則清單庫（ADR-018）：內建於自架 NAS server，儲存遊戲名稱、引擎、存檔位置與建議 patterns，支援使用者投稿並由 NAS 管理員本機審核與匯入更新（server、Rust 偵測核心、Windows、Android 與 Linux CLI 程式碼已合入 `master`；不另建公有社群服務）。
 - Linux daemon（`savehubd` 與 systemd user unit，程式碼已合入 `master`）。
 - Android 選用排程同步（WorkManager 背景同步與前景服務，程式碼已合入 `master`）。
 - WebSocket 即時通知（ADR-019，程式碼已合入 `master`，輪詢仍為必要 fallback）、版本管理（備註、封存、單檔還原、匯出）、NAS 巡檢告警與儲存配額（程式碼已合入 `master`）。

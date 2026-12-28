@@ -28,7 +28,7 @@ MVP 採使用者自選本地遊戲庫根目錄與同步目標。
 
 原則：
 
-- 透過 SAF 選擇目錄。
+- 透過 SAF 選擇目錄。遊戲庫與清單套用頁共用同一個系統選擇器，並要求可持久的讀寫授權。
 - 保存 persisted URI permission。
 - 不深度支援 `/Android/data`。
 - 不要求 `MANAGE_EXTERNAL_STORAGE` 或同等過廣權限。
@@ -61,12 +61,13 @@ MVP 採使用者自選本地遊戲庫根目錄與同步目標。
 - 背景作業只重用手動的上傳與還原流程，且只放行不需選邊、不需勾選確認的操作。其餘情況見 `Attention`，一律停下並通知，不覆寫本機。
 - 封存：背景作業在讀取設定前、上傳前，以及寫入本機前各查詢一次 `GET /games/{gameId}` 的 `archivedAt`，不依賴 Room 快取。伺服器在封存期間仍允許下載，因此寫入本機前的檢查不可移除。
 - 待確認的上傳不由背景重送。畫面或背景讀到 `archivedAt`，或建立請求收到 `game_archived` 時，就清除未完成的建立請求、暫存檔與其 `operationId`，保留 base、首次連結、結果不明的 `complete`（`pendingSnapshot`）與發布（含原本的 `expectedLatest`）。封存期間不重送；解封後先確認原結果，再重新掃描並使用新的 `operationId`。
+- 上傳遇到 `quota_exceeded` 時，依帳號與遊戲暫停背景重送，保留未完成的建立請求與結果不明的 `complete`。手動上傳，或本機存檔、遠端版本標記、同步目標設定有實質變更後才重新評估。
 - 超過 32 MiB 的傳輸需要 dataSync 前景服務；背景無法啟動時改為通知使用者，不自動改用其他方式。
 - WebSocket 只在 app 前景連線，事件只觸發 REST 重讀，不掃描也不傳輸。
 
 ## 遊戲清單
 
-已可搜尋自架 NAS 的已核准規則，預覽並確認後套用，也可投稿新規則。不覆寫既有目標，也不自動連結或同步。詳見 [Android 自架遊戲清單介面](../../docs/android-game-catalog.md)。待審 `t3/android-archive-history-cache`（`17a19bf`）另修正清單套用頁與遊戲庫共用 SAF 選擇器等項目，尚未合入。
+已可搜尋自架 NAS 的已核准規則，預覽並確認後套用，也可投稿新規則。不覆寫既有目標，也不自動連結或同步。清單套用頁與遊戲庫共用 SAF 選擇器。詳見 [Android 自架遊戲清單介面](../../docs/android-game-catalog.md)。
 
 ## 後期
 

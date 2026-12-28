@@ -64,9 +64,9 @@
 - 內建於自架 server 的規則清單（ADR-018），不另建公有服務。內建 7 筆種子；NAS 管理員可離線匯入更新。
 - 遊戲名稱搜尋。
 - 引擎 / 存檔位置 / patterns。
-- 規則套用。Windows 套用後須由使用者開始首次同步。
+- 規則套用。Windows 與 Linux CLI 套用後須由使用者開始首次同步。
 - 使用者投稿，由 NAS 管理員以本機指令審核、匯入與匯出。
-- 程式碼已合入 `master`：server、Rust 偵測與清單客戶端、Windows GUI、Android。Linux CLI 清單命令在待審 `feat/linux-cli`（`7155ed5`），尚未合入。
+- 程式碼已合入 `master`：server、Rust 偵測與清單客戶端、Windows GUI、Android、Linux CLI。
 
 ## Phase 6：後期強化
 
