@@ -84,5 +84,5 @@
 - 定期完整性巡檢、NAS 通知（Webhook 告警、稽核與指標，程式碼已合入 `master`，見 [NAS 監控](../../docs/nas-monitoring.md)）。
 - quota（server 與本機管理指令、Android、Linux CLI 及 Windows 設定程式碼已合入 `master`，見 [使用者儲存配額](../../docs/storage-quota.md)）。
 - E2EE 評估（僅完成[評估文件](../../docs/e2ee-evaluation.md)，尚未決定實作）。
-- 安裝包與自動更新（手動封裝 workflow 與 Windows 選用簽章更新程式碼已合入 `master`，預設停用，尚未於 runner 實建或對外發布，見 [發行與封裝](../../docs/release.md)）。
+- 安裝包與自動更新（程式碼已合入 `master`：GitHub Actions `ci.yml`／`desktop.yml`／`android.yml` 於 PR 與推送 `master` 測試建置，推送 `v*` tag 由 `release.yml` 測試建置後發布 GitHub Release，手動觸發 `release.yml` 只演練不發布；Forgejo `package.yml` 僅手動產生站內 artifact；Windows 選用簽章更新只在 Forgejo 或本機建置且預設停用，GitHub Release 不含 `.sig`／`latest.json` 或 Authenticode 簽章，Android 產物皆為 debug APK。此處僅確認原始碼與設定存在，不聲稱已在 runner 實測或已建立 Release，見 [發行與封裝](../../docs/release.md)）。
 - 交付追蹤與驗收對照：實作入口與待驗收項目見 [實作 Backlog](implementation-backlog.md) Milestone 9；驗收準則見 [測試與驗收](testing-acceptance.md)（含 Server 版本管理與配額、各端 WebSocket 輪詢 fallback、Linux CLI／Daemon、Android 背景條件、NAS 巡檢與告警、封裝與發行驗收），撰寫時均未執行，不代表驗收通過。
