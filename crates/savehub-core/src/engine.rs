@@ -98,11 +98,13 @@ pub struct Preview {
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct FirstSync {
-    /// 代表使用者看到的位置、本機內容與遠端版本；任何一項改變後就不能再用來開始。
+    /// 代表使用者看到的位置、本機內容、同步狀態與遠端版本；任何一項改變後就不能再用來開始。
     pub token: String,
     pub targets: Vec<FirstSyncTarget>,
     /// 這台裝置還沒設定位置的目標，不包含在這次同步。
     pub unbound: Vec<String>,
+    /// 目前是本機還原保留狀態（Held）；開始後只解除等待、不會立即傳輸，將進入 `Status::Held` 由使用者決定。
+    pub held: bool,
 }
 
 #[derive(Debug, Serialize)]
@@ -118,12 +120,16 @@ pub struct FirstSyncTarget {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub enum FirstSyncAction {
-    /// 兩邊已經相同，或都沒有檔案。
+    /// 兩邊已經相同、都沒有檔案，或因本機還原保留（Held）而不傳輸。
     None,
     Upload,
     Download,
-    /// 開始後還要由使用者比較並選擇，選擇前不會覆蓋任何一邊。
+    /// 開始後還要由使用者比較並選擇，選擇前不傳輸也不覆蓋任何一邊。
     Choose,
+    /// 本機目標為空而遠端有檔案，開始後會先請使用者確認是否清空，確認前不會覆蓋遠端。
+    ConfirmEmpty,
+    /// 兩邊都有新進度，開始後會先上傳本機內容建立衝突版本，再由使用者比較選擇（不覆蓋遠端最新版）。
+    Conflict,
 }
 
 #[derive(Serialize)]
@@ -153,6 +159,76 @@ pub struct Engine {
     /// 已嘗試但無法補齊的 (latest id, local token, config version)，避免每次完整掃描都重發全部 HEAD。
     repair_misses: Mutex<HashMap<String, (String, String, i64)>>,
     changed: Box<dyn Fn() + Send + Sync>,
+}
+
+/// 套用清單規則期間持有的執行鎖，與 `Engine::pause()` 協調，避免更新重啟中斷多目標建立。
+pub(crate) struct ApplySession<'a> {
+    engine: &'a Engine,
+    _running: RwLockReadGuard<'a, ()>,
+}
+
+/// 已依序取得執行鎖與每遊戲互斥鎖的套用操作視窗；內部方法絕不再重入 `running()` 或 `game_lock()`。
+pub(crate) struct LockedGame<'a> {
+    engine: &'a Engine,
+    game_id: &'a str,
+    _guard: MutexGuard<'a, ()>,
+}
+
+impl<'a> ApplySession<'a> {
+    pub(crate) fn with_game<T>(&self, game_id: &str, f: impl FnOnce(&LockedGame<'_>) -> T) -> T {
+        let game_lock = self.engine.game_lock(game_id);
+        let guard = lock(&game_lock);
+        f(&LockedGame {
+            engine: self.engine,
+            game_id,
+            _guard: guard,
+        })
+    }
+}
+
+impl LockedGame<'_> {
+    /// 檢查既有遊戲目前是否可以套用清單規則。先驗證本機狀態，避免明顯不可套用時仍發出網路請求。
+    pub(crate) fn check_existing_for_apply(&self) -> Result<()> {
+        let row = self.engine.store.game(self.game_id)?;
+        if row.conflict_id.is_some() {
+            return Err(Error::Invalid("既有遊戲有未解決衝突，請先處理後再套用規則".into()));
+        }
+        if row.journal.is_some() {
+            return Err(Error::Invalid("既有遊戲有待復原的中斷狀態，請先處理後再套用規則".into()));
+        }
+        if row.held.is_some() {
+            return Err(Error::Invalid(
+                "既有遊戲目前保留著本機還原版本（Held），請先決定上傳或改回最新版後再套用規則".into(),
+            ));
+        }
+        self.engine.finish_pending(self.game_id)?;
+        let row = self.engine.store.game(self.game_id)?;
+        if row.pending.is_some() {
+            return Err(Error::Invalid(
+                "遊戲已封存，且上次上傳的結果還沒確認。請先解除封存並同步，再套用規則".into(),
+            ));
+        }
+        if row.conflict_id.is_some() {
+            return Err(Error::Invalid("既有遊戲有未解決衝突，請先處理後再套用規則".into()));
+        }
+        let game = self.engine.api.game(self.game_id)?;
+        if game.is_archived() {
+            return Err(archived_error());
+        }
+        if self.engine.has_device_open_conflict(&game)? {
+            return Err(Error::Invalid("既有遊戲有未解決衝突，請先處理後再套用規則".into()));
+        }
+        Ok(())
+    }
+
+    pub(crate) fn set_awaiting_start(&self) -> Result<()> {
+        self.engine.store.set_awaiting_start(self.game_id, true)
+    }
+
+    pub(crate) fn bind_awaiting_start(&self, target: &SyncTarget, path: &str) -> Result<()> {
+        self.engine.store.set_awaiting_start(self.game_id, true)?;
+        self.engine.bind_locked(self.game_id, target, path)
+    }
 }
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -245,24 +321,48 @@ fn decide(states: &[State], settled: bool) -> Plan {
     action
 }
 
+/// 本機是否仍停留在還原後的保留狀態（`Status::Held`），`step` 與 `first_sync` 共用同一判斷。
+fn is_held(bound: &[Bound], local: &Files, remote: &Files, held: &Files, settled: bool) -> bool {
+    let unchanged = bound.iter().all(|b| {
+        covered(&b.target, held).is_none_or(|h| {
+            let d = diff(&h, &local[&b.target.key]);
+            // 放寬規則會讓原有的檔案看起來像新增，不代表使用者有新進度
+            // shortcut: 此時真正新增的檔案也不會自動上傳，需要時改為記錄還原當下的規則
+            d.changed.is_empty() && d.removed.is_empty() && (d.added.is_empty() || !settled)
+        })
+    });
+    let is_latest = bound
+        .iter()
+        .all(|b| covered(&b.target, remote).is_some_and(|r| same(&r, &local[&b.target.key])));
+    unchanged && !is_latest
+}
+
 /// 開始同步後每個目標會發生的事，與 `states` 同順序。
 fn first_actions(states: &[State], settled: bool) -> Vec<FirstSyncAction> {
+    let is_first_link = |s: &State| s.remote_exists && (!s.linked || s.base.is_none());
     let plans: Vec<_> = states.iter().map(|s| decide(std::slice::from_ref(s), settled)).collect();
-    // 有目標要上傳而另一個已同步過的目標有遠端新版時，整款遊戲會成為衝突而不會直接傳輸
-    let newer = states
+    // 任一目標有本機變更（上傳、衝突或本機清空）時，既有目標的遠端新版不會直接下載，整款遊戲會成為衝突
+    let local_changed = plans
+        .iter()
+        .any(|p| matches!(p, Plan::Upload | Plan::Conflict | Plan::ConfirmEmpty(_)));
+    let remote_newer = states
         .iter()
         .zip(&plans)
-        .any(|(s, p)| s.base.is_some() && matches!(p, Plan::Download(_)));
-    let conflict = plans.contains(&Plan::Conflict) || (newer && plans.contains(&Plan::Upload));
+        .any(|(s, p)| !is_first_link(s) && matches!(p, Plan::Download(_)));
+    let conflict = plans.contains(&Plan::Conflict) || (remote_newer && local_changed);
     states
         .iter()
         .zip(&plans)
         .map(|(s, p)| match p {
             Plan::UpToDate | Plan::Adopt(_) => FirstSyncAction::None,
-            Plan::Upload if !conflict => FirstSyncAction::Upload,
-            // 首次取回空位置的內容不受其他目標的衝突影響
-            Plan::Download(_) if !conflict || s.base.is_none() => FirstSyncAction::Download,
-            _ => FirstSyncAction::Choose,
+            Plan::Choose(_) => FirstSyncAction::Choose,
+            Plan::ConfirmEmpty(_) => FirstSyncAction::ConfirmEmpty,
+            Plan::Conflict => FirstSyncAction::Conflict,
+            Plan::Upload if conflict => FirstSyncAction::Conflict,
+            Plan::Upload => FirstSyncAction::Upload,
+            // 首次連結取回空位置的內容不受其他目標的本機變更或衝突影響
+            Plan::Download(_) if is_first_link(s) || !local_changed => FirstSyncAction::Download,
+            Plan::Download(_) => FirstSyncAction::Conflict,
         })
         .collect()
 }
@@ -283,12 +383,23 @@ impl Engine {
 
     pub fn status(&self, game_id: &str) -> Option<Status> {
         let status = lock(&self.statuses).get(game_id).cloned();
+        if matches!(status, Some(Status::Syncing { .. })) {
+            return status;
+        }
+        // 替換中斷存在本機資料庫，重新啟動後或自動同步關閉時也不能被等待開始蓋掉
+        if let Ok(Some(interrupted)) = self.interrupted(game_id) {
+            return Some(interrupted);
+        }
+        if matches!(status, Some(Status::Archived { .. } | Status::Conflict { .. })) {
+            return status;
+        }
+        if let Ok(row) = self.store.game(game_id)
+            && let Some(conflict_id) = row.conflict_id
+        {
+            return Some(Status::Conflict { conflict_id });
+        }
         // 重新啟動後或自動同步關閉時不會先跑一輪同步，仍要讓使用者看到等待開始
-        let more_urgent = matches!(
-            status,
-            Some(Status::Syncing { .. } | Status::Interrupted { .. } | Status::Archived { .. })
-        );
-        if !more_urgent && self.awaiting_start(game_id).unwrap_or(false) {
+        if self.awaiting_start(game_id).unwrap_or(false) {
             return Some(Status::AwaitingStart);
         }
         status
@@ -324,6 +435,13 @@ impl Engine {
     /// 不可巢狀呼叫，且必須先於 `game_lock` 取得。
     fn running(&self) -> RwLockReadGuard<'_, ()> {
         self.gate.read().unwrap_or_else(|e| e.into_inner())
+    }
+
+    pub(crate) fn begin_apply(&self) -> ApplySession<'_> {
+        ApplySession {
+            engine: self,
+            _running: self.running(),
+        }
     }
 
     /// 同一款遊戲的操作一次只做一個；上傳途中改變綁定會被 server 誤標為已連結。
@@ -408,6 +526,11 @@ impl Engine {
     /// 把只還原到本機的內容當成新變更上傳。
     pub fn upload_held(&self, game_id: &str) -> Result<Status> {
         self.act(game_id, || {
+            if self.awaiting_start(game_id)? {
+                return Err(Error::Invalid(
+                    "這款遊戲正在等待開始首次同步，請先確認並開始首次同步後再上傳還原版本".into(),
+                ));
+            }
             // 離線時仍記住這個選擇
             if self.api.game(game_id).is_ok_and(|g| g.is_archived()) {
                 return Err(archived_error());
@@ -427,14 +550,21 @@ impl Engine {
             self.clear_archived_status(game_id);
             return Ok(None);
         }
-        let status = self.act(game_id, || {
-            let game = if archived {
-                self.api.archive_game(game_id)
-            } else {
-                self.api.unarchive_game(game_id)
-            };
-            game.map(|_| ())
-        })?;
+        if archived {
+            let _running = self.running();
+            let game_lock = self.game_lock(game_id);
+            let _guard = lock(&game_lock);
+            self.recover(game_id)?;
+            self.finish_pending(game_id)?;
+            self.api.archive_game(game_id)?;
+            lock(&self.repair_misses).remove(game_id);
+            let status = self
+                .interrupted(game_id)?
+                .unwrap_or_else(|| self.archived_status(game_id));
+            self.set_status(game_id, status.clone());
+            return Ok(Some(status));
+        }
+        let status = self.act(game_id, || self.api.unarchive_game(game_id).map(|_| ()))?;
         Ok(Some(status))
     }
 
@@ -754,18 +884,7 @@ impl Engine {
         };
 
         if let Some(held) = &row.held {
-            let unchanged = bound.iter().all(|b| {
-                covered(&b.target, held).is_none_or(|h| {
-                    let d = diff(&h, &local[&b.target.key]);
-                    // 放寬規則會讓原有的檔案看起來像新增，不代表使用者有新進度
-                    // shortcut: 此時真正新增的檔案也不會自動上傳，需要時改為記錄還原當下的規則
-                    d.changed.is_empty() && d.removed.is_empty() && (d.added.is_empty() || !settled)
-                })
-            });
-            let is_latest = bound
-                .iter()
-                .all(|b| covered(&b.target, &remote).is_some_and(|r| same(&r, &local[&b.target.key])));
-            if unchanged && !is_latest {
+            if is_held(&bound, &local, &remote, held, settled) {
                 return Ok(Some(Status::Held));
             }
             self.store.set_held(game_id, None)?;
@@ -1229,20 +1348,41 @@ impl Engine {
         })
     }
 
+    /// 檢查伺服器上是否有本裝置尚未解決的衝突（唯讀，不改寫本機資料庫）。
+    fn has_device_open_conflict(&self, game: &Game) -> Result<bool> {
+        if game.open_conflict_count == 0 {
+            return Ok(false);
+        }
+        let device = self.device_id()?;
+        Ok(self
+            .api
+            .open_conflicts(&game.id)?
+            .into_iter()
+            .any(|c| c.device_id == device))
+    }
+
     /// 列出開始首次同步後每個位置會發生的事，供使用者決定是否開始。不改變任何狀態。
     pub fn first_sync(&self, game_id: &str) -> Result<FirstSync> {
+        let _running = self.running();
         let game_lock = self.game_lock(game_id);
         let _guard = lock(&game_lock);
         self.first_sync_locked(game_id)
     }
 
     fn first_sync_locked(&self, game_id: &str) -> Result<FirstSync> {
-        if self.interrupted(game_id)?.is_some() {
-            return Err(Error::Invalid("請先選擇中斷後要使用的存檔".into()));
+        let row = self.store.game(game_id)?;
+        if row.journal.is_some() {
+            return Err(Error::Invalid("請先處理中斷後尚未復原的存檔".into()));
+        }
+        if row.conflict_id.is_some() {
+            return Err(Error::Invalid("請先解決版本衝突後再開始首次同步".into()));
         }
         let game = self.api.game(game_id)?;
         if game.is_archived() {
             return Err(archived_error());
+        }
+        if self.has_device_open_conflict(&game)? {
+            return Err(Error::Invalid("請先解決版本衝突後再開始首次同步".into()));
         }
         let bound = self.bound(game_id)?;
         if bound.is_empty() {
@@ -1254,10 +1394,56 @@ impl Engine {
             None => Files::new(),
             Some(id) => self.api.snapshot(id)?.files(),
         };
-        let settled = self.store.game(game_id)?.config_version == Some(game.config_version);
-        let actions = first_actions(&states(&bound, &local, &remote), settled);
-        let places: Vec<_> = bound.iter().map(|b| (&b.target.key, &b.target.path)).collect();
-        let seen = json!([latest, game.config_version, places, token(&local)]).to_string();
+        let settled = row.config_version == Some(game.config_version);
+        let held = row
+            .held
+            .as_ref()
+            .is_some_and(|h| is_held(&bound, &local, &remote, h, settled));
+        let actions = if held {
+            vec![FirstSyncAction::None; bound.len()]
+        } else {
+            first_actions(&states(&bound, &local, &remote), settled)
+        };
+        let mut target_meta: Vec<_> = bound
+            .iter()
+            .zip(&actions)
+            .map(|(b, action)| {
+                let base_files: Files = b
+                    .base
+                    .as_ref()
+                    .map(|entries| [(b.target.key.clone(), b.target.covered(entries))].into())
+                    .unwrap_or_default();
+                (
+                    b.target.key.as_str(),
+                    b.target.path.to_string_lossy().into_owned(),
+                    b.linked,
+                    b.base.is_some(),
+                    token(&base_files),
+                    *action,
+                )
+            })
+            .collect();
+        target_meta.sort_by(|a, b| a.0.cmp(b.0));
+        let mut unbound: Vec<String> = self
+            .api
+            .targets(game_id)?
+            .into_iter()
+            .map(|t| t.key)
+            .filter(|key| !local.contains_key(key))
+            .collect();
+        unbound.sort();
+        let seen = json!([
+            "first-sync-v2",
+            latest,
+            game.config_version,
+            settled,
+            held,
+            row.base_id,
+            target_meta,
+            unbound,
+            token(&local),
+        ])
+        .to_string();
         let targets = bound.iter().zip(actions).map(|(b, action)| {
             let entries = &local[&b.target.key];
             FirstSyncTarget {
@@ -1268,20 +1454,23 @@ impl Engine {
                 action,
             }
         });
-        let keys = self.api.targets(game_id)?.into_iter().map(|t| t.key);
         Ok(FirstSync {
             token: hash_bytes(seen.as_bytes()),
             targets: targets.collect(),
-            unbound: keys.filter(|key| !local.contains_key(key)).collect(),
+            unbound,
+            held,
         })
     }
 
     /// 使用者明確同意開始首次同步，接著同步一次。`seen` 是使用者看到的 `first_sync` token。
     ///
     /// 這是解除 `AwaitingStart` 的唯一方法。不改動自動同步設定：關閉時只同步這一次。
-    /// 兩邊內容不同的位置仍會停在 `Choose`，由使用者選擇後才傳輸。
+    /// 兩邊內容不同的位置仍會停在 `Choose`，由使用者選擇後才傳輸；若處於本機還原保留狀態則進入 `Held`。
     pub fn start_first_sync(&self, game_id: &str, seen: &str) -> Result<Status> {
         self.act(game_id, || {
+            if !self.awaiting_start(game_id)? {
+                return Err(Error::Invalid("這款遊戲目前沒有等待開始首次同步".into()));
+            }
             if self.first_sync_locked(game_id)?.token != seen {
                 return Err(Error::Invalid(
                     "存檔、同步位置或伺服器版本剛有變動，請重新確認後再開始".into(),
@@ -1303,6 +1492,11 @@ impl Engine {
         self.act(game_id, || {
             if self.interrupted(game_id)?.is_some() {
                 return Err(Error::Invalid("請先選擇中斷後要使用的存檔".into()));
+            }
+            if self.awaiting_start(game_id)? {
+                return Err(Error::Invalid(
+                    "這款遊戲正在等待開始首次同步，請先確認並開始首次同步".into(),
+                ));
             }
             if self.api.game(game_id)?.is_archived() {
                 return Err(archived_error());
@@ -1819,6 +2013,8 @@ mod tests {
             "includePatterns": ["**/*"], "excludePatterns": [], "bindings": [] });
         let path = dir.path().to_str().unwrap();
         engine.store.set_path("game", "t", path, &target.to_string()).unwrap();
+        let held_files: Files = [("save".into(), vec![file("a", "h1")])].into();
+        engine.store.set_held("game", Some(&held_files)).unwrap();
         // 重新啟動
         drop(engine);
         let engine = offline_engine(dir.path());
@@ -1826,7 +2022,10 @@ mod tests {
         // 輪詢、即時通知與檔案變動都只呼叫 `sync`；設定自動同步也不等於同意開始
         engine.store.set_options("game", true, 5).unwrap();
         assert_eq!(engine.sync("game").unwrap(), Status::AwaitingStart, "連 server 都不必問");
-        assert_eq!(engine.upload_held("game").unwrap(), Status::AwaitingStart);
+        // 等待開始時 upload_held 與 choose 都不可繞過或清除 held 保護
+        assert!(engine.upload_held("game").is_err());
+        assert!(engine.store.game("game").unwrap().held.is_some(), "不可靜默清除 held 保護");
+        assert!(engine.choose("game", &["save".into()], true, "snap-1", "tok").is_err());
         // 讀不到 server 就無法讓使用者確認內容，因此不能開始
         assert!(engine.first_sync("game").is_err());
         assert!(engine.start_first_sync("game", "stale").is_err());
@@ -1835,9 +2034,55 @@ mod tests {
     }
 
     #[test]
+    fn status_prioritizes_persisted_interrupted_and_conflict_over_awaiting_start() {
+        let dir = tempfile::tempdir().unwrap();
+        let engine = offline_engine(dir.path());
+        let target = json!({ "id": "t", "key": "save", "kind": "directory",
+            "includePatterns": ["**/*"], "excludePatterns": [], "bindings": [] });
+        engine
+            .store
+            .set_path("game", "t", dir.path().to_str().unwrap(), &target.to_string())
+            .unwrap();
+        engine.store.set_awaiting_start("game", true).unwrap();
+        engine.store.set_conflict("game", Some("c-1")).unwrap();
+        drop(engine);
+
+        let engine = offline_engine(dir.path());
+        assert_eq!(
+            engine.status("game"),
+            Some(Status::Conflict {
+                conflict_id: "c-1".into()
+            }),
+            "重啟後未解決衝突不可被等待開始蓋掉"
+        );
+
+        let journal = restore::Journal {
+            backup_id: "b-1".into(),
+            paused: Some("b-1".into()),
+            targets: vec![],
+        };
+        engine.store.set_journal("game", Some(&journal)).unwrap();
+        drop(engine);
+
+        let engine = offline_engine(dir.path());
+        assert_eq!(
+            engine.status("game"),
+            Some(Status::Interrupted { backup_id: None }),
+            "重啟後替換中斷必須優先於衝突與等待開始"
+        );
+    }
+
+    #[test]
+    fn start_first_sync_rejects_game_not_awaiting_start() {
+        let dir = tempfile::tempdir().unwrap();
+        let engine = offline_engine(dir.path());
+        assert!(engine.start_first_sync("game", "any-token").is_err());
+    }
+
+    #[test]
     fn first_sync_actions_match_what_the_engine_will_do() {
-        use FirstSyncAction::{Choose, Download, None as Same, Upload};
-        let state = |local: &str, base: Option<&str>, remote: Option<&str>| {
+        use FirstSyncAction::{Choose, ConfirmEmpty, Conflict, Download, None as Same, Upload};
+        let state_linked = |local: &str, base: Option<&str>, remote: Option<&str>, linked: bool| {
             let files = |hash: &str| if hash.is_empty() { vec![] } else { vec![file("a", hash)] };
             State {
                 key: "save".into(),
@@ -1845,9 +2090,10 @@ mod tests {
                 base: base.map(files),
                 remote: remote.map(files),
                 remote_exists: remote.is_some_and(|r| !r.is_empty()),
-                linked: base.is_some(),
+                linked,
             }
         };
+        let state = |local: &str, base: Option<&str>, remote: Option<&str>| state_linked(local, base, remote, base.is_some());
         let fresh = |local, remote| state(local, None, remote);
         for (states, want) in [
             (vec![fresh("1", None), fresh("", None)], vec![Upload, Same]),
@@ -1855,9 +2101,21 @@ mod tests {
             (vec![fresh("2", Some("1")), fresh("1", None)], vec![Choose, Upload]),
             // 既有目標已同步，只有新目標要上傳
             (vec![state("1", Some("1"), Some("1")), fresh("1", None)], vec![Same, Upload]),
-            // 既有目標有遠端新版時，與新目標的上傳會成為衝突
-            (vec![state("1", Some("1"), Some("2")), fresh("1", None)], vec![Choose, Choose]),
-            (vec![state("2", Some("1"), Some("3")), fresh("", Some("1"))], vec![Choose, Download]),
+            // 既有目標有遠端新版時，與新目標的上傳會成為衝突（先上傳本機建立衝突版本）
+            (vec![state("1", Some("1"), Some("2")), fresh("1", None)], vec![Conflict, Conflict]),
+            (vec![state("2", Some("1"), Some("3")), fresh("", Some("1"))], vec![Conflict, Download]),
+            // 既有目標清空與另一目標遠端新版並存：遠端新版不會先下載
+            (
+                vec![state("1", Some("1"), Some("2")), state("", Some("1"), Some("1"))],
+                vec![Conflict, ConfirmEmpty],
+            ),
+            // 單目標本機清空但遠端有檔案
+            (vec![state("", Some("1"), Some("1"))], vec![ConfirmEmpty]),
+            // 重登入成新裝置（!linked 但有 base）且本機空位置走首次連結下載，不受新目標上傳影響
+            (
+                vec![state_linked("", Some("1"), Some("2"), false), fresh("1", None)],
+                vec![Download, Upload],
+            ),
         ] {
             assert_eq!(first_actions(&states, true), want);
         }
