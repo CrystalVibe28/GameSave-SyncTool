@@ -3443,7 +3443,7 @@ dependencies = [
 
 [[package]]
 name = "savehub-core"
-version = "0.1.0"
+version = "0.0.1"
 dependencies = [
  "globset",
  "jiff",
@@ -3464,7 +3464,7 @@ dependencies = [
 
 [[package]]
 name = "savehub-desktop"
-version = "0.1.0"
+version = "0.0.1"
 dependencies = [
  "base64 0.23.1",
  "keyring",
