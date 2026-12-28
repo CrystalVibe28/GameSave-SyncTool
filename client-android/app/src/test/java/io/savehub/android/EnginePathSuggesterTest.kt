@@ -1,9 +1,11 @@
 package io.savehub.android
 
+import kotlinx.coroutines.CancellationException
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
+import org.junit.Assert.assertThrows
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import java.io.File
@@ -360,5 +362,108 @@ class EnginePathSuggesterTest {
     assertEquals("MTool/Games/StarTale/userdata/saves", hit.targets.single().fullSafPath)
     assertEquals(1, hit.targets.single().matchedFiles)
     assertNull(report.warnings.firstOrNull())
+  }
+
+  @Test
+  fun detectsGameRootEnginesInsideAuthorizedWinlatorDriveCAndUsers() {
+    val tree = FakeSafTree().apply {
+      addFile("Winlator/drive_c/Games/MyMV/www/js/rpg_core.js", 200)
+      addFile("Winlator/drive_c/Games/MyMV/www/save/file1.rpgsave", 512)
+
+      addFile("Winlator/drive_c/users/xuser/Games/MyMZ/js/rmmz_core.js", 200)
+      addFile("Winlator/drive_c/users/xuser/Games/MyMZ/save/file1.rmmzsave", 512)
+
+      addFile("Winlator/drive_c/Program Files (x86)/MyVXAce/Data/System.rvdata2", 200)
+      addFile("Winlator/drive_c/Program Files (x86)/MyVXAce/Save01.rvdata2", 512)
+
+      addFile("Winlator/drive_c/users/xuser/Documents/My Games/Terraria/Players/Hero.plr", 1024)
+      addFile("Winlator/drive_c/windows/system32/kernel32.dll", 1024)
+      addFile("Winlator/drive_c/Games/UnknownWinGame/game.exe", 2048)
+    }
+    val bundle = seedBundle()
+    val report = suggestEnginePaths(tree, bundle.games, CatalogOrigin.BUILTIN, bundle.revision)
+
+    val mv = report.suggestions.single { it.game.id == "rpg-maker-mv" }
+    assertEquals(SuggestionLayoutKind.WINLATOR_GAME_ROOT, mv.layoutKind)
+    assertEquals("Winlator/drive_c/Games/MyMV/www/save", mv.targets.single().fullSafPath)
+    assertEquals(SuggestionConfidence.HIGH, mv.confidence)
+
+    val mz = report.suggestions.single { it.game.id == "rpg-maker-mz" }
+    assertEquals(SuggestionLayoutKind.WINLATOR_GAME_ROOT, mz.layoutKind)
+    assertEquals("Winlator/drive_c/users/xuser/Games/MyMZ/save", mz.targets.single().fullSafPath)
+
+    val vx = report.suggestions.single { it.game.id == "rpg-maker-vx-ace" }
+    assertEquals(SuggestionLayoutKind.WINLATOR_GAME_ROOT, vx.layoutKind)
+    assertEquals("Winlator/drive_c/Program Files (x86)/MyVXAce", vx.targets.single().fullSafPath)
+
+    val terraria = report.suggestions.single { it.game.id == "terraria" }
+    assertEquals(SuggestionLayoutKind.WINLATOR_SHARED_WINDOWS_BASE, terraria.layoutKind)
+    assertEquals("Winlator/drive_c/users/xuser/Documents/My Games/Terraria/Players", terraria.targets.first { it.key == "players" }.fullSafPath)
+
+    assertTrue(report.unmatchedFolders.any { it.relativePath == "Winlator/drive_c/Games/UnknownWinGame" })
+    assertFalse(report.unmatchedFolders.any { "windows" in it.relativePath.lowercase() })
+  }
+
+  @Test
+  fun suggestEnginePathsStopsPromptlyWhenCancelled() {
+    val tree = FakeSafTree().apply {
+      addFile("MyMV/www/js/rpg_core.js", 100)
+      addFile("MyMV/www/save/file1.rpgsave", 100)
+    }
+    val bundle = seedBundle()
+    assertThrows(CancellationException::class.java) {
+      suggestEnginePaths(tree, bundle.games, CatalogOrigin.BUILTIN, bundle.revision, isCancelled = { true })
+    }
+  }
+
+  @Test
+  fun blocksGameRootVxAceBindingWhenTargetFilterMismatchesAndUnblocksWhenMatched() {
+    val tree = FakeSafTree().apply {
+      addFile("MyVXAce/Data/System.rvdata2", 200)
+      addFile("MyVXAce/Save01.rvdata2", 512)
+      addFile("MyMV/www/js/rpg_core.js", 200)
+      addFile("MyMV/www/save/file1.rpgsave", 512)
+    }
+    val bundle = seedBundle()
+    val report = suggestEnginePaths(tree, bundle.games, CatalogOrigin.BUILTIN, bundle.revision)
+
+    // 1. 預設 **/* 不可直接綁定 VX Ace 遊戲根目錄（含「前往檢視資料夾 → 使用此資料夾」路徑防護）
+    val defaultTarget = Target("t-1", "g-1", "save", true, """["**/*"]""", """[".savehub/**"]""", null)
+    val rankedDefault = rankSuggestionsForTarget(report, "MyVXAce", defaultTarget, emptyList(), "content://root")
+    val vxDefault = rankedDefault.first { it.fullSafPath == "MyVXAce" }
+    assertTrue(vxDefault.isGameRootTarget)
+    assertTrue(vxDefault.requiresFilterAdjustmentBeforeBind)
+    assertFalse(vxDefault.bindableNow)
+    assertNotNull(vxDefault.filterBlockReason)
+    assertTrue(vxDefault.filterBlockReason!!.contains("Save*.rvdata2"))
+    assertEquals(vxDefault.id, blockedGameRootCandidateForPath(rankedDefault, "MyVXAce")?.id)
+    // 非遊戲根的子目錄（MV www/save）不應誤擋，仍可正常確認綁定
+    val mvDefault = rankedDefault.first { it.fullSafPath == "MyMV/www/save" }
+    assertFalse(mvDefault.isGameRootTarget)
+    assertFalse(mvDefault.requiresFilterAdjustmentBeforeBind)
+    assertTrue(mvDefault.bindableNow)
+    assertNull(blockedGameRootCandidateForPath(rankedDefault, "MyMV/www/save"))
+
+    // 2. 空陣列（代表全部檔案）與其他不相符 glob 同樣須阻擋
+    val emptyIncludeTarget = defaultTarget.copy(includes = "[]")
+    val vxEmpty = rankSuggestionsForTarget(report, "MyVXAce", emptyIncludeTarget, emptyList(), "content://root")
+      .first { it.fullSafPath == "MyVXAce" }
+    assertTrue(vxEmpty.requiresFilterAdjustmentBeforeBind)
+    assertFalse(vxEmpty.bindableNow)
+
+    val wrongGlobTarget = defaultTarget.copy(includes = """["*.sav"]""")
+    val vxWrong = rankSuggestionsForTarget(report, "MyVXAce", wrongGlobTarget, emptyList(), "content://root")
+      .first { it.fullSafPath == "MyVXAce" }
+    assertTrue(vxWrong.requiresFilterAdjustmentBeforeBind)
+    assertFalse(vxWrong.bindableNow)
+
+    // 3. 使用者自行改好包含規則（不分大小寫）後即解除阻擋，可正常確認綁定
+    val matchedTarget = defaultTarget.copy(includes = """["save*.rvdata2"]""")
+    val rankedMatched = rankSuggestionsForTarget(report, "MyVXAce", matchedTarget, emptyList(), "content://root")
+    val vxMatched = rankedMatched.first { it.fullSafPath == "MyVXAce" }
+    assertFalse(vxMatched.requiresFilterAdjustmentBeforeBind)
+    assertNull(vxMatched.filterBlockReason)
+    assertTrue(vxMatched.bindableNow)
+    assertNull(blockedGameRootCandidateForPath(rankedMatched, "MyVXAce"))
   }
 }

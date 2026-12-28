@@ -144,6 +144,29 @@ class SafProviderTest {
     }
   }
 
+  @Test
+  fun engineSuggesterDetectsGameRootInsideAuthorizedWinlatorDriveC() {
+    val tree = FakeDocumentsProvider.tree
+    val winlator = tree.add(FakeDocumentsProvider.ROOT_ID, "Winlator", true)
+    val driveC = tree.add(winlator.id, "drive_c", true)
+    val games = tree.add(driveC.id, "Games", true)
+    val mvDir = tree.add(games.id, "MyMV", true)
+    val wwwDir = tree.add(mvDir.id, "www", true)
+    val jsDir = tree.add(wwwDir.id, "js", true)
+    tree.add(jsDir.id, "rpg_core.js", false, bytes = "// mv".toByteArray())
+    val saveDir = tree.add(wwwDir.id, "save", true)
+    tree.add(saveDir.id, "file1.rpgsave", false, bytes = "save-data".toByteArray())
+
+    val builtin = loadBuiltinCatalog(app)
+    val reader = DocumentsSafDirectoryReader(Documents(app.contentResolver, treeUri))
+    val report = suggestEnginePaths(reader, builtin.games, CatalogOrigin.BUILTIN, builtin.revision)
+
+    val mv = report.suggestions.single { it.game.id == "rpg-maker-mv" }
+    assertEquals(SuggestionLayoutKind.WINLATOR_GAME_ROOT, mv.layoutKind)
+    assertEquals("Winlator/drive_c/Games/MyMV/www/save", mv.targets.single().fullSafPath)
+    assertEquals(SuggestionConfidence.HIGH, mv.confidence)
+  }
+
   private fun assertScanStops(fragment: String) {
     try {
       Scanner(Documents(app.contentResolver, treeUri)).scan(listOf(directoryTarget()), listOf(directoryBinding()))
