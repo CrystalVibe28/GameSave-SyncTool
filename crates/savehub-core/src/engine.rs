@@ -754,10 +754,8 @@ impl Engine {
         let Some(pending) = self.store.game(game_id)?.pending else {
             return Ok(());
         };
-        match self.api.game(game_id) {
-            Ok(game) if game.is_archived() => return Ok(()),
-            Err(e @ Error::Network(_)) => return Err(e),
-            _ => {}
+        if self.api.game(game_id)?.is_archived() {
+            return Ok(());
         }
         let result = match pending {
             Pending::Create { request, files } => self.resend_create(game_id, request, &files),
@@ -765,14 +763,27 @@ impl Engine {
         };
         match result {
             // 那次上傳沒有生效，已不再保存；接著依目前狀態重新判斷。剛好在這時封存則仍保留
-            Err(e) if rejected(&e) || paused(&e) => Ok(()),
+            Err(e) if paused(&e) || (rejected(&e) && self.store.game(game_id)?.pending.is_none()) => Ok(()),
             result => result,
         }
     }
 
+    // 遊戲可能在查詢後才被軟刪除，這時 complete 也會回 snapshot_not_found。
+    // 只有能再次確認遊戲仍可存取時，404 才代表個別請求已失效。
+    fn confirm_live_on_missing(&self, game_id: &str, error: &Error) -> Result<()> {
+        if matches!(error, Error::Api { status: 404, .. }) {
+            let game = self.api.game(game_id)?;
+            if game.id != game_id || game.deleted_at.is_some() || game.is_archived() {
+                return Err(Error::Invalid("遊戲目前不可用，已保留待確認上傳".into()));
+            }
+        }
+        Ok(())
+    }
+
     /// 被拒絕的上傳不再重送；結果不明時保留到下次確認。
     fn drop_rejected<T>(&self, game_id: &str, result: Result<T>) -> Result<T> {
-        if result.as_ref().is_err_and(rejected) {
+        if let Err(e) = &result && rejected(e) {
+            self.confirm_live_on_missing(game_id, e)?;
             self.store.set_pending(game_id, None)?;
         }
         result
@@ -808,6 +819,7 @@ impl Engine {
             }
             // 已失敗、已清除或缺少 blob：放棄這次；缺檔不可靜默重試，否則會反覆建立同樣失敗的版本
             Err(e) if rejected(&e) => {
+                self.confirm_live_on_missing(game_id, &e)?;
                 let _ = self.api.fail(snapshot_id);
                 self.store.set_pending(game_id, None)?;
                 if e.code() == "snapshot_blobs_missing" {
