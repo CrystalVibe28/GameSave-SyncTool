@@ -154,8 +154,8 @@ impl Read for InspectingReader {
 fn accepts_go_style_and_seekable_exports_without_extracting_files() {
     let f = fixture();
     for (stream, method) in [
-        (true, CompressionMethod::Deflate),
-        (false, CompressionMethod::Deflate),
+        (true, CompressionMethod::Deflated),
+        (false, CompressionMethod::Deflated),
         (false, CompressionMethod::Stored),
     ] {
         let dir = tempfile::tempdir().unwrap();
@@ -199,7 +199,7 @@ fn ignores_unknown_manifest_fields_and_keeps_empty_targets() {
         entry["unknownFileField"] = json!(42);
     }
     let json = serde_json::to_vec(&value).unwrap();
-    let bytes = write_zip(&json, &f.payloads, true, CompressionMethod::Deflate, true);
+    let bytes = write_zip(&json, &f.payloads, true, CompressionMethod::Deflated, true);
     let dir = tempfile::tempdir().unwrap();
     let dest = dir.path().join("out.zip");
     let got = run_reader(&bytes, &dest, &ExportLimits::default()).unwrap();
@@ -216,7 +216,7 @@ fn rejects_wrong_format_version_and_manifest_order() {
         &serde_json::to_vec(&wrong_version).unwrap(),
         &f.payloads,
         true,
-        CompressionMethod::Deflate,
+        CompressionMethod::Deflated,
         true,
     );
 
@@ -224,7 +224,7 @@ fn rejects_wrong_format_version_and_manifest_order() {
         &serde_json::to_vec(&f.manifest).unwrap(),
         &f.payloads,
         false,
-        CompressionMethod::Deflate,
+        CompressionMethod::Deflated,
         false,
     );
 
@@ -262,8 +262,8 @@ fn rejects_missing_extra_duplicate_and_unlisted_zip_entries() {
     duplicate_manifest["snapshot"]["totalBytes"] = json!(f.manifest.snapshot.total_bytes + added_size);
 
     let cases = [
-        write_zip(&json, &missing, true, CompressionMethod::Deflate, true),
-        write_zip(&json, &extra, true, CompressionMethod::Deflate, false),
+        write_zip(&json, &missing, true, CompressionMethod::Deflated, true),
+        write_zip(&json, &extra, true, CompressionMethod::Deflated, false),
         write_zip(&serde_json::to_vec(&duplicate_manifest).unwrap(), &f.payloads, true, CompressionMethod::Stored, false),
     ];
     for bytes in cases {
@@ -310,7 +310,7 @@ fn rejects_size_hash_crc_and_summary_mismatches() {
     let mut wrong_size = fixture();
     wrong_size.manifest.files[0].file.size += 1;
     wrong_size.manifest.snapshot.total_bytes = wrong_size.manifest.files.iter().map(|e| e.file.size).sum();
-    let wrong_size_bytes = valid_zip(&wrong_size, CompressionMethod::Deflate, false);
+    let wrong_size_bytes = valid_zip(&wrong_size, CompressionMethod::Deflated, false);
 
     // CRC 正確且長度相同，但內容 SHA-256 與 manifest 不同。
     let mut wrong_hash = fixture();
@@ -330,7 +330,7 @@ fn rejects_size_hash_crc_and_summary_mismatches() {
         &serde_json::to_vec(&bad_summary).unwrap(),
         &f.payloads,
         true,
-        CompressionMethod::Deflate,
+        CompressionMethod::Deflated,
         true,
     );
 
@@ -372,7 +372,7 @@ fn rejects_traversal_reserved_paths_and_manifest_layout_mismatch() {
 
     let cases = [traversal, savehub_dir, reserved, mixed_target];
     for case in cases {
-        let bytes = valid_zip(&case, CompressionMethod::Deflate, true);
+        let bytes = valid_zip(&case, CompressionMethod::Deflated, true);
         let dir = tempfile::tempdir().unwrap();
         let dest = dir.path().join("out.zip");
         assert_clean_failure(dir.path(), &dest, run_reader(&bytes, &dest, &ExportLimits::default()));
@@ -382,7 +382,7 @@ fn rejects_traversal_reserved_paths_and_manifest_layout_mismatch() {
 #[test]
 fn rejects_truncated_streams_and_enforces_resource_limits() {
     let f = fixture();
-    let bytes = valid_zip(&f, CompressionMethod::Deflate, true);
+    let bytes = valid_zip(&f, CompressionMethod::Deflated, true);
 
     let dir = tempfile::tempdir().unwrap();
     let dest = dir.path().join("out.zip");
@@ -424,7 +424,7 @@ fn rejects_truncated_streams_and_enforces_resource_limits() {
 #[test]
 fn never_overwrites_existing_or_concurrently_created_destination() {
     let f = fixture();
-    let bytes = valid_zip(&f, CompressionMethod::Deflate, false);
+    let bytes = valid_zip(&f, CompressionMethod::Deflated, false);
 
     let dir = tempfile::tempdir().unwrap();
     let dest = dir.path().join("out.zip");
@@ -465,7 +465,7 @@ fn never_overwrites_existing_or_concurrently_created_destination() {
 fn refuses_symlink_destination_without_touching_target() {
     use std::os::unix::fs::symlink;
     let f = fixture();
-    let bytes = valid_zip(&f, CompressionMethod::Deflate, false);
+    let bytes = valid_zip(&f, CompressionMethod::Deflated, false);
     let dir = tempfile::tempdir().unwrap();
     let target = dir.path().join("target.bin");
     fs::write(&target, b"target").unwrap();
@@ -577,7 +577,7 @@ fn api_for(url: String) -> Api {
 #[test]
 fn api_export_streams_chunked_and_close_delimited_responses() {
     let f = fixture();
-    let bytes = valid_zip(&f, CompressionMethod::Deflate, true);
+    let bytes = valid_zip(&f, CompressionMethod::Deflated, true);
     let (url, handle) = spawn_mock(vec![
         refresh_reply(),
         chunked_reply(&bytes, 517),
@@ -609,7 +609,7 @@ fn api_export_streams_chunked_and_close_delimited_responses() {
 #[test]
 fn api_export_rejects_interrupted_or_cut_streams_and_cleans_temp() {
     let f = fixture();
-    let bytes = valid_zip(&f, CompressionMethod::Deflate, true);
+    let bytes = valid_zip(&f, CompressionMethod::Deflated, true);
 
     // 無 Content-Length，server 中途關閉連線，只留下半個 ZIP（無中央目錄）。
     let half = &bytes[..bytes.len() / 2];

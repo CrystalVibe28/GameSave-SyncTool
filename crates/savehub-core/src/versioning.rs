@@ -211,7 +211,7 @@ fn entry_err(context: &str, err: io::Error) -> Error {
 }
 
 fn supported_compression(method: zip::CompressionMethod) -> bool {
-    matches!(method, zip::CompressionMethod::Stored | zip::CompressionMethod::Deflate)
+    matches!(method, zip::CompressionMethod::Stored | zip::CompressionMethod::Deflated)
 }
 
 fn valid_target_key(key: &str) -> bool {
