@@ -38,6 +38,7 @@ enum class Attention(val text: String) {
   REMOVES("上傳會從遠端移除檔案，請確認"),
   OVERWRITES("遠端有新進度，下載會取代或移除本機存檔，請確認"),
   CONFIG("同步設定已變更，請開啟 app 確認要保留的內容"),
+  QUOTA("已超過使用者儲存配額，自動上傳已暫停"),
   LARGE("傳輸量較大，請開啟 app 手動同步")
 }
 
@@ -79,6 +80,7 @@ internal fun attentionText(e: Exception): String = when (e) {
     "conflict_open", "snapshot_conflict" -> Attention.CONFLICT.text
     "target_link_required" -> Attention.FIRST_LINK.text
     "empty_target_unconfirmed" -> Attention.EMPTIES.text
+    "quota_exceeded" -> Attention.QUOTA.text
     else -> explainServerSettingsError(e) ?: e.message
   }
   is SecurityException, is FileNotFoundException -> Attention.ACCESS.text
@@ -297,19 +299,39 @@ class BackgroundSyncWorker(context: Context, params: WorkerParameters) : Corouti
   private fun syncGame(library: Library, documents: Documents, gameId: String) {
     // 必須先於任何會寫入伺服器的步驟；比對會重送待確認的上傳，因此待確認時也要在這裡停下。
     requireActive(gameId)
-    val pending = library.dao.upload(gameId)
-    if (pending?.pendingCreateDigest != null || pending?.pendingSnapshot != null) throw NeedsUser(Attention.PENDING)
     val game = library.refreshGame(gameId)
     if (library.dao.targets(gameId).none { it.hint != null }) return
     if (game.conflicts > 0) throw NeedsUser(Attention.CONFLICT)
 
     val upload = Upload(library, api, documents)
-    val review = upload.review(upload.scan(game), settleConfig = false)
+    val scan = upload.scan(game)
+    val pause = QuotaPause(applicationContext)
+    val fingerprint = quotaFingerprint(scan, library.dao.upload(gameId)?.base)
+    val paused = pause.stored(library.account.scope, gameId)
+    // 指紋未變就不再重送 POST 或 blob PUT，避免每 6 小時再撞一次配額。
+    if (paused != null && paused == fingerprint) throw NeedsUser(Attention.QUOTA)
+    val quotaLifted = paused != null && paused != fingerprint
+    if (quotaLifted) pause.clear(library.account.scope, gameId)
+
+    val pending = library.dao.upload(gameId)
+    if (pending?.pendingSnapshot != null) throw NeedsUser(Attention.PENDING)
+    if (pending?.pendingCreateDigest != null && !quotaLifted) throw NeedsUser(Attention.PENDING)
+
+    val review = upload.review(scan, settleConfig = false)
     when (autoStep(review)) {
-      AutoStep.NOTHING -> return
+      AutoStep.NOTHING -> {
+        pause.clear(library.account.scope, gameId)
+        return
+      }
       AutoStep.UPLOAD -> {
         requireActive(gameId)
-        upload.submit(review, settleConfig = false)
+        try {
+          upload.submit(review, settleConfig = false)
+          pause.clear(library.account.scope, gameId)
+        } catch (e: Exception) {
+          if (isQuotaExceeded(e)) pause.pause(library.account.scope, gameId, fingerprint)
+          throw e
+        }
       }
       AutoStep.DOWNLOAD -> {
         val restore = Restore(library, api, documents)

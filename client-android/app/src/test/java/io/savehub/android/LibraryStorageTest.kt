@@ -497,4 +497,44 @@ class LibraryStorageTest {
     assertEquals(noticesAfterDisable, notices.size)
     assertTrue(cancelled >= 1 && cleared >= 2)
   }
+
+  @Test
+  fun quotaExceededKeepsPendingCreateAndCompleteResults() {
+    val server = object : Api(SessionStore(app)) {
+      override fun json(method: String, path: String, body: JSONObject?): JSONObject =
+        throw ApiError(403, "quota_exceeded", "超過配額")
+    }
+    withLibrary(server) {
+      it.saveGames(listOf(game))
+      val body = JSONObject("""{"operationId":"op","configVersion":1,"baseSnapshotId":"v1","targets":[]}""")
+      val digest = it.savePendingCreate("g1", body.toString())
+      val creating = UploadState("g1", base = "v1", operation = "op", digest = "d", pendingCreateDigest = digest)
+      it.dao.saveUpload(creating)
+      val request = File(it.gameDirectory("g1"), "pending-create.json")
+      assertEquals("quota_exceeded", assertThrows(ApiError::class.java) { it.create(creating, body) }.code)
+      assertEquals(creating, it.dao.upload("g1"))
+      assertTrue(request.isFile)
+
+      val completing = UploadState("g1", base = "v1", operation = "op", digest = "d", pendingSnapshot = "v2")
+      it.dao.saveUpload(completing)
+      assertEquals("quota_exceeded", assertThrows(ApiError::class.java) { it.complete(completing) }.code)
+      assertEquals(completing, it.dao.upload("g1"))
+    }
+  }
+
+  @Test
+  fun quotaPauseIsStoredPerAccountAndGame() {
+    val pause = QuotaPause(app)
+    pause.pause(account.scope, "g1", "fp-a")
+    pause.pause(account.scope, "g2", "fp-b")
+    pause.pause(account.copy(userId = "u2").scope, "g1", "fp-other")
+    assertEquals("fp-a", pause.stored(account.scope, "g1"))
+    assertTrue(pause.paused(account.scope, "g2"))
+    pause.clear(account.scope, "g1")
+    assertFalse(pause.paused(account.scope, "g1"))
+    assertEquals("fp-b", pause.stored(account.scope, "g2"))
+    pause.clearAccount(account.scope)
+    assertFalse(pause.paused(account.scope, "g2"))
+    assertEquals("fp-other", pause.stored(account.copy(userId = "u2").scope, "g1"))
+  }
 }

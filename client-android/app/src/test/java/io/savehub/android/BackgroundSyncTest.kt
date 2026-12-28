@@ -88,6 +88,32 @@ class BackgroundSyncTest {
     assertEquals(Attention.CONFLICT.text, attentionText(ApiError(409, "snapshot_conflict", "conflict")))
     assertEquals(Attention.ACCESS.text, attentionText(SecurityException()))
     assertEquals(Attention.OVERWRITES.text, attentionText(NeedsUser(Attention.OVERWRITES)))
+    assertEquals(Attention.QUOTA.text, attentionText(ApiError(403, "quota_exceeded", "超過配額")))
+  }
+
+  @Test
+  fun quotaFingerprintChangesOnlyWithSavesRemoteMarkerOrConfig() {
+    val scan = Scan(
+      game,
+      listOf(
+        ScannedTarget(
+          Target("t1", "g", "save", true, "", "", "hint"),
+          Binding("t1", "root", "save", "doc", "hint"),
+          listOf(Entry("a.sav", "hash-a", 4, "2026-01-01T00:00:00Z", "doc-a"))
+        )
+      )
+    )
+    val original = quotaFingerprint(scan, "v1")
+    assertEquals(original, quotaFingerprint(scan, "v1"))
+    assertNotEquals(original, quotaFingerprint(scan.copy(game = game.copy(latestId = "v2")), "v1"))
+    assertNotEquals(original, quotaFingerprint(scan.copy(game = game.copy(configVersion = 2)), "v1"))
+    assertNotEquals(original, quotaFingerprint(scan, "v0"))
+    val changed = scan.copy(
+      targets = listOf(scan.targets.first().copy(entries = listOf(scan.targets.first().entries.first().copy(hash = "hash-b"))))
+    )
+    assertNotEquals(original, quotaFingerprint(changed, "v1"))
+    assertTrue(isQuotaExceeded(ApiError(403, "quota_exceeded", "超過配額")))
+    assertFalse(isQuotaExceeded(ApiError(507, "storage_full", "滿了")))
   }
 
   @Test

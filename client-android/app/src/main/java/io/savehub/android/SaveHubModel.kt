@@ -448,9 +448,13 @@ class SaveHubModel(application: Application) : AndroidViewModel(application) {
   }
 
   fun upload(review: Review) = action("複查並上傳存檔", transfer = true) {
+    val pause = QuotaPause(getApplication())
+    val fingerprint = quotaFingerprint(review.scan, review.previousBase)
     try {
       uploader().submit(review)
+      pause.clear(current.account.scope, review.scan.game.id)
     } catch (e: ApiError) {
+      if (isQuotaExceeded(e)) pause.pause(current.account.scope, review.scan.game.id, fingerprint)
       if (e.code != "snapshot_conflict" && e.code != "conflict_open") throw e
       return@action conflictList(review.scan.game.id, e.message)
     }
