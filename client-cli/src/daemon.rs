@@ -375,6 +375,7 @@ fn describe(status: &Value) -> String {
         Some("synced") => ui::ok_badge("已同步"),
         Some("syncing") => "同步中".into(),
         Some("noTargets") => "尚未綁定本機路徑".into(),
+        Some("awaitingStart") => ui::warn_badge("等待使用者確認後才開始首次同步"),
         Some("offline") if status["pending"] == true => "離線，有變更等待上傳".into(),
         Some("offline") => "離線".into(),
         Some("held") => "保留本機還原的內容，檔案改變後才上傳".into(),

@@ -21,7 +21,8 @@ export interface Summary {
 }
 
 export type Status =
-  | { state: "noTargets" | "synced" | "held" }
+  /** `awaitingStart` 表示套用過清單規則，要由使用者明確開始首次同步。 */
+  | { state: "noTargets" | "awaitingStart" | "synced" | "held" }
   | { state: "syncing"; done: number; total: number }
   | { state: "offline"; pending: boolean }
   | { state: "conflict"; conflictId: string }
@@ -109,6 +110,18 @@ export interface Preview {
   targets: Diffs;
 }
 
+export type FirstSyncAction = "none" | "upload" | "download" | "choose" | "confirmEmpty" | "conflict";
+
+/** 開始首次同步前給使用者看的內容；取得它不代表同意開始。 */
+export interface FirstSync {
+  token: string;
+  targets: { key: string; path: string; files: number; bytes: number; action: FirstSyncAction }[];
+  /** 這台電腦還沒設定位置的目標，不包含在這次同步。 */
+  unbound: string[];
+  /** 目前為本機還原保留狀態；解除等待後不會立即傳輸，會回到保留狀態由使用者決定。 */
+  held: boolean;
+}
+
 export interface Conflict {
   id: string;
   local: Summary;
@@ -176,6 +189,8 @@ export const api = {
   previewCurrent: (gameId: string) => invoke<Preview>("preview_current", { gameId }),
   restore: (gameId: string, source: Source, token: string) =>
     invoke<Status>("restore", { gameId, source, token }),
+  firstSync: (gameId: string) => invoke<FirstSync>("first_sync", { gameId }),
+  startFirstSync: (gameId: string, token: string) => invoke<Status>("start_first_sync", { gameId, token }),
   choose: (gameId: string, keys: string[], useRemote: boolean, snapshotId: string, token: string) =>
     invoke<Status>("choose", { gameId, keys, useRemote, snapshotId, token }),
   publish: (gameId: string, snapshotId: string, expectedLatest: string) =>

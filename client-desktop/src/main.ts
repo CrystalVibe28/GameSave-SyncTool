@@ -1,12 +1,15 @@
 import { listen } from "@tauri-apps/api/event";
 import { api, type AppState, type Backup, type Conflict, type DeletedGame, type Device, type Diffs, type Game, type HistoryStatus, type Kind, type Source, type Status, type Storage, type Summary, type Target } from "./api";
 import { ask, edit, h, size, time } from "./dom";
+import { createCatalogController } from "./catalog";
 import { renderUpdater } from "./updater";
 
 let state: AppState;
 let selected: string | null = null;
 /** 顯示 SaveHub 設定而不是遊戲。 */
 let settings = false;
+/** 顯示遊戲規則清單（搜尋、自動偵測、套用與投稿）。 */
+let catalogOpen = false;
 /** 避免內容沒變時重建畫面而失去焦點。 */
 let shown = "";
 let detailShown = "";
@@ -26,6 +29,17 @@ const alertBox = h("p", { role: "alert", class: "error" });
 /** 匯出可能很久，期間版本清單會重建，因此結果另外保留。 */
 const exportBox = h("p", { role: "status", class: "hint" });
 const main = h("main");
+const catalogView = createCatalogController({
+  getGames: () => state.games,
+  refreshApp: () => refresh(),
+  openGame: (gameId) => {
+    selected = gameId;
+    settings = false;
+    catalogOpen = false;
+    shown = "";
+    void refresh();
+  },
+});
 
 const game = () => state.games.find((g) => g.id === selected);
 
@@ -101,6 +115,8 @@ function statusText(g: Game): string {
       return state.offline ? "離線" : g.autoSync ? "等待同步" : "自動同步已關閉";
     case "noTargets":
       return "尚未設定";
+    case "awaitingStart":
+      return "等待開始首次同步";
     case "synced":
       return state.offline ? "離線" : "已同步";
     case "syncing":
@@ -152,6 +168,12 @@ function statusPanel(g: Game, s: Status | null): (Node | string)[] {
   switch (s?.state) {
     case "noTargets":
       return line("選擇存檔位置", "加入這款遊戲的存檔檔案或資料夾後，就會開始同步。");
+    case "awaitingStart":
+      return line(
+        "等待開始首次同步",
+        "已套用清單規則。確認存檔位置後由你開始，在那之前這款遊戲的所有位置都不會上傳或下載。",
+        button("檢視並開始首次同步…", () => startFirstSync(g), { class: "primary" }),
+      );
     case "syncing":
       return line(statusText(g), "可以繼續使用其他功能，完成後會自動更新。");
     case "offline":
@@ -431,6 +453,54 @@ function slot(summary: Summary, title: string, latest: boolean, ...extra: Node[]
   );
 }
 
+/** 套用清單規則後，由使用者看過每個位置會發生的事再開始首次同步。 */
+async function startFirstSync(g: Game) {
+  const preview = await api.firstSync(g.id);
+  const actions = {
+    none: preview.held ? "目前保留本機還原版本，解除等待後不會立即傳輸" : "已經相同或都沒有檔案，不會傳輸",
+    upload: "上傳這台電腦的存檔",
+    download: "下載伺服器的存檔到這台電腦，現有檔案會先備份",
+    choose: "兩邊的存檔不同，開始後會先請你選擇，選擇前不傳輸也不覆蓋任何一邊",
+    confirmEmpty: "這台電腦沒有符合規則的檔案但伺服器有存檔，開始後會先請你確認是否清空，確認前不會覆蓋",
+    conflict: "兩邊都有新進度，開始後會先上傳這台電腦的存檔建立衝突版本，再由你比較選擇（不覆蓋伺服器最新版）",
+  };
+  const answer = await ask(
+    `開始「${g.name}」的首次同步？`,
+    [
+      preview.held &&
+        h(
+          "p",
+          {},
+          "這台電腦目前保留著本機還原的版本。解除等待後不會立刻上傳或下載，會回到「目前是還原的舊版本」狀態，由你決定「上傳為最新版」或「改回最新版」。",
+        ),
+      h(
+        "ul",
+        { class: "slots" },
+        ...preview.targets.map((t) =>
+          h(
+            "li",
+            { class: "slot" },
+            h("strong", {}, t.key),
+            h("span", {}, actions[t.action]),
+            h("span", { class: "path quiet" }, `${t.path}（${t.files} 個檔案，共 ${size(t.bytes)}）`),
+          ),
+        ),
+      ),
+      preview.unbound.length > 0 &&
+        h("p", {}, `「${preview.unbound.join("」「")}」還沒設定這台電腦上的位置，不包含在這次同步。要一起同步請先取消，到「存檔位置」設定。`),
+      h(
+        "p",
+        {},
+        g.autoSync
+          ? "這款遊戲已開啟自動同步，開始後的新變更會自動同步。"
+          : "這款遊戲的自動同步是關閉的，這次只同步一次，不會改變這個設定。",
+      ),
+    ],
+    [{ value: "yes", label: preview.held ? "解除等待並前往處理還原版本" : "開始首次同步", primary: true }],
+  );
+  if (answer) await api.startFirstSync(g.id, preview.token);
+}
+
 async function chooseSide(g: Game, keys: string[]) {
   if (!g.latest) return;
   const preview = await api.preview(g.id, { type: "snapshot", id: g.latest.id });
@@ -560,7 +630,7 @@ function addTarget(g: Game, targets: Target[]) {
       ),
       h("p", { id: "key-hint", class: "hint" }, "其他裝置以這個名稱辨識同一份存檔。只能用小寫英文、數字、- 與 _，之後不能更改。"),
     ],
-    "加入並開始同步",
+    g.status?.state === "awaitingStart" ? "加入" : "加入並開始同步",
     (data) => api.addTarget(g.id, String(data.get("key")), kind.value as Kind, String(data.get("path"))),
   );
 }
@@ -1092,6 +1162,7 @@ function renderSidebar() {
       const created = await api.createGame(String(data.get("name")).trim());
       selected = created.id;
       settings = false;
+      catalogOpen = false;
       await refresh();
     });
   sidebar.replaceChildren(
@@ -1106,11 +1177,13 @@ function renderSidebar() {
             "button",
             {
               type: "button",
-              "aria-current": !settings && g.id === selected && "true",
+              "aria-current": !settings && !catalogOpen && g.id === selected && "true",
               "data-state": showsArchived(g) ? "archived" : g.status?.state,
               click: () => {
                 selected = g.id;
                 settings = false;
+                catalogOpen = false;
+                shown = "";
                 render();
               },
             },
@@ -1121,6 +1194,20 @@ function renderSidebar() {
       ),
     ),
     button("新增遊戲", newGame),
+    h(
+      "button",
+      {
+        type: "button",
+        "aria-current": catalogOpen && "true",
+        click: () => {
+          catalogOpen = true;
+          settings = false;
+          shown = "";
+          render();
+        },
+      },
+      "遊戲規則清單",
+    ),
     h(
       "footer",
       {},
@@ -1133,6 +1220,8 @@ function renderSidebar() {
           "aria-current": settings && "true",
           click: () => {
             settings = true;
+            catalogOpen = false;
+            shown = "";
             render();
           },
         },
@@ -1178,6 +1267,8 @@ function render() {
   shown = view;
   if (!state.loggedIn) {
     settings = false;
+    catalogOpen = false;
+    catalogView.reset();
     if (before?.loggedIn !== false) document.body.replaceChildren(loginView());
     return;
   }
@@ -1194,6 +1285,11 @@ function render() {
       main.replaceChildren(h("h1", {}, "SaveHub 設定"), alertBox, ...boxes);
       void renderSettings();
     }
+    return;
+  }
+  if (catalogOpen) {
+    detailShown = "";
+    catalogView.mount(main);
     return;
   }
   const g = game();

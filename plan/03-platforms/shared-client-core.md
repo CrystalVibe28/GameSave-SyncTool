@@ -86,6 +86,8 @@ size / mtime 未變可用 cache；任一變更必須重新 hash。替換或回�
 - conflict。
 - 首次連結（需使用者選擇）。
 
+套用清單規則後，engine 在進入 planner 之前就停在 `AwaitingStart`，直到使用者開始，見[套用清單規則後](../02-communication/sync-flows.md#套用清單規則後)。
+
 ## 即時通知 API
 
 規則見[WebSocket 提示](../02-communication/realtime-and-jobs.md#websocket-提示)。`events` 只回報該重讀什麼，不讀寫存檔或 SQLite。Windows 已串接（`client-desktop/src-tauri/src/auto_sync.rs`）；Linux daemon 與 `savehub watch` 可直接使用：
