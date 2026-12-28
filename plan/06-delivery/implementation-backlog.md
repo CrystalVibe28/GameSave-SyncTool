@@ -63,7 +63,7 @@
 - game list。
 - sync target picker。
 - auto sync settings。
-- local sqlite / job queue。
+- local sqlite（保存綁定、base、未確認請求與還原 journal，不另建獨立 job 佇列表）。
 - history。
 - conflict resolver。
 
@@ -75,5 +75,5 @@
 - Winlator / mtool 選路引導。
 - target picker。
 - manual upload / download。
-- Room jobs。
+- Room 本機狀態與中斷還原 journal（`UploadState`／`RestoreJob`，不另建獨立 job 佇列表）。
 - conflict UI。

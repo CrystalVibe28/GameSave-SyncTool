@@ -35,26 +35,14 @@ Client 串接方式：
 - Windows / Linux：常駐或 `watch` 期間保持一條連線，共用 Rust core 的 `events` 模組（見[共用客戶端核心](../03-platforms/shared-client-core.md#即時通知-api)）。
 - Android：只在前景連線，進入背景即關閉；不為它常駐背景服務。
 
-## Client Job Queue
+## 本地同步工作狀態
 
-本地必須保存 job：
+尚未開始的上傳變更加總成最後狀態，並保留最早的 `baseSnapshotId`；已開始的傳輸若發現來源檔案改變，呼叫 fail 後重新掃描。
 
-```text
-sync_jobs
-- id
-- game_id
-- type: upload / download / restore
-- status: pending / running / failed / done / cancelled
-- retry_count
-- next_retry_at
-- last_error
-- base_snapshot_id
-- operation_id
-```
+目前三端實作皆**不另建獨立的 `sync_jobs` 佇列表**，改以本機狀態列保存可恢復的不變量：
 
-尚未開始的 upload job 合併成最後狀態，但保留最早的 `base_snapshot_id`。已開始的 job 若發現來源檔案改變，呼叫 fail 後重新掃描。
-
-Windows / Linux 不另存 job 表：每次同步都重新掃描並與保存的 base 比對，等同於合併後的 upload job，重啟後也不會遺失。只有「已送出 create、complete 或 publish 但沒收到回應」的請求需要保存，見[同步流程的失敗保證](sync-flows.md#失敗保證)。
+- **Windows / Linux（Rust SQLite）**：每次同步重新掃描並與 `games.base_id`／`game_paths.base` 比對，等同於合併後的待上傳工作，重啟後不會遺失；僅持久化未確認的 `create`/`complete`（`pending`）、未確認的發布（`publishing`）與替換中斷紀錄（`journal`），重試退避由排程在記憶體管理。見[同步流程的失敗保證](sync-flows.md#失敗保證)。
+- **Android（Room + WorkManager）**：以 `UploadState` 保存 `base`、`operation`、`pendingSnapshot`、`pendingCreateDigest` 與待確認發布，以單槽 `RestoreJob` 記錄還原中斷狀態；選用的背景週期同步與重試交由 WorkManager 與 `BackgroundSyncSettings` 管理。
 
 ## Retry
 

@@ -7,7 +7,7 @@
 - 已確認決策：清單內建於自架 NAS 的 PostgreSQL 與 Go API server；由 NAS 管理者以本機指令匯入更新；使用者投稿一律預設 `pending`，由 NAS 管理員在本機審核（核准或駁回）。
 - 契約基準：OpenAPI `game-catalog` tag 與 `docs/game-catalog-server.md`（基準 commit `682124836e4cea2a513ec9519f057fd0b56cb021`，已隨 `t3/game-catalog-server` 合入 `master`）。
 - 種子與規則語義：`crates/savehub-core/src/catalog.rs` 與 `game-catalog.json`（基準 commit `565b1591eb44486ff31ed722f4fe1f5ec31df8c6`）。Android 內建備援種子放在 `client-android/app/src/main/assets/game-catalog.json`，與 server 種子逐位元組相同（SHA-256 `08f18debdc96cea9cc6afd87b19b0962bd79d5b0e8222edd0e41d13c85018180`）。
-- 本次只實作 Android 端；未合入或修改 server、Rust crate 或 Room schema。
+- 本文件涵蓋 Android 端自架遊戲清單實作；清單快取獨立存放在應用私有檔案，不依賴 Room schema 欄位。遊戲庫與清單套用頁共用同一個可持久讀寫的 SAF 選擇器，畫面會顯示授權結果。
 
 ## 2. 入口與畫面結構
 
@@ -84,12 +84,11 @@ docker compose -f deploy/compose.yaml exec -T savehub-api savehub-api catalog im
 | `client-android/app/src/main/assets/game-catalog.json` | 與 `565b159` 種子相同的內建備援 JSON |
 | `client-android/app/src/test/java/io/savehub/android/GameCatalogTest.kt` | 純 JVM 回歸測試原始碼（不依賴 Robolectric） |
 
-對既有檔案的接線保持最小：
+既有檔案的整合點：
 
-- `SaveHubModel.kt`：只新增一個 `internal suspend fun <T> catalogSession(...)` 方法（14 行），提供共用 `Api`（避免 refresh token 重複輪換）、`Library` 與 `applicationContext`，並沿用 `operations` Mutex 與 `dao.pending()` 還原鎖檢查；未改動 `Screen` 或任何既有方法。
-- `MainActivity.kt`：只在 `Games` 增加 `catalogOpen` 狀態、「遊戲清單」`TextButton` 與 `GameCatalogScreen` 呼叫（共 6 行）；未改動 `GameDetail`、設定、備份或復原畫面。
-- `build.gradle.kts`：只新增一行 `testImplementation("org.json:json:20240303")`（JUnit 4 已由 `master` 提供）。
-- 不修改 Room entity、migration 或資料庫版本。
+- `SaveHubModel.kt`：透過 `internal suspend fun <T> catalogSession(...)` 提供共用 `Api`（避免 refresh token 重複輪換）、`Library` 與 `applicationContext`，並沿用 `operations` Mutex 與 `dao.pending()` 還原鎖檢查。
+- `MainActivity.kt`：在 `Games` 畫面以 `catalogOpen` 狀態與「遊戲清單」`TextButton` 開啟 `GameCatalogScreen`。
+- `build.gradle.kts`：單元測試依賴 `org.json:json:20240303` 與 JUnit 4；清單快取不佔用 Room entity 或資料庫遷移。
 
 ## 8. 驗證狀態與後續測試指引（尚未執行）
 

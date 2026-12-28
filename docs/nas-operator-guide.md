@@ -212,7 +212,7 @@ API 依 Caddy 寫入的來源 IP 限制登入次數。代理設定錯誤有兩�
 缺檔或損壞時：
 
 1. `dc exec savehub-api savehub-api verify --checksum` 找出範圍。有問題的 blob 會印在當下的終端機，並標記為遺失。不必停止 API，見[線上執行 `verify`](#建議設定)。
-2. 仍持有相同檔案的 Windows 用戶端會在同步時補傳；Android 要由使用者在遊戲頁手動補傳。
+2. 仍持有相同檔案的 Windows 與 Linux（`savehub`／`savehubd`）用戶端會在同步時補傳；Android 要由使用者在遊戲頁手動補傳。
 3. 無法補傳時，從備份把該 blob 複製回原路徑，修正擁有者，再跑一次 `verify --checksum` 清除標記。不加 `--checksum` 不會清除標記。
 
 補傳的條件與限制見[完整性檢查與缺檔補傳](../plan/05-production/observability-operations.md#完整性檢查與缺檔補傳)。
@@ -284,7 +284,7 @@ savehub-api catalog export [Catalog JSON 路徑或 -]
 - 檔案上限 4 MiB、10,000 筆。任何一筆不合格就整批拒絕，資料庫不變。
 - 檔案內的 `revision` 不會成為 NAS 的 `revision`，兩台 NAS 的數字不能互相比較。
 
-目前 Windows 桌面版與 Android 會查詢 NAS 清單並在 `revision` 改變時更新快取；Linux CLI 尚未串接，匯入後不會有變化。格式與驗證規則見[遊戲規則清單後端](game-catalog-server.md)，各端行為見 [Windows 遊戲規則清單](game-catalog-windows.md)與 [Android 自架遊戲清單介面](android-game-catalog.md)。
+目前 Windows 桌面版、Android 與 Linux CLI 會查詢 NAS 清單並在 `revision` 改變時更新快取。離線或舊版伺服器時，客戶端可改用內建 7 筆種子。格式與驗證規則見[遊戲規則清單後端](game-catalog-server.md)，各端行為見 [Windows 遊戲規則清單](game-catalog-windows.md)、[Android 自架遊戲清單介面](android-game-catalog.md)與 [Linux CLI 自架遊戲清單](game-catalog-linux.md)。審核仍只能由 NAS 管理員在本機執行 `savehub-api catalog`。
 
 ## 審核使用者投稿
 

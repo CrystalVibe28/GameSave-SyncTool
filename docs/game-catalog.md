@@ -12,7 +12,7 @@
 - **保留首次連結確認**：`apply` 建立的目標沿用 server 預設 `linked = false`，整款遊戲停在 `Status::AwaitingStart`，使用者以 `Engine::start_first_sync` 明確開始前，任何背景或手動同步都不會上傳或下載。開始後走既有首次連結流程，遠端與本機都有且不同時必須由使用者選擇方向，不會自動覆寫。
 - **平台範圍**：Rust core 支援 `windows` 與 `linux`（含 Linux Steam Proton prefix）。依 ADR-002、ADR-006 與 `plan/03-platforms/shared-client-core.md`，Android 以 Kotlin + SAF 獨立實作，本階段不提供 Android 原生遊戲路徑，也不導入 UniFFI。
 - **無外部查詢依賴**：`detect` / `preview_anchor` 只讀取本機檔案系統與 `DetectionContext` 給定的環境路徑；`sources[].url` 只是給 UI 顯示的出處文字，Rust core **絕不**自動請求這些 URL。
-- **目前狀態**：Rust core 的清單格式、偵測、建議與確認核心，以及 server 的 `/api/v1/game-catalog/*` 端點與 `savehub-api catalog` 指令都已在 `master`。Rust core（`catalog_client`）與 Windows 桌面版已串接（見 [Windows 遊戲規則清單與 Rust 串接](game-catalog-windows.md)），Android 已用 Kotlin 獨立串接（見 [Android 自架遊戲清單介面](android-game-catalog.md)）；Linux CLI 尚未串接。
+- **目前狀態**：Rust core 的清單格式、偵測、建議與確認核心，以及 server 的 `/api/v1/game-catalog/*` 端點與 `savehub-api catalog` 指令都已在 `master`。內建種子目前 7 筆。Rust core（`catalog_client`）與 Windows 桌面版已串接（見 [Windows 遊戲規則清單與 Rust 串接](game-catalog-windows.md)），Android 已用 Kotlin 獨立串接（見 [Android 自架遊戲清單介面](android-game-catalog.md)），Linux CLI 已提供 `savehub catalog`（見 [Linux CLI 自架遊戲清單](game-catalog-linux.md)）。
 - **正式契約**：以 [遊戲規則清單後端](game-catalog-server.md)、OpenAPI 的 `game-catalog` tag 與 ADR-018 為準；NAS 管理員的操作步驟見 [NAS 管理員操作指南](nas-operator-guide.md)。
 
 ## 2. 版本化資料格式與驗證
@@ -270,14 +270,15 @@ let suggestion = detector.preview_anchor(
    - 成功後刷新 `app.remote.games` 快取與 UI 遊戲列表，並提供前往該遊戲開始首次同步的按鈕。遊戲頁的「檢視並開始首次同步…」依序呼叫 `first_sync` 與 `start_first_sync` 命令。
 4. 顯示 `sources` 連結（使用者點擊才開瀏覽器，背景不自動抓取）、`note`、`warnings` 與 `requires_first_link_confirmation`，並提供「重設為內建清單 / 重新拉取自架伺服器已批准清單」選項。
 
-### Linux CLI（尚未串接，可用 API 見 [game-catalog-windows.md](game-catalog-windows.md#linux-cli-可用的-api)）
+### Linux CLI（已串接，見 [game-catalog-linux.md](game-catalog-linux.md)）
 
 1. `catalog search <關鍵字>`：顯示名稱、別名、引擎與平台。
 2. `catalog detect`：顯示 `DetectionReport`，預設只列出計劃摘要，不寫任何設定。
 3. `catalog suggest <catalog_id> --anchor <path>`：呼叫 `preview_anchor` 印出目標與 patterns。
-4. 明確互動或加 `--confirm` 旗標才產生 `ConfirmationDraft` 並 `confirm`；真正建立與綁定需要另一個明確旗標（例如 `--apply`），不可在 `detect` 預設執行。
-5. 開始首次同步與 `--apply` 分開，不可合成同一個旗標。建議沿用 `--confirm-empty-token` 的作法：`savehub sync <遊戲>` 遇到 `AwaitingStart` 時印出 `Engine::first_sync` 的內容與 token，並以需要處理的退出碼結束；互動模式可直接詢問，非互動模式要求 `--start-token <token>` 才呼叫 `Engine::start_first_sync`。
-6. `savehub watch` 與 `savehubd` 只提示一次，不代替使用者開始。`AwaitingStart` 的狀態輸出、警示與 `--once` 退出碼已處理，只差上述命令。
+4. `--confirm` 產生確認計劃；`--apply` 必須同時有 `--confirm`，非互動還要 `--plan-token`。
+5. 開始首次同步與 `--apply` 分開。`savehub sync <遊戲>` 遇到 `AwaitingStart` 時印出 `Engine::first_sync` 的內容與 token，並以退出碼 `3` 結束；非互動模式要求另一次 `--start-token <token>` 才呼叫 `Engine::start_first_sync`。等待期間 `upload --from-held` 會拒絕，不會上傳還原版本。
+6. `savehub watch` 與 `savehubd` 只提示一次，不代替使用者開始。
+7. 投稿檔必須是一般檔案；目錄、FIFO 等非常態檔案會在開啟前拒絕。
 
 ### 自架伺服器清單與客戶端快取
 
@@ -400,7 +401,7 @@ docker compose -f deploy/compose.yaml exec -T savehub-api savehub-api catalog ex
 
 ### 7.7 客戶端拉取、快取 `revision` 與投稿串接
 
-Rust core（`catalog_client`）、桌面 GUI 與 Android 已依下列規則串接；Linux CLI 尚未呼叫，串接時同樣適用：
+Rust core（`catalog_client`）、桌面 GUI、Android 與 Linux CLI 已依下列規則串接：
 
 1. **拉取完整清單**：呼叫 `GET /api/v1/game-catalog/bundle` 取得 body 文字，先執行 `let catalog = Catalog::from_json_str(&text)?;` 驗證通過後，才將 `text` 寫入本機快取檔。不要直接信任未驗證的字串。
 2. **`revision` 比較規則（與種子 `revision` 不同！）**：
