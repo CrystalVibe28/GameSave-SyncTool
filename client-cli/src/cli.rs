@@ -197,6 +197,7 @@ pub enum Command {
         game: String,
         page: u32,
         all_pages: bool,
+        status: String,
     },
     Backup(BackupCommand),
     Restore {
@@ -1289,6 +1290,7 @@ fn parse_history(args: &[String]) -> Result<Command, CliError> {
     let mut game = None;
     let mut page = 1u32;
     let mut all_pages = false;
+    let mut status = "completed".to_string();
     let mut i = 0;
     while i < args.len() {
         let (flag, inline) = split_flag(&args[i]);
@@ -1302,6 +1304,10 @@ fn parse_history(args: &[String]) -> Result<Command, CliError> {
                     .ok_or_else(|| CliError::usage("--page 必須為大於等於 1 的整數"))?;
             }
             "--all" => all_pages = true,
+            "--status" => {
+                let raw = take_val(args, &mut i, "--status", inline)?;
+                status = parse_history_status(raw)?;
+            }
             other if other.starts_with('-') => {
                 return Err(CliError::usage(format!("`savehub history` 不認識參數「{other}」")));
             }
@@ -1314,8 +1320,22 @@ fn parse_history(args: &[String]) -> Result<Command, CliError> {
         }
         i += 1;
     }
-    let game = game.ok_or_else(|| CliError::usage("用法：savehub history <遊戲> [--page <頁碼>] [--all]"))?;
-    Ok(Command::History { game, page, all_pages })
+    let game = game.ok_or_else(|| {
+        CliError::usage("用法：savehub history <遊戲> [--status completed|conflicted|trashed] [--page <頁碼>] [--all]")
+    })?;
+    Ok(Command::History {
+        game,
+        page,
+        all_pages,
+        status,
+    })
+}
+
+fn parse_history_status(raw: &str) -> Result<String, CliError> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "completed" | "conflicted" | "trashed" => Ok(raw.trim().to_ascii_lowercase()),
+        _ => Err(CliError::usage("--status 僅接受 completed、conflicted 或 trashed")),
+    }
 }
 
 fn parse_backup(args: &[String]) -> Result<BackupCommand, CliError> {
@@ -2390,10 +2410,12 @@ const HELP_PULL: &str = "\
 
 const HELP_HISTORY: &str = "\
 用法：
-  savehub history <遊戲> [--page <頁碼>] [--all]
+  savehub history <遊戲> [--status completed|conflicted|trashed] [--page <頁碼>] [--all]
 
 說明：
-  由新到舊列出伺服器上的 snapshot 歷史，標示最新版、已釘選、最後存檔時間、上傳時間與裝置名稱。";
+  由新到舊列出伺服器上的 snapshot 歷史，標示最新版、已釘選、最後存檔時間、上傳時間與裝置名稱。
+  預設 `--status completed`。`conflicted` 列出尚未淘汰的衝突版本；`trashed` 列出寬限期內版本，
+  可用 `savehub pin <SNAPSHOT_ID>` 救回。`--all` 會依頁抓完該狀態的全部結果。";
 
 const HELP_BACKUP: &str = "\
 用法：
@@ -2606,6 +2628,11 @@ mod tests {
             parse(&["history", "g1", "--page", "2"]).unwrap().command,
             Command::History { page: 2, all_pages: false, .. }
         ));
+        assert!(matches!(
+            parse(&["history", "g1", "--status", "trashed", "--all"]).unwrap().command,
+            Command::History { status, all_pages: true, .. } if status == "trashed"
+        ));
+        assert!(parse(&["history", "g1", "--status", "deleted"]).is_err());
         assert!(matches!(
             parse(&["conflict", "resolve", "g1", "--keep-remote"]).unwrap().command,
             Command::Conflict(ConflictCommand::Resolve { choice: Some(ConflictChoice::KeepRemote), .. })

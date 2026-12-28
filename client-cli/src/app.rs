@@ -289,9 +289,14 @@ pub fn execute(inv: Invocation) -> Result<(), CliError> {
                 },
             )
         }
-        Command::History { game, page, all_pages } => {
+        Command::History {
+            game,
+            page,
+            all_pages,
+            status,
+        } => {
             let ctx = AppContext::open(inv.global, None)?;
-            cmd_history(&ctx, &game, page, all_pages)
+            cmd_history(&ctx, &game, page, all_pages, &status)
         }
         Command::Backup(sub) => {
             let ctx = AppContext::open(inv.global, None)?;
@@ -2117,7 +2122,13 @@ fn back_to_latest(ctx: &AppContext, game: &Game, only_keys: Option<&[String]>) -
 
 // ── 歷史、備份、還原與發布 ────────────────────
 
-fn cmd_history(ctx: &AppContext, game_query: &str, start_page: u32, all_pages: bool) -> Result<(), CliError> {
+fn cmd_history(
+    ctx: &AppContext,
+    game_query: &str,
+    start_page: u32,
+    all_pages: bool,
+    status: &str,
+) -> Result<(), CliError> {
     ctx.require_logged_in()?;
     let game = resolve_game(ctx, game_query)?;
     let latest_id = game.latest.as_ref().map(|s| s.id.as_str());
@@ -2125,7 +2136,7 @@ fn cmd_history(ctx: &AppContext, game_query: &str, start_page: u32, all_pages: b
     let mut page = start_page;
     let mut snapshots = Vec::new();
     let last_meta = loop {
-        let value = ctx.engine.api.snapshots(&game.id, page)?;
+        let value = ctx.engine.api.snapshots_with_status(&game.id, status, page)?;
         let parsed: SnapshotListPage = serde_json::from_value(value).map_err(CoreError::from)?;
         let total_pages = parsed.meta.total_pages;
         snapshots.extend(parsed.snapshots);
@@ -2139,6 +2150,7 @@ fn cmd_history(ctx: &AppContext, game_query: &str, start_page: u32, all_pages: b
         return ui::print_json(&json!({
             "gameId": game.id,
             "name": game.name,
+            "status": status,
             "latestSnapshotId": latest_id,
             "snapshots": snapshots,
             "meta": last_meta,
@@ -2146,10 +2158,20 @@ fn cmd_history(ctx: &AppContext, game_query: &str, start_page: u32, all_pages: b
     }
 
     if snapshots.is_empty() {
-        println!("遊戲「{}」尚無歷史版本。", game.name);
+        match status {
+            "conflicted" => println!("遊戲「{}」目前沒有尚未淘汰的衝突版本。", game.name),
+            "trashed" => println!("遊戲「{}」目前沒有寬限期內可救回的版本。", game.name),
+            _ => println!("遊戲「{}」尚無歷史版本。", game.name),
+        }
         return Ok(());
     }
-    println!("遊戲「{}」的版本歷史：", game.name);
+    match status {
+        "conflicted" => println!("遊戲「{}」的衝突版本：", game.name),
+        "trashed" => {
+            println!("遊戲「{}」的寬限期版本（可用 `savehub pin <SNAPSHOT_ID>` 救回）：", game.name);
+        }
+        _ => println!("遊戲「{}」的版本歷史：", game.name),
+    }
     for s in &snapshots {
         let mut tags = Vec::new();
         if latest_id == Some(s.id.as_str()) {
@@ -2160,6 +2182,9 @@ fn cmd_history(ctx: &AppContext, game_query: &str, start_page: u32, all_pages: b
         }
         if s.purge_at.is_some() {
             tags.push("[寬限期]".into());
+        }
+        if status == "conflicted" {
+            tags.push("[衝突]".into());
         }
         let tag_str = if tags.is_empty() {
             String::new()
