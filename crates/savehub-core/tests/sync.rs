@@ -1811,6 +1811,42 @@ fn switching_account_forgets_bindings_but_not_files() {
 }
 
 #[test]
+fn game_can_be_renamed_without_changing_bindings_or_status() {
+    let Some((one, two)) = pair() else { return };
+    let before = one.engine.api.game(&one.game).unwrap();
+    let paths: Vec<_> = one
+        .engine
+        .store
+        .all_paths()
+        .unwrap()
+        .into_iter()
+        .map(|(id, row)| (id, row.target_id, row.path))
+        .collect();
+    let renamed = one.engine.api.update_game(&one.game, "  新的名稱  ").unwrap();
+    assert_eq!(renamed.id, before.id);
+    assert_eq!(renamed.name, "新的名稱");
+    assert_eq!(renamed.config_version, before.config_version);
+    assert_eq!(renamed.deleted_at, before.deleted_at);
+    assert_eq!(renamed.archived_at, before.archived_at);
+    let after: Vec<_> = one
+        .engine
+        .store
+        .all_paths()
+        .unwrap()
+        .into_iter()
+        .map(|(id, row)| (id, row.target_id, row.path))
+        .collect();
+    assert_eq!(after, paths);
+    assert_eq!(one.engine.api.game(&one.game).unwrap().name, "新的名稱");
+    assert_eq!(two.engine.api.game(&two.game).unwrap().name, "新的名稱");
+
+    one.write("a", "2");
+    assert_eq!(one.sync(), Status::Synced);
+    assert_eq!(two.sync(), Status::Synced);
+    assert_eq!(two.read("a"), "2");
+}
+
+#[test]
 fn deleted_game_can_be_restored_and_frees_its_path() {
     let Some((one, two)) = pair() else { return };
     one.engine.api.delete_game(&one.game).unwrap();
