@@ -14,7 +14,7 @@ use ureq::http::{Method, Request, Response};
 use ureq::tls::{RootCerts, TlsConfig};
 use ureq::{Agent, Body, SendBody};
 
-use crate::hashing::hash_file;
+use crate::hashing::{copy_hash, hash_file};
 use crate::manifest::{FileEntry, Files};
 use crate::scanner::Kind;
 use crate::{Error, Result};
@@ -717,6 +717,22 @@ impl Api {
             ));
         }
 
+        // 續傳也要驗證完整來源。只讀到預期大小再多一個位元組，避免遊戲持續追加而填滿暫存區。
+        let source = File::open(path).map_err(Error::io(path))?;
+        if source.metadata().map_err(Error::io(path))?.len() != size {
+            return Err(Error::LocalChanged);
+        }
+        let mut file = tempfile::tempfile().map_err(Error::io(std::env::temp_dir()))?;
+        let copied = copy_hash(&mut source.take(size.saturating_add(1)), &mut file).map_err(Error::io(path))?;
+        if copied != hash || file.stream_position().map_err(Error::io(path))? != size {
+            return Err(Error::LocalChanged);
+        }
+        // 從同一個匿名檔案讀回驗證，後續分段與重試都不再開啟遊戲存檔。
+        file.rewind().map_err(Error::io(path))?;
+        if copy_hash(&mut file, &mut std::io::sink()).map_err(Error::io(path))? != hash {
+            return Err(Error::Invalid("上傳暫存副本驗證失敗，已中止".into()));
+        }
+
         let mut chunk_conflicts = 0u32;
         let mut total_conflicts = 0u32;
         let mut auth_retried = false;
@@ -733,12 +749,8 @@ impl Api {
             if offset > 0 || end < size {
                 request = request.header("Content-Range", format!("bytes {offset}-{}/{size}", end - 1));
             }
-            let mut file = File::open(path).map_err(Error::io(path))?;
-            if file.metadata().map_err(Error::io(path))?.len() != size {
-                return Err(Error::LocalChanged);
-            }
             file.seek(SeekFrom::Start(offset)).map_err(Error::io(path))?;
-            let mut body = file.take(chunk_len);
+            let mut body = (&mut file).take(chunk_len);
             let request = request
                 .body(SendBody::from_reader(&mut body))
                 .map_err(|e| Error::Invalid(format!("無法建立請求：{e}")))?;
@@ -1153,6 +1165,13 @@ mod tests {
     }
 
     fn spawn_mock(responses: Vec<Vec<u8>>) -> (String, thread::JoinHandle<Vec<RecordedRequest>>) {
+        spawn_mock_with(responses, |_| {})
+    }
+
+    fn spawn_mock_with(
+        responses: Vec<Vec<u8>>,
+        mut before_reply: impl FnMut(&RecordedRequest) + Send + 'static,
+    ) -> (String, thread::JoinHandle<Vec<RecordedRequest>>) {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
         let handle = thread::spawn(move || {
@@ -1187,7 +1206,14 @@ mod tests {
                 if content_length > 0 {
                     reader.read_exact(&mut body).unwrap();
                 }
-                recorded.push(RecordedRequest { method, path, headers, body });
+                let request = RecordedRequest {
+                    method,
+                    path,
+                    headers,
+                    body,
+                };
+                before_reply(&request);
+                recorded.push(request);
                 stream.write_all(&reply).unwrap();
                 stream.flush().unwrap();
             }
@@ -1379,6 +1405,45 @@ mod tests {
         assert_eq!(parse_content_range_416("bytes */10"), Some(10));
         assert_eq!(parse_content_range_416("bytes */0"), Some(0));
         assert_eq!(parse_content_range_416("bytes 0-9/10"), None);
+    }
+
+    #[test]
+    fn upload_uses_one_verified_copy_across_chunks() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("save.bin");
+        fs::write(&file, b"11112222").unwrap();
+        let game = file.clone();
+        let (url, handle) = spawn_mock_with(
+            vec![
+                http_reply("404 Not Found", &[], b""),
+                http_reply("202 Accepted", &[("Upload-Offset", "4")], b""),
+                http_reply("204 No Content", &[], b""),
+            ],
+            move |request| {
+                if request.header("Content-Range") == Some("bytes 0-3/8") {
+                    fs::write(&game, b"33334444").unwrap();
+                }
+            },
+        );
+        api_for(url).upload(&hash_bytes(b"11112222"), &file, 8, 4).unwrap();
+        let requests = handle.join().unwrap();
+        assert_eq!(requests[1].body, b"1111");
+        assert_eq!(requests[2].body, b"2222");
+        assert_eq!(fs::read(&file).unwrap(), b"33334444");
+    }
+
+    #[test]
+    fn upload_checks_entire_source_before_resuming() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("save.bin");
+        // 只有伺服器已收到的前半段變動，仍須中止，不能只驗證待傳的後半段。
+        fs::write(&file, b"33332222").unwrap();
+        let (url, handle) = spawn_mock(vec![http_reply("404 Not Found", &[("Upload-Offset", "4")], b"")]);
+        let err = api_for(url).upload(&hash_bytes(b"11112222"), &file, 8, 4).unwrap_err();
+        assert!(matches!(err, Error::LocalChanged), "{err}");
+        let requests = handle.join().unwrap();
+        assert_eq!(requests.len(), 1);
+        assert_eq!(requests[0].method, "HEAD");
     }
 
     #[test]
