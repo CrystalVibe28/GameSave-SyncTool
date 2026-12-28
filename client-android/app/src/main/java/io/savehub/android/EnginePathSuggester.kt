@@ -471,7 +471,7 @@ private fun looksLikeAuthorizedDriveCRoot(
 }
 
 private fun folderNameOf(path: String, fallback: String): String {
-  val last = path.trim('/').substringAfterLast('/', "")
+  val last = path.trim('/').substringAfterLast('/')
   return last.ifEmpty { fallback }
 }
 
@@ -548,7 +548,7 @@ fun suggestEnginePaths(
 
     var matchedMarkerHere = false
     val candidateFolded = catalogFold(candidate.path)
-    val baseNameFolded = catalogFold(candidate.path.substringAfterLast('/', ""))
+    val baseNameFolded = catalogFold(candidate.path.substringAfterLast('/'))
 
     // 1a. 先以 game_root 規則的 markers 或 installDirNames 檢驗此候選目錄。
     for ((game, profile) in gameRootRules) {
@@ -656,7 +656,7 @@ fun suggestEnginePaths(
         val isWrapper = childFold in LIBRARY_WRAPPER_DIRS
         val childIsMtoolOrGames = candidate.fromMtoolOrGames || childFold == "mtool" || childFold == "games"
 
-        val parentFold = catalogFold(candidate.path.substringAfterLast('/', ""))
+        val parentFold = catalogFold(candidate.path.substringAfterLast('/'))
         // 在已授權樹的根層、第一層或常見共享外層找到 Winlator/Wine 的 drive_c 時，以獨立有界深度探索其下遊戲目錄與 users/<user>。
         if (!candidate.fromWinlatorDriveC && childFold == "drive_c" &&
           (candidate.depth <= 1 || (candidate.depth == 2 && parentFold in setOf("winlator", "shared", "mtool", "games")))) {
