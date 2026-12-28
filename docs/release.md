@@ -21,7 +21,7 @@ Android 的 `applicationId` 固定為 `io.savehub.android`，未自訂 `signingC
 
 以下各節是本機與 Forgejo 手動封裝的說明。
 
-GitHub Actions（`.github/workflows/`）涵蓋 PR、推送 `master` 與 `v*` tag；本文件只描述其設定與預定產物，不聲稱已在 GitHub runner 實測或已建立任何 Release。
+GitHub Actions（`.github/workflows/`）涵蓋 PR、推送 `master` 與 `v*` tag。
 
 Forgejo 目前沒有 runner，下列 Forgejo 流程尚未驗證。
 
