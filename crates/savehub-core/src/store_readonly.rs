@@ -68,35 +68,158 @@ struct BackupTargets {
     kind: Option<Kind>,
 }
 
-/// 以 `SQLITE_OPEN_READ_ONLY` 檢查既有資料庫。路徑不存在回 [`ReadOnlyInspect::Missing`]。
-/// 拒絕符號連結。WAL / SHM sidecar 若存在會一併讀取，不會 checkpoint 或改 journal。
+/// 以唯讀方式檢查既有資料庫。路徑不存在回 [`ReadOnlyInspect::Missing`]。
+/// 拒絕符號連結。不建立 WAL/SHM，也不忽略有內容的 WAL。
+///
+/// SQLite 文件（wal.html §5、uri.html `immutable`）：WAL 模式庫即使副檔已刪，
+/// 一般 `READ_ONLY` 仍可能新建 `-wal`/`-shm`。無 WAL 或 WAL 為空時改走
+/// `immutable=1`；有內容的 WAL 必須搭配既有 SHM 讀取，缺 SHM 則拒絕。
 pub fn inspect_readonly(db_path: &Path) -> Result<ReadOnlyInspect> {
-    match fs::symlink_metadata(db_path) {
+    let db_meta = match fs::symlink_metadata(db_path) {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(ReadOnlyInspect::Missing),
         Err(e) => return Err(Error::io(db_path)(e)),
         Ok(meta) if meta.file_type().is_symlink() || !meta.is_file() => {
             return Ok(ReadOnlyInspect::Unreadable);
         }
-        Ok(_) => {}
-    }
-    // 唯讀連線仍須能讀 WAL sidecar；缺檔不算錯誤，由 SQLite 自行判斷。
-    let _wal = sidecar(db_path, "-wal");
-    let _shm = sidecar(db_path, "-shm");
-
-    let flags = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX;
-    let db = match Connection::open_with_flags(db_path, flags) {
-        Ok(db) => db,
+        Ok(meta) => meta,
+    };
+    let before = match sidecar_state(db_path) {
+        Ok(state) => state,
         Err(_) => return Ok(ReadOnlyInspect::Unreadable),
     };
-    if db.busy_timeout(Duration::from_secs(5)).is_err() {
+    if before.wal_has_content() {
+        return read_with_wal(db_path, &before);
+    }
+    let first = match read_snapshot(db_path, true) {
+        Ok(snapshot) => snapshot,
+        Err(_) => return Ok(ReadOnlyInspect::Unreadable),
+    };
+    let after = match sidecar_state(db_path) {
+        Ok(state) => state,
+        Err(_) => return Ok(ReadOnlyInspect::Unreadable),
+    };
+    if sidecar_created(&before, &after) {
         return Ok(ReadOnlyInspect::Unreadable);
     }
-    if db.pragma_update(None, "query_only", true).is_err() {
+    if after.wal_has_content() || db_changed(&db_meta, db_path) {
+        if after.wal_has_content() {
+            return read_with_wal(db_path, &after);
+        }
+        let second = match read_snapshot(db_path, true) {
+            Ok(snapshot) => snapshot,
+            Err(_) => return Ok(ReadOnlyInspect::Unreadable),
+        };
+        let again = match sidecar_state(db_path) {
+            Ok(state) => state,
+            Err(_) => return Ok(ReadOnlyInspect::Unreadable),
+        };
+        if sidecar_created(&before, &again) || again.wal_has_content() || db_changed(&db_meta, db_path) {
+            return Ok(ReadOnlyInspect::Unreadable);
+        }
+        return Ok(ReadOnlyInspect::Ready(second));
+    }
+    Ok(ReadOnlyInspect::Ready(first))
+}
+
+fn read_with_wal(db_path: &Path, state: &SidecarState) -> Result<ReadOnlyInspect> {
+    if !state.shm_readable {
+        // 有內容的 WAL 卻沒有 SHM 時，SQLite 會嘗試建立 SHM；預覽必須拒絕。
         return Ok(ReadOnlyInspect::Unreadable);
     }
-    match load_snapshot(&db) {
-        Ok(snapshot) => Ok(ReadOnlyInspect::Ready(snapshot)),
+    match read_snapshot(db_path, false) {
+        Ok(snapshot) => {
+            let after = sidecar_state(db_path).unwrap_or(SidecarState {
+                wal_len: None,
+                shm_readable: false,
+            });
+            if !after.wal_has_content() && state.wal_has_content() {
+                // 讀取期間 WAL 被清掉或重建，無法保證同一份內容。
+                return Ok(ReadOnlyInspect::Unreadable);
+            }
+            Ok(ReadOnlyInspect::Ready(snapshot))
+        }
         Err(_) => Ok(ReadOnlyInspect::Unreadable),
+    }
+}
+
+fn read_snapshot(db_path: &Path, immutable: bool) -> Result<ReadOnlySnapshot> {
+    let uri = sqlite_file_uri(db_path, immutable)?;
+    let flags = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_URI | OpenFlags::SQLITE_OPEN_NO_MUTEX;
+    let db = Connection::open_with_flags(&uri, flags)?;
+    db.busy_timeout(Duration::from_secs(5))?;
+    db.pragma_update(None, "query_only", true)?;
+    db.execute_batch("BEGIN DEFERRED")?;
+    let snapshot = load_snapshot(&db);
+    let _ = db.execute_batch("COMMIT");
+    snapshot
+}
+
+fn sqlite_file_uri(path: &Path, immutable: bool) -> Result<String> {
+    let abs = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        std::env::current_dir()
+            .map_err(|e| Error::io(path)(e))?
+            .join(path)
+    };
+    let text = abs
+        .to_str()
+        .ok_or_else(|| Error::Invalid("資料庫路徑不是 UTF-8，無法組成 SQLite URI".into()))?;
+    let mut uri = String::from("file:");
+    for byte in text.as_bytes() {
+        match byte {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'.' | b'_' | b'~' | b'/' => {
+                uri.push(*byte as char);
+            }
+            _ => uri.push_str(&format!("%{byte:02X}")),
+        }
+    }
+    uri.push_str("?mode=ro");
+    if immutable {
+        uri.push_str("&immutable=1");
+    }
+    Ok(uri)
+}
+
+#[derive(Clone, Copy)]
+struct SidecarState {
+    wal_len: Option<u64>,
+    shm_readable: bool,
+}
+
+impl SidecarState {
+    fn wal_has_content(self) -> bool {
+        self.wal_len.is_some_and(|len| len > 0)
+    }
+}
+
+fn sidecar_state(db_path: &Path) -> Result<SidecarState> {
+    Ok(SidecarState {
+        wal_len: sidecar_len(&sidecar(db_path, "-wal"))?,
+        shm_readable: sidecar_len(&sidecar(db_path, "-shm"))?.is_some(),
+    })
+}
+
+fn sidecar_len(path: &Path) -> Result<Option<u64>> {
+    match fs::symlink_metadata(path) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(Error::io(path)(e)),
+        Ok(meta) if meta.file_type().is_symlink() || !meta.is_file() => {
+            Err(Error::Invalid(format!("拒絕非常規 sidecar：{}", path.display())))
+        }
+        Ok(meta) => Ok(Some(meta.len())),
+    }
+}
+
+fn sidecar_created(before: &SidecarState, after: &SidecarState) -> bool {
+    (before.wal_len.is_none() && after.wal_len.is_some())
+        || (!before.shm_readable && after.shm_readable)
+}
+
+fn db_changed(before: &fs::Metadata, db_path: &Path) -> bool {
+    match fs::symlink_metadata(db_path) {
+        Ok(after) => after.len() != before.len() || after.modified().ok() != before.modified().ok(),
+        Err(_) => true,
     }
 }
 
@@ -164,9 +287,10 @@ fn load_snapshot(db: &Connection) -> Result<ReadOnlySnapshot> {
                 && let Ok(items) = serde_json::from_str::<Vec<BackupTargets>>(&targets)
             {
                 for item in items {
+                    // 備份的 dir 一律是目錄，即使當初目標是單檔。
                     locations.push(BoundLocation {
                         path: item.dir,
-                        kind: item.kind.or(Some(Kind::Directory)),
+                        kind: Some(Kind::Directory),
                     });
                 }
             }
@@ -248,8 +372,14 @@ fn read_game(
             r.get::<_, Option<i64>>(9)?,
         ))
     });
-    let Ok(row) = row else {
-        return game;
+    let row = match row {
+        Ok(row) => row,
+        Err(rusqlite::Error::QueryReturnedNoRows) => {
+            // 換帳號時 forget_games 會刪 games 但保留 backups。
+            game.readable = true;
+            return game;
+        }
+        Err(_) => return game,
     };
     game.readable = true;
     game.auto_sync = row.0.map(|v| v != 0);
