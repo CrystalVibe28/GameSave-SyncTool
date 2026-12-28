@@ -1176,6 +1176,7 @@ mod tests {
     #[test]
     fn alert_signature_covers_paused_safety_states() {
         assert!(alert_signature(&Status::Synced).is_none());
+        assert!(alert_signature(&Status::AwaitingStart).is_some());
         assert!(alert_signature(&Status::Conflict { conflict_id: "c1".into() }).is_some());
         assert!(alert_signature(&Status::ConfirmEmpty {
             keys: vec!["save".into()],
@@ -1315,6 +1316,10 @@ mod tests {
         assert!(once_error_for_status("g", &Status::Synced).is_none());
         assert!(once_error_for_status("g", &Status::NoTargets).is_none());
         assert!(once_error_for_status("g", &Status::Archived { pending: true }).is_none());
+        assert_eq!(
+            once_error_for_status("g", &Status::AwaitingStart).unwrap().code,
+            exit_code::ACTION_REQUIRED
+        );
         assert_eq!(
             once_error_for_status("g", &Status::Offline { pending: true })
                 .unwrap()

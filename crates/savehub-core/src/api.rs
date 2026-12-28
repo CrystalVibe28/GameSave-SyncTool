@@ -268,6 +268,16 @@ impl Api {
         self.tokens.load().is_some()
     }
 
+    /// 目前連線的伺服器位址（尚未設定時為空字串）。
+    pub fn server(&self) -> String {
+        self.session().server.clone()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_test_access_token(&self, token: &str) {
+        self.session().access = Some((token.into(), Instant::now() + Duration::from_secs(300)));
+    }
+
     /// 每次登入、refresh 換新或登出後遞增；不含任何機密內容，可供即時通知偵測 token 異動。
     pub fn auth_generation(&self) -> u64 {
         self.auth_generation.load(Ordering::Acquire)
@@ -493,8 +503,13 @@ impl Api {
     }
 
     /// 已刪除、仍在寬限期內可救回的遊戲。
+    /// 舊版 server 若忽略 `deleted=true` 而回傳現存遊戲，只保留帶有刪除時間的項目。
     pub fn deleted_games(&self) -> Result<Vec<Game>> {
-        self.list_games(true)
+        Ok(self
+            .list_games(true)?
+            .into_iter()
+            .filter(|game| game.deleted_at.is_some())
+            .collect())
     }
 
     fn list_games(&self, deleted: bool) -> Result<Vec<Game>> {
@@ -521,6 +536,16 @@ impl Api {
 
     pub fn create_game(&self, name: &str) -> Result<Game> {
         self.call(Method::POST, "/games", Some(json!({ "name": name })))
+    }
+
+    /// 更新遊戲名稱。只送 `name`，其餘欄位、本機綁定與同步狀態都不改。
+    pub fn update_game(&self, id: &str, name: &str) -> Result<Game> {
+        let name = normalize_game_name(name)?;
+        let game: Game = self.call(Method::PUT, &format!("/games/{id}"), Some(json!({ "name": name })))?;
+        if game.id != id {
+            return Err(Error::Invalid("伺服器回傳的遊戲資料不符，請重新整理".into()));
+        }
+        Ok(game)
     }
 
     pub fn delete_game(&self, id: &str) -> Result<()> {
@@ -925,6 +950,21 @@ impl Api {
     }
 }
 
+/// 與 server `checkText`、Android `validateGameName` 對齊：去掉前後空白後 1 到 128 個字，且不含 NUL。
+fn normalize_game_name(name: &str) -> Result<String> {
+    let name = name.trim();
+    if name.is_empty() {
+        return Err(Error::Invalid("請輸入遊戲名稱".into()));
+    }
+    if name.chars().count() > 128 {
+        return Err(Error::Invalid("遊戲名稱最多 128 個字元".into()));
+    }
+    if name.contains('\0') {
+        return Err(Error::Invalid("遊戲名稱含有無效字元".into()));
+    }
+    Ok(name.to_string())
+}
+
 /// 白名單限制歷史查詢的 status 參數，避免未知值直接拼進 query。
 fn snapshot_status(status: &str) -> &'static str {
     match status {
@@ -1078,7 +1118,7 @@ mod tests {
     use serde_json::json;
 
     use super::{
-        Api, Game, MAX_UPLOAD_CONFLICT_RETRIES, TokenStore, normalize_server, page_done,
+        Api, Game, MAX_UPLOAD_CONFLICT_RETRIES, TokenStore, normalize_game_name, normalize_server, page_done,
         parse_content_range_206, parse_content_range_416, snapshot_status,
     };
     use crate::Error;
@@ -1098,6 +1138,7 @@ mod tests {
 
     struct RecordedRequest {
         method: String,
+        path: String,
         headers: Vec<(String, String)>,
         body: Vec<u8>,
     }
@@ -1121,7 +1162,9 @@ mod tests {
                 let mut reader = BufReader::new(stream.try_clone().unwrap());
                 let mut req_line = String::new();
                 reader.read_line(&mut req_line).unwrap();
-                let method = req_line.split_whitespace().next().unwrap_or_default().to_string();
+                let mut parts = req_line.split_whitespace();
+                let method = parts.next().unwrap_or_default().to_string();
+                let path = parts.next().unwrap_or_default().to_string();
                 let mut headers = Vec::new();
                 let mut content_length = 0usize;
                 loop {
@@ -1144,7 +1187,7 @@ mod tests {
                 if content_length > 0 {
                     reader.read_exact(&mut body).unwrap();
                 }
-                recorded.push(RecordedRequest { method, headers, body });
+                recorded.push(RecordedRequest { method, path, headers, body });
                 stream.write_all(&reply).unwrap();
                 stream.flush().unwrap();
             }
@@ -1179,6 +1222,93 @@ mod tests {
             r#"{{"error":{{"code":"{code}","message":"{code}","requestId":"00000000-0000-0000-0000-000000000001"}}}}"#
         )
         .into_bytes()
+    }
+
+    fn game_json(id: &str, name: &str, deleted_at: Option<&str>) -> serde_json::Value {
+        json!({
+            "id": id,
+            "name": name,
+            "configVersion": 3,
+            "latest": null,
+            "openConflictCount": 0,
+            "deletedAt": deleted_at,
+            "archivedAt": null
+        })
+    }
+
+    fn json_list_reply(games: serde_json::Value) -> Vec<u8> {
+        let body = json!({ "games": games, "meta": { "total": 1, "page": 1, "perPage": 100, "totalPages": 1 } });
+        http_reply(
+            "200 OK",
+            &[("Content-Type", "application/json")],
+            body.to_string().as_bytes(),
+        )
+    }
+
+    #[test]
+    fn deleted_games_keeps_only_entries_with_deleted_at() {
+        let (url, handle) = spawn_mock(vec![json_list_reply(json!([
+            game_json("live", "仍在使用", None),
+            game_json("gone", "已刪除", Some("2026-12-27T09:00:00Z")),
+        ]))]);
+        let games = api_for(url).deleted_games().unwrap();
+        assert_eq!(games.len(), 1);
+        assert_eq!(games[0].id, "gone");
+        assert!(games[0].deleted_at.is_some());
+        let reqs = handle.join().unwrap();
+        assert_eq!(reqs.len(), 1);
+        assert_eq!(reqs[0].method, "GET");
+        assert!(reqs[0].path.contains("deleted=true"));
+    }
+
+    #[test]
+    fn game_name_trims_and_rejects_invalid_values() {
+        assert_eq!(normalize_game_name("  新名稱  ").unwrap(), "新名稱");
+        assert!(normalize_game_name("").is_err());
+        assert!(normalize_game_name("   ").is_err());
+        assert!(normalize_game_name(&"字".repeat(129)).is_err());
+        assert!(normalize_game_name("ok\0no").is_err());
+        assert_eq!(normalize_game_name(&"字".repeat(128)).unwrap().chars().count(), 128);
+    }
+
+    #[test]
+    fn update_game_sends_only_name_and_keeps_error_codes() {
+        let body = game_json("g1", "新名稱", None).to_string();
+        let (url, handle) = spawn_mock(vec![http_reply(
+            "200 OK",
+            &[("Content-Type", "application/json")],
+            body.as_bytes(),
+        )]);
+        let game = api_for(url).update_game("g1", "  新名稱  ").unwrap();
+        assert_eq!(game.name, "新名稱");
+        assert_eq!(game.config_version, 3);
+        let reqs = handle.join().unwrap();
+        assert_eq!(reqs.len(), 1);
+        assert_eq!(reqs[0].method, "PUT");
+        assert_eq!(reqs[0].path, "/api/v1/games/g1");
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(&reqs[0].body).unwrap(),
+            json!({ "name": "新名稱" })
+        );
+
+        let (url, handle) = spawn_mock(vec![http_reply(
+            "409 Conflict",
+            &[("Content-Type", "application/json")],
+            &error_json("game_archived"),
+        )]);
+        let err = api_for(url).update_game("g1", "新名稱").unwrap_err();
+        assert!(matches!(err, Error::Api { status: 409, .. }));
+        assert_eq!(err.code(), "game_archived");
+        assert_eq!(handle.join().unwrap().len(), 1);
+
+        let (url, handle) = spawn_mock(vec![http_reply(
+            "404 Not Found",
+            &[("Content-Type", "application/json")],
+            &error_json("game_not_found"),
+        )]);
+        let err = api_for(url).update_game("missing", "新名稱").unwrap_err();
+        assert_eq!(err.code(), "game_not_found");
+        assert_eq!(handle.join().unwrap().len(), 1);
     }
 
     #[test]
