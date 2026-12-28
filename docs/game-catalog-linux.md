@@ -2,7 +2,7 @@
 
 本文說明 `savehub catalog` 的操作方式、安全限制，以及與共用核心 `catalog_client`、偵測、確認和首次同步 API 的對應。伺服器契約見 [game-catalog-server.md](game-catalog-server.md)，Rust 核心見 [game-catalog.md](game-catalog.md)。
 
-本分支已合入本機 `master`（含共用清單 API 與首次同步預覽的 `ConfirmEmpty`、`Conflict`、`held`）。這份 CLI 仍不合回主線。
+本分支已合入本機 `master`（含共用清單 API 與首次同步預覽的 `ConfirmEmpty`、`Conflict`、`held`）。
 
 ## 清單來源、快取與內建備援
 
