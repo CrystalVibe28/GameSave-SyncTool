@@ -53,6 +53,24 @@
 - restoring one file changes only that file, keeps the base, and waits for the user before uploading。
 - lost create / complete / publish response is retried with the original request, also after restart, without overwriting newer remote progress。
 - conflict shows both versions.
+- 封存期間不上傳、下載、發布或補傳，本機變更與結果不明的上傳都保留；仍可還原到本機。
+- 解封後重新掃描，以新的 `operationId` 上傳；封存前未完成的版本不會被完成，封存期間還原的內容不會自動上傳。
+- 遺失回應的發布在封存期間再次發布被拒後，解封再發布仍得到第一次的結果。
+- 關閉自動同步的遊戲解封時不同步，封存狀態立即消失。
+- 補傳途中被封存時停止後續上傳。
+- 以其他遊戲的版本還原、選版或發布時拒絕，本機與 server 都不變。
+- 離線而沒有執行的操作回報失敗。
+- 匯出到任何已綁定的存檔位置（含子資料夾與連結）時拒絕。
+- 自動同步遇到配額超額（`quota_exceeded`）後不走失敗退避，也不會因斷線重連、定期完整掃描、watcher 重建、儲存保留設定或無關即時通知重試；手動重試或本機存檔、遠端版本標記與同步目標設定有實質變更後才會重新評估，且保留封存、手動模式與錯誤呈現。
+
+## Linux Daemon Tests
+
+- 從乾淨的 checkout 可建置 `savehub` 與 `savehubd`，封裝檔包含兩者與 systemd user unit。
+- 配額超額後斷線再連線不會重試上傳；本機存檔或遠端版本改變，或手動同步時才會。
+- 對關閉自動同步的遊戲執行 `savehub daemon sync` 並下載新版後，`savehubd` 閒置時不會每秒掃描。
+- `savehubd --json` 在正常停止與登入失效時，最後一行都是 `finished`。
+- 停止時等進行中的同步與 token 換發結束，重新啟動後不需重新登入。
+- 封存的遊戲在一般與具名同步時都不上傳也不下載。
 
 ## Android Tests
 
@@ -61,6 +79,12 @@
 - manual upload / download works。
 - app does not require `/Android/data`。
 - restoring one historical file changes only that `(targetKey, path)`, keeps the base, and does not publish。
+- 版本備註可新增、修改與清空；連到舊版伺服器或遊戲已封存時顯示原因，不誤報成功。
+- 匯出 ZIP 在截斷、雜湊不符、路徑不安全、取消或空間不足時不留下可誤認為完整的檔案，也不覆寫既有檔案；救回的衝突版本會提示未包含的目標。
+- 選到既有的 0 位元組 `savehub-*.zip` 後，在開始寫入前取消、位置被拒絕或程序重啟，該檔都不會被刪除，且會提示可能留有空檔；開始寫入後取消則清除未完成的輸出檔。
+- 匯出到同一供應者的已綁定目錄或其子目錄時拒絕寫入，且已下載的內容可改存他處；點對話框外部不會清掉下載。
+- 備註送出失敗（例如離線）後，輸入的內容仍在編輯視窗中，可直接重送。
+- 編輯備註期間遊戲被其他裝置封存時，停用儲存且草稿仍在；封存的遊戲仍可匯出歷史版本。離線歷史會顯示備註，但沒有匯出與編輯按鈕。
 - 未開啟背景同步時沒有排程；開啟、重開、改條件後仍只有一個；登出或換帳號後為零。
 - 背景作業遇到封存、衝突、首次連結、移除、清空或覆寫時不寫入，且相同事項只通知一次。
 - 背景與前景同時需要換發 token 時，不會重複使用同一枚 refresh token。

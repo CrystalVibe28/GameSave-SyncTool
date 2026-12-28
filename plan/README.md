@@ -26,7 +26,7 @@ SaveHub 是一套面向 Windows、Android 與 Linux 的個人自架遊戲存檔�
 - 大檔：經 API server 串流收發，上傳與下載都可分段續傳；外網經過 Cloudflare（ADR-015）。
 - 離線：允許離線累積本地變更，恢復連線後同步。
 - Windows GUI：屬於 MVP。
-- Linux 第一版：只做 CLI，不做 daemon。
+- Linux 第一版：只做 CLI；常駐同步 `savehubd` 於 Phase 6 加入。
 - 開源：會開源，授權暫不決定。
 
 ## 文件結構

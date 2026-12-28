@@ -108,7 +108,7 @@ Windows 每 60 秒輪詢的 marker 除了 `latest.id`、`configVersion`、`openC
    - 遇到過 409 `upload_in_progress` 表示其他裝置正在傳同一 blob，回 `MissingBlobs`（不計入同步失敗退避，也不記入略過快取，方便稍後手動再查），不當作錯誤或衝突。
    - 其餘無法補齊情況回 `MissingBlobs`，並在記憶體記下 `(latest.id, local token, configVersion)`；同一版本、設定與本機內容尚未變化且旗標仍為 true 時，下次 `step` 直接回提示而**不再重發整批 HEAD**，避免每 10 分鐘完整掃描都對數萬檔案發 HEAD。一旦旗標變 false（其他裝置補齊），下一次 60 秒輪詢即因 marker 改變而同步並回到 `Synced`。
 
-`missingBlobs` 狀態在 Windows 顯示明確原因與「重新檢查並補傳」手動按鈕。按鈕會重新讀取遊戲旗標；旗標已清除則回到已同步。若版本、設定與本機內容都未變，且先前已確認這台裝置無法補齊，則不再重發整批 HEAD。補傳本身永不推進 `latest`、不改 base，也不產生衝突。
+`missingBlobs` 狀態在 Windows 顯示明確原因與「重新檢查並補傳」手動按鈕。按鈕會在取得同一遊戲鎖之後才讓 force 生效，並把 force 傳到 `skip_cached_repair`，因此即使背景剛重填快取也會重新讀取遊戲旗標並重試補傳；旗標已清除則回到已同步。背景輪詢與完整掃描呼叫時 force 維持 false，仍保留防重試：若版本、設定與本機內容都未變，且先前已確認這台裝置無法補齊，則不再重發整批 HEAD。補傳本身永不推進 `latest`、不改 base，也不產生衝突；只還原未上傳（held）、排除規則與 UpToDate 保護維持不變。
 
 ### Android（維持手動同步）
 

@@ -3,5 +3,26 @@ name = "savehub-cli"
 version = "0.1.0"
 edition = "2024"
 
+[lib]
+name = "savehub_cli"
+path = "src/lib.rs"
+
+[[bin]]
+name = "savehub"
+path = "src/main.rs"
+
+[[bin]]
+name = "savehubd"
+# 不放在 src/bin/：根目錄 .gitignore 的 bin/ 會讓檔案沒進版本控制
+path = "src/savehubd.rs"
+
 [dependencies]
 savehub-core = { path = "../crates/savehub-core" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
+[dev-dependencies]
+tempfile = "3"

@@ -307,50 +307,71 @@ func (s *Server) Verify(ctx context.Context, checksum bool) (checked, bad int, e
 	if err := s.blobs.Check(); err != nil {
 		return 0, 0, err
 	}
-	type row struct {
-		User, Hash string
-		Size       int64
-		Missing    bool
-	}
-	rows, err := s.db.Query(ctx, `SELECT user_id, hash, size, missing FROM blobs ORDER BY user_id, hash`)
-	if err != nil {
-		return 0, 0, err
-	}
-	list, err := pgx.CollectRows(rows, pgx.RowToStructByPos[row])
+	keys, err := collect[blobstore.Key](ctx, s.db, `SELECT user_id, hash FROM blobs ORDER BY user_id, hash`)
 	if err != nil {
 		return 0, 0, err
 	}
 	unreadable := 0
-	for _, b := range list {
-		k := blobstore.Key{User: b.User, Hash: b.Hash}
+	for _, k := range keys {
 		if s.onPatrolBeforeBlob != nil {
 			s.onPatrolBeforeBlob(k)
 		}
-		verr := s.blobs.Verify(k, b.Size, checksum)
-		if verr != nil {
-			// 若在檢查途中儲存區掛載消失，立刻中止，避免把完好的 blob 全數誤標為 missing
-			if cerr := s.blobs.Check(); cerr != nil {
-				return checked, bad, cerr
-			}
-			var damage *blobstore.DamageError
-			if !errors.As(verr, &damage) {
-				unreadable++
-				slog.Error("blob unreadable", "user_id", b.User, "hash", b.Hash, "error", verr)
-				continue
-			}
+		verr, err := s.verifyBlob(ctx, k, checksum)
+		var damage *blobstore.DamageError
+		switch {
+		case errors.Is(err, pgx.ErrNoRows): // 已被清理程序移除，不視為損壞
+			continue
+		case err != nil:
+			return checked, bad, err
+		case errors.As(verr, &damage):
 			bad++
-			slog.Error("blob damaged", "user_id", b.User, "hash", b.Hash, "error", verr)
+			slog.Error("blob damaged", "user_id", k.User, "hash", k.Hash, "error", verr)
+		case verr != nil:
+			unreadable++
+			slog.Error("blob unreadable", "user_id", k.User, "hash", k.Hash, "error", verr)
+			continue
 		}
 		checked++
-		// 只做快速檢查時，不能清除先前由 checksum 發現的損壞標記
-		if missing := verr != nil; missing != b.Missing && (missing || checksum) {
-			if _, err := s.db.Exec(ctx, `UPDATE blobs SET missing = $3 WHERE user_id = $1 AND hash = $2`, b.User, b.Hash, missing); err != nil {
-				return checked, bad, err
-			}
-		}
 	}
 	if unreadable > 0 {
 		return checked, bad, fmt.Errorf("已檢查 %d 個 blob，%d 個有問題；另有 %d 個讀取失敗，未變更標記", checked, bad, unreadable)
 	}
 	return checked, bad, nil
+}
+
+// verifyBlob 檢查一個 blob 並更新標記，verr 是檢查結果；資料列已不存在時 err 為 pgx.ErrNoRows。
+// 手動 verify 與 API 是不同程序，TryLock 擋不住 API 的補傳、清理與巡檢，因此改以 xmin（每次寫入該列都會改變）當版本：
+// 讀檔期間該列有任何寫入，舊判定就作廢並重新檢查。讀檔時不佔用資料庫連線或鎖。
+func (s *Server) verifyBlob(ctx context.Context, k blobstore.Key, checksum bool) (verr, err error) {
+	for {
+		var size int64
+		var missing bool
+		var version uint32
+		if err := s.db.QueryRow(ctx, `SELECT size, missing, xmin FROM blobs WHERE user_id = $1 AND hash = $2`, k.User, k.Hash).
+			Scan(&size, &missing, &version); err != nil {
+			return nil, err
+		}
+		verr = s.blobs.Verify(k, size, checksum)
+		if s.onVerifyBeforeMark != nil {
+			s.onVerifyBeforeMark(k)
+		}
+		if verr != nil {
+			// 若在檢查途中儲存區掛載消失，立刻中止，避免把完好的 blob 全數誤標為 missing
+			if err := s.blobs.Check(); err != nil {
+				return nil, err
+			}
+			var damage *blobstore.DamageError
+			if !errors.As(verr, &damage) {
+				return verr, nil
+			}
+		} else if !missing || !checksum {
+			return nil, nil // 只做快速檢查時，不能清除先前由 checksum 發現的損壞標記
+		}
+		// 已標記遺失者仍要寫入，才能得知損壞的判定是否已因補傳而過時
+		tag, err := s.db.Exec(ctx, `UPDATE blobs SET missing = $3 WHERE user_id = $1 AND hash = $2 AND xmin = $4`,
+			k.User, k.Hash, verr != nil, version)
+		if err != nil || tag.RowsAffected() == 1 {
+			return verr, err
+		}
+	}
 }

@@ -1,6 +1,8 @@
 package io.savehub.android
 
 import org.json.JSONObject
+import java.time.Instant
+import java.time.OffsetDateTime
 
 enum class Source { LATEST, HISTORY, BACKUP }
 
@@ -12,8 +14,13 @@ data class Version(
   val count: Int,
   val status: String = "completed",
   val pinned: Boolean = false,
-  val purgeAt: String? = null
+  val purgeAt: String? = null,
+  val note: String = "",
+  val totalBytes: Long = 0
 )
+
+// 較舊 Android 的 Instant.parse 只接受 Z；伺服器時戳可能帶有其他時區。
+fun instantOf(value: String): Instant = OffsetDateTime.parse(value).toInstant()
 
 fun versionOf(data: JSONObject) = Version(
   id = data.getString("id"),
@@ -23,7 +30,9 @@ fun versionOf(data: JSONObject) = Version(
   count = data.getInt("fileCount"),
   status = data.optString("status", "completed"),
   pinned = data.optBoolean("pinned", false),
-  purgeAt = if (data.isNull("purgeAt")) null else data.getString("purgeAt")
+  purgeAt = if (data.isNull("purgeAt")) null else data.getString("purgeAt"),
+  note = parseSnapshotNote(data),
+  totalBytes = data.optLong("totalBytes")
 )
 
 data class Location(val rootPath: String, val rootId: String, val path: String, val originalMime: String? = null) {
