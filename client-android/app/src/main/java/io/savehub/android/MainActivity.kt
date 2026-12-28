@@ -1,7 +1,5 @@
 package io.savehub.android
 
-import android.content.Context
-import android.content.Intent
 import android.os.Build
 import android.os.Bundle
 import android.provider.DocumentsContract
@@ -13,7 +11,6 @@ import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts.CreateDocument
-import androidx.activity.result.contract.ActivityResultContracts.OpenDocumentTree
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.foundation.layout.*
@@ -67,24 +64,6 @@ class MainActivity : ComponentActivity() {
       )
       MaterialTheme(colorScheme = colors) { SaveHub(model) }
     }
-  }
-}
-
-private class PickLibraryTree : OpenDocumentTree() {
-  override fun createIntent(context: Context, input: Uri?): Intent {
-    val initial = input?.let {
-      runCatching {
-        if (DocumentsContract.isTreeUri(it)) {
-          DocumentsContract.buildDocumentUriUsingTree(it, DocumentsContract.getTreeDocumentId(it))
-        } else it
-      }.getOrDefault(it)
-    }
-    return super.createIntent(context, initial).addFlags(
-      Intent.FLAG_GRANT_READ_URI_PERMISSION or
-        Intent.FLAG_GRANT_WRITE_URI_PERMISSION or
-        Intent.FLAG_GRANT_PERSISTABLE_URI_PERMISSION or
-        Intent.FLAG_GRANT_PREFIX_URI_PERMISSION
-    )
   }
 }
 
