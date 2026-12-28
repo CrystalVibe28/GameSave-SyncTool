@@ -488,7 +488,7 @@ pub fn run(
                 clear_clean_after_rebuild(&mut last);
             } else if !reattached.is_empty() {
                 // 根目錄重新掛上（如外接碟接回）：相關遊戲立即到期同步，補上重掛前已存在的新存檔
-                for game_id in games_for_roots(&wanted, &reattached) {
+                for game_id in games_for_roots(&watched, &reattached) {
                     last.remove(&game_id);
                 }
             }
