@@ -1,0 +1,103 @@
+name: ci
+
+on:
+  push:
+    branches: [master]
+    paths-ignore: ["docs/**", "plan/**", "**/*.md"]
+  pull_request:
+    paths-ignore: ["docs/**", "plan/**", "**/*.md"]
+  workflow_dispatch:
+  workflow_call:
+
+permissions:
+  contents: read
+
+jobs:
+  contract:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - run: node .forgejo/scripts/check-version.mjs
+      - run: npx --yes @stoplight/spectral-cli@6 lint api/openapi.yaml
+
+  server:
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:18-alpine
+        env:
+          POSTGRES_PASSWORD: test
+        ports: ["5432:5432"]
+        options: --health-cmd "pg_isready -h 127.0.0.1" --health-interval 2s --health-retries 30
+    env:
+      TEST_DATABASE_URL: postgres://postgres:test@127.0.0.1:5432/postgres?sslmode=disable
+    defaults:
+      run:
+        working-directory: server
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: server/go.mod
+          cache-dependency-path: server/go.sum
+      - run: go vet ./...
+      - run: go test -race ./...
+
+  # savehub-core 的同步測試在未設定 SAVEHUB_TEST_URL 時會略過，由下方 e2e job 實際執行
+  rust:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - run: cargo test --workspace --locked
+
+  e2e:
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:18-alpine
+        env:
+          POSTGRES_PASSWORD: test
+        ports: ["5432:5432"]
+        options: --health-cmd "pg_isready -h 127.0.0.1" --health-interval 2s --health-retries 30
+    env:
+      SAVEHUB_TEST_URL: http://127.0.0.1:8080
+      DATABASE_URL: postgres://postgres:test@127.0.0.1:5432/postgres?sslmode=disable
+      ALLOW_REGISTRATION: "true"
+      LOGIN_PER_MINUTE: "100000"
+      MAX_UPLOAD_BYTES: "1048576"
+      BLOB_DIR: /tmp/savehub-e2e-blobs
+      PORT: "8080"
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: server/go.mod
+          cache-dependency-path: server/go.sum
+      - name: 啟動測試 server
+        working-directory: server
+        run: |
+          mkdir -p "$BLOB_DIR"
+          go build -trimpath -o /tmp/savehub-api ./cmd/savehub-api
+          /tmp/savehub-api >/tmp/savehub-api.log 2>&1 &
+          curl -fsS --retry 60 --retry-delay 1 --retry-all-errors "$SAVEHUB_TEST_URL/api/v1/health"
+      - name: 執行 Rust 同步 E2E
+        shell: bash
+        run: |
+          cargo test -p savehub-core --locked -- --nocapture 2>&1 | tee /tmp/savehub-e2e.log
+          if grep -F "未設定 SAVEHUB_TEST_URL，略過" /tmp/savehub-e2e.log; then
+            echo "::error::E2E 測試被略過，不可視為成功"
+            exit 1
+          fi
+      - if: failure()
+        run: cat /tmp/savehub-api.log
+
+  deploy:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - name: 以非敏感範本檢查 Compose 設定並建置 server 映像
+        run: |
+          sed 's/^POSTGRES_PASSWORD=$/POSTGRES_PASSWORD=compose-config-check/' deploy/.env.example > deploy/.env
+          docker compose -f deploy/compose.yaml config -q
+          docker compose -f deploy/compose.yaml --profile tunnel config -q
+          docker compose -f deploy/compose.yaml build savehub-api

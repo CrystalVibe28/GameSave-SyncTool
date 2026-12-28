@@ -4,8 +4,8 @@
 
 - [NAS 管理員操作指南](nas-operator-guide.md)：部署、升級與 migration、備份還原、HTTPS 與可信代理、巡檢告警、配額、清單更新與審核、排障的入口。
 - [版本管理：備註、封存、匯出](version-management.md)
-- [CI 維護](ci.md)：Forgejo workflow、手動觸發、E2E 與一般測試的差別、站內 artifact 與無 runner 限制。
-- [發行與封裝](release.md)：各平台預定產物、本機封裝步驟與發行前檢查。這些步驟尚未在 runner 上驗證。
+- [CI 維護](ci.md)：GitHub Actions 觸發時機、Forgejo 手動 workflow、E2E 與一般測試的差別、站內 artifact 與無 runner 限制。
+- [發行與封裝](release.md)：以 tag 發布 GitHub Release、本機封裝步驟與發行前檢查。
 - [NAS 定期完整性巡檢、告警、稽核與維運指標](nas-monitoring.md)：背景 SHA-256 巡檢、選填 HTTPS Webhook 告警、稽核事件與內網維運指標設定。
 - [使用者儲存配額](storage-quota.md)：計算方式、本機管理指令與上傳時的檢查。
 - [遊戲規則清單後端](game-catalog-server.md)：內建 7 筆種子、投稿審核、離線匯入匯出指令、API 與各端串接方式。
