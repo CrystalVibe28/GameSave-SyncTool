@@ -144,6 +144,7 @@ fun TargetRulesDialog(
   hasPendingUpload: Boolean,
   awaitingConfirm: Boolean = false,
   resumableUpload: Boolean = false,
+  recommendedHint: String? = null,
   onDismiss: () -> Unit,
   onSave: (List<String>, List<String>) -> Unit
 ) {
@@ -183,6 +184,15 @@ fun TargetRulesDialog(
     title = { Text("編輯「${target.key}」篩選規則") },
     text = {
       Column(Modifier.verticalScroll(rememberScrollState()), verticalArrangement = settingsSpacing) {
+        if (!recommendedHint.isNullOrBlank()) {
+          Surface(
+            modifier = Modifier.fillMaxWidth(),
+            shape = MaterialTheme.shapes.small,
+            color = MaterialTheme.colorScheme.secondaryContainer
+          ) {
+            Text(recommendedHint, Modifier.padding(10.dp), style = MaterialTheme.typography.bodySmall)
+          }
+        }
         SettingsHint("每行一條規則，相對於目標目錄且不分大小寫。支援一般名稱與 /、每段最多一個 *、開頭 **/ 與結尾 /**（例如 **/*、**/*.sav、cache/**、*.tmp）。")
         SettingsHint("不支援 ?、[]、{} 與 \\；例如 *.{sav,dat} 請拆成 *.sav 與 *.dat 兩行。新增排除規則只會停止同步符合的檔案，不會刪除本機存檔。")
         if (originalLegacyIncludes.isNotEmpty() || originalLegacyExcludes.isNotEmpty()) {
