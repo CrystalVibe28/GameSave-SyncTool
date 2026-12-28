@@ -1851,7 +1851,11 @@ fn deleted_game_can_be_restored_and_frees_its_path() {
     let Some((one, two)) = pair() else { return };
     one.engine.api.delete_game(&one.game).unwrap();
     assert!(one.engine.api.games().unwrap().is_empty());
-    assert_eq!(one.engine.api.deleted_games().unwrap()[0].id, one.game);
+    let deleted = one.engine.api.deleted_games().unwrap();
+    assert_eq!(deleted.len(), 1);
+    assert_eq!(deleted[0].id, one.game);
+    assert!(deleted[0].deleted_at.is_some());
+    assert!(one.engine.api.games().unwrap().iter().all(|game| game.deleted_at.is_none()));
 
     // 救回後沿用原本的綁定
     one.engine.api.restore_game(&one.game).unwrap();

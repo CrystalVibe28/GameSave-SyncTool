@@ -493,8 +493,13 @@ impl Api {
     }
 
     /// 已刪除、仍在寬限期內可救回的遊戲。
+    /// 舊版 server 若忽略 `deleted=true` 而回傳現存遊戲，只保留帶有刪除時間的項目。
     pub fn deleted_games(&self) -> Result<Vec<Game>> {
-        self.list_games(true)
+        Ok(self
+            .list_games(true)?
+            .into_iter()
+            .filter(|game| game.deleted_at.is_some())
+            .collect())
     }
 
     fn list_games(&self, deleted: bool) -> Result<Vec<Game>> {
@@ -1219,6 +1224,31 @@ mod tests {
             "deletedAt": deleted_at,
             "archivedAt": null
         })
+    }
+
+    fn json_list_reply(games: serde_json::Value) -> Vec<u8> {
+        let body = json!({ "games": games, "meta": { "total": 1, "page": 1, "perPage": 100, "totalPages": 1 } });
+        http_reply(
+            "200 OK",
+            &[("Content-Type", "application/json")],
+            body.to_string().as_bytes(),
+        )
+    }
+
+    #[test]
+    fn deleted_games_keeps_only_entries_with_deleted_at() {
+        let (url, handle) = spawn_mock(vec![json_list_reply(json!([
+            game_json("live", "仍在使用", None),
+            game_json("gone", "已刪除", Some("2026-12-27T09:00:00Z")),
+        ]))]);
+        let games = api_for(url).deleted_games().unwrap();
+        assert_eq!(games.len(), 1);
+        assert_eq!(games[0].id, "gone");
+        assert!(games[0].deleted_at.is_some());
+        let reqs = handle.join().unwrap();
+        assert_eq!(reqs.len(), 1);
+        assert_eq!(reqs[0].method, "GET");
+        assert!(reqs[0].path.contains("deleted=true"));
     }
 
     #[test]
