@@ -2,6 +2,7 @@ package io.savehub.android
 
 import android.content.Context
 import android.net.Uri
+import kotlinx.coroutines.CancellationException
 import java.util.Locale
 
 private const val MAX_SUGGEST_VISITED_DIRS = 160
@@ -24,6 +25,16 @@ private val LIBRARY_WRAPPER_DIRS = setOf(
 
 private val WINLATOR_SHARED_WRAPPER_DIRS = setOf(
   "winlator", "saves", "documents", "my documents", "appdata", "users", "profiles", "shared", "drive_c"
+)
+
+private val WINLATOR_SYSTEM_SKIP_DIRS = setOf(
+  "windows", "system32", "syswow64", "programdata", "appdata", "temp", "tmp",
+  "common files", "internet explorer", "windows media player", "windows nt"
+)
+
+private val WINLATOR_GAME_CONTAINER_DIRS = setOf(
+  "games", "mtool", "program files", "program files (x86)", "desktop",
+  "downloads", "documents", "my documents", "rpg", "shared"
 )
 
 private val WINDOWS_BASE_NAMES = setOf("documents", "user_profile", "app_data", "local_app_data")
@@ -90,6 +101,7 @@ enum class SuggestionConfidence {
 enum class SuggestionLayoutKind {
   GAME_ROOT,
   MTOOL_LIBRARY,
+  WINLATOR_GAME_ROOT,
   WINLATOR_SHARED_WINDOWS_BASE
 }
 
@@ -150,11 +162,13 @@ data class EngineSuggestionReport(
   val truncated: Boolean,
   val suggestions: List<EnginePathSuggestion>,
   val unmatchedFolders: List<UnmatchedLibraryFolder>,
-  val warnings: List<String>
+  val warnings: List<String>,
+  val catalogNotice: String? = null
 )
 
 data class TargetPathCandidate(
   val id: String,
+  val suggestion: EnginePathSuggestion,
   val ruleName: String,
   val engineName: String?,
   val profileId: String,
@@ -174,10 +188,16 @@ data class TargetPathCandidate(
   val evidence: List<String>,
   val ambiguities: List<String>,
   val warnings: List<String>,
-  val patternNote: String?
+  val patternNote: String?,
+  val isGameRootTarget: Boolean = false,
+  val suggestedIncludePatterns: List<String> = emptyList(),
+  val suggestedExcludePatterns: List<String> = emptyList(),
+  val filterBlockReason: String? = null
 ) {
+  val requiresFilterAdjustmentBeforeBind: Boolean get() = filterBlockReason != null
   val bindableNow: Boolean
-    get() = fullSafPath.isNotEmpty() && exists && kindMatches && overlappingOtherBindings.isEmpty()
+    get() = fullSafPath.isNotEmpty() && exists && kindMatches &&
+      overlappingOtherBindings.isEmpty() && !requiresFilterAdjustmentBeforeBind
 }
 
 fun suggestionConfidenceLabel(confidence: SuggestionConfidence): String = when (confidence) {
@@ -189,6 +209,7 @@ fun suggestionConfidenceLabel(confidence: SuggestionConfidence): String = when (
 fun suggestionLayoutLabel(layout: SuggestionLayoutKind): String = when (layout) {
   SuggestionLayoutKind.GAME_ROOT -> "遊戲資料夾（game_root）"
   SuggestionLayoutKind.MTOOL_LIBRARY -> "mtool／共享 Games 目錄結構"
+  SuggestionLayoutKind.WINLATOR_GAME_ROOT -> "Winlator 共享遊戲目錄（drive_c / game_root）"
   SuggestionLayoutKind.WINLATOR_SHARED_WINDOWS_BASE -> "Winlator 共享資料夾（Windows 基底對應）"
 }
 
@@ -240,7 +261,10 @@ private sealed interface ResolvePathOutcome {
   ) : ResolvePathOutcome
 }
 
-private class CachedSafScanner(private val reader: SafDirectoryReader) {
+private class CachedSafScanner(
+  private val reader: SafDirectoryReader,
+  private val isCancelled: () -> Boolean = { false }
+) {
   private val cache = HashMap<String, List<SafEntry>?>()
   val warnings = LinkedHashSet<String>()
   var visitedDirs = 0
@@ -249,7 +273,14 @@ private class CachedSafScanner(private val reader: SafDirectoryReader) {
     private set
   private var skippedSpecialReported = false
 
+  fun checkCancelled() {
+    if (isCancelled() || Thread.currentThread().isInterrupted) {
+      throw CancellationException("已取消路徑建議掃描")
+    }
+  }
+
   fun listDir(relativePath: String, countAgainstBudget: Boolean = true): List<SafEntry>? {
+    checkCancelled()
     val clean = relativePath.trim('/')
     if (cache.containsKey(clean)) return cache[clean]
     if (countAgainstBudget && visitedDirs >= MAX_SUGGEST_VISITED_DIRS) {
@@ -260,6 +291,8 @@ private class CachedSafScanner(private val reader: SafDirectoryReader) {
     if (countAgainstBudget) visitedDirs += 1
     val raw = try {
       reader.list(clean)
+    } catch (ce: CancellationException) {
+      throw ce
     } catch (e: SecurityException) {
       throw e
     } catch (e: Exception) {
@@ -344,6 +377,7 @@ private class CachedSafScanner(private val reader: SafDirectoryReader) {
     val queue = ArrayDeque<Pair<String, Int>>()
     queue.add("" to 0)
     scan@ while (queue.isNotEmpty()) {
+      checkCancelled()
       val (relDir, depth) = queue.removeFirst()
       if (dirsVisited >= MAX_TARGET_MEASURE_DIRS) {
         scanTruncated = true
@@ -382,11 +416,21 @@ private class CachedSafScanner(private val reader: SafDirectoryReader) {
   }
 }
 
-private data class CandidateDir(val path: String, val depth: Int, val fromMtoolOrGames: Boolean)
+private data class CandidateDir(
+  val path: String,
+  val depth: Int,
+  val fromMtoolOrGames: Boolean,
+  val fromWinlatorDriveC: Boolean = false
+)
 
 private fun isMtoolOrGamesPath(path: String): Boolean {
   val parts = path.split('/').filter { it.isNotEmpty() }.dropLast(1).map(::catalogFold)
   return parts.any { it == "mtool" || it == "games" }
+}
+
+private fun isWinlatorDriveCPath(path: String): Boolean {
+  val parts = path.split('/').filter { it.isNotEmpty() }.dropLast(1).map(::catalogFold)
+  return parts.any { it == "drive_c" }
 }
 
 private fun folderNameOf(path: String, fallback: String): String {
@@ -404,9 +448,11 @@ fun suggestEnginePaths(
   catalogGames: List<CatalogGame>,
   catalogOrigin: CatalogOrigin,
   catalogRevision: Long,
-  existingBindings: List<CatalogExistingBinding> = emptyList()
+  existingBindings: List<CatalogExistingBinding> = emptyList(),
+  catalogNotice: String? = null,
+  isCancelled: () -> Boolean = { false }
 ): EngineSuggestionReport {
-  val scanner = CachedSafScanner(reader)
+  val scanner = CachedSafScanner(reader, isCancelled)
   val rawSuggestions = mutableListOf<EnginePathSuggestion>()
   val seenSuggestionKeys = HashSet<String>()
 
@@ -419,13 +465,41 @@ fun suggestEnginePaths(
     }.map { game to it }
   }
 
-  // 1. 收集遊戲目錄候選（深度 0 為根目錄本身，深度 1 為第一層目錄，深度 2–3 涵蓋 MTool/Games 等常見外層結構）。
+  // 1. 收集遊戲目錄候選（深度 0 為根目錄本身，深度 1–2 為一般目錄，深度 3 涵蓋 MTool/Games，
+  //    並對已授權樹內實際存在的 Winlator drive_c 與 drive_c/users/<user> 前綴以有界深度繼續探索 game_root）。
   val matchedGameRootDirs = HashSet<String>()
   val inspectedTopCandidates = LinkedHashMap<String, String>()
+  val discoveredDriveCRoots = LinkedHashSet<String>()
+  val queuedCandidatePaths = HashSet<String>()
   val queue = ArrayDeque<CandidateDir>()
-  queue.add(CandidateDir("", 0, false))
+
+  fun enqueueCandidate(candidate: CandidateDir) {
+    if (queuedCandidatePaths.add(catalogFold(candidate.path))) {
+      queue.add(candidate)
+    }
+  }
+
+  fun registerDriveCRoot(driveCPath: String) {
+    val clean = driveCPath.trim('/')
+    if (clean.isEmpty()) return
+    discoveredDriveCRoots.add(clean)
+    enqueueCandidate(CandidateDir(clean, depth = 0, fromMtoolOrGames = false, fromWinlatorDriveC = true))
+    val usersOutcome = scanner.resolve(clean, "users")
+    val usersFound = usersOutcome as? ResolvePathOutcome.Found ?: return
+    if (!usersFound.directory) return
+    val users = scanner.listDir(usersFound.fullSafPath)?.filter { it.directory }
+      ?.sortedBy { it.name.lowercase(Locale.ROOT) }
+      ?.take(MAX_WINE_USERS).orEmpty()
+    for (user in users) {
+      val userPath = joinCatalogPath(usersFound.fullSafPath, user.name)
+      enqueueCandidate(CandidateDir(userPath, depth = 0, fromMtoolOrGames = false, fromWinlatorDriveC = true))
+    }
+  }
+
+  enqueueCandidate(CandidateDir("", 0, false))
 
   while (queue.isNotEmpty()) {
+    scanner.checkCancelled()
     val candidate = queue.removeFirst()
     val entries = scanner.listDir(candidate.path) ?: continue
     val dirEntries = entries.filter { it.directory }.sortedBy { it.name.lowercase(Locale.ROOT) }
@@ -541,6 +615,34 @@ fun suggestEnginePaths(
         val childIsMtoolOrGames = candidate.fromMtoolOrGames || childFold == "mtool" || childFold == "games"
 
         val parentFold = catalogFold(candidate.path.substringAfterLast('/', ""))
+        // 在已授權樹的根層、第一層或常見共享外層找到 Winlator/Wine 的 drive_c 時，以獨立有界深度探索其下遊戲目錄與 users/<user>。
+        if (!candidate.fromWinlatorDriveC && childFold == "drive_c" &&
+          (candidate.depth <= 1 || (candidate.depth == 2 && parentFold in setOf("winlator", "shared", "mtool", "games")))) {
+          registerDriveCRoot(childPath)
+          continue
+        }
+        if (candidate.fromWinlatorDriveC) {
+          if (childFold in ENGINE_INTERNAL_DIRS || childFold in WINLATOR_SYSTEM_SKIP_DIRS ||
+            (candidate.depth == 0 && childFold == "users")) {
+            continue
+          }
+          if ((candidate.depth == 0 && childFold !in WINLATOR_GAME_CONTAINER_DIRS) ||
+            (candidate.depth == 1 && parentFold in WINLATOR_GAME_CONTAINER_DIRS && childFold !in WINLATOR_GAME_CONTAINER_DIRS) ||
+            (candidate.depth == 2 && candidate.fromMtoolOrGames && parentFold == "games")) {
+            inspectedTopCandidates.putIfAbsent(catalogFold(childPath), childPath)
+          }
+          val allowWinlatorDescend = when (candidate.depth) {
+            0 -> true
+            1 -> parentFold in WINLATOR_GAME_CONTAINER_DIRS
+            2 -> candidate.fromMtoolOrGames && parentFold in setOf("mtool", "games")
+            else -> false
+          }
+          if (allowWinlatorDescend) {
+            enqueueCandidate(CandidateDir(childPath, candidate.depth + 1, childIsMtoolOrGames, fromWinlatorDriveC = true))
+          }
+          continue
+        }
+
         if (candidate.depth == 0 ||
           (candidate.depth == 1 && candidate.fromMtoolOrGames) ||
           (candidate.depth == 2 && candidate.fromMtoolOrGames && parentFold == "games")) {
@@ -557,7 +659,7 @@ fun suggestEnginePaths(
           else -> false
         }
         if (allowDescend) {
-          queue.add(CandidateDir(childPath, candidate.depth + 1, childIsMtoolOrGames))
+          enqueueCandidate(CandidateDir(childPath, candidate.depth + 1, childIsMtoolOrGames))
         }
       }
     }
@@ -566,7 +668,7 @@ fun suggestEnginePaths(
   // 2. 檢查 Winlator 共享目錄內是否直接包含 Windows 基底規則（documents / user_profile / app_data / local_app_data）。
   // 只檢查已授權 SAF 內實際存在的目錄，絕不探查容器內部 C: 或未授權位置。
   if (windowsBaseRules.isNotEmpty()) {
-    val windowsPrefixes = collectAuthorizedWindowsPrefixes(scanner)
+    val windowsPrefixes = collectAuthorizedWindowsPrefixes(scanner, discoveredDriveCRoots)
     for ((game, profile) in windowsBaseRules) {
       val anchorCandidates = buildWindowsBaseCandidatePaths(profile.base, profile.anchorPath, windowsPrefixes)
       for ((candidatePath, prefixNote) in anchorCandidates) {
@@ -631,7 +733,8 @@ fun suggestEnginePaths(
     truncated = scanner.truncated,
     suggestions = sortedSuggestions,
     unmatchedFolders = unmatched,
-    warnings = scanner.warnings.toList()
+    warnings = scanner.warnings.toList(),
+    catalogNotice = catalogNotice
   )
 }
 
@@ -675,10 +778,10 @@ private fun buildGameRootSuggestion(
     else -> SuggestionConfidence.LOW
   }
 
-  val layoutKind = if (candidateDir.fromMtoolOrGames || isMtoolOrGamesPath(anchorSafPath)) {
-    SuggestionLayoutKind.MTOOL_LIBRARY
-  } else {
-    SuggestionLayoutKind.GAME_ROOT
+  val layoutKind = when {
+    candidateDir.fromWinlatorDriveC || isWinlatorDriveCPath(anchorSafPath) -> SuggestionLayoutKind.WINLATOR_GAME_ROOT
+    candidateDir.fromMtoolOrGames || isMtoolOrGamesPath(anchorSafPath) -> SuggestionLayoutKind.MTOOL_LIBRARY
+    else -> SuggestionLayoutKind.GAME_ROOT
   }
 
   val evidence = mutableListOf<String>()
@@ -689,7 +792,9 @@ private fun buildGameRootSuggestion(
   if (installDirMatched) {
     evidence.add("資料夾名稱符合規則 installDirNames（${folderNameOf(anchorSafPath, game.name)}）")
   }
-  if (layoutKind == SuggestionLayoutKind.MTOOL_LIBRARY) {
+  if (layoutKind == SuggestionLayoutKind.WINLATOR_GAME_ROOT) {
+    evidence.add("位置位於已授權目錄內的 Winlator／drive_c 結構內")
+  } else if (layoutKind == SuggestionLayoutKind.MTOOL_LIBRARY) {
     evidence.add("位置位於 Games／MTool 子目錄結構內（常見於 mtool 或共享遊戲庫）")
   }
   for (t in targets) {
@@ -743,16 +848,21 @@ private fun buildGameRootSuggestion(
 
 private data class WindowsPrefix(val path: String, val description: String, val isExplicitWineOrWinDir: Boolean)
 
-private fun collectAuthorizedWindowsPrefixes(scanner: CachedSafScanner): List<WindowsPrefix> {
+private fun collectAuthorizedWindowsPrefixes(
+  scanner: CachedSafScanner,
+  discoveredDriveCRoots: Set<String> = emptySet()
+): List<WindowsPrefix> {
   val prefixes = mutableListOf(WindowsPrefix("", "已授權遊戲庫根目錄", false))
   val rootEntries = scanner.listDir("") ?: return prefixes
   val seen = HashSet<String>().apply { add("") }
 
-  fun inspectDriveC(base: String) {
-    val usersOutcome = scanner.resolve(base, "drive_c/users")
+  fun inspectDriveCUsers(driveCPath: String) {
+    val usersOutcome = scanner.resolve(driveCPath, "users")
     val usersFound = usersOutcome as? ResolvePathOutcome.Found ?: return
     if (!usersFound.directory) return
-    val users = scanner.listDir(usersFound.fullSafPath)?.filter { it.directory }?.take(MAX_WINE_USERS).orEmpty()
+    val users = scanner.listDir(usersFound.fullSafPath)?.filter { it.directory }
+      ?.sortedBy { it.name.lowercase(Locale.ROOT) }
+      ?.take(MAX_WINE_USERS).orEmpty()
     for (user in users) {
       val userPath = joinCatalogPath(usersFound.fullSafPath, user.name)
       if (seen.add(catalogFold(userPath))) {
@@ -761,6 +871,15 @@ private fun collectAuthorizedWindowsPrefixes(scanner: CachedSafScanner): List<Wi
     }
   }
 
+  fun inspectDriveC(base: String) {
+    val driveC = if (base.isEmpty()) "drive_c" else joinCatalogPath(base, "drive_c")
+    val found = scanner.resolve("", driveC) as? ResolvePathOutcome.Found ?: return
+    if (found.directory) inspectDriveCUsers(found.fullSafPath)
+  }
+
+  for (driveC in discoveredDriveCRoots) {
+    inspectDriveCUsers(driveC)
+  }
   inspectDriveC("")
   for (entry in rootEntries.filter { it.directory }) {
     val folded = catalogFold(entry.name)
@@ -1031,8 +1150,56 @@ private fun annotateAmbiguities(suggestions: List<EnginePathSuggestion>): List<E
 }
 
 /**
+ * 檢查規則建議套用到既有 [target] 時，是否因「目標為遊戲根目錄且篩選規則不一致」而須禁止直接綁定。
+ * 例如 RPG Maker VX Ace（base = game_root、relativePath = ""、includePatterns = ["Save*.rvdata2"]），
+ * 若既有資料夾目標仍為預設 **/*（或空陣列代表全部包含、或其他不相符規則），直接綁定會納入整個遊戲目錄。
+ */
+fun gameRootFilterBlockReason(
+  suggestion: EnginePathSuggestion,
+  suggestedTarget: SuggestedTargetPath,
+  target: Target
+): String? {
+  if (!target.directory || !suggestedTarget.directory) return null
+  if (suggestion.profile.base != "game_root" || suggestedTarget.templateRelativePath.isNotEmpty()) return null
+
+  val ruleIncludes = suggestedTarget.includePatterns.map(::catalogFold).filter { it.isNotEmpty() }.toSet()
+  if (ruleIncludes.isEmpty() || "**/*" in ruleIncludes) return null
+
+  val parsedTargetIncludes = runCatching {
+    val arr = org.json.JSONArray(target.includes)
+    List(arr.length()) { arr.getString(it) }
+  }.getOrDefault(emptyList())
+  val targetIncludes = parsedTargetIncludes.map(::catalogFold).filter { it.isNotEmpty() }.toSet()
+  if (targetIncludes == ruleIncludes) return null
+
+  val currentText = if (parsedTargetIncludes.isEmpty() || "**/*" in targetIncludes) {
+    "全部檔案（**/*）"
+  } else {
+    parsedTargetIncludes.joinToString("、", prefix = "「", postfix = "」")
+  }
+  val ruleText = suggestedTarget.includePatterns.joinToString("、", prefix = "「", postfix = "」")
+  return "安全阻擋：「${suggestion.game.name}」的存檔目標位於遊戲根目錄（${suggestedTarget.fullSafPath}），但目前目標「${target.key}」的包含規則為$currentText，與建議規則$ruleText 不一致。直接綁定會將整個遊戲目錄納入同步；請先手動編輯「${target.key}」的包含規則為$ruleText，或改由「自架遊戲清單」以規則套用。"
+}
+
+/**
+ * 在「指定位置」資料夾瀏覽器中，檢查目前所在資料夾 [folderPath] 是否命中任何
+ * 「遊戲根目錄且篩選規則不一致」的阻擋候選，防止經「前往檢視資料夾」後按「使用此資料夾」誤綁。
+ */
+fun blockedGameRootCandidateForPath(
+  candidates: List<TargetPathCandidate>,
+  folderPath: String
+): TargetPathCandidate? {
+  val clean = folderPath.trim('/')
+  if (clean.isEmpty()) return null
+  return candidates.firstOrNull { candidate ->
+    candidate.requiresFilterAdjustmentBeforeBind &&
+      candidate.fullSafPath.equals(clean, ignoreCase = true)
+  }
+}
+
+/**
  * 在「指定位置（Browser）」畫面中，將引擎建議整理成適用於單一既有 [Target] 的候選位置清單。
- * 絕不自動綁定，也不改寫目標既有的篩選規則；若規則建議較窄的 glob，只以文字提示。
+ * 絕不自動綁定，也不改寫目標既有的篩選規則；若建議位置為遊戲根目錄且篩選規則不一致，則明確阻擋確認綁定。
  */
 fun rankSuggestionsForTarget(
   report: EngineSuggestionReport,
@@ -1060,6 +1227,8 @@ fun rankSuggestionsForTarget(
       val overlapsOther = otherBindings.filter { pathsOverlapIgnoringCase(t.fullSafPath, it.relativePath) }
         .map { it.relativePath }.distinct()
       val isCurrent = currentSameTarget != null && currentSameTarget.relativePath.equals(t.fullSafPath, ignoreCase = true)
+      val isGameRootTarget = suggestion.profile.base == "game_root" && t.templateRelativePath.isEmpty()
+      val filterBlock = gameRootFilterBlockReason(suggestion, t, target)
 
       val nameFold = catalogFold(suggestion.suggestedGameName)
       val ruleFold = catalogFold(suggestion.game.name)
@@ -1076,9 +1245,9 @@ fun rankSuggestionsForTarget(
         SuggestionConfidence.MEDIUM -> 5
         SuggestionConfidence.LOW -> 1
       }
-      val bindableRank = if (t.exists && t.kindMatches && overlapsOther.isEmpty()) 4 else 0
+      val bindableRank = if (t.exists && t.kindMatches && overlapsOther.isEmpty() && filterBlock == null) 4 else 0
 
-      val patternNote = if (target.directory && t.includePatterns != listOf("**/*") &&
+      val patternNote = if (filterBlock == null && target.directory && t.includePatterns != listOf("**/*") &&
         t.includePatterns.map(::catalogFold).toSet() != targetIncludes.map(::catalogFold).toSet()) {
         "規則建議只包含 ${t.includePatterns.joinToString("、", prefix = "「", postfix = "」")}；確認綁定不會自動改寫此目標既有篩選規則，如需調整請到遊戲頁「編輯篩選規則」。"
       } else null
@@ -1086,6 +1255,7 @@ fun rankSuggestionsForTarget(
       val warnings = (suggestion.warnings + t.notes).distinct()
       val candidate = TargetPathCandidate(
         id = "${suggestion.id}:${t.key}:${t.fullSafPath}",
+        suggestion = suggestion,
         ruleName = suggestion.game.name,
         engineName = suggestion.game.engine,
         profileId = suggestion.profile.id,
@@ -1105,7 +1275,11 @@ fun rankSuggestionsForTarget(
         evidence = suggestion.evidence,
         ambiguities = suggestion.ambiguities,
         warnings = warnings,
-        patternNote = patternNote
+        patternNote = patternNote,
+        isGameRootTarget = isGameRootTarget,
+        suggestedIncludePatterns = t.includePatterns,
+        suggestedExcludePatterns = t.excludePatterns,
+        filterBlockReason = filterBlock
       )
       scored.add(Scored(gameMatchRank + keyMatchRank + confidenceRank + bindableRank, candidate))
     }
@@ -1117,45 +1291,58 @@ fun rankSuggestionsForTarget(
       .thenBy { it.candidate.fullSafPath.lowercase(Locale.ROOT) }
   ).map { it.candidate }
 
-  // 若有多個可綁定候選，明確提示使用者存在多個候選，請確認後再選擇。
-  val bindableCount = sorted.count { it.bindableNow }
-  return if (bindableCount > 1) {
+  // 若有多個可對應候選，明確提示使用者存在多個候選，請確認後再選擇。
+  val candidateCount = sorted.count { it.exists && it.kindMatches && it.overlappingOtherBindings.isEmpty() }
+  return if (candidateCount > 1) {
     sorted.map { c ->
-      val multiNote = "歧義：遊戲庫內共有 $bindableCount 個相符的候選存檔位置，請依資料夾名稱與依據確認這是「$gameName」的正確位置。"
+      val multiNote = "歧義：遊戲庫內共有 $candidateCount 個相符的候選存檔位置，請依資料夾名稱與依據確認這是「$gameName」的正確位置。"
       if (multiNote in c.ambiguities) c else c.copy(ambiguities = c.ambiguities + multiNote)
     }
   } else sorted
 }
 
 /**
- * 使用已授權的 SAF 遊戲庫與目前帳號可用的清單（本機快取優先，否則內建種子），
- * 執行唯讀引擎路徑建議掃描。呼叫端須於背景 IO 與共用序列鎖內執行。
+ * 使用已授權的 SAF 遊戲庫與目前帳號可用的清單執行唯讀引擎路徑建議掃描。
+ * - 若呼叫端未提供 [loadedCatalog] 但有 [api]，比照遊戲清單頁走 [loadCatalogFromSource] 讀取 NAS 已核准清單（離線或舊版伺服器自動回退帳號隔離快取／內建種子，不上傳任何本機資訊）。
+ * - 呼叫端須於背景 IO 與共用序列鎖內執行。
  */
 fun scanAuthorizedLibraryForSuggestions(
   context: Context,
   account: Account,
   rootUri: String,
   existingBindings: List<CatalogExistingBinding>,
-  loadedCatalog: CatalogLoadedCatalog? = null
+  loadedCatalog: CatalogLoadedCatalog? = null,
+  api: Api? = null,
+  isCancelled: () -> Boolean = { false }
 ): EngineSuggestionReport {
-  val (games, origin, revision) = if (loadedCatalog != null) {
-    Triple(loadedCatalog.games, loadedCatalog.origin, loadedCatalog.revision)
+  val resolvedCatalog = loadedCatalog ?: if (api != null) {
+    loadCatalogFromSource(
+      context = context,
+      remote = CatalogRemote(api),
+      cache = CatalogCache(context, account),
+      forceDownload = false
+    )
   } else {
     val cached = CatalogCache(context, account).load()
     if (cached != null) {
-      Triple(cached.games, CatalogOrigin.CACHE, cached.revision)
+      CatalogLoadedCatalog(cached.games, cached.revision, CatalogOrigin.CACHE)
     } else {
       val builtin = loadBuiltinCatalog(context)
-      Triple(builtin.games, CatalogOrigin.BUILTIN, builtin.revision)
+      CatalogLoadedCatalog(builtin.games, builtin.revision, CatalogOrigin.BUILTIN)
     }
+  }
+  if (isCancelled() || Thread.currentThread().isInterrupted) {
+    throw CancellationException("已取消路徑建議掃描")
   }
   val documents = Documents(context.contentResolver, Uri.parse(rootUri))
   val reader = DocumentsSafDirectoryReader(documents)
   return suggestEnginePaths(
     reader = reader,
-    catalogGames = games,
-    catalogOrigin = origin,
-    catalogRevision = revision,
-    existingBindings = existingBindings
+    catalogGames = resolvedCatalog.games,
+    catalogOrigin = resolvedCatalog.origin,
+    catalogRevision = resolvedCatalog.revision,
+    existingBindings = existingBindings,
+    catalogNotice = resolvedCatalog.notice,
+    isCancelled = isCancelled
   )
 }
