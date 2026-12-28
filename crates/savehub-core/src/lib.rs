@@ -11,6 +11,7 @@ pub mod hashing;
 pub mod manifest;
 pub mod scanner;
 pub mod store;
+pub mod store_readonly;
 pub mod sync_planner;
 pub mod versioning;
 

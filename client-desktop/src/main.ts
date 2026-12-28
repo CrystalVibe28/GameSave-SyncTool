@@ -679,7 +679,7 @@ function renderTargets(g: Game, targets: Target[]) {
   const archived = isArchived(g);
   targetBox.replaceChildren(
     h("header", {}, h("h2", {}, "存檔位置"), !archived && button("加入位置", () => addTarget(g, targets))),
-    archived && h("p", { class: "hint" }, "封存期間只能設定這台電腦的位置，供還原使用。"),
+    ...(archived ? [h("p", { class: "hint" }, "封存期間只能設定這台電腦的位置，供還原使用。")] : []),
     targets.length
       ? h(
           "ul",
