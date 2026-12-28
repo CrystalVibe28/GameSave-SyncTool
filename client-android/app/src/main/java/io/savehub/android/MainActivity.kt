@@ -33,6 +33,8 @@ import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.ViewModelProvider
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.launch
 import java.time.Instant
 import java.time.ZoneId
 import java.time.format.DateTimeFormatter
@@ -145,7 +147,7 @@ private fun SaveHub(model: SaveHubModel) {
           state.conflicts != null -> ConflictList(model, state.conflicts)
           state.historyFiles != null -> HistoryFiles(model, state.historyFiles)
           state.versions != null -> Versions(model, state.versions, checkNotNull(state.game))
-          state.folder != null -> Browser(model, state.folder)
+          state.folder != null -> Browser(model, state, state.folder)
           state.game == null -> Games(model, state) {
             picker.launch(state.root?.let { Uri.parse(it) })
           }
@@ -269,6 +271,7 @@ private fun Games(model: SaveHubModel, state: Screen, pickRoot: () -> Unit) {
   val account = checkNotNull(state.account)
   var adding by rememberSaveable { mutableStateOf(false) }
   var catalogOpen by rememberSaveable { mutableStateOf(false) }
+  var catalogInitialTab by rememberSaveable { mutableStateOf(CatalogInitialTab.SEARCH) }
   val (archived, active) = state.games.partition { it.isArchived }
   LazyColumn(contentPadding = insets, verticalArrangement = spacing) {
     item {
@@ -287,7 +290,14 @@ private fun Games(model: SaveHubModel, state: Screen, pickRoot: () -> Unit) {
           Text("目前僅有讀取權限，下載或還原前請重新授權並允許寫入。", color = MaterialTheme.colorScheme.error)
         }
         OutlinedButton(onClick = pickRoot) { Text(if (state.root == null) "選擇資料夾" else "重新授權或更換") }
-        SavePathGuide()
+        SavePathGuide(
+          hasAuthorizedRoot = state.root != null && state.rootAccess != RootAccess.REVOKED,
+          rootRevoked = state.rootAccess == RootAccess.REVOKED,
+          onOpenEngineSuggest = {
+            catalogInitialTab = CatalogInitialTab.SUGGEST
+            catalogOpen = true
+          }
+        )
       }
     }
     item { Panel { BackgroundSyncSettings(model.background, model::setBackground) } }
@@ -296,7 +306,10 @@ private fun Games(model: SaveHubModel, state: Screen, pickRoot: () -> Unit) {
       Row(verticalAlignment = Alignment.CenterVertically) {
         Heading("我的遊戲 · ${active.size}")
         Spacer(Modifier.weight(1f))
-        TextButton(onClick = { catalogOpen = true }) { Text("遊戲清單") }
+        TextButton(onClick = {
+          catalogInitialTab = CatalogInitialTab.SEARCH
+          catalogOpen = true
+        }) { Text("遊戲清單") }
         Spacer(Modifier.width(4.dp))
         Button(onClick = { adding = true }) { Text("新增遊戲") }
       }
@@ -311,7 +324,7 @@ private fun Games(model: SaveHubModel, state: Screen, pickRoot: () -> Unit) {
     model.createGame(name)
   }
   if (catalogOpen) {
-    GameCatalogScreen(model, state) { catalogOpen = false }
+    GameCatalogScreen(model, state, initialTab = catalogInitialTab) { catalogOpen = false }
   }
 }
 
@@ -503,14 +516,140 @@ private fun GameDetail(model: SaveHubModel, state: Screen, game: Game, pickRoot:
 }
 
 @Composable
-private fun Browser(model: SaveHubModel, folder: Folder) {
+private fun Browser(model: SaveHubModel, state: Screen, folder: Folder) {
   val target = folder.target
+  val gameName = state.game?.name.orEmpty()
+  val rootUri = state.root
+  val rootAccess = state.rootAccess
+  val context = LocalContext.current
+  val scope = rememberCoroutineScope()
+  var suggestExpanded by rememberSaveable(target.id) { mutableStateOf(false) }
+  var scanning by remember(target.id) { mutableStateOf(false) }
+  var scanError by remember(target.id) { mutableStateOf<String?>(null) }
+  var report by remember(target.id, rootUri) { mutableStateOf<EngineSuggestionReport?>(null) }
+  var previewCandidate by remember(target.id) { mutableStateOf<TargetPathCandidate?>(null) }
+
+  val candidates = remember(report, gameName, target, state.bindings, rootUri) {
+    if (report != null && rootUri != null) {
+      rankSuggestionsForTarget(report!!, gameName, target, state.bindings, rootUri)
+    } else emptyList()
+  }
+
   Column(verticalArrangement = spacing) {
     Panel {
       Heading("為「${target.key}」選擇${if (target.directory) "資料夾" else "檔案"}")
       Hint(childPath("遊戲庫", folder.path))
       if (target.directory && folder.path.isNotEmpty()) {
         Button(onClick = { model.bind(target, folder.path) }) { Text("使用此資料夾") }
+      }
+      HorizontalDivider()
+      TextButton(onClick = { suggestExpanded = !suggestExpanded }, modifier = Modifier.fillMaxWidth()) {
+        Text(if (suggestExpanded) "收合依引擎建議位置" else "展開依引擎建議位置（Winlator / mtool）")
+      }
+      if (suggestExpanded) {
+        if (rootUri == null || rootAccess == RootAccess.REVOKED) {
+          Text("遊戲庫授權無效，不會探查本機資料夾。請先返回重新授權。", color = MaterialTheme.colorScheme.error)
+        } else {
+          Hint("只唯讀檢視已授權遊戲庫內的引擎標記與 Winlator／mtool 結構；點選建議會先開啟預覽與確認，絕不自動綁定或同步。")
+          OutlinedButton(
+            onClick = {
+              if (scanning) return@OutlinedButton
+              scanning = true
+              scanError = null
+              scope.launch {
+                try {
+                  report = model.catalogSession { _, lib, ctx ->
+                    val bindings = lib.dao.bindings().filter { it.root == rootUri }
+                      .map { CatalogExistingBinding(it.targetId, it.relativePath, it.documentId) }
+                    scanAuthorizedLibraryForSuggestions(ctx, lib.account, rootUri, bindings)
+                  }
+                } catch (ce: CancellationException) {
+                  throw ce
+                } catch (e: Exception) {
+                  scanError = explainCatalogError(e)
+                } finally {
+                  scanning = false
+                }
+              }
+            },
+            enabled = !scanning,
+            modifier = Modifier.fillMaxWidth()
+          ) {
+            Text(
+              when {
+                scanning -> "正在唯讀掃描已授權遊戲庫…"
+                report == null -> "掃描已授權遊戲庫以建議位置"
+                else -> "重新掃描建議位置"
+              }
+            )
+          }
+          if (scanning) LinearProgressIndicator(Modifier.fillMaxWidth())
+          scanError?.let { Text("掃描失敗：$it", color = MaterialTheme.colorScheme.error) }
+          report?.let { r ->
+            if (r.warnings.isNotEmpty()) {
+              r.warnings.forEach { Hint("掃描提醒：$it") }
+            }
+            if (candidates.isEmpty()) {
+              Hint("未比對到符合此${if (target.directory) "資料夾" else "檔案"}目標的清單引擎位置。系統不猜測未確認路徑，請直接使用下方目錄手動瀏覽指定。")
+            } else {
+              LazyColumn(Modifier.heightIn(max = 260.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                items(candidates, key = { it.id }) { candidate ->
+                  Surface(
+                    Modifier.fillMaxWidth(),
+                    shape = MaterialTheme.shapes.medium,
+                    color = MaterialTheme.colorScheme.surfaceVariant
+                  ) {
+                    Column(Modifier.padding(10.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                      Text(
+                        "${candidate.suggestedGameName} · ${candidate.ruleName}",
+                        style = MaterialTheme.typography.titleSmall,
+                        fontWeight = FontWeight.Bold
+                      )
+                      Text("建議位置：遊戲庫/${candidate.fullSafPath}", style = MaterialTheme.typography.bodyMedium)
+                      Hint("信心：${suggestionConfidenceLabel(candidate.confidence)}")
+                      val status = when {
+                        !candidate.exists -> "此位置尚未建立（可先在遊戲內存檔一次，或改從下方手動選擇）"
+                        !candidate.kindMatches -> "位置類型不符"
+                        candidate.directory -> {
+                          val sizeText = Formatter.formatFileSize(context, candidate.matchedBytes)
+                          "已找到資料夾（約 ${candidate.matchedFiles} 個符合規則的檔案，$sizeText）"
+                        }
+                        else -> "已找到檔案（約 ${Formatter.formatFileSize(context, candidate.matchedBytes)}）"
+                      }
+                      Hint(status)
+                      if (candidate.currentBindingMatch) {
+                        Text("此目標目前已綁定於此位置。", color = MaterialTheme.colorScheme.primary, style = MaterialTheme.typography.bodySmall)
+                      }
+                      if (candidate.overlappingOtherBindings.isNotEmpty()) {
+                        Text(
+                          "與其他目標綁定重疊（${candidate.overlappingOtherBindings.joinToString("、")}），不可直接綁定。",
+                          color = MaterialTheme.colorScheme.error,
+                          style = MaterialTheme.typography.bodySmall
+                        )
+                      }
+                      candidate.ambiguities.forEach {
+                        Text("• $it", color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodySmall)
+                      }
+                      Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        TextButton(onClick = {
+                          val browseDest = when {
+                            candidate.directory && candidate.exists -> candidate.fullSafPath
+                            else -> candidate.fullSafPath.substringBeforeLast('/', "")
+                          }
+                          model.browse(target, browseDest)
+                        }) { Text("前往檢視資料夾") }
+                        Button(
+                          onClick = { previewCandidate = candidate },
+                          enabled = candidate.bindableNow
+                        ) { Text("預覽並確認綁定") }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }
       }
     }
     key(folder.path) {
@@ -530,6 +669,45 @@ private fun Browser(model: SaveHubModel, folder: Folder) {
         }
       }
     }
+  }
+  previewCandidate?.let { candidate ->
+    var confirmed by remember(candidate.id) { mutableStateOf(false) }
+    AlertDialog(
+      onDismissRequest = { previewCandidate = null },
+      title = { Text("確認使用建議位置") },
+      text = {
+        Column(Modifier.verticalScroll(rememberScrollState()), verticalArrangement = spacing) {
+          Text("遊戲：${gameName.ifBlank { "目前遊戲" }} · 目標：${target.key}（${if (target.directory) "資料夾" else "單一檔案"}）", fontWeight = FontWeight.Bold)
+          Text("建議 SAF 位置：遊戲庫/${candidate.fullSafPath}")
+          Hint("比對規則：${candidate.ruleName}（${candidate.profileId}）· ${suggestionLayoutLabel(candidate.layoutKind)}")
+          Hint("信心：${suggestionConfidenceLabel(candidate.confidence)}")
+          if (candidate.evidence.isNotEmpty()) {
+            Heading("判斷依據")
+            candidate.evidence.forEach { Hint("• $it") }
+          }
+          if (candidate.ambiguities.isNotEmpty()) {
+            Text("可能歧義（請核對後再確認）", color = MaterialTheme.colorScheme.error, fontWeight = FontWeight.Bold)
+            candidate.ambiguities.forEach { Text("• $it", color = MaterialTheme.colorScheme.error) }
+          }
+          candidate.patternNote?.let { Hint("篩選規則提醒：$it") }
+          candidate.warnings.forEach { Hint("提醒：$it") }
+          Row(verticalAlignment = Alignment.CenterVertically) {
+            Checkbox(checked = confirmed, onCheckedChange = { confirmed = it })
+            Text("我已核對位置與依據，確認只將「${target.key}」綁定到此位置（不改動本機存檔，也不啟動同步）。")
+          }
+        }
+      },
+      confirmButton = {
+        Button(
+          onClick = {
+            previewCandidate = null
+            model.bind(target, candidate.fullSafPath)
+          },
+          enabled = confirmed
+        ) { Text("確認綁定") }
+      },
+      dismissButton = { TextButton(onClick = { previewCandidate = null }) { Text("取消") } }
+    )
   }
 }
 
