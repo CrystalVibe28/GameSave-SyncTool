@@ -341,9 +341,10 @@ func TestQuotaConcurrentUploadsNeverExceed(t *testing.T) {
 }
 
 type interruptedReader struct {
-	data  []byte
-	sent  bool
-	cutAt int
+	data       []byte
+	sent       bool
+	cutAt      int
+	beforeFail <-chan struct{}
 }
 
 func (r *interruptedReader) Read(p []byte) (int, error) {
@@ -351,6 +352,9 @@ func (r *interruptedReader) Read(p []byte) (int, error) {
 		r.sent = true
 		n := copy(p, r.data[:r.cutAt])
 		return n, nil
+	}
+	if r.beforeFail != nil {
+		<-r.beforeFail
 	}
 	return 0, errors.New("connection reset")
 }
@@ -383,15 +387,32 @@ func TestQuotaInterruptedAndHashMismatchRelease(t *testing.T) {
 
 	// 2. 上傳途中斷線必須釋放記憶體預留，不永久鎖死配額
 	aborted := bytes.Repeat([]byte("z"), 80)
-	req, err := http.NewRequest("PUT", e.url+"/api/v1/blobs/"+sum(string(aborted)), &interruptedReader{data: aborted, cutAt: 20})
+	releaseBody := make(chan struct{})
+	req, err := http.NewRequest("PUT", e.url+"/api/v1/blobs/"+sum(string(aborted)), &interruptedReader{data: aborted, cutAt: 20, beforeFail: releaseBody})
 	if err != nil {
 		t.Fatal(err)
 	}
 	req.ContentLength = int64(len(aborted))
 	req.Header.Set("Authorization", "Bearer "+c.token)
-	if res, err := http.DefaultClient.Do(req); err == nil {
-		res.Body.Close()
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		if res, err := http.DefaultClient.Do(req); err == nil {
+			res.Body.Close()
+		}
+	}()
+	// 先確認 server 已建立預留再觸發斷線，避免 client 因本機 body 錯誤提前返回而與下一個上傳並發。
+	deadline := time.Now().Add(5 * time.Second)
+	for e.quota.inFlightBytes(uid) == 0 {
+		if time.Now().After(deadline) {
+			close(releaseBody)
+			<-done
+			t.Fatal("server did not reserve quota before body failure")
+		}
+		time.Sleep(2 * time.Millisecond)
 	}
+	close(releaseBody)
+	<-done
 	waitInFlight(t, e, uid, 0)
 
 	// 3. 立即上傳另一個 100 bytes 的完整檔案必須成功

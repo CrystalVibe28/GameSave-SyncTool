@@ -25,6 +25,11 @@ jobs:
           distribution: temurin
           java-version: 17
           cache: gradle
+      # Robolectric 於測試時才從 Maven Central 下載 Android 執行環境，不在 Gradle 快取內；下載失敗會讓測試失敗
+      - uses: actions/cache@v6
+        with:
+          path: ~/.m2/repository/org/robolectric
+          key: robolectric-${{ hashFiles('client-android/app/build.gradle.kts') }}
       # 沒有模擬器，裝置測試只組裝、不執行
       - run: ./gradlew assembleDebug testDebugUnitTest assembleDebugAndroidTest --no-daemon
       - run: cp app/build/outputs/apk/debug/app-debug.apk savehub-android-debug.apk
