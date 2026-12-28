@@ -117,6 +117,23 @@ GET  /api/v1/game-catalog/submissions/{submissionId}
 
 審核與匯入沒有 HTTP 端點，只能在 NAS 以 `savehub-api catalog` 執行。
 
+## Events（WebSocket）
+
+```http
+GET /api/v1/events      WebSocket 變更提示（僅送事件類型與遊戲 ID，輪詢仍為 fallback）
+```
+
+連線、合併與重連規則見[輪詢、即時通知與工作佇列](realtime-and-jobs.md#websocket-提示)與 ADR-019。
+
+## Health
+
+```http
+GET /api/v1/health        公開；檢查 API 程序存活
+GET /api/v1/health/ready  公開；檢查資料庫連線與 blob 儲存區掛載可寫（快取數秒）
+```
+
+詳見[觀測性與營運](../05-production/observability-operations.md#health-checks)。
+
 ## 錯誤格式
 
 ```json
