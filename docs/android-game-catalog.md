@@ -45,7 +45,7 @@
 - **預設排除 `.savehub/**` 與 Rust 一致**：Catalog 規則格式中的 `excludePatterns` 允許為 `[]`（內建種子皆為 `[]`），但 server 建立同步目標時只有省略該欄才會寫入預設排除 `[".savehub/**"]`，明確 POST／PUT 空陣列會清掉預設值。因此比照 Rust `1dde804` `with_savehub_exclude`，在 `planCatalogTargets` 產生計畫時即以 `withSavehubExclude` 補齊（保留原規則順序；若無不分 ASCII 大小寫同值的 `.savehub/**` 則附加於結尾），並在 `inspectCatalogTargets` 預覽統計、POST `create_target`、PUT `update_rules`（執行前雙重保險）與本機 Room DAO `Target` 寫入全部使用同一份補齊後清單，預覽畫面也直接顯示補齊後的排除規則。投稿用的 `CatalogGame` JSON 仍維持規則格式本身定義，不強行改寫 metadata。
 
 - **不靜默覆寫**：遠端遊戲上已存在的 `key` 會標為「重複項」，自動取消勾選且不可勾選，完全不會呼叫其 `PUT /sync-targets/{id}` 或修改其綁定。套用執行前仍會再即時拉取一次 `GET /games/{id}/sync-targets` 預檢；若途中遇到 `409` 也歸類為「重複略過」，不覆寫內容。
-- **同名遊戲不靜默合併**：預設選項為建立新遊戲，若帳號下已有同名遊戲會明確警示；使用者也可主動改選套用至某一款既有遊戲（只新增不存在的 `key`）。
+- **同名遊戲不靜默合併**：預設選項為建立新遊戲，若帳號下已有同名遊戲會明確警示；使用者也可主動改選套用至某一款既有遊戲（只新增不存在的 `key`）。已封存的遊戲不列入選項，同名時會提示須先解封；套用前也會重新確認未被封存。
 - **重疊保護**：與本機其他已綁定位置重疊（含大小寫與祖孫目錄關係）的目標會列為阻擋原因；勾選目標彼此之間也不允許重疊。
 - **絕不自動連結或觸發同步**：每個綁定都明確以 `PUT /sync-targets/{id}/binding` 傳送 `"linked": false`。改綁前與 `Library.bind` 一樣先執行 `library.reconcilePendingUpload(gameId)` 協調未完成的上傳重送。套用完成後只刷新遊戲快取，結果頁清楚引導使用者回遊戲頁執行既有「掃描存檔 → 比對進度」首次連結流程；若本機為空目標則提醒選擇採用遠端，避免清空遠端。
 - **部分失敗與不重刪回滾**：套用階段分成 `create_game`、`list_targets`、`create_target`、`update_rules`、`bind_target`。每個目標獨立歸類為：
