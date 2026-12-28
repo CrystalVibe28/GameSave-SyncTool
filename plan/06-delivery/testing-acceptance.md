@@ -143,7 +143,7 @@
 - GitHub 發行與演練：推送 `v*` tag 觸發 `release.yml` 時，須待 `version` 與 `ci`、`desktop`、`android`、`server`、`cli` 全數成功後，才由 `publish` job 建立正式 Release，附上 `*-setup.exe`（無 Authenticode）、`savehub-android-debug.apk`、`savehub-cli-linux-amd64.tar.gz` 與 `savehub-api-linux-amd64`；任一 job 失敗不發布，也不產生 `.sig`／`latest.json` 或容器映像。手動 `workflow_dispatch` 觸發 `release.yml` 只產生 artifacts 與執行摘要說明，不發布 Release。
 - Forgejo 手動封裝與產物衛生：Forgejo `package.yml` 僅手動觸發，產物只留在 Forgejo 站內 artifact，不建立 tag 或公開 Release；所有管線產物均不含 `.env`、私鑰、keystore 或 token。
 - Windows NSIS 與選用簽章更新界線：GitHub `desktop.yml`／`release.yml` 在 `windows-latest` 建置未啟用 updater 的 NSIS；只有 Forgejo `package.yml` 或本機手動建置能啟用選用簽章更新，啟用時須產出安裝檔、`.sig` 與 `latest.json`，且版本、`https://` 下載網址與簽章彼此對應；未提供有效端點與公鑰時執行期 updater 維持停用。
-- Android debug 界線：GitHub 與 Forgejo 流程（含 GitHub Release 附件）均只產生 `assembleDebug` 的 debug 簽章 APK，僅供側載測試；不同次建置的 debug 簽章不同，升級前須先解除安裝（app 本機資料會一併清除），不包含 release keystore 簽章或商店上架。
+- Android debug 界線與安裝安全：GitHub 與 Forgejo 流程（含 GitHub Release 附件）均只產生 `assembleDebug` 的 debug 簽章 APK（`applicationId` 固定為 `io.savehub.android`），僅供側載測試，不包含 release keystore 簽章或商店上架。相同 debug 簽章且 `versionCode` 可相容升級時可直接覆蓋安裝，不需解除安裝；只有跨 runner／本機導致 debug keystore 不同或版本不相容時才無法直接覆蓋。解除安裝會清除 app 私有資料、設定、已持久化的 SAF 授權、未完成同步／還原紀錄與 app 內本機備份，任何需要移除舊版的驗收都必須先確認存檔已同步完成或另存至 app 私有目錄外，不得把卸載當成預設升級步驟。
 - 選用更新遇非 `https://`、本機或範例網域端點、無效公鑰，或任何 `dangerous*`／`allowDowngrades` 設定時保持停用；只在使用者主動檢查並確認後安裝，同步或還原進行中不安裝，轉址至非 `https://` 時中止。
 
 ## 跨端案例
