@@ -45,7 +45,7 @@ MVP 採使用者自選本地遊戲庫根目錄與同步目標。
 - 為遊戲選擇同步檔案與目錄。
 - 手動 scan；SAF 權限失效或任何檔案讀取失敗就中止，不得提交不完整的清單。
 - 手動 upload / download。
-- Room 保存 games、targets、jobs、snapshots。歷史快照只快取摘要供離線瀏覽，依伺服器與帳號隔離，登出時清除。
+- Room 保存 `Game`、`Target`、`Binding`、`UploadState`、`Backup`、`RestoreJob` 與歷史摘要快取（`CachedSnapshot`／`HistoryCacheMeta`），不另建 `sync_jobs` 佇列表。歷史快照只快取摘要供離線瀏覽，依伺服器與帳號隔離，登出時清除。
 - conflict 顯示時間、裝置、高亮最新版本。
 - 還原前備份，預設保留 5 份，可調為 1–50 份；釘選的備份不計入份數，也不自動清理。
 - 遊戲封存與解封：封存期間停止比對、上傳與補傳，也不可編輯備註、釘選或發布；仍可明確下載、還原到本機或匯出版本。
