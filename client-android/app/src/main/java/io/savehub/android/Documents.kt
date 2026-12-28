@@ -237,7 +237,10 @@ class Documents(private val resolver: ContentResolver, val root: Uri) {
   }
 
   // 逐層在已授權的綁定目錄內查詢，不從遠端路徑推導 documentId。
-  fun locate(location: Location, createMissing: Boolean = false, preflight: Boolean = false): Node? {
+  fun locate(
+    location: Location, createMissing: Boolean = false, preflight: Boolean = false,
+    beforeCreateFile: () -> Unit = {}
+  ): Node? {
     var node = resolve(location.rootPath)
     check(node.id == location.rootId && node.directory == (location.path != ".")) { "同步目標已更換" }
     if (!node.directory) return node
@@ -250,7 +253,10 @@ class Documents(private val resolver: ContentResolver, val root: Uri) {
       check(!createMissing || directory || matches.isEmpty()) { "「${location.display}」已被其他程式建立" }
       val found = when {
         matches.isNotEmpty() -> matches.singleOrNull()
-        createMissing -> create(node, name, directory, location.originalMime)
+        createMissing -> {
+          if (!directory) beforeCreateFile()
+          create(node, name, directory, location.originalMime)
+        }
         else -> {
           if (preflight) node.requireFlag(Document.FLAG_DIR_SUPPORTS_CREATE)
           return null
@@ -273,11 +279,22 @@ class Documents(private val resolver: ContentResolver, val root: Uri) {
 
   fun content(node: Node?): Blob? = node?.let { this.open(it.id).use { input -> input.digest() } }
 
-  fun replace(location: Location, node: Node?, blob: Blob?, directory: File) {
+  fun replace(change: Change, directory: File, beforeWrite: () -> Unit) {
+    val location = change.location
+    val blob = change.new
+    // 暫存驗證可能耗時。最後再查實際路徑和內容，通過後才把這一檔記為已開始寫入。
+    fun verifiedOriginal(): Node? {
+      val current = locate(location)
+      check(current?.id == change.oldId && content(current) == change.old) {
+        "「${location.display}」已變更，停止套用"
+      }
+      return current
+    }
     if (blob == null) {
-      if (node == null) return
+      val node = verifiedOriginal() ?: return
       check(location.path != "." && !node.directory)
       node.requireFlag(Document.FLAG_SUPPORTS_DELETE)
+      beforeWrite()
       val deleted = try {
         DocumentsContract.deleteDocument(resolver, uri(node.id))
       } catch (e: SecurityException) {
@@ -292,9 +309,11 @@ class Documents(private val resolver: ContentResolver, val root: Uri) {
     }
     val source = File(directory, blob.hash)
     check(blob.matches(source)) { "暫存或備份檔案已損毀" }
-    val target = node ?: checkNotNull(locate(location, createMissing = true))
+    val node = verifiedOriginal()
+    val target = node ?: checkNotNull(locate(location, createMissing = true, beforeCreateFile = beforeWrite))
     check(!target.directory && !target.virtual)
     target.requireFlag(Document.FLAG_SUPPORTS_WRITE)
+    if (node != null) beforeWrite()
     try {
       source.inputStream().use { input ->
         checkNotNull(resolver.openOutputStream(uri(target.id), "wt")) { "無法寫入「${location.display}」" }.use { output ->

@@ -135,13 +135,10 @@ class Backups(private val library: Library, private val documents: Documents, pr
     dao.begin(RestoreJob(gameId = gameId, backupId = backup.id, root = documents.root.toString(), digest = backup.digest))
     try {
       for ((index, change) in plan.changes.withIndex()) {
-        val current = documents.locate(change.location)
-        check(current?.id == change.oldId && documents.content(current) == change.old) {
-          "「${change.location.display}」已變更，停止套用"
-        }
         // writing 的正值代表套用中，負值代表回復中，0 代表已驗證。
-        check(dao.progress(backup.id, index + 1, index + 1) == 1)
-        documents.replace(change.location, current, change.new, stage)
+        documents.replace(change, stage) {
+          check(dao.progress(backup.id, index + 1, index + 1) == 1)
+        }
         check(dao.progress(backup.id, index + 1, 0) == 1)
       }
       verifyResult(plan)
@@ -200,8 +197,10 @@ class Backups(private val library: Library, private val documents: Documents, pr
           matchesOldPrefix = { actual != null && partial(actual, change.old, dir) }
         )
         if (recoverable) {
-          check(dao.progress(job.backupId, index + 1, -(index + 1)) == 1)
-          documents.replace(change.location, current, change.old, dir)
+          val rollback = Change(change.location, actual, change.old, current?.id)
+          documents.replace(rollback, dir) {
+            check(dao.progress(job.backupId, index + 1, -(index + 1)) == 1)
+          }
         } else if (keepUnknown) {
           preserved++
         } else {

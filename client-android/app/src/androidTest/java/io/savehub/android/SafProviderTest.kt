@@ -12,6 +12,7 @@ import org.junit.Assert.fail
 import org.junit.Before
 import org.junit.Test
 import org.junit.runner.RunWith
+import java.io.File
 
 @RunWith(AndroidJUnit4::class)
 class SafProviderTest {
@@ -88,6 +89,44 @@ class SafProviderTest {
   fun caseCollisionStopsScan() {
     FakeDocumentsProvider.tree.add("root/saves", "Slot1.sav", false, bytes = "dup".toByteArray())
     assertScanStops("大小寫")
+  }
+
+  @Test
+  fun sameSizeSameTimeWriteStopsReplacement() = changedAfterCheck("2222")
+
+  @Test
+  fun sameSizeSameTimeWriteStopsDeletion() = changedAfterCheck(null)
+
+  private fun changedAfterCheck(replacement: String?) {
+    val tree = FakeDocumentsProvider.tree
+    val documents = Documents(app.contentResolver, treeUri)
+    val location = Location("saves", "root/saves", "slot1.sav")
+    val id = "root/saves/slot1.sav"
+    tree.write(id, "1111".toByteArray())
+    val original = checkNotNull(documents.locate(location))
+    val old = checkNotNull(documents.content(original))
+    val stage = File(app.cacheDir, "saf-replace-test")
+    check(stage.mkdirs() || stage.isDirectory)
+    try {
+      val new = replacement?.let {
+        val blob = Blob(it.sha256(), it.toByteArray().size.toLong())
+        File(stage, blob.hash).writeText(it)
+        blob
+      }
+      tree.write(id, "3333".toByteArray())
+      assertEquals(original, documents.locate(location))
+      try {
+        documents.replace(Change(location, old, new, original.id), stage) {
+          fail("檢查失敗的檔案不應登記為寫入中")
+        }
+        fail("同大小、同修改時間的新進度不可被取代或刪除")
+      } catch (e: IllegalStateException) {
+        assertTrue(e.message.orEmpty().contains("已變更"))
+      }
+      assertEquals("3333", tree.read(id).toString(Charsets.UTF_8))
+    } finally {
+      stage.deleteRecursively()
+    }
   }
 
   @Test
