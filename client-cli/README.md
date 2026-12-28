@@ -42,6 +42,7 @@ savehub logout
 # 遊戲與同步目標
 savehub game add "Hollow Knight"
 savehub game list [--deleted]
+savehub game rename "Hollow Knight" "空洞騎士"   # 只改名稱，不啟動同步
 savehub game archive "Hollow Knight"        # 全裝置停止同步並變成唯讀
 savehub game unarchive "Hollow Knight"
 savehub game options "Hollow Knight" --auto-sync true --backup-keep 5
@@ -55,8 +56,9 @@ savehub target rules "Hollow Knight" save --exclude "**/*.tmp" --exclude "logs/*
 savehub catalog status
 savehub catalog search "Witcher" [--offline]
 savehub catalog detect [--game-root ~/Games/MyGame] [--library-root /mnt/games] [--no-proton]
-savehub catalog suggest the-witcher-3 --profile linux-proton --anchor ~/.local/share/Steam/steamapps/compatdata/292030/pfx/drive_c/users/steamuser/Documents/The\ Witcher\ 3
-savehub catalog apply rpg-maker-mv --profile linux-native --anchor ~/Games/MyGame --confirm --apply
+savehub catalog suggest the-witcher-3 --profile linux-proton --anchor ~/.local/share/Steam/steamapps/compatdata/292030/pfx/drive_c/users/steamuser/Documents/The\ Witcher\ 3/gamesaves
+savehub catalog apply rpg-maker-mv --profile local-game-dir --anchor ~/Games/MyGame --confirm
+savehub catalog apply rpg-maker-mv --profile local-game-dir --anchor ~/Games/MyGame --confirm --apply --plan-token <TOKEN>
 savehub catalog submit --file ./my-rule.json          # 只預覽
 savehub catalog submit --file ./my-rule.json --confirm
 savehub catalog submissions [--status pending]
@@ -66,7 +68,7 @@ savehub catalog submission <SUBMISSION_ID>
 savehub upload ["Hollow Knight"] [--from-held] [--choose local] [--confirm-empty-token <TOKEN>] [--keep-interrupted]
 savehub pull ["Hollow Knight"] [--use-remote] [--choose remote] [--restore-interrupted]
 savehub sync ["Hollow Knight" | --all] [--choose local|remote] [--recover-remote] [--confirm-empty-token <TOKEN>] [--start-token <TOKEN>] [--interrupted keep|restore]
-savehub history "Hollow Knight" [--page 1] [--all]
+savehub history "Hollow Knight" [--status completed|conflicted|trashed] [--page 1] [--all]
 savehub backup list "Hollow Knight"
 savehub backup pin <BACKUP_ID> [--unpin]
 savehub restore "Hollow Knight" --snapshot <SNAPSHOT_ID> [--dry-run] [--publish]
