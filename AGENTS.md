@@ -17,6 +17,35 @@
 - 需要建立新分支時，分支名稱使用 `<type>/<short-summary>`，例如 `feat/server-auth` 或 `fix/sync-conflict`。
 - 建立新分支後，需在 `AGENTS.md` 簡短記錄該分支的用途。
 
+## 倉庫與推送
+
+- Forgejo（remote `origin`）是主倉庫，GitHub（remote `github`，公開）是鏡像站；兩邊的 `master` 與 tag 必須一致。
+- 使用者要求推送時，先推 Forgejo 再推 GitHub：`git push origin master && git push github master`。工作分支只在需要時推到 Forgejo，不推到 GitHub。
+- 不在 GitHub 上直接改檔或合併，也不對任一邊的 `master` force push；GitHub 出現主倉庫沒有的 commit 時，先停下來回報。
+- 推到 GitHub 等於公開。推送前以 `git log github/master..master` 確認內容，其他工作階段合併進 `master` 的 commit 也會一起公開；不可含 secret、內部主機名稱或除錯輸出。
+
+## CI 與 workflow
+
+- Forgejo 沒有 runner，不能跑 workflow；所有 CI、編譯與 Release 都由 GitHub Actions（`.github/workflows/`）負責，新增或修改 workflow 只改這裡。
+- `.forgejo/workflows/` 只是未驗證的備用設定。`.forgejo/scripts/` 仍被 GitHub workflow 使用，不可刪除。
+- `ci.yml`：推送 `master` 或 PR 時執行，只改 `docs/`、`plan/` 或 Markdown 時略過。`desktop.yml` 與 `android.yml`：改到對應目錄時才執行。`release.yml`：推送 `v*` tag 時執行。四者都可手動觸發。
+- 推送後以 `gh run list` 確認結果；失敗時先看 log 分辨程式問題或下載等環境問題，後者用 `gh run rerun <run-id> --failed` 重跑。未在 GitHub 跑過的 job 不可寫成已通過。
+- 細節見 `docs/ci.md`。
+
+## 版本號與 Release
+
+- 所有元件共用單一版本號（SemVer），以根目錄 `VERSION` 為準，不含 `v`；git tag 為 `v` 加上版本號，例如 `v0.0.1`。
+- 只在使用者要求發行時才改版本號或打 tag。改版本時須同步 `docs/release.md`「版本」表列的所有檔案與兩份 `Cargo.lock`，並遞增 Android `versionCode`，再執行 `node .forgejo/scripts/check-version.mjs` 核對。
+- 發布步驟：
+  1. 更新版本號，合併回 `master` 並推送到兩邊，等 GitHub CI 通過。
+  2. 執行 `gh workflow run release.yml --ref master` 演練；只建置，不發布。
+  3. 在演練通過的 commit 建立 annotated tag：`git tag -a vX.Y.Z <commit> -m 'SaveHub vX.Y.Z'`。
+  4. 推送 tag：`git push origin vX.Y.Z && git push github vX.Y.Z`。GitHub 收到後自動測試、編譯並建立 Release。
+  5. 以 `gh release view vX.Y.Z` 確認附檔與說明。
+- 不手動建立 Release 或上傳附檔。任一 job 失敗就不會發布；環境問題重跑即可，程式問題則修正後改用新的版本號，不移動或重用已推送的 tag。
+- 發行說明由上一個 tag 之後的 `feat`、`fix`、`perf` commit 標題自動產生，因此這些標題要讓使用者看得懂。
+- 細節與各平台簽章限制見 `docs/release.md`。
+
 ## 專案架構
 
 - `api/`：OpenAPI 契約，server 與 client 共用。
