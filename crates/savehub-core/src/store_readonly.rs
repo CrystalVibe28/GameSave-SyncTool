@@ -172,7 +172,12 @@ fn sqlite_file_uri(path: &Path, immutable: bool) -> Result<String> {
         .to_str()
         .ok_or_else(|| Error::Invalid("資料庫路徑不是 UTF-8，無法組成 SQLite URI".into()))?;
     let normalized = sqlite_uri_path(text);
-    let mut uri = String::from("file:");
+    // Windows 絕對磁碟機路徑採 SQLite 文件的 file:///C:/...；Unix 維持 file:/...
+    let mut uri = if windows_drive_uri_path(&normalized) {
+        String::from("file://")
+    } else {
+        String::from("file:")
+    };
     for byte in normalized.as_bytes() {
         match byte {
             b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'.' | b'_' | b'~' | b'/' | b':' => {
@@ -203,6 +208,11 @@ fn sqlite_uri_path(path: &str) -> String {
     {
         path.to_string()
     }
+}
+
+fn windows_drive_uri_path(path: &str) -> bool {
+    let bytes = path.as_bytes();
+    cfg!(windows) && bytes.len() >= 3 && bytes[0] == b'/' && bytes[1].is_ascii_alphabetic() && bytes[2] == b':'
 }
 
 #[derive(Clone, Copy)]
@@ -728,7 +738,7 @@ mod tests {
     fn sqlite_uri_windows_drive_uses_file_slash_form() {
         assert_eq!(sqlite_uri_path(r"C:\data dir\client.db"), "/C:/data dir/client.db");
         let uri = sqlite_file_uri(Path::new(r"C:\data dir\client.db"), false).unwrap();
-        assert!(uri.starts_with("file:///C:/data%20dir/client.db?mode=ro"));
+        assert_eq!(uri, "file:///C:/data%20dir/client.db?mode=ro");
         assert!(!uri.contains('\\'));
     }
 }
