@@ -1,0 +1,418 @@
+//! 診斷用的 SQLite 唯讀檢視。不建立資料庫、不遷移、不寫入，並讀取 WAL 中已提交的內容。
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+use rusqlite::{Connection, OpenFlags, OptionalExtension};
+use serde::Deserialize;
+
+use crate::scanner::Kind;
+use crate::{Error, Result};
+
+/// 本機資料庫的唯讀檢查結果。
+#[derive(Clone, Debug)]
+pub enum ReadOnlyInspect {
+    /// 資料庫檔不存在。
+    Missing,
+    /// 檔案存在但無法以唯讀方式取得一致內容。
+    Unreadable,
+    Ready(ReadOnlySnapshot),
+}
+
+/// 去識別診斷所需的本機狀態。遊戲 ID 只供呼叫端排序，不可寫進診斷輸出。
+#[derive(Clone, Debug)]
+pub struct ReadOnlySnapshot {
+    /// `settings.token_store`；沒有該列時為 `None`。
+    pub token_store: Option<String>,
+    pub games: Vec<ReadOnlyGame>,
+    pub locations: Vec<BoundLocation>,
+}
+
+#[derive(Clone, Debug)]
+pub struct ReadOnlyGame {
+    pub id: String,
+    pub readable: bool,
+    pub auto_sync: Option<bool>,
+    pub backup_keep: Option<u32>,
+    pub config_version: Option<i64>,
+    pub has_base: bool,
+    pub restored_locally: bool,
+    pub awaiting_start: bool,
+    pub pending_upload: bool,
+    pub pending_publish: bool,
+    pub interrupted_replace: bool,
+    pub interrupted_paused: bool,
+    pub has_conflict: bool,
+    pub bound_targets: usize,
+    pub backups: usize,
+}
+
+#[derive(Clone, Debug)]
+pub struct BoundLocation {
+    pub path: PathBuf,
+    /// 無法從舊資料判斷類型時為 `None`，呼叫端應以較嚴的目錄規則保護。
+    pub kind: Option<Kind>,
+}
+
+#[derive(Deserialize)]
+struct TargetKind {
+    kind: Kind,
+}
+
+#[derive(Deserialize)]
+struct BackupTargets {
+    dir: PathBuf,
+    #[serde(default)]
+    kind: Option<Kind>,
+}
+
+/// 以 `SQLITE_OPEN_READ_ONLY` 檢查既有資料庫。路徑不存在回 [`ReadOnlyInspect::Missing`]。
+/// 拒絕符號連結。WAL / SHM sidecar 若存在會一併讀取，不會 checkpoint 或改 journal。
+pub fn inspect_readonly(db_path: &Path) -> Result<ReadOnlyInspect> {
+    match fs::symlink_metadata(db_path) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(ReadOnlyInspect::Missing),
+        Err(e) => return Err(Error::io(db_path)(e)),
+        Ok(meta) if meta.file_type().is_symlink() || !meta.is_file() => {
+            return Ok(ReadOnlyInspect::Unreadable);
+        }
+        Ok(_) => {}
+    }
+    // 唯讀連線仍須能讀 WAL sidecar；缺檔不算錯誤，由 SQLite 自行判斷。
+    let _wal = sidecar(db_path, "-wal");
+    let _shm = sidecar(db_path, "-shm");
+
+    let flags = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX;
+    let db = match Connection::open_with_flags(db_path, flags) {
+        Ok(db) => db,
+        Err(_) => return Ok(ReadOnlyInspect::Unreadable),
+    };
+    if db.busy_timeout(Duration::from_secs(5)).is_err() {
+        return Ok(ReadOnlyInspect::Unreadable);
+    }
+    if db.pragma_update(None, "query_only", true).is_err() {
+        return Ok(ReadOnlyInspect::Unreadable);
+    }
+    match load_snapshot(&db) {
+        Ok(snapshot) => Ok(ReadOnlyInspect::Ready(snapshot)),
+        Err(_) => Ok(ReadOnlyInspect::Unreadable),
+    }
+}
+
+fn sidecar(db_path: &Path, suffix: &str) -> PathBuf {
+    let mut raw = db_path.as_os_str().to_os_string();
+    raw.push(suffix);
+    PathBuf::from(raw)
+}
+
+fn load_snapshot(db: &Connection) -> Result<ReadOnlySnapshot> {
+    let token_store = if table_exists(db, "settings")? {
+        db.query_row(
+            "SELECT value FROM settings WHERE key = 'token_store'",
+            [],
+            |r| r.get::<_, String>(0),
+        )
+        .optional()?
+    } else {
+        None
+    };
+
+    let mut ids = BTreeSet::new();
+    if table_exists(db, "games")? {
+        collect_ids(db, "SELECT id FROM games", &mut ids)?;
+    }
+    if table_exists(db, "game_paths")? {
+        collect_ids(db, "SELECT DISTINCT game_id FROM game_paths", &mut ids)?;
+    }
+    if table_exists(db, "backups")? {
+        collect_ids(db, "SELECT DISTINCT game_id FROM backups", &mut ids)?;
+    }
+
+    let game_cols = table_columns(db, "games")?;
+    let mut path_counts: BTreeMap<String, usize> = BTreeMap::new();
+    let mut locations = Vec::new();
+    if table_exists(db, "game_paths")? {
+        let mut query = db.prepare("SELECT game_id, path, target FROM game_paths")?;
+        let rows = query.query_map([], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+            ))
+        })?;
+        for row in rows {
+            let (game_id, path, target) = row?;
+            *path_counts.entry(game_id).or_default() += 1;
+            let kind = serde_json::from_str::<TargetKind>(&target).ok().map(|t| t.kind);
+            locations.push(BoundLocation {
+                path: path.into(),
+                kind,
+            });
+        }
+    }
+
+    let mut backup_counts: BTreeMap<String, usize> = BTreeMap::new();
+    if table_exists(db, "backups")? {
+        let cols = table_columns(db, "backups")?;
+        let mut query = db.prepare("SELECT game_id, targets FROM backups")?;
+        let rows = query.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?;
+        for row in rows {
+            let (game_id, targets) = row?;
+            *backup_counts.entry(game_id).or_default() += 1;
+            if cols.contains("targets")
+                && let Ok(items) = serde_json::from_str::<Vec<BackupTargets>>(&targets)
+            {
+                for item in items {
+                    locations.push(BoundLocation {
+                        path: item.dir,
+                        kind: item.kind.or(Some(Kind::Directory)),
+                    });
+                }
+            }
+        }
+    }
+
+    let mut games = Vec::new();
+    for id in ids {
+        games.push(read_game(
+            db,
+            &id,
+            &game_cols,
+            path_counts.get(&id).copied().unwrap_or(0),
+            backup_counts.get(&id).copied().unwrap_or(0),
+        ));
+    }
+    Ok(ReadOnlySnapshot {
+        token_store,
+        games,
+        locations,
+    })
+}
+
+fn read_game(
+    db: &Connection,
+    id: &str,
+    cols: &BTreeSet<String>,
+    bound_targets: usize,
+    backups: usize,
+) -> ReadOnlyGame {
+    let mut game = ReadOnlyGame {
+        id: id.to_string(),
+        readable: false,
+        auto_sync: None,
+        backup_keep: None,
+        config_version: None,
+        has_base: false,
+        restored_locally: false,
+        awaiting_start: false,
+        pending_upload: false,
+        pending_publish: false,
+        interrupted_replace: false,
+        interrupted_paused: false,
+        has_conflict: false,
+        bound_targets,
+        backups,
+    };
+    if cols.is_empty() {
+        game.readable = bound_targets > 0 || backups > 0;
+        return game;
+    }
+    let sql = format!(
+        "SELECT {} FROM games WHERE id = ?",
+        [
+            col_or_null(cols, "auto_sync"),
+            col_or_null(cols, "backup_keep"),
+            col_or_null(cols, "base_id"),
+            col_or_null(cols, "held"),
+            col_or_null(cols, "conflict_id"),
+            col_or_null(cols, "pending"),
+            col_or_null(cols, "journal"),
+            col_or_null(cols, "config_version"),
+            col_or_null(cols, "publishing"),
+            col_or_null(cols, "awaiting_start"),
+        ]
+        .join(", ")
+    );
+    let row = db.query_row(&sql, [id], |r| {
+        Ok((
+            r.get::<_, Option<i64>>(0)?,
+            r.get::<_, Option<i64>>(1)?,
+            r.get::<_, Option<String>>(2)?,
+            r.get::<_, Option<String>>(3)?,
+            r.get::<_, Option<String>>(4)?,
+            r.get::<_, Option<String>>(5)?,
+            r.get::<_, Option<String>>(6)?,
+            r.get::<_, Option<i64>>(7)?,
+            r.get::<_, Option<String>>(8)?,
+            r.get::<_, Option<i64>>(9)?,
+        ))
+    });
+    let Ok(row) = row else {
+        return game;
+    };
+    game.readable = true;
+    game.auto_sync = row.0.map(|v| v != 0);
+    game.backup_keep = row.1.map(|v| v as u32);
+    game.has_base = row.2.is_some();
+    game.restored_locally = row.3.is_some();
+    game.has_conflict = row.4.is_some();
+    game.pending_upload = row.5.is_some();
+    if let Some(journal) = row.6.as_deref() {
+        match journal_flags(journal) {
+            Some((replace, paused)) => {
+                game.interrupted_replace = replace;
+                game.interrupted_paused = paused;
+            }
+            None => game.readable = false,
+        }
+    }
+    game.config_version = row.7;
+    game.pending_publish = row.8.is_some();
+    game.awaiting_start = row.9.unwrap_or(0) != 0;
+    game
+}
+
+fn journal_flags(text: &str) -> Option<(bool, bool)> {
+    let value: serde_json::Value = serde_json::from_str(text).ok()?;
+    let replace = value
+        .get("targets")
+        .and_then(|t| t.as_array())
+        .is_some_and(|t| !t.is_empty());
+    let paused = value.get("paused").is_some_and(|p| !p.is_null());
+    Some((replace, paused))
+}
+
+fn col_or_null(cols: &BTreeSet<String>, name: &str) -> String {
+    if cols.contains(name) {
+        name.to_string()
+    } else {
+        "NULL".into()
+    }
+}
+
+fn table_exists(db: &Connection, name: &str) -> Result<bool> {
+    let found: Option<i64> = db
+        .query_row(
+            "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?",
+            [name],
+            |r| r.get(0),
+        )
+        .optional()?;
+    Ok(found.is_some())
+}
+
+fn table_columns(db: &Connection, table: &str) -> Result<BTreeSet<String>> {
+    if !table_exists(db, table)? {
+        return Ok(BTreeSet::new());
+    }
+    let mut query = db.prepare(&format!("PRAGMA table_info({table})"))?;
+    let rows = query.query_map([], |r| r.get::<_, String>(1))?;
+    Ok(rows.collect::<rusqlite::Result<_>>()?)
+}
+
+fn collect_ids(db: &Connection, sql: &str, ids: &mut BTreeSet<String>) -> Result<()> {
+    let mut query = db.prepare(sql)?;
+    let rows = query.query_map([], |r| r.get::<_, String>(0))?;
+    for id in rows {
+        ids.insert(id?);
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::store::Store;
+
+    #[test]
+    fn missing_database_is_reported_without_creating_files() {
+        let temp = tempfile::tempdir().unwrap();
+        let db = temp.path().join("client.db");
+        assert!(matches!(inspect_readonly(&db).unwrap(), ReadOnlyInspect::Missing));
+        assert!(!db.exists());
+        assert!(!temp.path().join("client.db-wal").exists());
+    }
+
+    #[test]
+    fn readonly_inspect_unions_games_paths_and_backups_without_insert() {
+        let temp = tempfile::tempdir().unwrap();
+        let db_path = temp.path().join("client.db");
+        let store = Store::open(&db_path).unwrap();
+        store
+            .set_path(
+                "bound-game",
+                "t1",
+                "/saves/bound",
+                r#"{"id":"t1","key":"save","kind":"directory","includePatterns":[],"excludePatterns":[],"bindings":[]}"#,
+            )
+            .unwrap();
+        store.game("state-only").unwrap();
+        store.set_awaiting_start("state-only", true).unwrap();
+        drop(store);
+
+        let before = fs::read(&db_path).unwrap();
+        let ReadOnlyInspect::Ready(snapshot) = inspect_readonly(&db_path).unwrap() else {
+            panic!("應能唯讀開啟");
+        };
+        let ids: Vec<_> = snapshot.games.iter().map(|g| g.id.as_str()).collect();
+        assert!(ids.contains(&"bound-game"));
+        assert!(ids.contains(&"state-only"));
+        let state = snapshot.games.iter().find(|g| g.id == "state-only").unwrap();
+        assert_eq!(state.bound_targets, 0);
+        assert!(state.awaiting_start);
+        assert_eq!(fs::read(&db_path).unwrap(), before);
+    }
+
+    #[test]
+    fn old_schema_is_read_without_alter_table() {
+        let temp = tempfile::tempdir().unwrap();
+        let db_path = temp.path().join("client.db");
+        {
+            let db = Connection::open(&db_path).unwrap();
+            db.execute_batch(
+                "CREATE TABLE settings (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+                 CREATE TABLE games (
+                   id TEXT PRIMARY KEY,
+                   auto_sync INTEGER NOT NULL DEFAULT 1,
+                   backup_keep INTEGER NOT NULL DEFAULT 5,
+                   base_id TEXT,
+                   held TEXT,
+                   conflict_id TEXT,
+                   pending TEXT,
+                   journal TEXT
+                 );
+                 CREATE TABLE game_paths (
+                   target_id TEXT PRIMARY KEY,
+                   game_id TEXT NOT NULL,
+                   path TEXT NOT NULL,
+                   target TEXT NOT NULL,
+                   base TEXT
+                 );
+                 INSERT INTO games (id, base_id) VALUES ('old-game', 'snap');
+                 INSERT INTO settings VALUES ('token_store', 'file');",
+            )
+            .unwrap();
+        }
+        let cols_before = column_names(&db_path);
+        let ReadOnlyInspect::Ready(snapshot) = inspect_readonly(&db_path).unwrap() else {
+            panic!("舊庫應可唯讀");
+        };
+        assert_eq!(snapshot.token_store.as_deref(), Some("file"));
+        assert_eq!(snapshot.games.len(), 1);
+        assert!(snapshot.games[0].has_base);
+        assert!(!snapshot.games[0].awaiting_start);
+        assert_eq!(column_names(&db_path), cols_before);
+        assert!(!cols_before.iter().any(|c| c == "awaiting_start"));
+    }
+
+    fn column_names(db_path: &Path) -> Vec<String> {
+        let db = Connection::open_with_flags(db_path, OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();
+        let mut query = db.prepare("PRAGMA table_info(games)").unwrap();
+        query
+            .query_map([], |r| r.get::<_, String>(1))
+            .unwrap()
+            .map(|c| c.unwrap())
+            .collect()
+    }
+}
