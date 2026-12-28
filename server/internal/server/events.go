@@ -227,11 +227,14 @@ func (s *Server) events(w http.ResponseWriter, r *request) error {
 	defer cancel(nil)
 	go func() {
 		// 持續讀取才會處理 pong 與 close。不用 CloseRead：它收到資料訊息時會等待自己 15 秒（coder/websocket#607）
-		_, _, err := c.Read(ctx)
-		if err == nil {
-			err = closeUnexpectedData
+		for {
+			if _, _, err := c.Read(ctx); err != nil {
+				cancel(err)
+				return
+			}
+			// 不可取消 ctx 或停止讀取：進行中的寫入會中斷連線、ping 會等不到 pong，都送不出 close code
+			sub.kick(closeUnexpectedData)
 		}
-		cancel(err)
 	}()
 	err = s.serveEvents(ctx, c, sub, token)
 	var reason websocket.CloseError
