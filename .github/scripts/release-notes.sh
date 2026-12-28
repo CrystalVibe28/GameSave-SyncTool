@@ -18,7 +18,7 @@ cat <<'EOF'
 | 檔案 | 平台 |
 | --- | --- |
 | `SaveHub_*_x64-setup.exe` | Windows x64 安裝檔（未做程式碼簽章，SmartScreen 可能警告） |
-| `savehub-android-debug.apk` | Android 8.0 以上（debug 簽章，每次發行的簽章不同，升級前須先解除安裝，app 本機資料會一併清除） |
+| `savehub-android-debug.apk` | Android 8.0 以上（debug 簽章；簽章與版本相容時可直接覆蓋升級，不相容時請先將重要資料與備份另存至 App 私有目錄外再考慮卸載；卸載可能永久遺失 App 私有資料、設定與 SAF 授權） |
 | `savehub-cli-linux-amd64.tar.gz` | Linux x86_64 的 `savehub`、`savehubd` 與 systemd user unit |
 | `savehub-api-linux-amd64` | Linux x86_64 server 執行檔；一般部署請用 Docker Compose |
 
