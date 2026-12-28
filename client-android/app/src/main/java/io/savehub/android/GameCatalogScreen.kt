@@ -576,7 +576,8 @@ private fun CatalogDetailPage(
     val selectedUninspected = plan.items.any { item ->
       item.selected && !item.duplicate && inspection[item.key] == null
     }
-    val remoteReady = gameChoice !is CatalogGameChoice.ExistingGame || remoteTargetsLoadedFor == gameChoice.gameId
+    val currentChoice = gameChoice
+    val remoteReady = currentChoice !is CatalogGameChoice.ExistingGame || remoteTargetsLoadedFor == currentChoice.gameId
     val confirmReady = plan.canConfirm && anchorProvided && !inspecting && remoteReady &&
       completedSignature == signature && !selectedUninspected
 
