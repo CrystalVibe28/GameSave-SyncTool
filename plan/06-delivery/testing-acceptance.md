@@ -136,11 +136,14 @@
 
 ## 封裝與發行驗收
 
-下列項目須在對應平台主機或 runner 驗證，撰寫時未執行，也未對外發布。
+下列項目須在對應 CI runner 或本機主機驗證；撰寫本文未執行任何 CI 或本機建置，也不聲稱已在 runner 實測、建立 tag 或發布 Release。
 
-- 所有元件版本與 `VERSION` 一致；Linux 封裝內容沿用「Linux Daemon Tests」首項，產物檔名與文件記載一致。
-- 手動封裝 workflow 只產出站內 artifact，不自動建立 tag、公開 Release 或推送映像；產物不含 `.env`、私鑰、keystore 或 token。
-- Windows NSIS 在 Windows 主機或 runner 實際建置成功；預設建置不產生 updater 產物且執行期 updater 停用；啟用選用簽章更新時產出安裝檔、`.sig` 與 `latest.json`，版本、`https://` 下載網址與簽章彼此對應。
+- 所有元件版本與 `VERSION` 一致；推送 `v*` tag 與 `VERSION` 不符時 GitHub `release.yml` 的 `version` job 失敗且不發布。Linux 封裝內容沿用「Linux Daemon Tests」首項（含 `savehub`、`savehubd` 與 `savehubd.service`）。
+- GitHub PR 與推送 `master`：觸發 `ci.yml`（含版本核對與 E2E）及符合路徑過濾的 `desktop.yml`／`android.yml`；只產生測試結果與 GitHub Actions artifacts（NSIS、debug APK），不建立 tag、不建立 GitHub Release、不推送容器映像。
+- GitHub 發行與演練：推送 `v*` tag 觸發 `release.yml` 時，須待 `version` 與 `ci`、`desktop`、`android`、`server`、`cli` 全數成功後，才由 `publish` job 建立正式 Release，附上 `*-setup.exe`（無 Authenticode）、`savehub-android-debug.apk`、`savehub-cli-linux-amd64.tar.gz` 與 `savehub-api-linux-amd64`；任一 job 失敗不發布，也不產生 `.sig`／`latest.json` 或容器映像。手動 `workflow_dispatch` 觸發 `release.yml` 只產生 artifacts 與執行摘要說明，不發布 Release。
+- Forgejo 手動封裝與產物衛生：Forgejo `package.yml` 僅手動觸發，產物只留在 Forgejo 站內 artifact，不建立 tag 或公開 Release；所有管線產物均不含 `.env`、私鑰、keystore 或 token。
+- Windows NSIS 與選用簽章更新界線：GitHub `desktop.yml`／`release.yml` 在 `windows-latest` 建置未啟用 updater 的 NSIS；只有 Forgejo `package.yml` 或本機手動建置能啟用選用簽章更新，啟用時須產出安裝檔、`.sig` 與 `latest.json`，且版本、`https://` 下載網址與簽章彼此對應；未提供有效端點與公鑰時執行期 updater 維持停用。
+- Android debug 界線：GitHub 與 Forgejo 流程（含 GitHub Release 附件）均只產生 `assembleDebug` 的 debug 簽章 APK，僅供側載測試；不同次建置的 debug 簽章不同，升級前須先解除安裝（app 本機資料會一併清除），不包含 release keystore 簽章或商店上架。
 - 選用更新遇非 `https://`、本機或範例網域端點、無效公鑰，或任何 `dangerous*`／`allowDowngrades` 設定時保持停用；只在使用者主動檢查並確認後安裝，同步或還原進行中不安裝，轉址至非 `https://` 時中止。
 
 ## 跨端案例
