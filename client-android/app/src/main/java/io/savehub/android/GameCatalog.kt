@@ -525,7 +525,7 @@ private fun isSavehubExcludeAsciiCase(pattern: String): Boolean {
 
 /**
  * 與 Rust confirmation.rs 的 with_savehub_exclude 一致：
- * 保留原有排除規則順序；若沒有不分 ASCII 大小寫同值的 .savehub/** 則在結尾補上。
+ * 保留原有排除規則順序；若沒有不分 ASCII 大小寫同值的 `.savehub` 目錄排除規則則在結尾補上。
  * 只在套用為同步目標時補齊，不改變 Catalog JSON 本身的 excludePatterns 格式。
  */
 fun withSavehubExclude(excludePatterns: List<String>): List<String> {

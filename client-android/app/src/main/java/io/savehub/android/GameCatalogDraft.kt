@@ -92,7 +92,7 @@ data class CatalogGameDraft(
       }
     ).normalized()
 
-    val errors = extraErrors + validateCatalogGame(game)
+    val errors = (extraErrors + validateCatalogGame(game)).toMutableList()
     val json = game.toJson().toString()
     val size = json.toByteArray(Charsets.UTF_8).size
     if (size > MAX_CATALOG_SUBMISSION_BYTES) {

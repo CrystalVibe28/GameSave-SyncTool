@@ -1,6 +1,7 @@
 name: release
 
-# 推送 v* tag 時測試、建置並發布 Release；手動觸發只演練到產出 artifact 與說明，不發布
+# 推送 v* tag 時測試、建置並發布 Release，任一 job 失敗就不發布
+# 手動觸發只演練到產出 artifact 與發行說明，不發布
 on:
   push:
     tags: ["v*"]

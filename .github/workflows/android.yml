@@ -24,6 +24,7 @@ jobs:
         with:
           distribution: temurin
           java-version: 17
+          cache: gradle
       # 沒有模擬器，裝置測試只組裝、不執行
       - run: ./gradlew assembleDebug testDebugUnitTest assembleDebugAndroidTest --no-daemon
       - run: cp app/build/outputs/apk/debug/app-debug.apk savehub-android-debug.apk
