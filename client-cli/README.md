@@ -114,11 +114,11 @@ savehub watch ["Hollow Knight"...] [--interval 5] [--debounce 10] [--poll 60] [-
 
 ## 診斷匯出
 
-`savehub diagnostics` 只讀本機狀態，整理去識別報告。第一次執行只把全部內容印出，不建立檔案。確認後須同時加上 `--output <檔案.json> --confirm` 才會寫入。`--yes` 不會代替這次同意。未登入、離線或舊資料目錄仍可匯出；過程不連線、不同步、不上傳。
+`savehub diagnostics` 以唯讀方式整理去識別報告。第一次執行只把全部內容印出，不建立檔案、不建立資料目錄、不遷移舊資料庫，也不讀取金鑰圈或 token 檔。確認後須同時加上 `--output <檔案.json> --confirm` 才會寫入。`--confirm=false` 這類帶值寫法會被拒絕。`--yes` 不會代替這次同意。未登入、離線或舊資料目錄仍可匯出；過程不連線、不同步、不上傳。唯讀預覽不必停止 `savehubd`。
 
-報告只含白名單欄位：`schema`、`version`、`platform`、`arch`、`loggedIn`、`tokenStore`、遊戲與綁定／備份統計，以及每款遊戲的序號、本機狀態、自動同步、保留份數、設定版本與是否有 base／衝突／Held／等待首次同步／待完成上傳或發布／中斷替換。遊戲以排序後的清單序號表示。不含帳號、裝置、遊戲名稱、任何識別碼、伺服器網址、絕對路徑、原始錯誤、權杖或存檔內容。
+報告只含白名單欄位：`schema`、`version`、`platform`、`arch`、`loginState`（固定 `unknown`，因為不存取憑證）、`tokenStore`（`unset`／`secretService`／`file`／`unknown`）、`dbState`（`missing`／`unreadable`／`ready`）、遊戲與綁定／備份統計，以及每款遊戲的序號、本機狀態、自動同步、保留份數、設定版本與是否有 base／衝突／Held／等待首次同步／待完成上傳或發布／中斷替換。遊戲清單合併 `games`、`game_paths` 與 `backups`，以排序後的序號表示。不含帳號、裝置、遊戲名稱、任何識別碼、伺服器網址、絕對路徑、原始錯誤、權杖或存檔內容。CLI 沒有跨行程保存的 `lastError`，也不包含 `savehubd` 執行期記憶體狀態。
 
-寫檔時絕不覆寫既有檔案，拒絕目的地或所在目錄為符號連結，也不寫進已綁定的存檔位置。先寫入同目錄暫存檔並以不覆寫方式完成，失敗不留下半成品；新檔權限為 `0600`。`--json` 時預覽與寫入結果都包在 `written` 與 `diagnostics`。`savehubd` 執行期間須先停止，因為本命令需要獨占資料目錄。
+寫檔時絕不覆寫既有檔案，拒絕目的地或任一祖先為符號連結，也不寫進資料目錄、`client.db` 與其 WAL／SHM、鎖定檔、token 檔或已綁定的存檔位置。單檔目標只阻擋同一個檔案。若無法讀取資料庫而掌握不了綁定位置，會拒絕寫入。先寫入同目錄暫存檔並以不覆寫方式完成；檔案系統若不支援安全的不覆寫操作則明確失敗。失敗不留下半成品；新檔權限為 `0600`。`--json` 時預覽與寫入結果都包在 `written` 與 `diagnostics`；指定 `--output` 但未 `--confirm` 時仍只輸出一份含 `exitCode` 的 JSON。
 
 ## JSON 輸出
 
