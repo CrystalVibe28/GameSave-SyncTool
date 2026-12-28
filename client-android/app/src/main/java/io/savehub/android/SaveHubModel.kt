@@ -173,6 +173,22 @@ class SaveHubModel(application: Application) : AndroidViewModel(application) {
         try {
           followEvents({ withContext(Dispatchers.IO) { operations.withLock { api.events() } } }, ::reread)
         } catch (e: ApiError) {
+          // 忙碌中的 401 可能只是換發競態；等目前操作結束後再確認，避免前景重讀永久停擺。
+          if (e.status == 401 && screen.busy != null) {
+            while (screen.busy != null) delay(500)
+            try {
+              reread()
+              if (followed == account && foreground) {
+                followEvents({ withContext(Dispatchers.IO) { operations.withLock { api.events() } } }, ::reread)
+              }
+              return@launch
+            } catch (retry: ApiError) {
+              if (screen.busy == null) {
+                screen = screen.copy(message = explain(retry), sessionExpired = isSessionExpiredError(retry))
+              }
+              return@launch
+            }
+          }
           if (screen.busy == null) screen = screen.copy(message = explain(e), sessionExpired = isSessionExpiredError(e))
         }
       }
@@ -185,7 +201,12 @@ class SaveHubModel(application: Application) : AndroidViewModel(application) {
       while (screen.busy != null) delay(500)
       background = schedule.state()
       val before = screen
-      val updated = withContext(Dispatchers.IO) { operations.withLock { fetch(before) } } ?: return
+      val updated = try {
+        withContext(Dispatchers.IO) { operations.withLock { fetch(before) } } ?: return
+      } catch (e: ApiError) {
+        if (e.status == 401 && screen.busy != null) continue
+        throw e
+      }
       // 期間若有操作或切換畫面就捨棄結果重來，避免舊資料蓋過新畫面。
       if (screen === before) {
         screen = updated
