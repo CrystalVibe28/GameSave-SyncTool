@@ -157,6 +157,32 @@ class OfflineBackupTest {
   }
 
   @Test
+  fun missingIndexNeverAuthorizesReplacingAnExistingDirectory() {
+    val bytes = export(mapOf("a.sav" to "one"))
+    import(bytes) { library, offline, staged ->
+      val backup = staged.items.single().backup
+      val dir = offline.directory(backup.gameId, backup.id)
+      dir.mkdirs()
+      val slot = File(dir, "slot")
+      slot.writeText("only")
+      assertEquals(0, offline.import(staged))
+      assertEquals("only", slot.readText())
+      assertTrue(library.dao.allBackups().isEmpty())
+    }
+  }
+
+  @Test
+  fun sameLengthCorruptionDoesNotCountAsADuplicate() {
+    val bytes = export(mapOf("a.sav" to "one"))
+    import(bytes) { _, offline, staged ->
+      val backup = staged.items.single().backup
+      offline.import(staged)
+      File(offline.directory(backup.gameId, backup.id), "one".sha256()).writeText("bad")
+    }
+    import(bytes) { _, _, staged -> assertEquals(ImportStatus.BLOCKED, staged.items.single().status) }
+  }
+
+  @Test
   fun roundTripKeepsContentPinAndNoteWithoutTouchingSyncState() {
     val bytes = export(mapOf("slot/一.sav" to "one", "slot/二.sav" to "one", "." to "config"), mapOf("a.sav" to ""))
     val text = entries(bytes).getValue("manifest.json").toString(Charsets.UTF_8)

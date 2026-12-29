@@ -420,6 +420,7 @@ class OfflineBackups(
       val row = rows[backup.id]
       ImportItem(backup, when {
         row != null -> if (intact(row, backup)) ImportStatus.DUPLICATE else ImportStatus.BLOCKED
+        directory(backup.gameId, backup.id).exists() -> ImportStatus.BLOCKED
         backup.gameId in games -> ImportStatus.NEW
         else -> ImportStatus.UNKNOWN_GAME
       })
@@ -433,7 +434,9 @@ class OfflineBackups(
       return false
     }
     val dir = directory(row.gameId, row.id)
-    return local.sameContent(backup) && local.files.all { File(dir, it.blob.hash).length() == it.blob.size }
+    return local.sameContent(backup) && local.files.map { it.blob }.toSet().all { blob ->
+      blob.matches(File(dir, blob.hash)) { transfer?.check() }
+    }
   }
 
   /** 只新增備份。全部檔案通過驗證後才一次登記，失敗或取消時移除這次寫入的內容。 */
@@ -450,6 +453,8 @@ class OfflineBackups(
       val rows = ZipFile(staged.file).use { zip ->
         fresh.map { backup ->
           val dir = directory(backup.gameId, backup.id)
+          // 僅將本次排他建立的目錄加入失敗清理清單。
+          check(dir.mkdirs()) { "無法建立新的備份目錄，已保留原有檔案" }
           written += dir
           extract(zip, backup, dir)
         }
@@ -467,9 +472,6 @@ class OfflineBackups(
 
   // 檔案以雜湊命名，不使用 ZIP 內的路徑，因此無法寫到備份目錄之外。
   private fun extract(zip: ZipFile, backup: OfflineBackup, dir: File): Backup {
-    // 沒有登記的同名目錄是上次匯入中斷留下的。
-    check(!dir.exists() || dir.deleteRecursively()) { "無法清除上次未完成的匯入" }
-    check(dir.mkdirs()) { "無法建立備份目錄" }
     for (file in backup.files) {
       transfer?.check()
       val target = File(dir, file.blob.hash)
