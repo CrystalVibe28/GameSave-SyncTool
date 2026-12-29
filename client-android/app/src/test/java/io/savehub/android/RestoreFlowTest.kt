@@ -217,6 +217,16 @@ class RestoreFlowTest {
   }
 
   @Test
+  fun stagingDoesNotRemoveUntrackedBackups() = background {
+    val unknown = File(directory, "backups/untracked/slot")
+    unknown.parentFile!!.mkdirs()
+    unknown.writeText("mine")
+    downloaded("2222")
+    restore.prefetch(restore.preview(game(), Source.LATEST, stageOnly = true))
+    assertEquals("mine", unknown.readText())
+  }
+
+  @Test
   fun localBackupRestoreWaitsAndKeepsTheBase() = background {
     downloaded("2222")
     restore.apply(restore.preview(game(), Source.LATEST))

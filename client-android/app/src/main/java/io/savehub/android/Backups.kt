@@ -63,9 +63,7 @@ class Backups(private val library: Library, private val documents: Documents, pr
     check(stage.isDirectory || stage.mkdirs()) { "無法建立下載暫存目錄" }
     val hashes = needed.map { it.hash }.toSet()
     stage.listFiles()?.filterNot { it.name in hashes }?.forEach { it.delete() }
-    // 上次備份於建立 journal 前中斷，不會有任何本機存檔被修改。
-    val keep = dao.backups(gameId).map { it.id }.toSet()
-    copies.listFiles()?.filterNot { it.name in keep }?.forEach { it.deleteRecursively() }
+    // 索引遺失時，未登記的備份也可能是唯一副本。暫存清理不能碰 backups。
   }
 
   private fun copy(source: InputStream, file: File, size: Long, checkCancel: () -> Unit) = source.use { input ->
