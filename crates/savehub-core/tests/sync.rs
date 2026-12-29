@@ -11,6 +11,7 @@ use std::time::{Duration, SystemTime};
 
 use jiff::Timestamp;
 use savehub_core::Error;
+use savehub_core::backup_location;
 use savehub_core::api::{Api, TokenStore};
 use savehub_core::backup_restore::{self as restore, Change};
 use savehub_core::confirmation::{ApplyStage, ConfirmationDraft, ConfirmedPlan, DraftTarget};
@@ -246,6 +247,8 @@ struct Lossy {
     missing: Arc<AtomicBool>,
     /// 收到的 HEAD 次數，也就是檢查 blob 的次數。
     heads: Arc<AtomicUsize>,
+    rollback: Arc<AtomicBool>,
+    missing_file: Arc<AtomicBool>,
 }
 
 /// 把缺檔旗標改為真。用空格補齊長度，不必改動 Content-Length。
@@ -269,8 +272,12 @@ impl Lossy {
             posts: Arc::default(),
             missing: Arc::default(),
             heads: Arc::default(),
+            rollback: Arc::default(),
+            missing_file: Arc::default(),
         };
         let (lose, posts) = (proxy.lose.clone(), proxy.posts.clone());
+        let rollback = proxy.rollback.clone();
+        let missing_file = proxy.missing_file.clone();
         let (missing, heads) = (proxy.missing.clone(), proxy.heads.clone());
         thread::spawn(move || {
             for client in listener.incoming() {
@@ -314,6 +321,16 @@ impl Lossy {
                 server.read_to_end(&mut reply).unwrap();
                 if missing.load(Ordering::SeqCst) {
                     flag_missing(&mut reply);
+                }
+                if rollback.load(Ordering::SeqCst) {
+                    let key = br#""serverGeneration":""#;
+                    if let Some(pos) = reply.windows(key.len()).position(|w| w == key) {
+                        let start = pos + key.len();
+                        reply[start..start+36].copy_from_slice(b"22222222-2222-4222-8222-222222222222");
+                    }
+                }
+                if missing_file.load(Ordering::SeqCst) && first.contains("/blobs/") {
+                    reply = b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_vec();
                 }
                 if first.starts_with("HEAD ") {
                     heads.fetch_add(1, Ordering::SeqCst);
@@ -2499,16 +2516,23 @@ fn changed_generation_keeps_the_original_request_without_replaying_it() {
     let request = one.pending().unwrap();
     let before = proxy.posts("/snapshots");
     let key = format!("history:{}", one.game);
+    let original = one.engine.store.setting(&key).unwrap().unwrap();
     let history = json!({"generation":Uuid::new_v4().to_string(), "revision":1, "latest":one.latest()});
     one.engine.store.set_setting(&key, &history.to_string()).unwrap();
     assert_eq!(one.engine.sync(&one.game).unwrap(), Status::HistoryChanged);
     assert_eq!(one.pending(), Some(request));
     assert_eq!(proxy.posts("/snapshots"), before);
+    // 恢復連線到舊 NAS 也不能自動解鎖曾經分岔的請求。
+    one.engine.store.set_setting(&key, &original).unwrap();
+    assert_eq!(one.engine.sync(&one.game).unwrap(), Status::HistoryChanged);
+    assert_eq!(proxy.posts("/snapshots"), before);
+    let plan = one.engine.preview_history(&one.game).unwrap();
+    assert_eq!(one.engine.choose_history(&one.game, &plan.token, false).unwrap(), Status::Synced);
+    assert_eq!(one.versions(), 2);
 }
 
 #[test]
 fn external_backups_are_used_for_downloads_and_block_on_disconnect() {
-    use savehub_core::backup_location;
     let Some((one, two)) = pair() else { return };
     let disk = tempfile::tempdir().unwrap();
     let root = backup_location::folder_for(disk.path());
@@ -2527,4 +2551,98 @@ fn external_backups_are_used_for_downloads_and_block_on_disconnect() {
     assert!(two.engine.choose(&two.game, &["save".into()], true, &id, &preview.token).is_err());
     assert_eq!(two.read("a"), "two");
     assert!(!root.exists());
+}
+
+#[test]
+fn generation_changed_while_waiting_stops_upload_and_swap() {
+    for upload in [true, false] {
+        let Some((mut one, two, proxy, _)) = lossy_pair() else { return };
+        let rollback = proxy.rollback.clone();
+        one.engine = one.engine.with_wait(move |_| rollback.store(true, Ordering::SeqCst));
+        if upload {
+            one.write("a", "mine");
+            assert_eq!(one.engine.sync(&one.game).unwrap(), Status::HistoryChanged);
+            assert_eq!(two.versions(), 1);
+        } else {
+            two.write("a", "theirs");
+            assert_eq!(two.sync(), Status::Synced);
+            let id = two.latest();
+            let seen = one.engine.preview(&one.game, &Source::Snapshot { id: id.clone() }).unwrap();
+            assert!(one.engine.choose(&one.game, &["save".into()], true, &id, &seen.token).is_err());
+            assert_eq!(one.read("a"), "1");
+        }
+    }
+}
+
+#[test]
+fn completed_snapshot_with_missing_blob_is_not_a_recoverable_copy() {
+    let Some((one, two, proxy, _)) = lossy_pair() else { return };
+    for value in ["v2", "v3"] {
+        two.write("a", value);
+        assert_eq!(two.sync(), Status::Synced);
+        assert_eq!(one.sync(), Status::Synced);
+    }
+    one.engine.store.set_options(&one.game, true, 1).unwrap();
+    let candidates = || savehub_core::backup_location::expired(&one.engine.store, &one.engine.api, &one.game).unwrap();
+    assert_eq!(candidates().len(), 1);
+    proxy.missing_file.store(true, Ordering::SeqCst);
+    assert!(candidates().is_empty());
+}
+
+#[test]
+fn backups_follow_the_configured_location_and_stop_downloads_when_offline() {
+    let Some((one, two)) = pair() else { return };
+    let (root, away) = (two.dir.path().join("disk"), two.dir.path().join("unplugged"));
+    backup_location::set_root(&two.engine.store, &root).unwrap();
+    one.write("a", "v2");
+    one.sync();
+    assert_eq!(two.sync(), Status::Synced);
+    let backup = two.engine.store.backups(&two.game).unwrap().remove(0);
+    assert_eq!(backup.targets[0].dir, root.join(&backup.id).join("target-save"));
+    assert!(!two.path(".savehub/backups").exists());
+
+    // 磁碟離線：不下載、不換檔，但仍可上傳
+    fs::rename(&root, &away).unwrap();
+    one.write("a", "v3");
+    one.sync();
+    assert!(matches!(two.engine.sync(&two.game).unwrap(), Status::Error { .. }));
+    assert_eq!(two.read("a"), "v2");
+    assert!(!two.path(".savehub/staging/target-save").exists(), "應在下載前停止");
+    fs::rename(&away, &root).unwrap();
+    assert_eq!(two.sync(), Status::Synced);
+    assert_eq!(two.read("a"), "v3");
+    fs::rename(&root, &away).unwrap();
+    two.write("a", "v4");
+    assert_eq!(two.sync(), Status::Synced);
+    fs::rename(&away, &root).unwrap();
+
+    let source = Source::Backup { id: backup.id };
+    let token = two.engine.preview(&two.game, &source).unwrap().token;
+    two.engine.restore(&two.game, &source, &token).unwrap();
+    assert_eq!(two.read("a"), "1");
+    let inner = root.join("inner");
+    fs::create_dir(&inner).unwrap();
+    let added = two.engine.add_target(&two.game, "other", Kind::Directory, inner.to_str().unwrap());
+    assert!(added.is_err(), "同步目標不可放進備份位置");
+}
+
+#[test]
+fn unsynced_progress_outlives_the_backup_limit() {
+    let Some((one, _two)) = pair() else { return };
+    one.engine.store.set_options(&one.game, true, 1).unwrap();
+    let first = Source::Snapshot { id: one.latest() };
+    one.write("a", "only here");
+    let restore = || {
+        let token = one.engine.preview(&one.game, &first).unwrap().token;
+        one.engine.restore(&one.game, &first, &token).unwrap();
+    };
+    restore();
+    let unique = one.engine.store.backups(&one.game).unwrap().remove(0);
+    for text in ["x", "y"] {
+        one.write("a", text);
+        restore();
+    }
+    let kept = one.engine.store.backups(&one.game).unwrap();
+    assert!(kept.iter().any(|b| b.id == unique.id));
+    assert_eq!(fs::read_to_string(unique.targets[0].dir.join("a")).unwrap(), "only here");
 }
