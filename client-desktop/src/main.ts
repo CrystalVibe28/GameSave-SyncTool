@@ -52,7 +52,11 @@ const isArchived = (g: Game) => g.archivedAt !== null || g.status?.state === "ar
 
 /** 封存時只有需要立即處理的狀態仍優先顯示。 */
 const showsArchived = (g: Game) =>
-  isArchived(g) && !["syncing", "interrupted", "error"].includes(g.status?.state ?? "");
+  isArchived(g) && !["playing", "syncing", "recoveryRequired", "interrupted", "error"].includes(g.status?.state ?? "");
+
+// 中斷後的選版仍能用完整備份復原，不能單檔還原或發布可能混合的內容。
+const canRestore = (g: Game) => !g.fixed && !["playing", "recoveryRequired"].includes(g.status?.state ?? "");
+const canUseVersions = (g: Game) => canRestore(g) && g.status?.state !== "interrupted";
 
 /** 執行按鈕動作：期間停用按鈕，失敗時顯示原因。 */
 function button(label: string, action: () => Promise<unknown>, props: { class?: string; "aria-label"?: string } = {}) {
@@ -906,10 +910,10 @@ async function renderHistory(g: Game) {
         !archived && pin,
         !archived && button("備註", () => editNote(s), { "aria-label": `編輯 ${when} 版本的備註` }),
         button("匯出", () => exportVersion(g, s), { "aria-label": `匯出 ${when} 的版本` }),
-        g.status?.state !== "interrupted" &&
+        canUseVersions(g) &&
           button("還原單一檔案", () => restoreFile(g, s, when), { "aria-label": `從 ${when} 的版本還原單一檔案` }),
-        button("還原", () => restore(g, { type: "snapshot", id: s.id }, when), { "aria-label": `還原 ${when} 的版本` }),
-        !archived && !latest && s.status !== "conflicted" && button("發布為最新版", () => publish(g, s)),
+        canRestore(g) && button("還原", () => restore(g, { type: "snapshot", id: s.id }, when), { "aria-label": `還原 ${when} 的版本` }),
+        canUseVersions(g) && !archived && !latest && s.status !== "conflicted" && button("發布為最新版", () => publish(g, s)),
       ),
     );
   };
@@ -1048,7 +1052,7 @@ function renderBackups(g: Game, backups: Backup[]) {
                   await api.pin(source, !b.pinned);
                   detailShown = "";
                 }),
-                button("還原", () => restore(g, source, time(b.createdAt)), { "aria-label": `還原 ${time(b.createdAt)} 的備份` }),
+                canRestore(g) && button("還原", () => restore(g, source, time(b.createdAt)), { "aria-label": `還原 ${time(b.createdAt)} 的備份` }),
               ),
             );
           }),
@@ -1493,7 +1497,7 @@ function render() {
     const base = !g.baseId ? "尚未建立同步基準" : g.baseId === g.latest?.id ? "基準為伺服器最新版" : "基準與伺服器最新版不同";
     statusBox.append(h("p", { class: "hint" }, `${base} · 上次成功比對 ${time(g.lastCompared)}${source}`));
   }
-  if (!isArchived(g) && !["playing", "syncing", "interrupted", "conflict", "awaitingStart", "noTargets"].includes(g.status?.state ?? "")) {
+  if (!isArchived(g) && !["playing", "syncing", "recoveryRequired", "interrupted", "conflict", "awaitingStart", "noTargets"].includes(g.status?.state ?? "")) {
     statusBox.append(button("開始遊玩", () => startPlay(g)));
     if (!g.fixed) statusBox.append(button("固定本機版本", () => api.setFixed(g.id, true)));
   }
@@ -1502,7 +1506,7 @@ function render() {
   }
   if (
     !isArchived(g) &&
-    g.openConflictCount > 0 &&
+    g.openConflictCount > 0 && canUseVersions(g) &&
     g.status?.state !== "conflict" &&
     g.status?.state !== "confirmEmpty" &&
     g.status?.state !== "syncing"
@@ -1514,6 +1518,7 @@ function render() {
     g.id,
     g.latest?.id,
     g.configVersion,
+    g.fixed,
     g.status,
     isArchived(g),
     g.openConflictCount,
@@ -1530,6 +1535,11 @@ function render() {
     const heading = main.querySelector("h1");
     if (heading) heading.textContent = g.name;
     if (settled && detail !== detailShown) {
+      // 保護狀態切換後，讀取歷史時也不可留下前一次畫面的換檔按鈕。
+      if (!canUseVersions(g)) {
+        historyBox.replaceChildren();
+        backupBox.replaceChildren();
+      }
       detailShown = detail;
       void renderDetails(g, false);
     }

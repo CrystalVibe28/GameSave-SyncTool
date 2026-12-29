@@ -84,3 +84,37 @@ browser("切換篩選及問題解除後，詳情只允許操作可見的遊戲",
   filter("all");
   check(title() === "遊戲甲", "恢復全部遊戲後詳情未重建");
 });
+
+browser("待復原時保留復原入口，不顯示開始遊玩、固定或無法執行的換檔", async ({ games, commands, refresh, filter, check, find }) => {
+  commands.history = () => ({ snapshots: [{ id: "v0", fileCount: 1, totalBytes: 4, purgeAt: null }], meta: { totalPages: 1 } });
+  commands.backups = () => [{ id: "b1", reason: "play", pinned: false }];
+  games[1].openConflictCount = 1;
+  filter("attention");
+  await refresh();
+  check(find("檢查復原"), "待復原時沒有復原入口");
+  for (const name of ["開始遊玩", "固定本機版本", "比較並選擇", "還原", "還原單一檔案", "發布為最新版"]) {
+    check(!find(name), "待復原仍顯示「" + name + "」");
+  }
+  check(find("匯出"), "待復原時應保留匯出");
+  games[1].status = { state: "interrupted", backupId: "b1" };
+  await refresh();
+  check(find("改回中斷前的存檔") && find("還原"), "中斷後選版仍需要整份還原入口");
+  check(!find("還原單一檔案") && !find("發布為最新版"), "中斷後不應提供單檔替換或發布");
+});
+
+browser("遊玩期間即使其他裝置封存遊戲，仍顯示本機保護和結束入口", async ({ games, commands, refresh, check, find }) => {
+  commands.history = () => ({ snapshots: [{ id: "v0", fileCount: 1, totalBytes: 4, purgeAt: null }], meta: { totalPages: 1 } });
+  commands.backups = () => [{ id: "b1", reason: "play" }];
+  const game = games[0];
+  game.status = { state: "playing", localOnly: true };
+  game.openConflictCount = 1;
+  game.archivedAt = "2026-01-01T00:00:00Z";
+  await refresh();
+  check(find("結束遊玩並同步"), "封存蓋掉遊玩保護");
+  check(document.querySelector("nav li button[aria-current] span").textContent === "遊玩保護中", "側欄漏掉遊玩保護");
+  game.archivedAt = null;
+  await refresh();
+  for (const name of ["比較並選擇", "核對伺服器最新版", "還原", "還原單一檔案", "發布為最新版"]) {
+    check(!find(name), "遊玩期間仍顯示「" + name + "」");
+  }
+});
