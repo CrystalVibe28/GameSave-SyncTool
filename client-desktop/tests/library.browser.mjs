@@ -110,6 +110,33 @@ browser("切換篩選及問題解除後，詳情只允許操作可見的遊戲",
   check(title() === "遊戲甲", "恢復全部遊戲後詳情未重建");
 });
 
+browser("本機備份失敗列入需要處理，保留遊玩或暫停狀態，恢復後移除提示", async ({ games, refresh, filter, check, find }) => {
+  const game = games[0];
+  game.autoSync = false;
+  game.status = { state: "playing", localOnly: true };
+  game.progressBackupFailed = true;
+  games[1].status = { state: "synced" };
+  await refresh();
+  filter("attention");
+  const warning = () => document.querySelector("main .status .error")?.textContent.includes("本機備份未完成");
+  check(find("結束遊玩並同步"), "需要處理漏列遊玩備份失敗或遊玩保護消失");
+  check(warning(), "遊玩時沒有本機備份失敗提示");
+  game.status = { state: "held" };
+  game.fixed = true;
+  await refresh();
+  check(find("解除固定並比對") && warning(), "固定本機時漏掉備份失敗或原操作");
+  game.fixed = false;
+  game.deferred = true;
+  await refresh();
+  check(find("恢復同步") && warning(), "稍後決定時漏掉備份失敗或原操作");
+  game.progressBackupFailed = false;
+  await refresh();
+  check(find("恢復同步") && !warning(), "備份恢復不應解除暫停或保留錯誤提示");
+  game.deferred = false;
+  await refresh();
+  check(!document.querySelector("main button"), "問題解除後仍在需要處理清單");
+});
+
 browser("待復原時保留復原入口，不顯示開始遊玩、固定或無法執行的換檔", async ({ games, commands, refresh, filter, check, find }) => {
   commands.history = () => ({ snapshots: [{ id: "v0", fileCount: 1, totalBytes: 4, purgeAt: null }], meta: { totalPages: 1 } });
   commands.backups = () => [{ id: "b1", reason: "play", pinned: false }];

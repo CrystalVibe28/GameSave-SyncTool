@@ -55,6 +55,7 @@ export interface Game {
   held: boolean;
   fixed: boolean;
   deferred: boolean;
+  progressBackupFailed: boolean;
   lastPlayed: string | null;
   lastCompared: string | null;
   firstOffline: string | null;
@@ -79,7 +80,7 @@ export function filterGames(games: Game[], filter: LibraryFilter, now = Date.now
     .sort((a, b) => Date.parse(b.lastPlayed!) - Date.parse(a.lastPlayed!));
   if (filter === "attention") return games.filter(g => {
     const status = g.status?.state;
-    if (status === "recoveryRequired" || status === "interrupted") return true;
+    if (g.progressBackupFailed || status === "recoveryRequired" || status === "interrupted") return true;
     return !archived(g) && (g.deferred || g.boundTargets === 0 || g.openConflictCount > 0 ||
       g.hasMissingBlobs || overdue(g, now) || (g.status?.state === "offline" && g.status.pending) ||
       ["historyChanged", "conflict", "choose", "staged", "confirmEmpty", "missingBlobs", "error", "awaitingStart"].includes(status ?? ""));

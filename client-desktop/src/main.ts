@@ -1534,6 +1534,9 @@ function render() {
   const panel = statusPanel(g, g.status);
   statusBox.dataset.state = showsArchived(g) ? "archived" : (g.status?.state ?? "");
   statusBox.replaceChildren(...panel);
+  if (g.progressBackupFailed) {
+    statusBox.append(h("p", { class: "error" }, "本機備份未完成。請確認存檔與備份位置可讀寫，並檢查剩餘空間。"));
+  }
   if (g.lastCompared || g.latest) {
     const source = g.latest ? ` · 最新存檔 ${time(g.latest.latestFileModifiedAt)}（${g.latest.deviceName}）` : "";
     const base = !g.baseId ? "尚未建立同步基準" : g.baseId === g.latest?.id ? "基準為伺服器最新版" : "基準與伺服器最新版不同";

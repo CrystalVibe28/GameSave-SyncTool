@@ -110,6 +110,7 @@ struct GameView {
     held: bool,
     fixed: bool,
     deferred: bool,
+    progress_backup_failed: bool,
     last_played: Option<String>,
     last_compared: Option<String>,
     first_offline: Option<String>,
@@ -156,6 +157,7 @@ fn state(app: State<'_, App>) -> Reply<AppView> {
             held: row.held.is_some(),
             fixed: app.engine.fixed(&game.id).map_err(|e| e.to_string())?,
             deferred: app.engine.deferred(&game.id).map_err(|e| e.to_string())?,
+            progress_backup_failed: app.engine.progress_backup_failed(&game.id).map_err(|e| e.to_string())?,
             revision: remote.revisions.get(&game.id).copied().unwrap_or_default(),
         });
     }
