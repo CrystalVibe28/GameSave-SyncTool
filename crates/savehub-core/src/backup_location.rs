@@ -81,6 +81,16 @@ pub fn set_root(store: &Store, path: &Path) -> Result<()> {
         return invalid("請選擇磁碟中的資料夾存放備份");
     }
     refuse_overlap(store, path)?;
+    let destination = located(path);
+    let inside = |dir: &Path| destination.starts_with(located(dir));
+    for game in store.backup_games()? {
+        if store.backups(&game)?.iter().any(|b| folders(&b.targets).into_iter().any(inside)) {
+            return invalid("備份位置不可放在現有還原點內");
+        }
+    }
+    if store.backup_leftovers()?.iter().any(|(dir, _)| inside(dir)) {
+        return invalid("備份位置不可放在搬移後留下的舊副本內");
+    }
     if !path.is_dir() {
         fs::create_dir(path).map_err(Error::io(path))?;
     }
@@ -510,13 +520,32 @@ pub fn clear_leftover(store: &Store, dir: &Path) -> Result<()> {
     let Some((_, id)) = left else {
         return invalid(format!("{} 不是搬移後留下的舊備份", dir.display()));
     };
+    refuse_symlinks(dir, dir)?;
+    let old = located(dir);
+    if root(store)?.is_some_and(|path| located(&path).starts_with(&old))
+        || store.all_paths()?.iter().any(|(_, row)| located(&row.path).starts_with(&old))
+    {
+        return invalid("舊副本內仍有使用中的備份位置或存檔位置");
+    }
+    let mut verified = false;
     for game_id in store.backup_games()? {
-        // 記錄已淘汰的備份不在這裡；淘汰前就已證明另有副本
-        if let Some(backup) = store.backups(&game_id)?.into_iter().find(|b| b.id == id) {
-            if folders(&backup.targets).contains(dir) {
-                return invalid(format!("{} 是目前使用的備份", dir.display()));
+        for backup in store.backups(&game_id)? {
+            if folders(&backup.targets).into_iter().any(|p| nested(&located(p), &old)) {
+                return invalid(format!("{} 與目前使用的備份重疊", dir.display()));
             }
-            verify(&backup)?;
+            if backup.id == id {
+                verify(&backup)?;
+                verified = true;
+            }
+        }
+    }
+    if !verified {
+        // 輪替當時驗證過的副本可能已經損毀或遺失。重新讀取舊清單，核對仍在使用的完整副本。
+        let (game, original) = load(dir)?;
+        if original.id != id || !store.backups(&game)?.iter().any(|b| {
+            same_contents(&files(b), &original) && verify(b).is_ok()
+        }) {
+            return invalid("無法確認仍有其他完整的本機副本，已保留舊備份");
         }
     }
     remove_folder(dir, &id)?;
@@ -866,6 +895,59 @@ mod tests {
         assert!(!old_dir.exists());
         assert!(c.store.backup_leftovers().unwrap().is_empty());
         assert_eq!(text(&moved), "1");
+    }
+
+    #[test]
+    fn clearing_old_copies_cannot_swallow_the_new_root() {
+        let c = case();
+        let first = c.use_root("first");
+        let original = c.backup();
+        let dir = first.join(&original.id);
+        let inside = folder_for(&dir);
+        assert!(set_root(&c.store, &inside).is_err());
+        assert!(!inside.exists());
+        c.use_root("second");
+        relocate(&c.store, "g", &original.id).unwrap();
+        assert!(set_root(&c.store, &inside).is_err(), "舊位置仍可能被整個清除");
+        assert_eq!(text(&original), "1");
+    }
+
+    #[test]
+    fn clearing_old_copies_checks_nested_active_paths_even_for_an_existing_setting() {
+        let c = case();
+        let first = c.use_root("first");
+        let original = c.backup();
+        let dir = first.join(&original.id);
+        let root = dir.join(FOLDER);
+        // 模擬先前版本已將新位置設到舊副本內，無論後來有沒有改設定都不能遞迴清掉。
+        let next = c.use_root("second");
+        relocate(&c.store, "g", &original.id).unwrap();
+        fs::rename(&next, &root).unwrap();
+        let mut moved = c.saved(&original.id);
+        moved.targets[0].dir = target_dir(&root, &original.id, "save");
+        c.store.move_backup(&original.id, &moved.targets, &root.join(&original.id), &[]).unwrap();
+        assert!(clear_leftover(&c.store, &dir).is_err());
+        assert_eq!(text(&moved), "1");
+    }
+
+    #[test]
+    fn clearing_old_copies_requires_a_current_verified_copy_after_pruning() {
+        let c = case();
+        let first = c.use_root("first");
+        let original = c.backup();
+        let dir = first.join(&original.id);
+        c.use_root("second");
+        relocate(&c.store, "g", &original.id).unwrap();
+        let newer = c.backup();
+        let expired = expired_local(&c.store, "g").unwrap();
+        assert_eq!(expired.len(), 1);
+        delete(&c.store, &expired[0]).unwrap();
+        fs::write(newer.targets[0].dir.join("slot"), "bad").unwrap();
+        assert!(clear_leftover(&c.store, &dir).is_err());
+        assert_eq!(text(&original), "1");
+        fs::write(newer.targets[0].dir.join("slot"), "1").unwrap();
+        clear_leftover(&c.store, &dir).unwrap();
+        assert!(!dir.exists());
     }
 
     #[test]
