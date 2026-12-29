@@ -72,18 +72,24 @@ function browser(name, scenario) {
     await new Promise(resolve => server.listen(0, "127.0.0.1", resolve));
     t.after(() => { server.close(); server.closeAllConnections(); });
     const chrome = spawn(process.env.CHROME_BIN || "google-chrome", [
-      "--headless", "--no-first-run", "--disable-background-networking", "--disable-sync",
+      "--headless", "--no-first-run", "--disable-background-networking", "--disable-sync", "--remote-debugging-pipe",
       "--user-data-dir=" + profile, "http://127.0.0.1:" + server.address().port,
-    ], { stdio: "ignore" });
-    const exited = once(chrome, "exit");
+    ], { stdio: ["ignore", "ignore", "ignore", "pipe", "pipe"] });
+    const exited = once(chrome, "close");
     const timeout = setTimeout(() => result.reject(Error("前端互動逾時")), 30000);
     try {
       const message = await Promise.race([result.promise, exited.then(() => "Chrome 提早結束")]);
       assert.equal(message, "PASS");
     } finally {
       clearTimeout(timeout);
-      chrome.kill();
-      await exited;
+      // 讓 Chrome 完成設定檔寫入再清理，避免背景程序重新建立剛刪除的目錄。
+      if (chrome.exitCode === null && chrome.signalCode === null && chrome.pid) {
+        const pipe = chrome.stdio[3];
+        pipe.on("error", () => chrome.kill());
+        pipe.end(JSON.stringify({ id: 1, method: "Browser.close" }) + "\0");
+      }
+      const stop = setTimeout(() => chrome.kill(), 5000);
+      try { await exited; } finally { clearTimeout(stop); }
     }
   });
 }
