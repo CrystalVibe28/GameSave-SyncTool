@@ -37,6 +37,7 @@ const catalogView = createCatalogController({
   refreshApp: () => refresh(),
   openGame: (gameId) => {
     selected = gameId;
+    libraryFilter = "all";
     settings = false;
     catalogOpen = false;
     shown = "";
@@ -1325,11 +1326,12 @@ async function renderSettings() {
 
 // ── 畫面 ──────────────────────────────────────
 
-function renderSidebar() {
+function renderSidebar(games: Game[]) {
   const newGame = () =>
     edit("新增遊戲", [h("label", {}, "遊戲名稱", h("input", { name: "name", required: true, maxlength: 128 }))], "新增遊戲", async (data) => {
       const created = await api.createGame(String(data.get("name")).trim());
       selected = created.id;
+      libraryFilter = "all";
       settings = false;
       catalogOpen = false;
       await refresh();
@@ -1339,9 +1341,8 @@ function renderSidebar() {
     ...Object.entries(filters).map(([value, label]) => h("option", { value, selected: value === libraryFilter }, label)));
   select.addEventListener("change", () => {
     libraryFilter = select.value as LibraryFilter;
-    renderSidebar();
+    render();
   });
-  const games = filterGames(state.games, libraryFilter);
   sidebar.replaceChildren(
     select,
     ...(!games.length ? [h("p", { class: "hint" }, "目前沒有符合條件的遊戲。")] : []),
@@ -1442,7 +1443,10 @@ async function renderDetails(g: Game, first: boolean) {
 }
 
 function render() {
-  const view = JSON.stringify([state, selected, settings, detailRevision]);
+  // 篩選切換、背景同步和問題解除都有可能讓原本選取的遊戲離開清單。
+  const games = filterGames(state.games, libraryFilter);
+  if (!games.some(g => g.id === selected)) selected = games[0]?.id ?? null;
+  const view = JSON.stringify([state, selected, settings, libraryFilter, detailRevision]);
   if (view === shown) return;
   const before: AppState | undefined = shown ? JSON.parse(shown)[0] : undefined;
   shown = view;
@@ -1455,8 +1459,7 @@ function render() {
     return;
   }
   if (!before?.loggedIn) document.body.replaceChildren(sidebar, main);
-  if (!game()) selected = state.games[0]?.id ?? null;
-  renderSidebar();
+  renderSidebar(games);
   if (settings) {
     // 只在進入時載入一次，狀態更新時不重建，以免失去焦點
     detailShown = "";
@@ -1477,7 +1480,9 @@ function render() {
   const g = game();
   if (!g) {
     detailShown = "";
-    main.replaceChildren(h("h1", {}, "還沒有遊戲"), h("p", {}, "按「新增遊戲」，再選擇它的存檔位置。"));
+    ++detailTurn;
+    if (state.games.length) main.replaceChildren(h("h1", {}, "目前沒有符合條件的遊戲。"));
+    else main.replaceChildren(h("h1", {}, "還沒有遊戲"), h("p", {}, "按「新增遊戲」，再選擇它的存檔位置。"));
     return;
   }
   const panel = statusPanel(g, g.status);
@@ -1515,7 +1520,7 @@ function render() {
     g.revision,
     detailRevision,
   ]);
-  if (!detailShown.includes(g.id)) {
+  if (!detailShown || JSON.parse(detailShown)[0] !== g.id) {
     alertBox.textContent = "";
     for (const box of [targetBox, historyBox, backupBox, optionBox]) box.replaceChildren();
     main.replaceChildren(h("h1", {}, g.name), alertBox, statusBox, targetBox, historyBox, backupBox, optionBox);
