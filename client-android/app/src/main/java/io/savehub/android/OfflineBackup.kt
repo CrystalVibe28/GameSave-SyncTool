@@ -132,7 +132,7 @@ class OfflineBackups(
     val bytes = remote.values.fold(0L) { sum, files ->
       files.values.fold(sum) { total, blob -> Math.addExact(total, blob.size) }
     }
-    require(bytes == latest.getLong("totalBytes")) { "伺服器最新版清單的容量不符" }
+    require(bytes == latest.exactCount("totalBytes")) { "伺服器最新版清單的容量不符" }
     return dao.backups(gameId).associate { row ->
       val match = try {
         val data = checkedManifest(row, "")
@@ -150,12 +150,26 @@ class OfflineBackups(
     }
   }
 
+  // JSONObject.getLong 會截掉小數，不能用來判斷清單是否完整。
+  private fun JSONObject.exactCount(key: String): Long {
+    val value = opt(key)
+    require(value is Int || value is Long) { "清單中的數量或容量無效" }
+    return (value as Number).toLong().also { require(it >= 0) }
+  }
+
   private fun comparisonFiles(gameId: String, data: JSONObject): Map<String, Map<String, Blob>> {
     val groups = data.manifestFor(gameId)
-    require(data.getString("id").isNotBlank() && data.isNull("purgeAt") &&
-      groups.isNotEmpty() && groups.size == data.getJSONArray("targetKeys").length()) { "版本清單不完整" }
+    val keys = data.getJSONArray("targetKeys")
+    require((0 until keys.length()).all { keys.get(it) is String })
+    require(data.exactCount("fileCount") == groups.values.sumOf { it.size.toLong() })
+    require(data.get("id") is String && data.getString("id").isNotBlank() && data.isNull("purgeAt") &&
+      groups.isNotEmpty() && groups.size == keys.length()) { "版本清單不完整" }
     return groups.mapValues { (key, entries) ->
       require(TARGET_KEY.matches(key)) { "同步目標代號無效" }
+      for (entry in entries) {
+        entry.exactCount("size")
+        require(entry.get("path") is String && entry.get("targetKey") is String && entry.get("hash") is String)
+      }
       require(entries.none { it.getString("path").substringBefore('/').equals(".savehub", true) }) { "含有保留路徑" }
       manifestFiles(key, entries.none { it.getString("path") == "." }, entries)
     }

@@ -471,6 +471,34 @@ class LibraryStorageTest {
   }
 
   @Test
+  fun comparisonRejectsFractionalNumbersInsteadOfRoundingToMatchingContent() {
+    val server = object : Api(SessionStore(app)) {
+      override fun json(method: String, path: String, body: JSONObject?) = JSONObject("""
+        {"id":"v1","gameId":"g1","status":"completed","fileCount":1.9,"totalBytes":1.9,
+         "targetKeys":["save","config"],"manifest":{"entries":[
+           {"targetKey":"save","path":"a","size":1.9,"hash":"${"1".sha256()}"}
+         ]}}
+      """)
+    }
+    withLibrary(server) {
+      seedBackup(it, mapOf("a" to "1"))
+      assertThrows(IllegalArgumentException::class.java) { OfflineBackups(it).compareLatest("g1", server) }
+    }
+  }
+
+  @Test
+  fun passiveRefreshDiscardsComparisonWhenLatestChangesOrDisappears() {
+    val list = VersionList(Source.BACKUP, emptyList(), backupComparison = mapOf("b" to true))
+    val before = Screen(game = game, versions = list)
+    assertEquals(list, before.withGame(Screen(game = game)).versions)
+    assertNull(before.withGame(Screen(game = game), "warning").versions!!.backupComparison)
+    for (latest in listOf("another", null)) {
+      val after = before.withGame(Screen(game = game.copy(latestId = latest)))
+      assertNull(after.versions!!.backupComparison)
+    }
+  }
+
+  @Test
   fun completedUploadIsConfirmedOnlyAfterUnarchiving() {
     val server = ArchivedServer { JSONObject("""{"id":"v2","status":"completed"}""") }
     val kept = UploadState("g1", base = "v1", linkingIds = "t1", pendingSnapshot = "v2")

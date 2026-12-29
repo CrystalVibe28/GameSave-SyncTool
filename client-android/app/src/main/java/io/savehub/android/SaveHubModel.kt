@@ -267,21 +267,12 @@ class SaveHubModel(application: Application) : AndroidViewModel(application) {
     val id = before.game?.id ?: return before.withGame(cached())
     if (library.dao.games().none { it.id == id }) return cached().copy(message = "這款遊戲已從伺服器移除", storage = before.storage)
     library.refreshGame(id)
-    return before.withGame(cached(id)).copy(
-      versions = before.versions?.let {
+    val updated = before.withGame(cached(id), library.historyWarning(id))
+    return updated.copy(
+      versions = updated.versions?.let {
         if (it.source == Source.HISTORY) it.copy(versions = library.history(id, it.filter), cachedAt = null) else it
       },
       conflicts = before.conflicts?.let { Conflicts(library, api).open(id) }
-    )
-  }
-
-  // 保留目前畫面，只換上剛讀到的遊戲與目標。
-  private fun Screen.withGame(fresh: Screen): Screen {
-    // 封存或解封後，先前的掃描與比對一律作廢，必須重新掃描。
-    val same = game?.isArchived == fresh.game?.isArchived
-    return copy(
-      scan = scan.takeIf { same }, review = review.takeIf { same },
-      games = fresh.games, activity = fresh.activity, rootAccess = fresh.rootAccess, game = fresh.game, targets = fresh.targets, bindings = fresh.bindings
     )
   }
 
@@ -289,7 +280,7 @@ class SaveHubModel(application: Application) : AndroidViewModel(application) {
   private fun latestOr(state: Screen): Screen = runCatching {
     val id = checkNotNull(state.game).id
     current.refreshGame(id)
-    state.withGame(cached(id))
+    state.withGame(cached(id), current.historyWarning(id))
   }.getOrDefault(state)
 
   fun setBackground(enabled: Boolean, unmetered: Boolean, charging: Boolean, backgroundKiB: Int) {
@@ -1186,4 +1177,19 @@ class SaveHubModel(application: Application) : AndroidViewModel(application) {
       message = listOfNotNull(note, loaded.message).joinToString("\n")
     )
   }
+}
+
+// 保留目前畫面，只換上剛讀到的遊戲與目標。
+internal fun Screen.withGame(fresh: Screen, historyWarning: String? = null): Screen {
+  // 封存或解封後，先前的掃描與比對一律作廢，必須重新掃描。
+  val same = game?.isArchived == fresh.game?.isArchived
+  return copy(
+    versions = versions?.let {
+      if (it.source == Source.BACKUP && (!same || historyWarning != null || game?.latestId != fresh.game?.latestId)) {
+        it.copy(backupComparison = null)
+      } else it
+    },
+    scan = scan.takeIf { same }, review = review.takeIf { same },
+    games = fresh.games, activity = fresh.activity, rootAccess = fresh.rootAccess, game = fresh.game, targets = fresh.targets, bindings = fresh.bindings
+  )
 }
