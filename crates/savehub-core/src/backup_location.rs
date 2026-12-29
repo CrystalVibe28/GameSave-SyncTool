@@ -3,7 +3,7 @@
 //!
 //! 會搬動或刪除備份的操作必須在 `Engine::pause` 期間執行，才不會與同步同時進行。
 
-use std::collections::{BTreeSet, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -388,7 +388,8 @@ fn expired_with(
                 .and_then(|id| on_server(&id))
                 .is_some_and(|files| same_contents(&files, &backup))
                 || kept.iter().any(|k| same_contents(&files(k), &backup) && matches_index(game_id, k)))
-            && matches_index(game_id, &backup);
+            && matches_index(game_id, &backup)
+            && folders(&backup.targets).iter().all(|dir| check_removal(dir, &backup, false).is_ok());
         if proven {
             visit(backup);
         } else {
@@ -429,6 +430,39 @@ fn same_contents(files: &Files, backup: &Backup) -> bool {
                 saved.len() == target.entries.len() && entries(saved) == entries(&target.entries)
             })
         })
+}
+
+// 清單驗證只涵蓋已知檔案。整個目錄即將移除時，另外拒絕未收錄的檔案和連結。
+// 遷移前的舊版可能沒有清單，或只有部分目標在這個目錄，逐一核對實際留下的內容。
+fn check_removal(dir: &Path, backup: &Backup, check_hash: bool) -> Result<()> {
+    refuse_symlinks(dir, dir)?;
+    let mut known = HashMap::new();
+    for target in &backup.targets {
+        let root = dir.join(format!("target-{}", target.key));
+        for entry in &target.entries {
+            known.insert(backup_file(&root, &entry.path), entry);
+        }
+    }
+    let mut pending = vec![dir.to_owned()];
+    while let Some(folder) = pending.pop() {
+        for item in fs::read_dir(&folder).map_err(Error::io(&folder))? {
+            let path = item.map_err(Error::io(&folder))?.path();
+            refuse_symlinks(dir, &path)?;
+            let meta = fs::symlink_metadata(&path).map_err(Error::io(&path))?;
+            if meta.is_dir() {
+                pending.push(path);
+            } else if meta.is_file() && path == dir.join(MANIFEST) {
+                if read_manifest(dir)?.id != backup.id {
+                    return invalid("舊副本的清單與備份編號不符，已保留原檔");
+                }
+            } else if !meta.is_file() || !known.get(&path).is_some_and(|entry| {
+                meta.len() == entry.size && (!check_hash || hash_file(&path).is_ok_and(|hash| hash == entry.hash))
+            }) {
+                return invalid(format!("{} 的內容無法核對，已保留備份", path.display()));
+            }
+        }
+    }
+    Ok(())
 }
 
 /// 刪除備份檔案與記錄。磁碟離線時失敗並保留記錄，否則檔案會留在磁碟上而無從得知。
@@ -563,7 +597,10 @@ pub fn clear_leftover(store: &Store, dir: &Path) -> Result<()> {
                 return invalid(format!("{} 與目前使用的備份重疊", dir.display()));
             }
             if backup.id == id {
-                verify(&backup)?;
+                if !matches_index(&game_id, &backup) {
+                    return invalid("搬移後的備份清單或內容無法核對，已保留舊副本");
+                }
+                check_removal(dir, &backup, true)?;
                 verified = true;
             }
         }
@@ -572,10 +609,11 @@ pub fn clear_leftover(store: &Store, dir: &Path) -> Result<()> {
         // 輪替當時驗證過的副本可能已經損毀或遺失。重新讀取舊清單，核對仍在使用的完整副本。
         let (game, original) = load(dir)?;
         if original.id != id || !store.backups(&game)?.iter().any(|b| {
-            same_contents(&files(b), &original) && verify(b).is_ok()
+            same_contents(&files(b), &original) && matches_index(&game, b)
         }) {
             return invalid("無法確認仍有其他完整的本機副本，已保留舊備份");
         }
+        check_removal(dir, &original, true)?;
     }
     remove_folder(dir, &id)?;
     store.forget_leftover(dir)
@@ -913,6 +951,39 @@ mod tests {
         });
         assert_eq!(text(&old), "2");
         assert!(expired.is_empty());
+    }
+
+    #[test]
+    fn rotation_leaves_files_not_listed_in_the_backup_alone() {
+        let c = case();
+        c.use_root("backups");
+        let old = c.backup();
+        c.backup();
+        let extra = old.targets[0].dir.join("another-slot");
+        fs::write(&extra, "new save").unwrap();
+        prune(&c.store, None, "g").unwrap();
+        assert!(c.ids().contains(&old.id));
+        assert_eq!(fs::read_to_string(extra).unwrap(), "new save");
+    }
+
+    #[test]
+    fn clearing_a_migrated_copy_never_deletes_unverified_progress() {
+        for change in ["changed", "extra", "lost-manifest"] {
+            let c = case();
+            let first = c.use_root("first");
+            let original = c.backup();
+            let dir = first.join(&original.id);
+            let next = c.use_root("second");
+            relocate(&c.store, "g", &original.id).unwrap();
+            match change {
+                "changed" => fs::write(original.targets[0].dir.join("slot"), "2").unwrap(),
+                "extra" => fs::write(dir.join("unique"), "new save").unwrap(),
+                _ => fs::remove_file(next.join(&original.id).join(MANIFEST)).unwrap(),
+            }
+            assert!(clear_leftover(&c.store, &dir).is_err(), "{change}");
+            assert!(dir.exists());
+            assert_eq!(c.store.backup_leftovers().unwrap(), [(dir, original.id)]);
+        }
     }
 
     #[test]
