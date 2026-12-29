@@ -245,6 +245,8 @@ class Backups(private val library: Library, private val documents: Documents, pr
             check(dao.progress(job.backupId, index + 1, -(index + 1)) == 1)
           }
         } else if (keepUnknown) {
+          // 先記錄須選版，再推進復原進度。中途重啟或後續寫入不能解鎖混合內容。
+          check(library.settings.edit().putBoolean("mixed:$gameId", true).commit())
           preserved++
         } else {
           error("「${change.location.display}」已被其他程式修改")

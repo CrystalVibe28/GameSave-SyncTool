@@ -986,7 +986,8 @@ private fun ConfirmUpload(model: SaveHubModel, review: Review) {
       Column(Modifier.verticalScroll(rememberScrollState()), verticalArrangement = spacing) {
         Latest(review.scan.game)
         if (review.historyWarning != null) Hint("無法核對 NAS 版本歷史。已封存舊請求，選擇本機會以新操作重新上傳並影響其他裝置。")
-        if (review.held) Hint("此為本機還原版本，確認上傳後才會發布給其他裝置。")
+        if (review.mixed) Hint("中斷復原時發現新寫入，存檔可能混有不同進度。請先檢查所有檔案，或取消並還原備份。")
+        else if (review.held) Hint("此為本機還原版本，確認上傳後才會發布給其他裝置。")
         if (review.first.isNotEmpty()) {
           Heading("以本機為準　${review.first.joinToString("、")}")
         }

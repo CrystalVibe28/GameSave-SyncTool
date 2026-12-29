@@ -35,7 +35,7 @@ internal class PlayProtection(private val library: Library, private val api: Api
   fun preview(game: Game): PlayPreview {
     val id = game.id
     library.requireStopped(id)
-    check(dao.pending() == null) { "請先處理中斷復原" }
+    check(dao.pending() == null && !library.needsRecoveryChoice(id)) { "請先處理中斷復原並選擇版本" }
     val state = dao.upload(id)
     check(state?.pendingCreateDigest == null && state?.pendingSnapshot == null && state?.pendingPublishSource == null) {
       "上次同步結果尚未確認，請先重新比對"

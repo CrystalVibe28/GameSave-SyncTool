@@ -27,7 +27,7 @@ import java.util.concurrent.TimeUnit
 
 // 背景同步一律不代替使用者決定的情況。
 enum class Attention(val text: String) {
-  PROTECTED("遊玩或固定本機版本中，已暫停同步"),
+  PROTECTED("本機進度受保護或版本尚未確認，請先開啟 app 比對"),
   RECOVERY("上次還原中斷，請先復原"),
   ACCESS("無法存取遊戲庫，請重新授權原本的資料夾"),
   PENDING("先前的上傳結果待確認"),

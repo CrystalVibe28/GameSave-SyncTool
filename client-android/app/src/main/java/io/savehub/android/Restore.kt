@@ -190,7 +190,7 @@ class Restore(
     if (latest != null) {
       plan.historyWarning?.let { library.acceptHistory(plan.scan.game.id, it) }
       if (plan.selected.size == plan.scan.targets.size) {
-        check(library.settings.edit().remove("held:${plan.scan.game.id}").commit())
+        library.releaseHold(plan.scan.game.id)
       }
     }
     if (plan.filePick != null) {

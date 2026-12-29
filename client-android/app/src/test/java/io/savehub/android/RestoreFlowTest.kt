@@ -198,6 +198,25 @@ class RestoreFlowTest {
   }
 
   @Test
+  fun recoveryWithUnknownProgressStaysProtectedEvenAfterAnotherWrite() = background {
+    downloaded("2222")
+    restore.apply(restore.preview(game(), Source.LATEST))
+    val backup = library.dao.backups("g").single()
+    library.dao.forgetBackup(backup.id)
+    val job = RestoreJob(gameId = "g", backupId = backup.id, root = root.toString(), digest = backup.digest, started = 1)
+    library.dao.begin(job)
+    tree.write(SAVE, "3333".toByteArray())
+    assertEquals(1, Backups(library, documents, "g").recover(job, keepUnknown = true))
+    assertEquals("3333", save())
+    val uploader = Upload(library, api, documents)
+    for (value in listOf("3333", "4444")) {
+      tree.write(SAVE, value.toByteArray())
+      val review = uploader.review(uploader.scan(game()), settleConfig = false)
+      assertEquals(Attention.PROTECTED, assertThrows(NeedsUser::class.java) { autoStep(review) }.attention)
+    }
+  }
+
+  @Test
   fun localBackupRestoreWaitsAndKeepsTheBase() = background {
     downloaded("2222")
     restore.apply(restore.preview(game(), Source.LATEST))

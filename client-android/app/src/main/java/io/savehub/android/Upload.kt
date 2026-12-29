@@ -24,7 +24,8 @@ data class Review(
   val configChanged: Boolean = false,
   val remoteNames: Map<String, Map<String, String>> = emptyMap(),
   val historyWarning: String? = null,
-  val held: Boolean = false
+  val held: Boolean = false,
+  val mixed: Boolean = false
 ) {
   val willConflict get() = remoteChanges.isNotEmpty() && !downloadOnly && historyWarning == null
 
@@ -146,7 +147,7 @@ open class Upload(private val library: Library, private val api: Api, private va
       (first.isEmpty() && remoteChanges.isNotEmpty() && !localChanges && !configChanged)
     return Review(scan.copy(game = game), removed.sorted(), changed, emptied, latest?.let(::versionOf),
       base, unlinked, first, remoteChanges, downloadOnly, remoteRemoved, excluded, changedPaths.sorted(),
-      configChanged, remoteNames, history, held)
+      configChanged, remoteNames, history, held, library.needsRecoveryChoice(game.id))
   }
 
   // 背景同步必須傳入 settleConfig = false，只有使用者操作才能確認設定版本。
@@ -183,7 +184,7 @@ open class Upload(private val library: Library, private val api: Api, private va
       if (settleConfig) {
         library.confirmConfig(game.id, game.configVersion)
       }
-      check(library.settings.edit().remove("held:${game.id}").commit())
+      library.releaseHold(game.id)
     }
     val body = JSONObject().put("configVersion", game.configVersion)
       .put("baseSnapshotId", review.uploadBase ?: JSONObject.NULL)

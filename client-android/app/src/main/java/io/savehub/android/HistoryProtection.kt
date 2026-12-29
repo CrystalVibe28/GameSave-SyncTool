@@ -89,7 +89,14 @@ internal fun Library.hold(scan: Scan) {
   check(settings.edit().putString("held:${scan.game.id}", record.toString()).commit()) { "無法記錄本機還原狀態" }
 }
 
+internal fun Library.needsRecoveryChoice(id: String) = settings.getBoolean("mixed:$id", false)
+
+internal fun Library.releaseHold(id: String) {
+  check(settings.edit().remove("held:$id").remove("mixed:$id").commit()) { "無法更新本機保護狀態" }
+}
+
 internal fun Library.held(scan: Scan): Boolean {
+  if (needsRecoveryChoice(scan.game.id)) return true
   val record = settings.getString("held:${scan.game.id}", null)?.let(::JSONObject) ?: return false
   val targets = record.optJSONObject("targets") ?: return true
   val sameRules = record.getInt("config") == scan.game.configVersion
