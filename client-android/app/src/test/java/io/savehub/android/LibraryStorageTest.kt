@@ -6,6 +6,7 @@ import androidx.room.Room
 import org.json.JSONObject
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertThrows
 import org.junit.Assert.assertTrue
@@ -420,6 +421,31 @@ class LibraryStorageTest {
       library.settings.edit().putString("play:g1", "{}").commit()
       assertThrows(IllegalStateException::class.java) { backups.compareLatest("g1", server) }
       assertEquals(List(3) { "GET /games/g1/latest" }, calls)
+    }
+  }
+
+  @Test
+  fun pollingRemembersTheHighestRevisionWithoutChangingTheBase() {
+    val server = object : Api(SessionStore(app)) {
+      override fun json(method: String, path: String, body: JSONObject?): JSONObject =
+        error("只觀察清單不可發出請求")
+    }
+    withLibrary(server) { library ->
+      for ((game, revision) in listOf("g1" to 2, "g2" to 3)) {
+        fun marker(n: Int, id: String) = JSONObject().put("id", game)
+          .put("serverGeneration", "55555555-5555-4555-8555-555555555555")
+          .put("latestRevision", n).put("latest", JSONObject().put("id", id))
+        assertTrue(library.checkHistory(game, marker(1, "v1"), server))
+        val pending = UploadState(game, base = "v1", pendingSnapshot = "pending")
+        library.dao.saveUpload(pending)
+        library.observeHistory(game, marker(3, "v3"), server)
+        assertNull(library.historyWarning(game))
+        assertEquals(pending, library.dao.upload(game))
+        library.observeHistory(game, marker(revision, "v2"), server)
+        assertNotNull(library.historyWarning(game))
+        assertEquals(pending, library.dao.upload(game))
+        assertTrue(File(library.gameDirectory(game), "archived-requests").listFiles().orEmpty().isNotEmpty())
+      }
     }
   }
 

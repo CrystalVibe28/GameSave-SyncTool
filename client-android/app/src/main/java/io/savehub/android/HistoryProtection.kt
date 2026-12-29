@@ -20,15 +20,15 @@ internal fun Library.requireActiveHistory(id: String, api: Api) {
   check(trusted) { "請先重新比對 NAS 版本並選版" }
 }
 
-// 清單輪詢與同步共用 SyncRuntime.operations。只記錄已知歷史的異常，
+// 清單輪詢與同步共用 SyncRuntime.operations。記住已核對世代的最高版號，
 // 不從清單推進基準，也不為尚未核對舊基準的遊戲額外連線。
 internal fun Library.observeHistory(id: String, data: JSONObject, api: Api) {
   if (settings.contains("history:$id") && historyWarning(id) == null) {
-    checkHistory(id, data, api, observeOnly = true)
+    checkHistory(id, data, api)
   }
 }
 
-internal fun Library.checkHistory(id: String, data: JSONObject, api: Api, observeOnly: Boolean = false): Boolean {
+internal fun Library.checkHistory(id: String, data: JSONObject, api: Api): Boolean {
   check(data.getString("id") == id)
   val latest = data.optJSONObject("latest")?.getString("id")
   val marker = JSONObject().put("generation", data.opt("serverGeneration") ?: JSONObject.NULL)
@@ -52,7 +52,7 @@ internal fun Library.checkHistory(id: String, data: JSONObject, api: Api, observ
       false
     }
   }
-  if (verified && observeOnly) return true
+  if (verified && old?.getLong("revision") == marker.getLong("revision")) return true
   val edit = settings.edit()
   if (verified) {
     edit.putString("history:$id", marker.toString()).remove("review-history:$id")
