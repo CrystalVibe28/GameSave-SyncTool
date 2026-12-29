@@ -47,6 +47,19 @@ const catalogView = createCatalogController({
 
 const game = () => state.games.find((g) => g.id === selected);
 
+// 同一款遊戲可接收多次狀態更新。離開它時，已開的確認及未回來的預覽都失效。
+let activeGame: string | null = null;
+let gameView = new AbortController();
+const gameViews = new WeakMap<Game, AbortSignal>();
+
+function askGame(g: Game, title: string, body: Parameters<typeof ask>[1],
+  actions: Parameters<typeof ask>[2], defer?: () => Promise<void>) {
+  const signal = gameViews.get(g);
+  if (!signal || signal.aborted) return Promise.resolve("");
+  const heading = title.includes(`「${g.name}」`) ? title : `「${g.name}」${title}`;
+  return defer ? askVersion(heading, body, actions, defer, signal) : ask(heading, body, actions, signal);
+}
+
 /** 輪詢結果與同步狀態可能差一次更新，任一方顯示封存就停用變更操作。 */
 const isArchived = (g: Game) => g.archivedAt !== null || g.status?.state === "archived";
 
@@ -180,7 +193,7 @@ function statusPanel(g: Game, s: Status | null): (Node | string)[] {
     : "這款遊戲使用手動同步，恢復連線後請按「立即同步」。";
   if (s?.state === "recoveryRequired") {
     return line("上次換檔中斷", "已暫停同步。請先關閉遊戲，再復原中斷前的存檔。", button("檢查復原", async () => {
-      const answer = await ask(
+      const answer = await askGame(g,
         "復原中斷前的存檔並同步？",
         [h("p", {}, "若發現中斷後的新進度，會保留檔案並暫停，等你選擇版本。")],
         [{ value: "recover", label: "復原並同步", primary: true, swaps: true }],
@@ -371,7 +384,7 @@ function diffView(targets: Diffs, removedHint = removedHere): Node {
 
 async function restore(g: Game, source: Source, when: string) {
   const preview = await api.preview(g.id, source);
-  const answer = await ask(
+  const answer = await askGame(g,
     `還原 ${when} 的存檔？`,
     [h("p", {}, "只會改變這台電腦。目前的存檔會先備份。"), await backupLocationHint(), diffView(preview.targets)],
     [{ value: "yes", label: "還原到這台電腦", primary: true, swaps: true }],
@@ -382,7 +395,7 @@ async function restore(g: Game, source: Source, when: string) {
 /** 更新中斷後，以目前可能新舊混合的內容繼續同步。 */
 async function keepInterrupted(g: Game, source: Source | undefined, when: string) {
   const preview = source ? await api.preview(g.id, source) : await api.previewCurrent(g.id);
-  const answer = await ask(
+  const answer = await askGame(g,
     "使用目前的存檔繼續同步？",
     [
       h("p", {}, "目前的內容會當成這台電腦的新存檔。請先在遊戲中確認它可以正常讀取。"),
@@ -420,12 +433,12 @@ async function restoreFile(g: Game, snapshot: Summary, when: string) {
   };
   search.addEventListener("input", show);
   show();
-  const picked = await ask(`從 ${when} 的版本選擇檔案`, [h("label", {}, "搜尋檔名", search), count, list], []);
+  const picked = await askGame(g, `從 ${when} 的版本選擇檔案`, [h("label", {}, "搜尋檔名", search), count, list], []);
   if (!picked) return;
   const { source, label } = files[Number(picked)];
   const preview = await api.previewFile(g.id, source);
   const changed = Object.values(preview.targets).some((d) => d.added.length + d.changed.length + d.removed.length > 0);
-  const answer = await ask(
+  const answer = await askGame(g,
     `只還原「${label}」？`,
     [
       h("p", {}, changed ? "只會改變這台電腦上的這個檔案，目前的存檔會先備份。之後的存檔會等你決定才上傳。" : "這台電腦上的檔案已經相同，不需要還原。"),
@@ -457,7 +470,7 @@ async function exportVersion(g: Game, snapshot: Summary) {
 
 async function compareHistory(g: Game) {
   const plan = await api.previewHistory(g.id);
-  const answer = await askVersion("重新確認 NAS 與本機版本", [
+  const answer = await askGame(g, "重新確認 NAS 與本機版本", [
     h("p", {}, "保留本機並重新上傳會影響所有裝置。未確認的舊請求會另行保留。"),
     h("h3", {}, "上傳本機版對伺服器的影響"),
     diffView(reverseDiffs(plan.targets), removedRemotely),
@@ -479,7 +492,7 @@ async function startPlay(g: Game) {
     : plan.revision === null ? "伺服器不支援遊玩租約，只有本機保護。"
     : plan.differs ? "本機和伺服器的進度不同。若要使用伺服器版，請先取消並同步。" : "本機進度與伺服器相同。";
   const occupied = plan.occupant;
-  const answer = await ask(`從這台電腦開始遊玩「${g.name}」？`, [
+  const answer = await askGame(g, `從這台電腦開始遊玩「${g.name}」？`, [
     h("p", {}, warning),
     h("p", {}, "開始後暫停上下傳及換檔，直到你手動結束遊玩。"),
     ...(occupied ? [h("p", {}, `「${occupied.deviceName}」正在遊玩。接管只解除占用，兩台的進度可能分岔。`)] : []),
@@ -488,14 +501,14 @@ async function startPlay(g: Game) {
 }
 
 async function endPlay(g: Game) {
-  const answer = await ask("確定已關閉遊戲？", [
+  const answer = await askGame(g, "確定已關閉遊戲？", [
     h("p", {}, "會先備份穩定的存檔，再依開始遊玩時的基準比對。遠端有新進度時仍需確認換檔。"),
   ], [{ value: "yes", label: "已關閉遊戲，結束並同步", primary: true }]);
   if (answer) await api.endPlay(g.id);
 }
 
 async function archiveGame(g: Game) {
-  const answer = await ask(
+  const answer = await askGame(g,
     `封存「${g.name}」？`,
     [
       h("p", {}, "所有裝置都會暫停同步這款遊戲，伺服器保留現有的所有版本，不再自動清理。各裝置上的存檔不會改變。"),
@@ -507,7 +520,7 @@ async function archiveGame(g: Game) {
 }
 
 async function publish(g: Game, snapshot: Summary) {
-  const answer = await ask(
+  const answer = await askGame(g,
     `把 ${time(snapshot.latestFileModifiedAt)} 的存檔發布為最新版？`,
     [h("p", {}, "所有裝置都會收到這個版本。目前的最新版仍會留在歷史中。")],
     [{ value: "yes", label: "發布為最新版", primary: true }],
@@ -526,7 +539,7 @@ async function backToLatest(g: Game, keys?: string[]) {
   if (!g.latest) return;
   const preview = await api.preview(g.id, { type: "snapshot", id: g.latest.id });
   const chosen = keys ?? Object.keys(preview.targets);
-  const answer = await ask(
+  const answer = await askGame(g,
     "改用伺服器上的最新版？",
     [h("p", {}, "這台電腦目前的存檔會先備份。"), await backupLocationHint(), diffView(pickKeys(preview.targets, chosen))],
     [{ value: "yes", label: "改用最新版", primary: true, swaps: true }],
@@ -535,7 +548,7 @@ async function backToLatest(g: Game, keys?: string[]) {
 }
 
 async function confirmEmpty(g: Game, keys: string[], token: string) {
-  const answer = await ask(
+  const answer = await askGame(g,
     `清空伺服器上的「${keys.join("」「")}」？`,
     [h("p", {}, "其他裝置上的這些檔案也會移除。舊版本仍會留在歷史中，之後可以還原。")],
     [{ value: "yes", label: "清空伺服器上的存檔" }],
@@ -581,7 +594,7 @@ async function startFirstSync(g: Game) {
     confirmEmpty: "這台電腦沒有符合規則的檔案但伺服器有存檔，開始後會先請你確認是否清空，確認前不會覆蓋",
     conflict: "兩邊都有新進度，開始後會先上傳這台電腦的存檔建立衝突版本，再由你比較選擇（不覆蓋伺服器最新版）",
   };
-  const answer = await ask(
+  const answer = await askGame(g,
     `開始「${g.name}」的首次同步？`,
     [
       preview.held &&
@@ -619,15 +632,15 @@ async function startFirstSync(g: Game) {
 }
 
 /** `staged` 表示伺服器新版已下載到暫存區，只差使用者確認套用。 */
-async function chooseSide(g: Game, keys?: string[], staged = false) {
-  if (!g.latest) return;
-  const preview = await api.preview(g.id, { type: "snapshot", id: g.latest.id });
+async function chooseSide(g: Game, keys?: string[], staged = false, latest = g.latest) {
+  if (!latest) return;
+  const preview = await api.preview(g.id, { type: "snapshot", id: latest.id });
   keys ??= Object.keys(preview.targets);
   if (!keys.length) throw new Error("沒有可共同比對的存檔位置，請先檢查設定。");
   const targets = pickKeys(preview.targets, keys);
   const local = localSummary(await api.previewCurrent(g.id), preview.token, keys);
   const different = Object.values(targets).some(d => d.added.length || d.changed.length || d.removed.length);
-  const answer = await askVersion(
+  const answer = await askGame(g,
     staged ? "要套用伺服器的新版嗎？" : "要以哪一份存檔為準？",
     [
       h("div", { class: "versus" },
@@ -640,7 +653,7 @@ async function chooseSide(g: Game, keys?: string[], staged = false) {
             h("dt", {}, "本機基準"), h("dd", {}, g.baseId ?? "尚未建立"),
           ),
         ),
-        slot(g.latest, `${g.latest.deviceName}（整款遊戲）`, true),
+        slot(latest, `${latest.deviceName}（整款遊戲）`, true),
       ),
       h("p", {}, `改用伺服器版本時，這台電腦的「${keys.join("」「")}」會有以下變動，並先備份：`),
       await backupLocationHint(),
@@ -654,11 +667,11 @@ async function chooseSide(g: Game, keys?: string[], staged = false) {
     ],
     () => api.setDeferred(g.id, true),
   );
-  if (answer) await api.choose(g.id, keys, answer === "remote", g.latest.id, preview.token);
+  if (answer) await api.choose(g.id, keys, answer === "remote", latest.id, preview.token);
 }
 
 /** 列出未解決的衝突供使用者挑選（例如來自其他裝置的衝突）。 */
-async function pickConflict(candidates: Conflict[], localConflictId: string | null): Promise<string> {
+async function pickConflict(g: Game, candidates: Conflict[], localConflictId: string | null): Promise<string> {
   const rows = candidates.map((c) => {
     const open = (event: Event) => {
       const dialog = (event.currentTarget as HTMLElement).closest("dialog");
@@ -678,7 +691,7 @@ async function pickConflict(candidates: Conflict[], localConflictId: string | nu
       h("span", { class: "actions" }, h("button", { type: "button", click: open }, "比較並選擇")),
     );
   });
-  return ask(
+  return askGame(g,
     "選擇要處理的衝突",
     [
       h("p", {}, `這台電腦：${state.deviceName}（裝置 ID：${state.deviceId}）。以下是有未解決衝突的裝置版本，請選擇要比較的一筆：`),
@@ -690,6 +703,7 @@ async function pickConflict(candidates: Conflict[], localConflictId: string | nu
 
 async function showConflicts(g: Game, conflictId?: string) {
   const { localConflictId, conflicts } = await api.conflicts(g.id);
+  if (gameViews.get(g)?.aborted) return;
   if (!conflicts.length) {
     // 衝突可能已在其他裝置解決；同步一次以清除本機記錄的衝突狀態
     await api.sync(g.id);
@@ -699,7 +713,7 @@ async function showConflicts(g: Game, conflictId?: string) {
   let conflict = conflicts.find((c) => c.id === preferred);
   if (!conflict) {
     // 本機衝突未由 conflictId 命中時（通常為其他裝置的衝突），提供選擇清單
-    const picked = await pickConflict(conflicts, localConflictId);
+    const picked = await pickConflict(g, conflicts, localConflictId);
     if (!picked) return;
     conflict = conflicts.find((c) => c.id === picked);
     if (!conflict) return;
@@ -707,7 +721,7 @@ async function showConflicts(g: Game, conflictId?: string) {
   const { local, latest } = conflict;
   const isLocalConflict = local.deviceId === state.deviceId || conflict.id === localConflictId;
   const localLabel = local.deviceId === state.deviceId ? "使用這台電腦的版本" : `使用 ${local.deviceName} 的版本`;
-  const answer = await askVersion(
+  const answer = await askGame(g,
     "要繼續使用哪個版本？",
     [
       h(
@@ -742,7 +756,7 @@ async function showConflicts(g: Game, conflictId?: string) {
   if (!answer) return;
   const status = await api.resolve(g.id, conflict.id, answer === "local", latest.id);
   // 衝突已解決，新版還在暫存區；接著列出這台電腦實際的變動供確認套用
-  if (answer === "latest" && status.state === "staged") await chooseSide({ ...g, latest }, status.keys, true);
+  if (answer === "latest" && status.state === "staged") await chooseSide(g, status.keys, true, latest);
 }
 
 // ── 同步位置 ──────────────────────────────────
@@ -797,7 +811,7 @@ function editRules(g: Game, target: Target) {
 }
 
 async function removeTarget(g: Game, target: Target) {
-  const answer = await ask(
+  const answer = await askGame(g,
     `停止同步「${target.key}」？`,
     [h("p", {}, "各裝置上的檔案與歷史版本都會保留。只停這台電腦時，其他裝置會繼續同步。")],
     [
@@ -1021,7 +1035,7 @@ async function confirmRetention(g: Game, keep: number) {
   const shown = retentionCandidates(await api.backups(g.id), keep);
   if (!shown.length) return true;
   const pins = shown.map(() => h("input", { type: "checkbox" }));
-  const answer = await ask(`將「${g.name}」的本機備份調低為 ${keep} 份？`, [
+  const answer = await askGame(g, `將「${g.name}」的本機備份調低為 ${keep} 份？`, [
     h("p", {}, "以下備份會超出保留份數。勾選要釘選的備份，釘選不占份數。"),
     h("ul", { class: "slots" }, ...shown.map((backup, i) =>
       h("li", {}, h("label", { class: "check" }, pins[i], `釘選 ${time(backup.createdAt)} · ${reasons[backup.reason]}`)))),
@@ -1174,7 +1188,7 @@ async function renderOptions(g: Game) {
 }
 
 async function deleteGame(g: Game) {
-  const answer = await ask(
+  const answer = await askGame(g,
     `刪除「${g.name}」？`,
     [
       h("p", {}, "所有裝置都會停止同步這款遊戲。各裝置上的存檔與備份都會保留。"),
@@ -1473,6 +1487,13 @@ function render() {
   if (!games.some(g => g.id === selected)) selected = games[0]?.id ?? null;
   const view = JSON.stringify([state, selected, settings, libraryFilter, detailRevision]);
   if (view === shown) return;
+  const visible = state.loggedIn && !settings && !catalogOpen ? game() : undefined;
+  if (activeGame !== (visible?.id ?? null)) {
+    gameView.abort();
+    gameView = new AbortController();
+    activeGame = visible?.id ?? null;
+  }
+  if (visible) gameViews.set(visible, gameView.signal);
   const before: AppState | undefined = shown ? JSON.parse(shown)[0] : undefined;
   shown = view;
   if (!state.loggedIn) {

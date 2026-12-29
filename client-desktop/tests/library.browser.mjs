@@ -28,7 +28,7 @@ async function run(scenario, script) {
   const calls = [];
   const listeners = {};
   const commands = {
-    state: () => ({ loggedIn: true, deviceName: "本機", games }),
+    state: () => ({ loggedIn: true, deviceName: "本機", games: structuredClone(games) }),
     targets: () => [], backups: () => [], history: () => ({ snapshots: [], meta: { totalPages: 1 } }),
     retention: () => null,
   };
@@ -238,4 +238,38 @@ browser("手動模式離線時不承諾自動上傳", async ({ games, check, ref
     check(!message.includes("自動上傳") && !message.includes("自動繼續"), "手動模式誤稱自動重試");
     check(message.includes("手動"), "沒有說明重新連線後的操作");
   }
+});
+
+browser("切換遊戲時捨棄遲到的預覽，並取消已開啟的選版", async ({
+  games, commands, calls, refresh, find, next, check, filter,
+}) => {
+  const game = games[0];
+  game.latest = { id: "v2", deviceName: "手機", totalBytes: 8, fileCount: 1 };
+  game.status = { state: "staged", keys: ["save"] };
+  const targets = { save: { added: [], changed: [], removed: [] } };
+  commands.preview = () => ({ token: "local:remote", targets });
+  commands.preview_current = () => ({ token: "local", targets });
+  let finish;
+  commands.backup_location = () => new Promise(resolve => { finish = resolve; });
+  await refresh();
+  filter("attention");
+  find("比較並套用…").click();
+  await next();
+  game.status = { state: "synced" };
+  await refresh();
+  check(document.querySelector("main h1").textContent === "遊戲乙", "沒有切換遊戲");
+  finish({ path: "D:\\SafeCopy" });
+  await next();
+  check(!document.querySelector("dialog[open]"), "遊戲甲的預覽蓋在遊戲乙上");
+  game.status = { state: "staged", keys: ["save"] };
+  commands.backup_location = () => ({ path: "D:\\SafeCopy" });
+  await refresh();
+  document.querySelector("nav li button").click();
+  find("比較並套用…").click();
+  await next();
+  check(document.querySelector("dialog[open]")?.textContent.includes("遊戲甲"), "選版未標示遊戲名稱");
+  game.status = { state: "synced" };
+  await refresh();
+  check(!document.querySelector("dialog[open]"), "切換到乙還能確認甲的選版");
+  check(!calls.some(c => ["set_deferred", "choose", "sync"].includes(c.cmd)), "取消時誤改同步狀態");
 });

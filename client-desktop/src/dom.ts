@@ -53,6 +53,7 @@ export function ask(
   title: string,
   body: Child[],
   actions: { value: string; label: string; primary?: boolean; swaps?: boolean }[],
+  signal?: AbortSignal,
 ) {
   const closed = h("input", { type: "checkbox" });
   const buttons = actions.map((a) => {
@@ -66,7 +67,7 @@ export function ask(
     ...body,
     swaps.length > 0 && h("label", { class: "check" }, closed, `我已完全關閉這款遊戲，可以替換存檔（勾選後才能按「${swaps.join("」「")}」）`),
     h("form", { method: "dialog", class: "actions" }, cancel, ...buttons),
-  ]);
+  ], signal);
 }
 
 /** 取消不改排程。「稍後決定」不能當作選取任何一方的回傳值。 */
@@ -75,8 +76,9 @@ export async function askVersion(
   body: Child[],
   actions: Parameters<typeof ask>[2],
   defer: () => Promise<void>,
+  signal?: AbortSignal,
 ) {
-  const answer = await ask(title, body, [...actions, { value: "defer", label: "保留兩份，稍後決定" }]);
+  const answer = await ask(title, body, [...actions, { value: "defer", label: "保留兩份，稍後決定" }], signal);
   if (answer !== "defer") return answer;
   await defer();
   return "";
@@ -105,14 +107,18 @@ export function edit(title: string, fields: Child[], label: string, submit: (dat
   return open(title, [form]);
 }
 
-function open(title: string, body: Child[]): Promise<string> {
+function open(title: string, body: Child[], signal?: AbortSignal): Promise<string> {
+  if (signal?.aborted) return Promise.resolve("");
   const dialog = h("dialog", { "aria-labelledby": "dialog-title" }, h("h1", { id: "dialog-title" }, title), ...body);
   document.body.append(dialog);
   dialog.showModal();
   return new Promise((resolve) => {
+    const cancel = () => dialog.close("");
+    signal?.addEventListener("abort", cancel, { once: true });
     dialog.addEventListener("close", () => {
+      signal?.removeEventListener("abort", cancel);
       dialog.remove();
-      resolve(dialog.returnValue);
+      resolve(signal?.aborted ? "" : dialog.returnValue);
     });
   });
 }
