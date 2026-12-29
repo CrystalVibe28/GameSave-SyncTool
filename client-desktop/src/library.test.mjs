@@ -31,3 +31,17 @@ test("換機時先列出尚未指定本機位置的共用目標，保留各組�
   assert.deepEqual(library.setupTargets(targets), [targets[1], targets[2], targets[0]]);
   assert.equal(targets[0].path, "D:\\save");
 });
+
+test("選版摘要僅計入選定位置，拒絕兩次預覽之間變動的本機內容", () => {
+  const snapshot = { token: "shown", targets: {
+    save: { added: [{ size: 8, modifiedAt: "2026-12-29T19:00:00+02:00" }, { size: 7, modifiedAt: "2026-12-29T18:00:01Z" }] },
+    other: { added: [{ size: 6, modifiedAt: "2026-12-29T22:00:00Z" }] },
+    empty: { added: [] },
+  } };
+  assert.deepEqual(library.localSummary(snapshot, "shown", ["save"]), {
+    count: 2, bytes: 15, saved: "2026-12-29T18:00:01Z"
+  });
+  assert.deepEqual(library.localSummary(snapshot, "shown", ["empty"]), { count: 0, bytes: 0, saved: null });
+  assert.throws(() => library.localSummary(snapshot, "changed", ["save"]), /重新比對/);
+  assert.throws(() => library.localSummary(snapshot, "shown", ["gone"]), /重新比對/);
+});

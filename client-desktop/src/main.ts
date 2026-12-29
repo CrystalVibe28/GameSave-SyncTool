@@ -1,5 +1,5 @@
 import { listen } from "@tauri-apps/api/event";
-import { api, filterGames, setupTargets, overdue, type LibraryFilter, reverseDiffs, type AppState, type Backup, type Conflict, type DeletedGame, type Device, type Diffs, type Game, type HistoryStatus, type Kind, type Source, type Status, type Storage, type Summary, type Target } from "./api";
+import { api, filterGames, setupTargets, localSummary, overdue, type LibraryFilter, reverseDiffs, type AppState, type Backup, type Conflict, type DeletedGame, type Device, type Diffs, type Game, type HistoryStatus, type Kind, type Source, type Status, type Storage, type Summary, type Target } from "./api";
 import { ask, askVersion, edit, h, size, time } from "./dom";
 import { renderBackupLocation } from "./backups";
 import { createCatalogController } from "./catalog";
@@ -601,13 +601,26 @@ async function chooseSide(g: Game, keys?: string[], staged = false) {
   keys ??= Object.keys(preview.targets);
   if (!keys.length) throw new Error("沒有可共同比對的存檔位置，請先檢查設定。");
   const targets = pickKeys(preview.targets, keys);
+  const local = localSummary(await api.previewCurrent(g.id), preview.token, keys);
+  const different = Object.values(targets).some(d => d.added.length || d.changed.length || d.removed.length);
   const answer = await askVersion(
     staged ? "要套用伺服器的新版嗎？" : "要以哪一份存檔為準？",
     [
-      slot(g.latest, g.latest.deviceName, true),
+      h("div", { class: "versus" },
+        h("article", { class: "slot" },
+          h("h3", {}, `${state.deviceName}（這台電腦）`),
+          h("p", { class: "tag" }, different ? "與最新版不同，尚未確認上傳" : "選定位置與最新版相同"),
+          h("dl", {},
+            h("dt", {}, "最後存檔"), h("dd", {}, local.saved ? time(local.saved) : "無存檔"),
+            h("dt", {}, "選定位置"), h("dd", {}, `${local.count} 個檔案，共 ${size(local.bytes)}`),
+            h("dt", {}, "本機基準"), h("dd", {}, g.baseId ?? "尚未建立"),
+          ),
+        ),
+        slot(g.latest, `${g.latest.deviceName}（整款遊戲）`, true),
+      ),
       h("p", {}, `改用伺服器版本時，這台電腦的「${keys.join("」「")}」會有以下變動，並先備份：`),
       diffView(targets),
-      h("p", {}, "使用這台電腦的存檔時會上傳為最新版，伺服器會有以下變動："),
+      h("p", {}, "使用這台電腦的存檔時會上傳為最新版。其他裝置下次比對時會看到以下變動。"),
       diffView(reverseDiffs(targets), removedRemotely),
     ],
     [

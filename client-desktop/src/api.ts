@@ -134,6 +134,7 @@ export function setupTargets(targets: Target[]): Target[] {
 
 export interface FileEntry {
   path: string;
+  modifiedAt: string;
   size: number;
 }
 
@@ -152,6 +153,24 @@ export type FileSource = { snapshotId: string; targetKey: string; path: string }
 export interface Preview {
   token: string;
   targets: Diffs;
+}
+
+/** previewCurrent 把每個本機檔案列在 added，不能拿伺服器版本的差異數代替本機檔案總數。 */
+export function localSummary(current: Preview, shown: string, keys: string[]) {
+  if (shown !== current.token || keys.some(key => !Object.hasOwn(current.targets, key))) {
+    throw new Error("本機存檔或位置已改變，請重新比對。");
+  }
+  let count = 0;
+  let bytes = 0;
+  let saved: string | null = null;
+  for (const key of keys) {
+    for (const file of current.targets[key].added) {
+      count++;
+      bytes += file.size;
+      if (saved === null || Date.parse(saved) < Date.parse(file.modifiedAt)) saved = file.modifiedAt;
+    }
+  }
+  return { count, bytes, saved };
 }
 
 export type FirstSyncAction = "none" | "upload" | "download" | "choose" | "confirmEmpty" | "conflict";
