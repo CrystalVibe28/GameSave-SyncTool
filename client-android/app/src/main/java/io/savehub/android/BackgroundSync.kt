@@ -205,6 +205,8 @@ class BackgroundSync internal constructor(
 
   internal fun batch(expectedScope: String, retry: Boolean): BackgroundBatch = synchronized(lock) {
     if (prefs.getString(SCOPE, null) != expectedScope) return BackgroundBatch(null, emptyMap())
+    // 新一輪若在 finish 前被系統中止，復跑也不可帶入上一輪的失敗遊戲。
+    if (!retry) prefs.edit().remove(FAILED).apply()
     val issues = JSONObject(prefs.getString(ISSUES, null) ?: "{}")
     val failed = if (retry) prefs.getStringSet(FAILED, null)?.toSet() else null
     BackgroundBatch(failed, issues.keys().asSequence().associateWith { issues.getString(it) })
@@ -294,8 +296,9 @@ class BackgroundSyncWorker(context: Context, params: WorkerParameters) : Corouti
       if (isTransient(e)) retry = true else attention += attentionText(e)
     }
     transfer.check()
-    settings.finish(activeScope, attention + batch.issues.values, retry, batch)
-    return if (retry && runAttemptCount < MAX_ATTEMPTS) Result.retry() else Result.success()
+    val reschedule = retry && runAttemptCount < MAX_ATTEMPTS
+    settings.finish(activeScope, attention + batch.issues.values, reschedule, batch)
+    return if (reschedule) Result.retry() else Result.success()
   }
 
   private fun syncAll(
