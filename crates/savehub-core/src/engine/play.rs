@@ -291,6 +291,9 @@ impl Engine {
             return Err(Error::LocalChanged);
         }
         self.store.save_play_backup(id, &backup)?;
-        self.prune(id)
+        for old in backup_location::expired_local(&self.store, id)? {
+            let _ = backup_location::delete(&self.store, &old);
+        }
+        Ok(())
     }
 }

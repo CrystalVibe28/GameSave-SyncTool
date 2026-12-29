@@ -340,6 +340,11 @@ pub fn expired(store: &Store, api: &Api, game_id: &str) -> Result<Vec<Backup>> {
     })
 }
 
+/// 遊玩、固定或稍後決定期間只使用已驗證的本機副本，不讀取 NAS 快照或 blob。
+pub(crate) fn expired_local(store: &Store, game_id: &str) -> Result<Vec<Backup>> {
+    expired_with(store, game_id, &mut |_| None)
+}
+
 fn expired_with(store: &Store, game_id: &str, on_server: &mut dyn FnMut(&str) -> Option<Files>) -> Result<Vec<Backup>> {
     let game = store.game(game_id)?;
     if game.journal.is_some() || ready(store).is_err() {

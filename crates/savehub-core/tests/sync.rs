@@ -2787,3 +2787,18 @@ fn resolving_a_conflict_does_not_resume_deferred_downloads_before_confirmation()
     assert!(!two.engine.deferred(&two.game).unwrap());
     assert!(one.engine.deferred(&one.game).unwrap());
 }
+
+#[test]
+fn play_backup_retention_does_not_fetch_or_rely_on_the_nas() {
+    let Some((one, _two)) = pair() else { return };
+    one.engine.store.set_options(&one.game, true, 1).unwrap();
+    let preview = one.engine.preview_play(&one.game).unwrap();
+    one.engine.start_play(&one.game, &preview.token, false).unwrap();
+    one.engine.renew_play(&one.game).unwrap();
+    let first = one.engine.store.backups(&one.game).unwrap().remove(0);
+    one.write("a", "during play");
+    one.engine.renew_play(&one.game).unwrap();
+    let backups = one.engine.store.backups(&one.game).unwrap();
+    assert!(backups.iter().any(|b| b.id == first.id), "遊玩中只依本機副本輪替，不應連 NAS 下載驗證");
+    assert_eq!(one.read("a"), "during play");
+}
