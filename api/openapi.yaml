@@ -515,7 +515,7 @@ paths:
       tags: [games]
       summary: 救回已刪除的遊戲
       description: |
-        僅限寬限期內。
+        僅限寬限期內。刪除前仍為 pending 的上傳會標記為 failed，請重新掃描並以新的 operationId 上傳。
       parameters:
         - $ref: "#/components/parameters/GameId"
       responses:

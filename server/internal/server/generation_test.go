@@ -176,3 +176,43 @@ func TestFinishRestore(t *testing.T) {
 		t.Fatalf("second renewal = %q, %v", again, err)
 	}
 }
+
+// 已經傳完的舊請求可能在解封、救回或 NAS 換代之後才送達 complete。
+func TestRestoreRejectsDelayedComplete(t *testing.T) {
+	for _, mode := range []string{"game", "nas", "archive"} {
+		t.Run(mode, func(t *testing.T) {
+			e := newEnv(t)
+			a, _, game, _ := pair(e)
+			gen := a.do("GET", "/games/"+game, nil).want(200).str("serverGeneration")
+			saves := map[string]files{"save": {"f": "before restore"}}
+			body := a.snapshotBody(game, saves)
+			created := a.do("POST", "/games/"+game+"/snapshots", body).want(201)
+			a.uploadMissing(created, saves)
+			id := created.str("snapshotId")
+			switch mode {
+			case "game":
+				a.do("DELETE", "/games/"+game, nil).want(204)
+				a.do("POST", "/games/"+game+"/restore", nil).want(200)
+			case "nas":
+				var err error
+				gen, err = e.FinishRestore(context.Background())
+				if err != nil {
+					t.Fatal(err)
+				}
+			case "archive":
+				a.do("POST", "/games/"+game+"/archive", nil).want(200)
+				a.do("POST", "/games/"+game+"/unarchive", nil).want(200)
+			}
+			a.do("POST", "/snapshots/"+id+"/complete", nil).want(409, "snapshot_already_failed")
+			replay := a.do("POST", "/games/"+game+"/snapshots", body).want(200)
+			if replay.str("status") != "failed" || replay.str("snapshotId") != id {
+				t.Fatal("lost original operation after restore")
+			}
+			a.do("POST", "/snapshots/"+a.base.(string)+"/complete", nil).want(200)
+			a.wantRevision(game, gen, 1)
+			if latest, _ := a.latest(game); latest != a.base {
+				t.Fatal("delayed complete replaced the restored version")
+			}
+		})
+	}
+}

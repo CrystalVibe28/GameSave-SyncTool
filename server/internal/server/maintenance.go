@@ -91,6 +91,8 @@ func (s *Server) FinishRestore(ctx context.Context) (generation string, err erro
 			return err
 		}
 		for _, sql := range []string{
+			// 舊世代尚未完成的操作只供查證。即使舊 complete 遲到也不能發布。
+			`UPDATE snapshots SET status = 'failed', expires_at = GREATEST(expires_at, now()) WHERE status = 'pending'`,
 			`UPDATE games SET deleted_at = now() WHERE deleted_at IS NOT NULL`,
 			`UPDATE snapshots SET deleted_at = now() WHERE deleted_at IS NOT NULL`,
 			`UPDATE blobs SET unreferenced_since = now() WHERE unreferenced_since IS NOT NULL`,

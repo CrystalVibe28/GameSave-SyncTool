@@ -179,12 +179,20 @@ func (s *Server) restoreGame(w http.ResponseWriter, r *request) error {
 	if err != nil {
 		return err
 	}
-	tag, err := s.db.Exec(r.Context(), `UPDATE games SET deleted_at = NULL WHERE id = $1 AND user_id = $2 AND deleted_at IS NOT NULL`, id, r.userID)
+	ctx := r.Context()
+	err = s.tx(ctx, func(tx pgx.Tx) error {
+		tag, err := tx.Exec(ctx, `UPDATE games SET deleted_at = NULL WHERE id = $1 AND user_id = $2 AND deleted_at IS NOT NULL`, id, r.userID)
+		if err != nil {
+			return err
+		}
+		if tag.RowsAffected() == 0 {
+			return errGameNotFound
+		}
+		_, err = tx.Exec(ctx, failGameUploads, id)
+		return err
+	})
 	if err != nil {
 		return err
-	}
-	if tag.RowsAffected() == 0 {
-		return errGameNotFound
 	}
 	return s.writeGame(w, r, 200, id)
 }
