@@ -701,6 +701,18 @@ impl Api {
         }
     }
 
+    /// 清理本機副本前，實際讀取 NAS 內容。HEAD 無法排除同大小的損壞。
+    pub(crate) fn verifies_blob(&self, entry: &FileEntry) -> bool {
+        let Ok(mut response) = self.request(Method::GET, &format!("/blobs/{}", entry.hash), None) else {
+            return false;
+        };
+        if response.status().as_u16() != 200 || !has_identity_encoding(&response) {
+            return false;
+        }
+        let mut body = response.body_mut().as_reader().take(entry.size.saturating_add(1));
+        copy_hash(&mut body, &mut std::io::sink()).is_ok_and(|hash| hash == entry.hash && body.limit() == 1)
+    }
+
     /// 上傳一個檔案，從 server 已收到的位置續傳。
     pub fn upload(&self, hash: &str, path: &Path, size: u64, max_chunk: u64) -> Result<()> {
         if size > 0 && max_chunk == 0 {

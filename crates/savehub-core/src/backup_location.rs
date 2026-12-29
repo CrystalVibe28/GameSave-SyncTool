@@ -317,13 +317,26 @@ pub(crate) fn set_pinned(targets: &[BackupTarget], pinned: bool) -> Result<()> {
 
 /// 超過保留份數且可以自動刪除的備份。釘選、替換尚未復原，或無法證明內容另有可復原副本的都不列入。
 pub fn expired(store: &Store, api: &Api, game_id: &str) -> Result<Vec<Backup>> {
+    let mut verified = HashSet::new();
     expired_with(store, game_id, &mut |id| {
-        // shortcut: 相信伺服器列為完成的版本可以還原，沒有逐一確認 blob；巡檢發現缺檔時才需要再查
         let snapshot = api.snapshot(id).ok()?;
         let kept = snapshot.game_id == game_id
             && snapshot.summary.status == "completed"
             && snapshot.summary.purge_at.is_none();
-        kept.then(|| snapshot.files())
+        if !kept || snapshot.summary.id != id {
+            return None;
+        }
+        let files = snapshot.files();
+        for entry in files.values().flatten() {
+            let key = (entry.hash.clone(), entry.size);
+            if !verified.contains(&key) {
+                if !api.verifies_blob(entry) {
+                    return None;
+                }
+                verified.insert(key);
+            }
+        }
+        Some(files)
     })
 }
 

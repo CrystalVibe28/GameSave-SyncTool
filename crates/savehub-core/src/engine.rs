@@ -1118,7 +1118,8 @@ impl Engine {
             }
             Plan::Download(keys) => {
                 let changes = download_changes(&bound, &keys, &remote, &local);
-                restore::stage(&changes, &mut |_, entry, to| self.api.download(entry, to))?;
+                let backup_root = backup_location::required(&self.store, &changes)?;
+                restore::stage_into(&changes, backup_root.as_deref(), &mut |_, entry, to| self.api.download(entry, to))?;
                 Ok(Some(Status::Staged { keys }))
             }
             Plan::Upload | Plan::Conflict | Plan::ConfirmEmpty(_) => {
