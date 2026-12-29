@@ -25,3 +25,9 @@ test("需要處理只對自動同步啟用 24 小時未比對提醒，仍顯示�
   assert.deepEqual(library.filterGames(games, "attention", now), [overdue, ...cases]);
   assert.deepEqual(library.filterGames([overdue], "attention", now - 2), []);
 });
+
+test("換機時先列出尚未指定本機位置的共用目標，保留各組原順序", () => {
+  const targets = [{ path: "D:\\save" }, { path: null, key: "slot" }, { path: null, key: "config" }];
+  assert.deepEqual(library.setupTargets(targets), [targets[1], targets[2], targets[0]]);
+  assert.equal(targets[0].path, "D:\\save");
+});

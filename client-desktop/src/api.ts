@@ -128,6 +128,10 @@ export interface Target {
   path: string | null;
 }
 
+export function setupTargets(targets: Target[]): Target[] {
+  return [...targets].sort((a, b) => Number(!!a.path) - Number(!!b.path));
+}
+
 export interface FileEntry {
   path: string;
   size: number;

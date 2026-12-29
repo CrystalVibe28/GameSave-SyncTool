@@ -1,5 +1,5 @@
 import { listen } from "@tauri-apps/api/event";
-import { api, filterGames, overdue, type LibraryFilter, reverseDiffs, type AppState, type Backup, type Conflict, type DeletedGame, type Device, type Diffs, type Game, type HistoryStatus, type Kind, type Source, type Status, type Storage, type Summary, type Target } from "./api";
+import { api, filterGames, setupTargets, overdue, type LibraryFilter, reverseDiffs, type AppState, type Backup, type Conflict, type DeletedGame, type Device, type Diffs, type Game, type HistoryStatus, type Kind, type Source, type Status, type Storage, type Summary, type Target } from "./api";
 import { ask, askVersion, edit, h, size, time } from "./dom";
 import { renderBackupLocation } from "./backups";
 import { createCatalogController } from "./catalog";
@@ -723,7 +723,7 @@ function addTarget(g: Game, targets: Target[]) {
   const kind = h("select", { name: "kind" }, h("option", { value: "directory" }, "資料夾"), h("option", { value: "file" }, "單一檔案"));
   const used = targets.some((t) => t.key === "save");
   return edit(
-    "加入存檔位置",
+    "新增另一個同步目標",
     [
       h("label", {}, "類型", kind),
       pathField(() => kind.value as Kind),
@@ -733,7 +733,7 @@ function addTarget(g: Game, targets: Target[]) {
         "名稱",
         h("input", { name: "key", required: true, pattern: "[a-z0-9][a-z0-9_\\-]{0,63}", value: used ? "" : "save", "aria-describedby": "key-hint" }),
       ),
-      h("p", { id: "key-hint", class: "hint" }, "其他裝置以這個名稱辨識同一份存檔。只能用小寫英文、數字、- 與 _，之後不能更改。"),
+      h("p", { id: "key-hint", class: "hint" }, "這會建立所有裝置共用的新目標。若已有相同目標，請取消並選擇「設定位置」。只能用小寫英文、數字、- 與 _，之後不能更改。"),
     ],
     g.status?.state === "awaitingStart" ? "加入" : "加入並開始同步",
     (data) => api.addTarget(g.id, String(data.get("key")), kind.value as Kind, String(data.get("path"))),
@@ -783,13 +783,13 @@ function renderTargets(g: Game, targets: Target[]) {
     );
   const archived = isArchived(g);
   targetBox.replaceChildren(
-    h("header", {}, h("h2", {}, "存檔位置"), !archived && button("加入位置", () => addTarget(g, targets))),
+    h("header", {}, h("h2", {}, "存檔位置")),
     ...(archived ? [h("p", { class: "hint" }, "封存期間只能設定這台電腦的位置，供還原使用。")] : []),
     targets.length
       ? h(
           "ul",
           { class: "targets" },
-          ...targets.map((t) =>
+          ...setupTargets(targets).map((t) =>
             h(
               "li",
               {},
@@ -806,6 +806,7 @@ function renderTargets(g: Game, targets: Target[]) {
           ),
         )
       : h("p", {}, "還沒有存檔位置。"),
+    ...(!archived ? [button(targets.length ? "新增另一個同步目標" : "新增同步目標", () => addTarget(g, targets))] : []),
   );
 }
 
