@@ -23,6 +23,7 @@ export interface Summary {
 export type Status =
   /** `awaitingStart` 表示套用過清單規則，要由使用者明確開始首次同步。 */
   | { state: "noTargets" | "awaitingStart" | "synced" | "held" }
+  | { state: "historyChanged" }
   | { state: "playing"; localOnly: boolean }
   | { state: "syncing"; done: number; total: number }
   | { state: "offline"; pending: boolean }
@@ -51,6 +52,7 @@ export interface Game {
   archivedAt: string | null;
   /** 這台電腦目前是只還原到本機、還沒決定上傳的內容。 */
   held: boolean;
+  fixed: boolean;
   /** 歷史版本或同步目標收到變更提示時遞增。 */
   revision: number;
 }
@@ -199,6 +201,11 @@ export const api = {
   previewCurrent: (gameId: string) => invoke<Preview>("preview_current", { gameId }),
   restore: (gameId: string, source: Source, token: string) =>
     invoke<Status>("restore", { gameId, source, token }),
+  previewHistory: (gameId: string) =>
+    invoke<Preview & { latestId: string | null }>("preview_history", { gameId }),
+  chooseHistory: (gameId: string, token: string, useRemote: boolean) =>
+    invoke<Status>("choose_history", { gameId, token, useRemote }),
+  setFixed: (gameId: string, fixed: boolean) => invoke<void>("set_fixed", { gameId, fixed }),
   previewPlay: (gameId: string) => invoke<{
     token: string; offline: boolean; differs: boolean; revision: number | null;
     occupant: { deviceName: string; expiresAt: string } | null;

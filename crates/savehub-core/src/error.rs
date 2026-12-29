@@ -13,6 +13,8 @@ pub enum Error {
         message: String,
         conflict_id: Option<String>,
     },
+    #[error("無法確認 NAS 版本歷史，已暫停同步。請重新比對並選擇要保留的版本")]
+    HistoryChanged,
     #[error("請重新登入")]
     LoggedOut,
     #[error("本機檔案剛被修改，請重新確認")]

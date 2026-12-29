@@ -449,6 +449,26 @@ impl Store {
         Ok(())
     }
 
+    /// 跨世代不重送。將舊請求、舊基準與當時的 NAS 標記一起留下，明確選版時才移出待辦。
+    pub(crate) fn preserve_requests(&self, id: &str, detach: bool) -> Result<()> {
+        let mut db = self.db();
+        let tx = db.transaction()?;
+        let (base, pending, publishing): (Option<String>, Option<String>, Option<String>) =
+            tx.query_row("SELECT base_id, pending, publishing FROM games WHERE id = ?", [id],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?;
+        if pending.is_some() || publishing.is_some() {
+            let marker: Option<String> = tx.query_row("SELECT value FROM settings WHERE key = ?",
+                [format!("history:{id}")], |r| r.get(0)).optional()?;
+            let value = serde_json::json!({"base":base, "pending":pending, "publishing":publishing, "history":marker}).to_string();
+            let key = format!("archived-request:{id}:{}", crate::hashing::hash_bytes(value.as_bytes()));
+            tx.execute("INSERT OR IGNORE INTO settings (key,value) VALUES (?,?)", params![key,value])?;
+            if detach {
+                tx.execute("UPDATE games SET pending=NULL, publishing=NULL WHERE id=?", [id])?;
+            }
+        }
+        Ok(tx.commit()?)
+    }
+
     pub(crate) fn save_play_backup(&self, game_id: &str, backup: &Backup) -> Result<()> {
         self.db().execute(
             "INSERT INTO backups (id, game_id, created_at, reason, targets) VALUES (?, ?, ?, ?, ?)",

@@ -1629,6 +1629,7 @@ fn archived_after_first_upload(save: &Path, entries: &[FileEntry]) -> (String, A
     });
     let game = json!({
         "id": "g", "name": "game", "configVersion": 1, "latest": latest,
+        "serverGeneration": "55555555-5555-4555-8555-555555555555", "latestRevision": 1,
         "openConflictCount": 0, "hasMissingBlobs": true,
     });
     let files = entries.iter().map(|e| {
@@ -2480,4 +2481,20 @@ fn fixed_local_progress_is_backed_up_instead_of_uploaded() {
     assert_eq!(two.read("a"), "1");
     let backups = one.engine.store.backups(&one.game).unwrap();
     assert_eq!(fs::read_to_string(backups[0].targets[0].dir.join("a")).unwrap(), "offline");
+}
+
+#[test]
+fn changed_generation_keeps_the_original_request_without_replaying_it() {
+    let Some((one, _two, proxy, _)) = lossy_pair() else { return };
+    one.write("a", "mine");
+    proxy.lose("/snapshots");
+    assert!(matches!(one.sync(), Status::Offline { .. }));
+    let request = one.pending().unwrap();
+    let before = proxy.posts("/snapshots");
+    let key = format!("history:{}", one.game);
+    let history = json!({"generation":Uuid::new_v4().to_string(), "revision":1, "latest":one.latest()});
+    one.engine.store.set_setting(&key, &history.to_string()).unwrap();
+    assert_eq!(one.engine.sync(&one.game).unwrap(), Status::HistoryChanged);
+    assert_eq!(one.pending(), Some(request));
+    assert_eq!(proxy.posts("/snapshots"), before);
 }

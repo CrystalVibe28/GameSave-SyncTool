@@ -1,0 +1,213 @@
+//! 在重送或更新同步基準之前，核對與最新版一起讀取的 NAS 世代及版號。
+use super::*;
+use ureq::http::Method;
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct VersionedGame {
+    #[serde(flatten)]
+    game: Game,
+    server_generation: Option<String>,
+    latest_revision: Option<i64>,
+}
+
+#[derive(Serialize, Deserialize, PartialEq)]
+struct Marker {
+    generation: Option<String>,
+    revision: Option<i64>,
+    latest: Option<String>,
+}
+
+impl VersionedGame {
+    fn marker(&self) -> Marker {
+        Marker {
+            generation: self.server_generation.clone(),
+            revision: self.latest_revision,
+            latest: self.game.latest.as_ref().map(|s| s.id.clone()),
+        }
+    }
+}
+
+impl Marker {
+    fn valid(&self) -> bool {
+        self.generation.as_ref().is_some_and(|s| Uuid::parse_str(s).is_ok())
+            && match self.revision {
+                Some(n) if n > 0 => self.latest.is_some(),
+                Some(0) => self.latest.is_none(),
+                _ => false,
+            }
+    }
+
+    fn follows(&self, previous: &Self) -> bool {
+        self.valid()
+            && previous.valid()
+            && self.generation == previous.generation
+            && (self.revision > previous.revision || self == previous)
+    }
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HistoryPreview {
+    pub token: String,
+    pub latest_id: Option<String>,
+    pub targets: BTreeMap<String, Diff>,
+}
+
+impl Engine {
+    pub fn fixed(&self, id: &str) -> Result<bool> {
+        Ok(self.store.setting(&format!("fixed:{id}"))?.as_deref() == Some("true"))
+    }
+
+    pub fn set_fixed(&self, id: &str, fixed: bool) -> Result<()> {
+        let _gate = self.running();
+        let game = self.game_lock(id);
+        let _guard = lock(&game);
+        self.require_stopped(id)?;
+        let row = self.store.game(id)?;
+        if row.journal.is_some() || row.pending.is_some() || row.publishing.is_some() {
+            return Err(Error::Invalid("請先處理待復原或未確認的操作".into()));
+        }
+        if self.fixed(id)? == fixed {
+            return Ok(());
+        }
+        if !fixed {
+            // 解除固定只恢復比對，不得因輪詢直接上傳遊玩期間的新內容。
+            let bound = self.local_bindings(id)?;
+            self.store.set_held(id, Some(&self.scan_all(&bound)?))?;
+        }
+        self.store
+            .set_setting(&format!("fixed:{id}"), if fixed { "true" } else { "false" })?;
+        self.set_status(id, Status::Held);
+        Ok(())
+    }
+
+    fn versioned_game(&self, id: &str) -> Result<VersionedGame> {
+        let view: VersionedGame = self.api.call(Method::GET, &format!("/games/{id}"), None)?;
+        if view.game.id != id {
+            return Err(Error::HistoryChanged);
+        }
+        Ok(view)
+    }
+
+    pub(super) fn checked_game(&self, id: &str) -> Result<Game> {
+        let view = self.versioned_game(id)?;
+        if view.game.is_archived() {
+            return Ok(view.game);
+        }
+        let marker = view.marker();
+        let key = format!("history:{id}");
+        let row = self.store.game(id)?;
+        let confirmed = if !marker.valid() || (row.base_id.is_some() && marker.latest.is_none()) {
+            false
+        } else if let Some(last) = self.store.setting(&key)? {
+            marker.follows(&serde_json::from_str(&last)?)
+        } else if let Some(base) = &row.base_id {
+            // 第一次升級時，不能只因 NAS 傳回某個最新版就相信原基準仍屬於同一條歷史。
+            match self.api.snapshot(base) {
+                Ok(s) => s.game_id == id && s.summary.id == *base && s.summary.status == "completed",
+                Err(e) if e.code() == "snapshot_not_found" => false,
+                Err(e) => return Err(e),
+            }
+        } else {
+            row.pending.is_none() && row.publishing.is_none()
+        };
+        if !confirmed {
+            self.store.preserve_requests(id, false)?;
+            return Err(Error::HistoryChanged);
+        }
+        let value = serde_json::to_string(&marker)?;
+        if self.store.setting(&key)?.as_deref() != Some(&value) {
+            self.store.set_setting(&key, &value)?;
+        }
+        Ok(view.game)
+    }
+
+    fn compare_history(&self, id: &str) -> Result<(HistoryPreview, VersionedGame, Vec<Bound>, Files, Files)> {
+        self.require_stopped(id)?;
+        if self.fixed(id)? || self.store.game(id)?.journal.is_some() {
+            return Err(Error::Invalid("請先解除固定或處理復原".into()));
+        }
+        let view = self.versioned_game(id)?;
+        if view.game.is_archived() {
+            return Err(archived_error());
+        }
+        let bound = self.bound(id)?;
+        if bound.is_empty() {
+            return Err(Error::Invalid("請先指定存檔位置".into()));
+        }
+        let local = self.scan_all(&bound)?;
+        let marker = view.marker();
+        let remote = match &marker.latest {
+            Some(latest) => owned(id, self.api.snapshot(latest)?)?.files(),
+            None => Files::new(),
+        };
+        let paths: Vec<_> = bound.iter().map(|b| (&b.target.id, &b.target.path)).collect();
+        let seen = json!([
+            id,
+            marker,
+            view.game.config_version,
+            paths,
+            token(&local),
+            token(&remote)
+        ]);
+        let targets = bound
+            .iter()
+            .map(|b| {
+                (
+                    b.target.key.clone(),
+                    diff(&local[&b.target.key], &covered(&b.target, &remote).unwrap_or_default()),
+                )
+            })
+            .collect();
+        let preview = HistoryPreview {
+            token: hash_bytes(seen.to_string().as_bytes()),
+            latest_id: marker.latest,
+            targets,
+        };
+        Ok((preview, view, bound, local, remote))
+    }
+
+    pub fn preview_history(&self, id: &str) -> Result<HistoryPreview> {
+        let _gate = self.running();
+        let game = self.game_lock(id);
+        let _guard = lock(&game);
+        Ok(self.compare_history(id)?.0)
+    }
+
+    pub fn choose_history(&self, id: &str, seen: &str, use_remote: bool) -> Result<Status> {
+        {
+            let _gate = self.running();
+            let game = self.game_lock(id);
+            let _guard = lock(&game);
+            let (preview, view, bound, local, remote) = self.compare_history(id)?;
+            if seen != preview.token {
+                return Err(Error::LocalChanged);
+            }
+            let marker = view.marker();
+            self.store.preserve_requests(id, true)?;
+            if use_remote {
+                let latest = marker
+                    .latest
+                    .as_deref()
+                    .ok_or_else(|| Error::Invalid("伺服器目前沒有可套用的版本".into()))?;
+                let keys = bound
+                    .iter()
+                    .filter(|b| remote.contains_key(&b.target.key))
+                    .map(|b| b.target.key.clone())
+                    .collect::<Vec<_>>();
+                if keys.len() != bound.len() {
+                    return Err(Error::Invalid("遠端缺少部分目標，已保留兩邊存檔".into()));
+                }
+                self.take(id, &bound, &keys, &remote, Some(latest), Some(&local))?;
+            } else {
+                self.upload(&view.game, &bound, &local, &remote, marker.latest.clone())?;
+            }
+            if marker.valid() {
+                self.store
+                    .set_setting(&format!("history:{id}"), &serde_json::to_string(&marker)?)?;
+            }
+        }
+        self.sync(id)
+    }
+}

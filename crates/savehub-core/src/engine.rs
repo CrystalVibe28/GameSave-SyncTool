@@ -20,6 +20,8 @@ use crate::sync_planner::{Plan, State, plan};
 use crate::versioning::ExportManifest;
 use crate::{Error, Result};
 
+mod history;
+pub use history::HistoryPreview;
 mod play;
 pub use play::{PlayPreview, PlaySession};
 
@@ -43,6 +45,7 @@ pub enum Status {
     /// 目前是只還原到本機的內容。檔案改變後才上傳；還原後同步設定改變過時，
     /// 只新增檔案不算改變，因為無法與規則放寬後才納入的既有檔案區分。
     Held,
+    HistoryChanged,
     #[serde(rename_all = "camelCase")]
     Playing { local_only: bool },
     /// 替換存檔中斷，回復後仍有中斷期間的變更，內容可能新舊混合。使用者選擇前不同步。
@@ -451,6 +454,7 @@ impl Engine {
                 local_only: session.revision.is_none() || matches!(status, Some(Status::Playing { local_only: true })),
             });
         }
+        if self.fixed(game_id).unwrap_or(false) { return Some(Status::Held); }
         // 替換中斷存在本機資料庫，重新啟動後或自動同步關閉時也不能被等待開始蓋掉
         if let Ok(Some(interrupted)) = self.interrupted(game_id) {
             return Some(interrupted);
@@ -532,6 +536,10 @@ impl Engine {
         if let Some(session) = self.playing(game_id)? {
             return Ok(Status::Playing { local_only: session.revision.is_none() });
         }
+        if self.fixed(game_id)? {
+            self.backup_progress(game_id)?;
+            return Ok(Status::Held);
+        }
         // 手動 force 必須在同一把遊戲鎖之後才生效，避免背景同步搶先重填快取。
         apply_repair_force(&mut lock(&self.repair_misses), game_id, force_repair);
         let before = self.status(game_id);
@@ -551,6 +559,7 @@ impl Engine {
             }
         };
         let status = result.unwrap_or_else(|e| match e {
+            Error::HistoryChanged => Status::HistoryChanged,
             Error::Network(_) => Status::Offline {
                 pending: self.has_local_changes(game_id).unwrap_or(false),
             },
@@ -571,6 +580,8 @@ impl Engine {
             Status::Offline { .. } if !ran => {
                 Err(Error::Network("上次上傳的結果還沒確認，這項操作沒有執行".into()))
             }
+            Status::HistoryChanged if !ran => Err(Error::HistoryChanged),
+            Status::Held if !ran => Err(Error::Invalid("請先解除固定本機版本".into())),
             Status::Playing { .. } if !ran => Err(Error::Invalid("遊玩保護中，請先關閉遊戲並結束遊玩".into())),
             Status::Error { message } if !ran => Err(Error::Invalid(message)),
             status => Ok(status),
@@ -873,7 +884,7 @@ impl Engine {
         let Some(pending) = self.store.game(game_id)?.pending else {
             return Ok(());
         };
-        if self.api.game(game_id)?.is_archived() {
+        if self.checked_game(game_id)?.is_archived() {
             return Ok(());
         }
         let result = match pending {
@@ -975,7 +986,7 @@ impl Engine {
         if self.awaiting_start(game_id)? {
             return Ok(Some(Status::AwaitingStart));
         }
-        let game = self.api.game(game_id)?;
+        let game = self.checked_game(game_id)?;
         if game.is_archived() {
             // 封存期間可能又遺失檔案，解封後要重新嘗試補傳
             lock(&self.repair_misses).remove(game_id);
@@ -1653,7 +1664,7 @@ impl Engine {
             }
             let snapshot = owned(game_id, self.api.snapshot(snapshot_id)?)?;
             let (bound, local) = self.confirmed(game_id, seen)?;
-            let game = self.api.game(game_id)?;
+            let game = self.checked_game(game_id)?;
             if game.latest.as_ref().map(|s| s.id.as_str()) != Some(snapshot_id) {
                 return Err(Error::Invalid("遠端版本已變更，請重新比對".into()));
             }
@@ -1831,6 +1842,7 @@ impl Engine {
                 }
                 return Err(e);
             }
+            self.checked_game(game_id)?;
             self.store.set_publishing(game_id, Some((snapshot_id, expected.as_str())))?;
             let result = self.api.publish(snapshot_id, &expected);
             // 封存時的拒絕只說明這一次沒有生效，先前結果不明的那次仍要保留
@@ -1878,6 +1890,7 @@ impl Engine {
     pub fn resolve(&self, game_id: &str, conflict_id: &str, keep_local: bool, expected_latest: &str) -> Result<Status> {
         let resolution = if keep_local { "keep_local" } else { "keep_remote" };
         self.act(game_id, || {
+            self.checked_game(game_id)?;
             owned(game_id, self.api.conflict(conflict_id)?.local_snapshot)?;
             self.api.resolve(conflict_id, resolution, expected_latest)
         })

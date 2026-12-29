@@ -123,6 +123,8 @@ function statusText(g: Game): string {
       return s.total ? `同步中 ${s.done}/${s.total}` : "同步中";
     case "offline":
       return s.pending ? "離線，有變更待上傳" : "離線";
+    case "historyChanged":
+      return "需要核對 NAS 版本";
     case "playing":
       return "遊玩保護中";
     case "held":
@@ -152,6 +154,14 @@ function statusPanel(g: Game, s: Status | null): (Node | string)[] {
     h("div", { class: "actions" }, ...actions),
   ];
   const syncNow = button("立即同步", () => api.sync(g.id));
+  if (s?.state === "historyChanged") {
+    return line("無法確認 NAS 版本歷史", "伺服器可能已還原備份或尚未支援版號。已停止自動寫入並保留原請求。",
+      button("比較並選版", () => compareHistory(g)));
+  }
+  if (g.fixed && s?.state !== "playing") {
+    return line("已固定本機進度", "即使繼續遊玩也不會自動同步。解除固定後仍會保留本機，等你重新比對。",
+      button("解除固定並比對", async () => { await api.setFixed(g.id, false); await api.sync(g.id); }));
+  }
   if (s?.state === "playing") {
     return line("遊玩保護中", s.localOnly
       ? "目前只有本機保護。伺服器尚未確認占用，其他裝置可能同時遊玩。"
@@ -396,6 +406,22 @@ async function exportVersion(g: Game, snapshot: Summary) {
   } finally {
     exportBox.textContent = result;
   }
+}
+
+async function compareHistory(g: Game) {
+  const plan = await api.previewHistory(g.id);
+  const answer = await ask("重新確認 NAS 與本機版本", [
+    h("p", {}, "保留本機並重新上傳會影響所有裝置。未確認的舊請求會另行保留。"),
+    h("h3", {}, "上傳本機版對伺服器的影響"),
+    diffView(reverseDiffs(plan.targets), removedRemotely),
+    ...(plan.latestId ? [h("h3", {}, "套用伺服器版對本機的影響"), diffView(plan.targets)]
+      : [h("p", {}, "伺服器目前沒有最新版。本機進度仍保留。")]),
+  ], [
+    { value: "local", label: "保留本機並重新上傳" },
+    ...(plan.latestId ? [{ value: "remote", label: "改用伺服器版", swaps: true }] : []),
+    { value: "pause", label: "暫時不同步" },
+  ]);
+  if (answer === "remote" || answer === "local") await api.chooseHistory(g.id, plan.token, answer === "remote");
 }
 
 async function startPlay(g: Game) {
@@ -1353,6 +1379,7 @@ function render() {
   statusBox.replaceChildren(...panel);
   if (!isArchived(g) && !["playing", "syncing", "interrupted", "conflict", "awaitingStart", "noTargets"].includes(g.status?.state ?? "")) {
     statusBox.append(button("開始遊玩", () => startPlay(g)));
+    if (!g.fixed) statusBox.append(button("固定本機版本", () => api.setFixed(g.id, true)));
   }
   if (state.watcherError) {
     statusBox.append(h("p", { class: "hint" }, `檔案即時監看提示：${state.watcherError}（自動同步與定期掃描仍會運作）`));

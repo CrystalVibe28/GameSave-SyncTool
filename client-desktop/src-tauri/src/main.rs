@@ -107,6 +107,7 @@ struct GameView {
     backup_keep: u32,
     /// 目前是只還原到本機的內容；封存或離線時狀態不會顯示 `held`，因此另外提供。
     held: bool,
+    fixed: bool,
     revision: u64,
 }
 
@@ -137,6 +138,7 @@ fn state(app: State<'_, App>) -> Reply<AppView> {
             auto_sync: row.auto_sync,
             backup_keep: row.backup_keep,
             held: row.held.is_some(),
+            fixed: app.engine.fixed(&game.id).map_err(|e| e.to_string())?,
             revision: remote.revisions.get(&game.id).copied().unwrap_or_default(),
         });
     }
@@ -367,6 +369,21 @@ async fn update_target(
 #[tauri::command]
 async fn delete_target(app: State<'_, App>, game_id: String, target_id: String) -> Reply<()> {
     configure(&app, game_id, move |e, id| e.delete_target(id, &target_id)).await
+}
+
+#[tauri::command]
+async fn preview_history(app: State<'_, App>, game_id: String) -> Reply<savehub_core::engine::HistoryPreview> {
+    blocking(&app, move |e| e.preview_history(&game_id)).await
+}
+
+#[tauri::command]
+async fn choose_history(app: State<'_, App>, game_id: String, token: String, use_remote: bool) -> Reply<Status> {
+    sync_blocking(&app, game_id.clone(), move |e| e.choose_history(&game_id, &token, use_remote)).await
+}
+
+#[tauri::command]
+async fn set_fixed(app: State<'_, App>, game_id: String, fixed: bool) -> Reply<()> {
+    blocking(&app, move |e| e.set_fixed(&game_id, fixed)).await
 }
 
 #[tauri::command]
@@ -802,6 +819,9 @@ fn main() {
             update_target,
             delete_target,
             sync,
+            preview_history,
+            choose_history,
+            set_fixed,
             preview_play,
             start_play,
             end_play,

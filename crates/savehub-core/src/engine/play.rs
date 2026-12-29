@@ -57,7 +57,7 @@ impl Engine {
         Ok(())
     }
 
-    fn local_bindings(&self, game_id: &str) -> Result<Vec<Bound>> {
+    pub(super) fn local_bindings(&self, game_id: &str) -> Result<Vec<Bound>> {
         self.store
             .paths(game_id)?
             .into_iter()
