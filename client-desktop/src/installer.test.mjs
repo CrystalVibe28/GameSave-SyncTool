@@ -14,3 +14,8 @@ function hook(name) {
 test("安裝及解除安裝前確認 SaveHub 已安全退出", () => {
   for (const step of ["PREINSTALL", "PREUNINSTALL"]) assert.match(hook(step), /SAVEHUB_REQUIRE_EXIT/);
 });
+
+test("解除安裝不可交由預設遞迴刪除處理含有備份和復原紀錄的目錄", () => {
+  assert.match(hook("PREUNINSTALL"), /StrCpy \$DeleteAppDataCheckboxState 0/);
+  assert.doesNotMatch(hook("POSTUNINSTALL"), /RMDir\s+\/r\s+"\$LOCALAPPDATA\\\$\{BUNDLEID\}"/i);
+});
