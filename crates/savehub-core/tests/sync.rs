@@ -24,6 +24,9 @@ use savehub_core::store::{Backup, BackupTarget, Pending, Store};
 use serde_json::json;
 use uuid::Uuid;
 
+#[path = "../../../tests/save-safety/measure.rs"]
+mod measurement;
+
 #[derive(Default)]
 struct Memory(Mutex<Option<String>>);
 
@@ -248,6 +251,8 @@ struct Lossy {
     /// 收到的 HEAD 次數，也就是檢查 blob 的次數。
     heads: Arc<AtomicUsize>,
     latest_reads: Arc<AtomicUsize>,
+    /// 僅記錄 blob 下載要求的位元組範圍及回應是否為 206。
+    downloads: Arc<Mutex<Vec<(Option<String>, bool)>>>,
     list_hook: Arc<Mutex<Option<Box<dyn FnOnce() + Send>>>>,
     gets: Arc<AtomicUsize>,
     rollback: Arc<AtomicBool>,
@@ -277,6 +282,7 @@ impl Lossy {
             missing: Arc::default(),
             heads: Arc::default(),
             latest_reads: Arc::default(),
+            downloads: Arc::default(),
             list_hook: Arc::default(),
             gets: Arc::default(),
             rollback: Arc::default(),
@@ -285,6 +291,7 @@ impl Lossy {
         };
         let (lose, posts) = (proxy.lose.clone(), proxy.posts.clone());
         let latest_reads = proxy.latest_reads.clone();
+        let downloads = proxy.downloads.clone();
         let list_hook = proxy.list_hook.clone();
         let gets = proxy.gets.clone();
         let rollback = proxy.rollback.clone();
@@ -302,12 +309,16 @@ impl Lossy {
                 let mut head = format!("{first}Connection: close\r\n");
                 let mut length = 0;
                 let mut chunked = false;
+                let mut range = None;
                 loop {
                     let mut line = String::new();
                     reader.read_line(&mut line).unwrap();
                     let lower = line.to_ascii_lowercase();
                     if let Some(value) = lower.strip_prefix("content-length:") {
                         length = value.trim().parse().unwrap();
+                    }
+                    if let Some(value) = lower.strip_prefix("range:") {
+                        range = Some(value.trim().to_owned());
                     }
                     chunked |= lower.trim() == "transfer-encoding: chunked";
                     if !lower.starts_with("connection:") {
@@ -351,6 +362,9 @@ impl Lossy {
                 }
                 if first.starts_with("GET ") {
                     gets.fetch_add(1, Ordering::SeqCst);
+                    if first.contains("/blobs/") {
+                        downloads.lock().unwrap().push((range, reply.starts_with(b"HTTP/1.1 206 ")));
+                    }
                     if first.contains("/games?") && let Some(hook) = list_hook.lock().unwrap().take() {
                         hook();
                     }
@@ -574,7 +588,10 @@ fn changes_and_deletions_reach_the_other_device() {
 
 #[test]
 fn large_file_is_chunked_and_resumed() {
-    let Some((one, two)) = pair() else { return };
+    let Some(user) = user() else { return };
+    let proxy = Lossy::new(&user.0);
+    let (one, two) = pair_of(&user, &(proxy.url.clone(), user.1.clone()));
+    proxy.downloads.lock().unwrap().clear();
     // 測試 server 的 MAX_UPLOAD_BYTES 應設為 1 MiB
     let data: Vec<u8> = (0..3_500_000u32).map(|i| (i ^ (i >> 7)) as u8).collect();
     fs::write(one.path("big"), &data).unwrap();
@@ -584,7 +601,9 @@ fn large_file_is_chunked_and_resumed() {
     let staging = two.path(".savehub/staging/target-save");
     fs::create_dir_all(&staging).unwrap();
     fs::write(staging.join(hash), &data[..1_234_567]).unwrap();
-    assert_eq!(two.sync(), Status::Synced);
+    let status = measurement::measure("resume", || two.sync());
+    assert_eq!(status, Status::Synced);
+    assert_eq!(*proxy.downloads.lock().unwrap(), [(Some("bytes=1234567-".into()), true)]);
     assert!(fs::read(two.path("big")).unwrap() == data);
     assert!(!staging.exists());
 }
