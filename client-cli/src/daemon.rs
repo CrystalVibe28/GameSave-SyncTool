@@ -375,6 +375,7 @@ fn describe(status: &Value) -> String {
         Some("synced") => ui::ok_badge("已同步"),
         Some("syncing") => "同步中".into(),
         Some("noTargets") => "尚未綁定本機路徑".into(),
+        Some("historyChanged") => choose("請先核對 NAS 版本歷史"),
         Some("playing") => choose("遊玩保護中，已暫停同步"),
         Some("awaitingStart") => choose("等待確認後才開始首次同步"),
         Some("offline") if status["pending"] == true => "離線，有變更等待上傳".into(),

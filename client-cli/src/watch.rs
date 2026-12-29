@@ -314,6 +314,7 @@ impl WatchEventSink for TerminalSink {
                         println!("[{game_name}] 離線，稍後重試。");
                     }
                 }
+                Status::HistoryChanged => println!("[{game_name}] 需要核對 NAS 版本，已暫停自動寫入。"),
                 Status::Playing { .. } => println!("[{game_name}] 遊玩保護中，已暫停同步。"),
                 Status::Held => {
                     println!(
@@ -535,6 +536,7 @@ fn alert_signature(status: &Status) -> Option<String> {
         Status::Interrupted { backup_id } => {
             Some(format!("interrupted:{}", backup_id.as_deref().unwrap_or("")))
         }
+        Status::HistoryChanged => Some("historyChanged".into()),
         Status::Playing { .. } => Some("playing".into()),
         Status::Held => Some("held".into()),
         Status::AwaitingStart => Some("awaiting_start".into()),
@@ -574,6 +576,7 @@ fn once_error_for_status(game_name: &str, status: &Status) -> Option<CliError> {
             "遊戲「{game_name}」處於中斷復原暫停狀態（backupId：{}）",
             backup_id.as_deref().unwrap_or("none")
         ))),
+        Status::HistoryChanged => Some(CliError::action_required("請先核對 NAS 版本歷史")),
         Status::Playing { .. } => Some(CliError::action_required("遊玩保護中，已暫停同步")),
         Status::Held => Some(CliError::action_required(format!(
             "遊戲「{game_name}」處於本機還原保留狀態（Held）"

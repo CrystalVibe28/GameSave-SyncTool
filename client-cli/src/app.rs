@@ -1478,6 +1478,10 @@ fn handle_sync_status(
                 format!("遊戲「{}」目前離線，無法連線至伺服器。", game.name)
             }),
         )),
+        Status::HistoryChanged => Ok(SyncOutcome::with_err(
+            Status::HistoryChanged,
+            CliError::action_required("無法確認 NAS 版本歷史，已停止自動寫入。請先比對並重新選版。"),
+        )),
         active @ Status::Playing { .. } => Ok(SyncOutcome::with_err(
             active,
             CliError::action_required("遊玩保護中，請先關閉遊戲並結束遊玩"),
@@ -1878,6 +1882,10 @@ fn finish_followup_status(
             }
             Ok(SyncOutcome::ok(Status::Synced, Some(note.into())))
         }
+        Status::HistoryChanged => Ok(SyncOutcome::with_err(
+            Status::HistoryChanged,
+            CliError::action_required("無法確認 NAS 版本歷史，已停止自動寫入。請先比對並重新選版。"),
+        )),
         active @ Status::Playing { .. } => Ok(SyncOutcome::with_err(
             active,
             CliError::action_required("遊玩保護中，請先關閉遊戲並結束遊玩"),
