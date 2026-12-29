@@ -9,6 +9,7 @@ use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+use crate::backup_location;
 use crate::backup_restore::Journal;
 use crate::manifest::{FileEntry, Files};
 use crate::scanner::{Cached, HashCache, Kind};
@@ -52,6 +53,7 @@ CREATE TABLE IF NOT EXISTS backups (
   pinned INTEGER NOT NULL DEFAULT 0,
   targets TEXT NOT NULL
 );
+CREATE TABLE IF NOT EXISTS backup_leftovers (dir TEXT PRIMARY KEY, backup_id TEXT NOT NULL);
 ";
 
 /// 替換與回復存檔都會設定修改時間，大小與時間剛好相同時，舊快取會把內容誤認成替換前的樣子，
@@ -122,6 +124,11 @@ pub struct Store(Mutex<Connection>);
 
 fn from_json<T: serde::de::DeserializeOwned>(text: Option<String>) -> Result<Option<T>> {
     Ok(text.map(|t| serde_json::from_str(&t)).transpose()?)
+}
+
+fn text(path: &Path) -> Result<&str> {
+    path.to_str()
+        .ok_or_else(|| Error::Invalid(format!("路徑不是有效的 Unicode：{}", path.display())))
 }
 
 impl Store {
@@ -481,7 +488,71 @@ impl Store {
         .collect()
     }
 
+    /// 有備份記錄的遊戲，包含已不在本機設定中的。
+    pub fn backup_games(&self) -> Result<Vec<String>> {
+        let db = self.db();
+        let mut query = db.prepare("SELECT DISTINCT game_id FROM backups ORDER BY game_id")?;
+        Ok(query.query_map([], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// 備份改用已驗證的新副本，並記下仍保留的舊副本 `old`。
+    pub(crate) fn move_backup(&self, id: &str, targets: &[BackupTarget], dir: &Path, old: &[PathBuf]) -> Result<()> {
+        let mut db = self.db();
+        let tx = db.transaction()?;
+        tx.execute(
+            "UPDATE backups SET targets = ? WHERE id = ?",
+            params![serde_json::to_string(targets)?, id],
+        )?;
+        tx.execute("DELETE FROM backup_leftovers WHERE dir = ?", [text(dir)?])?;
+        for dir in old {
+            tx.execute("INSERT OR REPLACE INTO backup_leftovers VALUES (?, ?)", [text(dir)?, id])?;
+        }
+        Ok(tx.commit()?)
+    }
+
+    /// 加回從清單重建的備份。順序排在所有現有備份之前，才不會讓較新的備份先被淘汰。
+    pub(crate) fn recover_backup(&self, game_id: &str, backup: &Backup, dir: &Path) -> Result<()> {
+        let mut db = self.db();
+        let tx = db.transaction()?;
+        tx.execute(
+            "INSERT INTO backups (rowid, id, game_id, created_at, reason, pinned, targets)
+             VALUES ((SELECT coalesce(min(rowid), 1) - 1 FROM backups), ?, ?, ?, ?, ?, ?)",
+            params![
+                backup.id,
+                game_id,
+                backup.created_at.to_string(),
+                backup.reason,
+                backup.pinned,
+                serde_json::to_string(&backup.targets)?
+            ],
+        )?;
+        tx.execute("DELETE FROM backup_leftovers WHERE dir = ?", [text(dir)?])?;
+        Ok(tx.commit()?)
+    }
+
+    /// 搬移後仍保留的舊副本：目錄與備份 ID。
+    pub fn backup_leftovers(&self) -> Result<Vec<(PathBuf, String)>> {
+        let db = self.db();
+        let mut query = db.prepare("SELECT dir, backup_id FROM backup_leftovers ORDER BY dir")?;
+        let rows = query.query_map([], |r| Ok((r.get::<_, String>(0)?.into(), r.get(1)?)))?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    pub(crate) fn forget_leftover(&self, dir: &Path) -> Result<()> {
+        self.db()
+            .execute("DELETE FROM backup_leftovers WHERE dir = ?", [text(dir)?])?;
+        Ok(())
+    }
+
+    /// 清單同時記錄釘選狀態，重建索引後才不會失去保護。
     pub fn pin_backup(&self, id: &str, pinned: bool) -> Result<()> {
+        let targets: Option<String> = self
+            .db()
+            .query_row("SELECT targets FROM backups WHERE id = ?", [id], |r| r.get(0))
+            .optional()?;
+        if let Some(targets) = from_json::<Vec<BackupTarget>>(targets)? {
+            backup_location::set_pinned(&targets, pinned)?;
+        }
         self.db()
             .execute("UPDATE backups SET pinned = ? WHERE id = ?", params![pinned, id])?;
         Ok(())

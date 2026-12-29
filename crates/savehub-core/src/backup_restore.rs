@@ -14,6 +14,7 @@ use crate::manifest::{FileEntry, diff, fold, same};
 use crate::scanner::{HashCache, Target, scan};
 #[cfg(test)]
 use crate::scanner::Kind;
+use crate::store::Backup;
 use crate::{Error, Result};
 
 /// 把一個目標從 `local` 變成 `remote`；兩者都已套用過濾規則。
@@ -117,11 +118,11 @@ fn total_size(entries: &[FileEntry]) -> u64 {
 }
 
 /// 下載前一併估算暫存與之後的備份。替換只在同一磁碟改名，復原時會先移除新檔，都不需要額外空間。
-fn ensure_apply_space(changes: &[Change]) -> Result<()> {
+fn ensure_apply_space(changes: &[Change], backup_root: Option<&Path>) -> Result<()> {
     if changes.iter().all(|c| same(&c.local, &c.remote)) {
         return Ok(());
     }
-    ensure_all(changes.iter().map(|change| {
+    ensure_all(changes.iter().flat_map(|change| {
         let dir = staging_dir(&change.target);
         let d = diff(&change.local, &change.remote);
         let mut seen = HashSet::new();
@@ -134,10 +135,9 @@ fn ensure_apply_space(changes: &[Change]) -> Result<()> {
             };
             sum.saturating_add(missing_bytes(&path, e.size))
         });
-        (
-            change.target.app_dir(),
-            staging.saturating_add(total_size(&change.local)),
-        )
+        let app = change.target.app_dir();
+        let backup = backup_root.map_or_else(|| app.clone(), Into::into);
+        [(app, staging), (backup, total_size(&change.local))]
     }))
 }
 
@@ -147,10 +147,19 @@ pub fn stage(
     changes: &[Change],
     fetch: &mut dyn FnMut(&Target, &FileEntry, &Path) -> Result<()>,
 ) -> Result<Vec<Staged>> {
+    stage_into(changes, None, fetch)
+}
+
+/// 與 `stage` 相同；備份放在 `backup_root` 時，所需空間改算在那個磁碟。
+pub fn stage_into(
+    changes: &[Change],
+    backup_root: Option<&Path>,
+    fetch: &mut dyn FnMut(&Target, &FileEntry, &Path) -> Result<()>,
+) -> Result<Vec<Staged>> {
     for change in changes {
         change.target.check(&change.remote)?;
     }
-    ensure_apply_space(changes)?;
+    ensure_apply_space(changes, backup_root)?;
     let mut out = Vec::new();
     for change in changes {
         let d = diff(&change.local, &change.remote);
@@ -285,6 +294,15 @@ pub fn journal(staged: &[Staged], backup_id: &str) -> Journal {
         backup_id: backup_id.into(),
         paused: None,
     }
+}
+
+/// 與 `journal` 相同，但復原時使用 `backup` 實際存放的位置。`backup` 必須以相同的變動建立。
+pub fn journal_into(staged: &[Staged], backup: &Backup) -> Journal {
+    let mut journal = journal(staged, &backup.id);
+    for (target, saved) in journal.targets.iter_mut().zip(&backup.targets) {
+        target.backup = saved.dir.clone();
+    }
+    journal
 }
 
 impl Staged {
@@ -815,6 +833,18 @@ mod tests {
         TEST_AVAILABLE.set(Some(6));
         run().unwrap();
         assert_eq!(fetched, 4);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn stage_counts_backup_on_its_own_disk() {
+        // 暫存 4、備份 3；procfs 是另一個磁碟
+        let c = case(&[("x", "old")], &[("x", "new!")]);
+        let changes = std::slice::from_ref(&c.change);
+        let mut fetch = |_: &Target, e: &FileEntry, to: &Path| copy_verified(&c.source.join(&e.path), to, e);
+        TEST_AVAILABLE.set(Some(4));
+        assert!(is_full(stage(changes, &mut fetch).map(|_| ())));
+        stage_into(changes, Some(Path::new("/proc")), &mut fetch).unwrap();
     }
 
     #[test]

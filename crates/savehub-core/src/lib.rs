@@ -1,4 +1,5 @@
 pub mod api;
+pub mod backup_location;
 pub mod backup_restore;
 pub mod catalog;
 pub mod catalog_client;
