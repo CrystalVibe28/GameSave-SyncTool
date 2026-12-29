@@ -284,10 +284,39 @@ class Backups(private val library: Library, private val documents: Documents, pr
     return digest.digest().hex() == actual.hash
   }
 
+  // 目標重建、改名或只剩部分檔案時，不能拿來證明另一份備份可復原。
+  private fun OfflineBackup.contentKey() = targets to files.map { Triple(it.targetKey, it.path, it.blob) }.toSet()
+
   private fun cleanup() {
+    if (dao.pending() != null) return
     stage.deleteRecursively()
-    for (old in backupsToPrune(dao.backups(gameId), library.backupLimit)) {
-      if (File(copies, old.id).deleteRecursively()) dao.forgetBackup(old.id)
+    val rows = dao.backups(gameId)
+    val expired = backupsToPrune(rows, library.backupLimit).toSet()
+    if (expired.isEmpty()) return
+    val offline = OfflineBackups(library)
+    fun readCopy(row: Backup) = try {
+      offline.read(row).takeIf { it.files.size == row.files }
+    } catch (_: Exception) { null }
+
+    // 只用這一輪確定會保留的副本作證，避免兩份互相作證後一起消失。
+    val kept = rows.filterNot { it in expired }.mapNotNull(::readCopy).groupBy { it.contentKey() }
+    val verified = mutableMapOf<String, Boolean>()
+    for (row in expired) {
+      val old = readCopy(row) ?: continue
+      val matches = kept[old.contentKey()] ?: continue
+      val safe = matches.any { other ->
+        verified.getOrPut(other.id) {
+          try {
+            val dir = File(copies, other.id)
+            other.files.map { it.blob }.toSet().all { it.matches(File(dir, it.hash)) }
+          } catch (_: Exception) { false }
+        }
+      }
+      if (!safe) continue
+      val dir = File(copies, row.id)
+      val names = old.files.map { it.blob.hash }.toSet() + "manifest.json"
+      if (dir.listFiles()?.all { it.isFile && it.name in names } != true) continue
+      if (dir.deleteRecursively()) dao.forgetBackup(row.id)
     }
   }
 }

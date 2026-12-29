@@ -227,6 +227,23 @@ class RestoreFlowTest {
   }
 
   @Test
+  fun backupLimitProtectsUniqueProgressAndRequiresAnIntactCopy() = background {
+    library.setBackupLimit(1)
+    val unique = seedBackup(library, mapOf("save" to "only"), "g", created = 1)
+    val older = seedBackup(library, mapOf("save" to "both"), "g", created = 2)
+    val pinned = seedBackup(library, mapOf("save" to "both"), "g", created = 3, pinned = true)
+    val good = seedBackup(library, mapOf("slot" to "mine"), "g", created = 4)
+    val broken = seedBackup(library, mapOf("slot" to "mine"), "g", created = 5, pinned = true)
+    File(directory, "backups/${broken.id}/${"mine".sha256()}").writeText("bad!")
+    downloaded("2222")
+    restore.apply(restore.preview(game(), Source.LATEST))
+    val kept = library.dao.backups("g")
+    assertTrue(unique in kept && good in kept && pinned in kept && broken in kept)
+    assertTrue(older !in kept)
+    assertEquals("mine", File(directory, "backups/${good.id}/${"mine".sha256()}").readText())
+  }
+
+  @Test
   fun localBackupRestoreWaitsAndKeepsTheBase() = background {
     downloaded("2222")
     restore.apply(restore.preview(game(), Source.LATEST))

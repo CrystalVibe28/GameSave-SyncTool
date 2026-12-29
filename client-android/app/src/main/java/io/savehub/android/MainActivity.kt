@@ -1057,7 +1057,7 @@ private fun Versions(model: SaveHubModel, list: VersionList, game: Game) {
         }
         val subtitle = when {
           !local && game.isArchived -> "遊戲已封存，伺服器不會清理這些版本。仍可還原到本機或匯出 ZIP；編輯備註、釘選與發布需先解封。"
-          local -> "還原前自動建立，可離線使用。每款遊戲保留最近 ${model.screen.backupLimit} 份，釘選的備份另外保留。"
+          local -> "遊玩期間與還原前建立，可離線使用。每款遊戲保留最近 ${model.screen.backupLimit} 份，另保留釘選與找不到完整副本的備份，可能占用更多空間。"
           list.filter == HistoryFilter.COMPLETED -> "選擇版本以比對差異。從這裡還原只會影響本機；釘選的版本不會被自動清理。"
           list.filter == HistoryFilter.CONFLICTED ->
             "列出尚未解決的衝突版本，僅含當時提交的目標，可還原本機或發布為最新版。"
@@ -1160,7 +1160,7 @@ private fun BackupLimit(limit: Int, save: (Int) -> Unit) {
   Field("保留份數（${BACKUP_LIMITS.first}–${BACKUP_LIMITS.last}，適用所有遊戲）", text, KeyboardType.Number) {
     text = it.filter(Char::isDigit).take(2)
   }
-  if (value != null && value < limit) Hint("調低後，各遊戲下次還原時會刪除超出份數且未釘選的舊備份。請先釘選要保留的備份。")
+  if (value != null && value < limit) Hint("下次還原後，只會清理超出份數、未釘選且已有另一份完整本機副本的舊備份。")
   OutlinedButton(onClick = { save(checkNotNull(value)) }, enabled = value != null && value != limit) { Text("儲存保留份數") }
 }
 
@@ -1248,7 +1248,7 @@ private fun ConfirmRestore(model: SaveHubModel, plan: RestorePlan) {
             }
           }
           Hint("請先關閉遊戲。套用前會自動備份${if (single) "此目標" else ""}，" +
-            "保留最近 ${model.screen.backupLimit} 份與所有釘選的備份。")
+            "保留最近 ${model.screen.backupLimit} 份、釘選的備份及無法驗證另有副本的備份。")
           if (removed > 0) {
             Hint("若曾將原排除的檔案重新納入同步規則，而此版本未收錄該檔案，套用時會將其從本機移除，請先核對移除清單。")
           }

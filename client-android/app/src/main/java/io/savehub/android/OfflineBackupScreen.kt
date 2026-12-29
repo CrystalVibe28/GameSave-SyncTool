@@ -337,7 +337,7 @@ private fun ImportDialog(staged: StagedImport, notice: String?, dismiss: () -> U
         }
         if (fresh.isNotEmpty()) {
           Text("解壓後約 ${sizeText(fresh.sumOf { it.bytes })}。只會加入「本機備份」，不會改動存檔、同步設定或伺服器。")
-          Note("未釘選的備份會計入保留份數，該遊戲下次還原後可能清理較舊的備份。需要長期保留請先釘選，或調高保留份數。")
+          Note("下次還原後，只會清理超過保留份數、未釘選且已有完整本機副本的備份。其餘會繼續占用手機空間。")
         }
       }
     },
