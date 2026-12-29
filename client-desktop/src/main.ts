@@ -1518,6 +1518,8 @@ function render() {
     g.id,
     g.latest?.id,
     g.configVersion,
+    g.backupCount,
+    g.backupKeep,
     g.fixed,
     g.status,
     isArchived(g),

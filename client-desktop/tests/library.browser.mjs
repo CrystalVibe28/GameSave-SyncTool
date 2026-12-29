@@ -118,3 +118,32 @@ browser("遊玩期間即使其他裝置封存遊戲，仍顯示本機保護和�
     check(!find(name), "遊玩期間仍顯示「" + name + "」");
   }
 });
+
+browser("備份份數改變時重新載入，核對失敗及最新版改變時不沿用上次結果", async ({
+  games, commands, calls, refresh, check, find, next,
+}) => {
+  const game = games[0];
+  const backups = [{ id: "first", reason: "play" }, { id: "second", reason: "restore" }, { id: "bad", reason: "play" }];
+  commands.backups = () => backups;
+  game.backupCount = backups.length;
+  await refresh();
+  const labels = () => [...document.querySelectorAll("main li.slot .tag")].map(el => el.textContent);
+  check(labels().join() === "尚未核對,尚未核對,尚未核對", "份數改變但清單沒有重載");
+  check(!calls.some(c => c.cmd === "compare_backups"), "載入清單時不應自動核對");
+  commands.compare_backups = () => ({ first: true, second: false, bad: null });
+  const compare = async () => { find("核對伺服器最新版").click(); await next(); };
+  await compare();
+  check(labels().join() === "與最新版相符,與最新版不同，可能含未上傳進度,無法核對", "沒有逐份顯示核對結果");
+  check(calls.filter(c => c.cmd === "compare_backups").length === 1, "一次按鈕發出多次核對請求");
+  commands.compare_backups = () => { throw Error("離線"); };
+  await compare();
+  check(labels().join() === "無法核對,無法核對,無法核對", "失敗後仍標記相符");
+  let finish;
+  commands.compare_backups = () => new Promise(resolve => { finish = resolve; });
+  await compare();
+  game.latest = { id: "new", deviceName: "手機" };
+  await refresh();
+  finish({ first: true });
+  await next();
+  check(labels().every(label => label === "尚未核對") && labels().length === 3, "舊回應覆蓋新版清單");
+});
