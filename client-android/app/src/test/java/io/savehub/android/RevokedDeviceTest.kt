@@ -55,6 +55,20 @@ class RevokedDeviceTest {
   }
 
   @Test
+  fun untrackedDestinationIsNeverRemovedDuringClaim() {
+    val rows = seedOld()
+    now { library, revoked ->
+      val dir = backupDirectory(library, "g1", rows[0].id)
+      dir.mkdirs()
+      val slot = File(dir, "slot")
+      slot.writeText("only")
+      assertEquals(ClaimResult(1, 1, false), revoked.claim(revoked.find().single()))
+      assertEquals("only", slot.readText())
+    }
+    onLibrary(app, old) { assertEquals(listOf(rows[0]), it.dao.allBackups()) }
+  }
+
+  @Test
   fun sameServerAndUserCanClaimBackupsWithoutInheritingBindings() {
     val rows = seedOld()
     now { library, revoked ->

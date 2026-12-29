@@ -120,31 +120,34 @@ class RevokedDevices(
   private fun copy(source: OfflineBackups, row: Backup): Boolean {
     val from = source.directory(row.gameId, row.id)
     val to = OfflineBackups(library).directory(row.gameId, row.id)
+    // 可能在複製完成、登記之前中斷。只接續內容完全符合的副本，不覆寫來歷不明的目錄。
+    if (to.exists()) return verified(row, row)
+    val temp = File(to.parentFile, ".claim-${java.util.UUID.randomUUID()}")
+    check(temp.mkdirs()) { "無法建立認領暫存目錄" }
     try {
       val blobs = source.read(row).files.map { it.blob }.toSet()
       check(diskBytes(blobs) < space(context.noBackupFilesDir)) { "手機空間不足，請釋出空間後再繼續找回" }
-      check(!to.exists() || to.deleteRecursively()) { "無法清除上次未完成的搬移" }
-      check(to.mkdirs()) { "無法建立備份目錄" }
       for (blob in blobs) {
         val file = File(from, blob.hash)
         if (file.length() != blob.size) throw DamagedBackup("備份缺少檔案")
         file.inputStream().use { input ->
-          File(to, blob.hash).outputStream().use {
+          File(temp, blob.hash).outputStream().use {
             input.copyVerified(it, blob, transfer)
             it.fd.sync()
           }
         }
       }
-      File(to, "manifest.json").outputStream().use {
+      File(temp, "manifest.json").outputStream().use {
         it.write(File(from, "manifest.json").readBytes())
         it.fd.sync()
       }
+      check(!to.exists() && temp.renameTo(to)) { "無法保存認領的備份" }
       if (!verified(row, row)) throw DamagedBackup("新位置的備份驗證失敗")
       return true
-    } catch (e: Exception) {
-      to.deleteRecursively()
-      if (e is DamagedBackup) return false
-      throw e
+    } catch (_: DamagedBackup) {
+      return false
+    } finally {
+      temp.deleteRecursively()
     }
   }
 }
