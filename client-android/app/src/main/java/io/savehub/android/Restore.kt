@@ -55,7 +55,14 @@ class Restore(
         "本機存檔、目標或遠端版本已變更，請重新比對"
       }
     }
-    val plan = planRestore(local, source, data, review)
+    val warning = library.historyWarning(game.id)
+    if (review != null) check(review.historyWarning == warning) { "NAS 版本歷史已變更，請重新比對" }
+    val plan = planRestore(local, source, data, review).copy(historyWarning = warning)
+    if (source == Source.LATEST && warning != null) {
+      check(!stageOnly && plan.advanceBase && plan.selected.size == local.targets.size) {
+        "無法確認所有目標的版本，請保留兩邊並重新比對"
+      }
+    }
     val expected = if (source == Source.LATEST) current.latestId else id
     check(plan.version.id == expected) { "版本已變更，請重新比對" }
     if (source == Source.BACKUP) {
@@ -108,6 +115,7 @@ class Restore(
       val current = library.refreshGame(game.id)
       check(current.configVersion == game.configVersion) { "同步設定已變更，請重新比對" }
       if (plan.source == Source.LATEST) {
+        check(plan.historyWarning == library.historyWarning(game.id)) { "NAS 版本歷史已變更，請重新比對" }
         check(current.latestId == plan.version.id) { "已有新的遠端版本，請重新比對" }
       }
     }
@@ -178,6 +186,10 @@ class Restore(
         )
       }
       throw e
+    }
+    if (latest != null) {
+      plan.historyWarning?.let { library.acceptHistory(plan.scan.game.id, it) }
+      check(library.settings.edit().remove("held:${plan.scan.game.id}").commit())
     }
     if (plan.filePick != null) {
       return if (plan.changes.isEmpty()) "本機內容已相同，無需還原"

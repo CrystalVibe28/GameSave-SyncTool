@@ -22,9 +22,11 @@ data class Review(
   val excluded: Map<String, List<JSONObject>> = emptyMap(),
   val changedPaths: List<String> = emptyList(),
   val configChanged: Boolean = false,
-  val remoteNames: Map<String, Map<String, String>> = emptyMap()
+  val remoteNames: Map<String, Map<String, String>> = emptyMap(),
+  val historyWarning: String? = null,
+  val held: Boolean = false
 ) {
-  val willConflict get() = remoteChanges.isNotEmpty() && !downloadOnly
+  val willConflict get() = remoteChanges.isNotEmpty() && !downloadOnly && historyWarning == null
 
   // 首次選本機，或其他已連結目標的遠端內容沒變，才可採用已確認的最新版。
   // 任一舊目標有未同步進度就保留原基準，讓伺服器保存兩個版本；原基準已是最新版時伺服器會直接接受，因此改送 null。
@@ -134,15 +136,18 @@ open class Upload(private val library: Library, private val api: Api, private va
       // 首次連結與遠端沒有的目標已在前面處理；只新增遠端沒有的檔案不會覆寫任何內容。
       if (configChanged && theirs.any { (path, blob) -> ours[path] != blob }) remoteChanges += key
     }
+    val history = library.historyWarning(game.id)
+    val held = library.held(scan.copy(game = game))
+    if (history != null && game.latestId != null) first += scan.targets.map { it.target.key }.filter { it in remote }
     val allSame = changed == 0 && removed.isEmpty()
-    if (settleConfig && (!configChanged || allSame)) library.confirmConfig(game.id, game.configVersion)
+    if (settleConfig && history == null && !held && (!configChanged || allSame)) library.confirmConfig(game.id, game.configVersion)
     // 遠端缺少本機現有檔案（例如先前排除、現已重新納入同步規則的檔案）時，不強制僅下載，保留上傳選擇。
     val downloadWillRemove = remoteChanges.any { it in remoteRemoved }
     val downloadOnly = first.any { it in emptied } ||
       (first.isEmpty() && remoteChanges.isNotEmpty() && !localChanges && !downloadWillRemove && !configChanged)
     return Review(scan.copy(game = game), removed.sorted(), changed, emptied, latest?.let(::versionOf),
       base, unlinked, first, remoteChanges, downloadOnly, remoteRemoved, excluded, changedPaths.sorted(),
-      configChanged, remoteNames)
+      configChanged, remoteNames, history, held)
   }
 
   // 背景同步必須傳入 settleConfig = false，只有使用者操作才能確認設定版本。
@@ -154,14 +159,32 @@ open class Upload(private val library: Library, private val api: Api, private va
     check(game.latestId == expected.game.latestId && unlinked == review.unlinked) {
       "遠端版本或連結狀態已變更，請重新比對"
     }
-    val current = Scan(game, awaitStableSave(expected.targets, api.transfer.value, ::pause) { scan(game).targets })
+    val current = Scan(game, awaitStableSave(expected.targets, api.transfer.value, ::pause) {
+      scan(game).targets.also { check(it == expected.targets) { "本機存檔已變更，請重新掃描" } }
+    })
     check(current.targets == expected.targets) { "本機存檔已變更，請重新掃描" }
     // 掃描可能很久；取消後不可再連結、建立版本或送出 complete。
     api.transfer.value?.check()
 
-    val state = dao.upload(game.id) ?: UploadState(game.id)
+    val currentGame = api.json("GET", "/games/${game.id}")
+    check(parseGame(currentGame).let { it.latestId == game.latestId && it.configVersion == game.configVersion && !it.isArchived }) {
+      "伺服器版本或設定已變更，請重新比對"
+    }
+    val verified = library.checkHistory(game.id, currentGame, api)
+    check(review.historyWarning == library.historyWarning(game.id)) { "NAS 版本歷史已變更，請重新比對" }
+    if (!verified) check(settleConfig) { "無法確認 NAS 版本歷史，請手動比對並選版" }
+    check(settleConfig || !library.held(current)) { "本機已還原，請先確認要發布的版本" }
+    val recorded = dao.upload(game.id)
+    val state = if (verified && recorded != null) recorded else UploadState(game.id, base = recorded?.base)
     check(state.pendingSnapshot == null && state.pendingCreateDigest == null && state.base == review.previousBase) {
       "同步基準已變更，請重新比對"
+    }
+    fun accepted() {
+      review.historyWarning?.let { library.acceptHistory(game.id, it) }
+      if (settleConfig) {
+        library.confirmConfig(game.id, game.configVersion)
+        if (review.held) check(library.settings.edit().remove("held:${game.id}").commit())
+      }
     }
     val body = JSONObject().put("configVersion", game.configVersion)
       .put("baseSnapshotId", review.uploadBase ?: JSONObject.NULL)
@@ -208,7 +231,7 @@ open class Upload(private val library: Library, private val api: Api, private va
     val created = library.create(pending, body)
     when (created.getString("status")) {
       "completed" -> {
-        if (settleConfig) library.confirmConfig(game.id, game.configVersion)
+        accepted()
         return
       }
       "failed" -> error("上傳已逾時，請重新比較後再上傳")
@@ -230,6 +253,10 @@ open class Upload(private val library: Library, private val api: Api, private va
       }
     }
     check(scan(game).targets == current.targets) { "上傳期間存檔已變更，請重新掃描" }
+    val fresh = api.json("GET", "/games/${game.id}")
+    library.checkHistory(game.id, fresh, api)
+    check(library.historyWarning(game.id) == review.historyWarning && !fresh.archived() &&
+      fresh.getInt("configVersion") == game.configVersion) { "NAS 或同步設定已變更，已停止完成上傳" }
     // 送出 complete 前先保存 snapshotId，回應遺失時才能確認結果。
     val ready = prepared.copy(pendingSnapshot = created.getString("snapshotId"))
     // 若成為衝突，使用者選擇採用本機後才能確認這次的設定。
@@ -237,7 +264,7 @@ open class Upload(private val library: Library, private val api: Api, private va
     dao.saveUpload(ready)
     api.transfer.value?.check()
     library.complete(ready)
-    if (settleConfig) library.confirmConfig(game.id, game.configVersion)
+    accepted()
   }
 
   private fun abandonMissingRemoteBlobs(gameId: String, snapshotId: String) {

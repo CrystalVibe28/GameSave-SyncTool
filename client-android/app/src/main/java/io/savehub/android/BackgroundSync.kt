@@ -51,6 +51,7 @@ enum class AutoStep { NOTHING, UPLOAD, STAGE }
 internal fun autoStep(review: Review): AutoStep {
   val game = review.scan.game
   val attention = when {
+    review.held || review.historyWarning != null -> Attention.PROTECTED
     game.conflicts > 0 -> Attention.CONFLICT
     review.previousBase == null || review.unlinked.isNotEmpty() || review.first.isNotEmpty() -> Attention.FIRST_LINK
     game.hasMissingBlobs -> Attention.MISSING_BLOBS

@@ -38,6 +38,7 @@ class LibraryStorageTest {
     val writes = mutableListOf<String>()
 
     override fun json(method: String, path: String, body: JSONObject?): JSONObject {
+      if (method == "GET" && path == "/games/g1") return JSONObject("""{"id":"g1","name":"Fake RPG","configVersion":1,"openConflictCount":0,"serverGeneration":"55555555-5555-4555-8555-555555555555","latestRevision":1,"latest":{"id":"v1"}}""")
       if (path == "/games/g1/unarchive") {
         closed = false
         return JSONObject("""{"id":"g1","name":"Fake RPG","configVersion":1,"openConflictCount":0}""")

@@ -16,6 +16,7 @@ import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.RuntimeEnvironment
 import org.robolectric.annotation.Config
+import java.io.File
 import java.io.IOException
 import java.util.concurrent.Callable
 import java.util.concurrent.ExecutionException
@@ -30,7 +31,9 @@ private class FakeTarget(var linked: Boolean, var excludes: List<String>)
 // 只模擬判斷基準、衝突與重送所需的伺服器行為，規則與 server/internal/server/snapshots.go 相同。
 private class FakeServer(context: Context) : Api(SessionStore(context)) {
   var configVersion = 1
+  private var revision = 0L
   var latest: String? = null
+    set(value) { field = value; if (value != null) revision++ }
   var deleted = false
   var lose: String? = null
   var missing = emptyList<String>()
@@ -81,6 +84,7 @@ private class FakeServer(context: Context) : Api(SessionStore(context)) {
   }
 
   private fun game() = JSONObject().put("id", "g").put("name", "Fake RPG").put("configVersion", configVersion)
+    .put("serverGeneration", "55555555-5555-4555-8555-555555555555").put("latestRevision", revision)
     .put("openConflictCount", 0).put("latest", latest?.let(::snapshot) ?: JSONObject.NULL)
 
   private fun targetList() = JSONArray().also { list ->
@@ -159,13 +163,14 @@ class UploadFlowTest {
   private var local = emptyMap<String, Map<String, String>>()
 
   private var scans = 0
+  private var onScan: () -> Unit = {}
 
   // 沿用正式的比對與上傳流程，只把 SAF 掃描換成 local 的內容。
   private inner class LocalUpload(private val source: Library) : Upload(
     source, server, Documents(app.contentResolver, DocumentsContract.buildTreeDocumentUri("io.savehub.test", "root"))
   ) {
     override fun pause(millis: Long) = Unit
-    override fun scan(game: Game) = Scan(game.also { scans++ }, source.dao.targets(game.id).filter { it.hint != null }.map { target ->
+    override fun scan(game: Game) = Scan(game.also { scans++; onScan() }, source.dao.targets(game.id).filter { it.hint != null }.map { target ->
       val rules = TargetRules(target)
       val binding = Binding(target.id, "content://root", target.key, "doc-${target.key}", checkNotNull(target.hint))
       val entries = local[target.key].orEmpty().filterKeys { rules.allows(it, false) }
@@ -253,6 +258,68 @@ class UploadFlowTest {
     assertThrows(IllegalStateException::class.java) { library.send(library.compare(false), false) }
     assertTrue(server.creates.isEmpty())
     assertEquals("s1", library.dao.upload("g")?.base)
+  }
+
+  @Test
+  fun unverifiedServerCannotAutomaticallyAcceptLocalChanges() = withLibrary { library ->
+    target("save")
+    local = mapOf("save" to files("a" to "new"))
+    server.publish("s1", "save" to files("a" to "old"))
+    library.start("s1", 1)
+    val old = JSONObject().put("generation", "previous").put("revision", 8).put("latest", "s1")
+    protection().edit().putString("history:g", old.toString()).commit()
+    assertThrows(IllegalStateException::class.java) { library.send(library.compare(false), false) }
+    assertTrue(server.creates.isEmpty())
+    assertEquals("s1", library.dao.upload("g")?.base)
+  }
+
+  @Test
+  fun changedGenerationBlocksReplayEvenIfTheOriginalServerReturns() = withLibrary { library ->
+    target("save")
+    server.publish("s1", "save" to files("a" to "old"))
+    local = mapOf("save" to files("a" to "mine"))
+    library.start("s1", 1)
+    server.lose = "/snapshots"
+    assertThrows(IOException::class.java) { library.send(library.compare()) }
+    val first = server.creates.single().getString("operationId")
+    val settings = protection()
+    val old = checkNotNull(settings.getString("history:g", null))
+    settings.edit().putString("history:g", JSONObject(old).put("generation", "other").toString()).commit()
+    library.reconcilePendingUpload("g")
+    assertEquals(1, server.creates.size)
+    settings.edit().putString("history:g", old).commit()
+    val review = library.compare(false)
+    assertEquals(1, server.creates.size)
+    assertTrue(review.historyWarning != null)
+    val archive = File(library.gameDirectory("g"), "archived-requests").listFiles().orEmpty()
+    assertTrue(archive.any { it.readText().contains(first) })
+    library.send(review)
+    assertEquals(2, server.creates.size)
+    assertTrue(first != server.creates.last().getString("operationId"))
+  }
+
+  @Test
+  fun changedPreviewStopsUploadWithoutWaitingForContinuousWrites() = withLibrary { library ->
+    target("save")
+    local = mapOf("save" to files("a" to "new"))
+    library.start(null, 1)
+    val review = library.compare()
+    val before = scans
+    onScan = { if (scans < before + 5) local = mapOf("save" to files("a" to "v$scans")) }
+    assertThrows(IllegalStateException::class.java) { library.send(review) }
+    assertEquals(1, scans - before)
+    assertTrue(server.creates.isEmpty())
+  }
+
+  @Test
+  fun failedPublicationDoesNotReleaseRestoredProgress() = withLibrary { library ->
+    target("save")
+    local = mapOf("save" to files("a" to "new"))
+    library.start(null, 1)
+    library.hold(library.compare().scan)
+    server.lose = "/snapshots"
+    assertThrows(IOException::class.java) { library.send(library.compare()) }
+    assertTrue(library.compare(false).held)
   }
 
   @Test
@@ -625,7 +692,7 @@ class UploadFlowTest {
       local = mapOf("save" to files("a.sav" to "a1"))
       library.start(base = "gone", confirmed = 1)
 
-      needs(Attention.CONFIG, library.compare(settleConfig = false))
+      needs(Attention.PROTECTED, library.compare(settleConfig = false))
       val review = library.compare()
       assertNull(review.latest)
       assertFalse(canPreviewRemote(review))
@@ -696,6 +763,7 @@ class UploadFlowTest {
   fun missingSnapshotOfALiveGameClearsPendingButKeepsBase() {
     withLibrary { library ->
       target("save")
+      server.publish("s1", "save" to files("a" to "old"))
       library.dao.saveUpload(UploadState("g", base = "s1", pendingSnapshot = "purged"))
       library.reconcilePendingUpload("g")
       assertEquals(UploadState("g", base = "s1"), library.dao.upload("g"))

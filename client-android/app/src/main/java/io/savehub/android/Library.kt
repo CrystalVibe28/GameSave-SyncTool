@@ -288,6 +288,8 @@ class Library(context: Context, val account: Account, private val api: Api) {
     if (playing(gameId) != null || fixed(gameId)) return
     if (dao.games().any { it.id == gameId && it.isArchived }) return
     val state = dao.upload(gameId) ?: return
+    if (state.pendingCreateDigest == null && state.pendingSnapshot == null) return
+    if (!checkHistory(gameId, api.json("GET", "/games/$gameId"), api)) return
     try {
       when {
         state.pendingCreateDigest != null -> {
@@ -414,6 +416,7 @@ class Library(context: Context, val account: Account, private val api: Api) {
   // 不會覆寫其他裝置的新進度。回傳的版本不一定仍是最新版。發布不改變本機存檔與同步基準。
   fun publish(game: Game, source: Version): String {
     requireWritable(game.id)
+    check(checkHistory(game.id, api.json("GET", "/games/${game.id}"), api)) { "請先重新比對 NAS 版本並選版" }
     val state = dao.upload(game.id) ?: UploadState(game.id)
     val expected = state.pendingPublishExpected?.takeIf { state.pendingPublishSource == source.id }
       ?: checkNotNull(game.latestId) { "尚無可取代的最新版" }
@@ -505,8 +508,10 @@ class Library(context: Context, val account: Account, private val api: Api) {
   fun refreshGame(id: String): Game = refreshConfig(id).game
 
   fun refreshConfig(id: String): SyncConfig {
-    val game = parseGame(api.json("GET", "/games/$id"))
+    val current = api.json("GET", "/games/$id")
+    val game = parseGame(current)
     check(game.id == id)
+    if (!game.isArchived) checkHistory(id, current, api)
     val data = api.json("GET", "/games/$id/sync-targets")
     val unlinked = mutableSetOf<String>()
     val targets = data.getJSONArray("syncTargets").objects().map { item ->

@@ -22,6 +22,7 @@ class MissingRepair(private val library: Library, private val api: Api, private 
     val freshGame = library.refreshConfig(game.id).game
     // 按 hash 補傳不屬於任何遊戲，伺服器無法代為拒絕，只能由這裡停止。
     freshGame.requireActive()
+    check(library.historyWarning(game.id) == null) { "請先重新比對 NAS 版本歷史" }
     if (!freshGame.hasMissingBlobs) return "伺服器最新版目前已完整，不需要補傳。"
     if (freshGame.conflicts > 0 && Conflicts(library, api).hasOwnConflict(game.id)) {
       throw ApiError(409, "conflict_open", "請先處理這台裝置的衝突")

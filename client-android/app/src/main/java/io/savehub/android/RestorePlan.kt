@@ -48,7 +48,8 @@ data class RestorePlan(
   val selected: List<ScannedTarget>,
   val changes: List<Change>,
   val advanceBase: Boolean,
-  val filePick: FilePick? = null
+  val filePick: FilePick? = null,
+  val historyWarning: String? = null
 )
 
 internal fun remoteFiles(target: Target, items: List<JSONObject>): Map<String, Blob> {

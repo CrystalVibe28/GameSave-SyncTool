@@ -515,6 +515,7 @@ class SaveHubModel(application: Application) : AndroidViewModel(application) {
   fun fixLocal(fixed: Boolean) = action("更新本機版本保護") {
     val game = checkNotNull(it.game)
     current.requireStopped(game.id)
+    if (!fixed) current.hold(uploader().scan(game))
     check(current.settings.edit().putBoolean("fixed:${game.id}", fixed).commit())
     cached(game.id).copy(message = if (fixed) "已固定本機進度並暫停同步" else "請重新掃描並比對後，再選擇同步方向")
   }

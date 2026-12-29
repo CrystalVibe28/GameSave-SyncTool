@@ -978,13 +978,15 @@ private fun ConfirmUpload(model: SaveHubModel, review: Review) {
     return
   }
   var confirmed by remember(review) { mutableStateOf(false) }
-  val needsConfirm = review.removed.isNotEmpty() || review.emptied.isNotEmpty() ||
+  val needsConfirm = review.historyWarning != null || review.held || review.removed.isNotEmpty() || review.emptied.isNotEmpty() ||
     (review.configChanged && review.changedPaths.isNotEmpty())
   AlertDialog(
     onDismissRequest = model::back, title = { Text("確認上傳「${review.scan.game.name}」") },
     text = {
       Column(Modifier.verticalScroll(rememberScrollState()), verticalArrangement = spacing) {
         Latest(review.scan.game)
+        if (review.historyWarning != null) Hint("無法核對 NAS 版本歷史。已封存舊請求，選擇本機會以新操作重新上傳並影響其他裝置。")
+        if (review.held) Hint("此為本機還原版本，確認上傳後才會發布給其他裝置。")
         if (review.first.isNotEmpty()) {
           Heading("以本機為準　${review.first.joinToString("、")}")
         }
@@ -1224,6 +1226,7 @@ private fun ConfirmRestore(model: SaveHubModel, plan: RestorePlan) {
           Hint("此為衝突版本，僅會套用當時提交且本機已綁定的目標。")
         }
         if (!latest) Hint("遠端與同步基準都會維持原狀，也不會自動發布。")
+        if (latest && plan.historyWarning != null) Hint("無法核對 NAS 版本歷史。確認後會以目前的伺服器版本為準，舊請求將另行保存。")
         if (latest && !plan.advanceBase) Hint("還有其他目標尚未同步，套用後請再比對一次。")
         if (changes.isEmpty()) {
           Text(if (latest) "內容相同，確認後會記錄同步版本。" else "本機內容已相同，無需還原。")

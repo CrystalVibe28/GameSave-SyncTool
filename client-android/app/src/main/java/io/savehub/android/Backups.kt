@@ -179,7 +179,8 @@ class Backups(private val library: Library, private val documents: Documents, pr
         }
         check(dao.progress(backup.id, index + 1, 0) == 1)
       }
-      verifyResult(plan)
+      val restored = verifyResult(plan)
+      if (plan.source != Source.LATEST) library.hold(Scan(plan.scan.game, restored))
       library.finishRestore(gameId, latest, backup)
     } catch (failure: Exception) {
       val pending = dao.pending()
@@ -195,7 +196,7 @@ class Backups(private val library: Library, private val documents: Documents, pr
     cleanup()
   }
 
-  private fun verifyResult(plan: RestorePlan) {
+  private fun verifyResult(plan: RestorePlan): List<ScannedTarget> {
     val expected = plan.scan.targets.associate { part ->
       part.binding.documentId to part.entries.associate { it.path to Blob(it.hash, it.size) }.toMutableMap()
     }
@@ -209,6 +210,7 @@ class Backups(private val library: Library, private val documents: Documents, pr
         "套用後的存檔清單與預期不符"
       }
     }
+    return actual
   }
 
   // 僅回復已開始寫入的檔案。當機後其他程式產生的新內容不得被自動覆蓋。

@@ -50,6 +50,7 @@ class RestoreFlowTest {
   private val root = DocumentsContract.buildTreeDocumentUri(FakeDocumentsProvider.AUTHORITY, FakeDocumentsProvider.ROOT_ID)
   private val executor = Executors.newSingleThreadExecutor()
   private var remote = mapOf("slot1.sav" to "2222", "keep.sav" to "keep")
+  private var generation = "55555555-5555-4555-8555-555555555555"
   private var slept = 0L
   private var onSleep: (Long) -> Unit = {}
   private lateinit var library: Library
@@ -58,7 +59,9 @@ class RestoreFlowTest {
   private val api = object : Api(SessionStore(app)) {
     override fun json(method: String, path: String, body: JSONObject?): JSONObject = when (path) {
       "/games/g" -> JSONObject().put("id", "g").put("name", "Fake RPG").put("configVersion", 1)
+        .put("serverGeneration", generation).put("latestRevision", 2)
         .put("openConflictCount", 0).put("latest", snapshot())
+      "/snapshots/v1" -> snapshot().put("id", "v1")
       "/games/g/sync-targets" -> JSONObject().put("syncTargets", JSONArray().put(
         JSONObject().put("id", "t").put("gameId", "g").put("key", "saves").put("kind", "directory")
           .put("includePatterns", JSONArray().put("**/*.sav")).put("excludePatterns", JSONArray().put("cache/**"))
@@ -144,6 +147,20 @@ class RestoreFlowTest {
     assertEquals(setOf("2222".sha256(), "4444".sha256()), File(directory, "stage").list()?.toSet())
     // 已暫存完成就沒有待傳輸的內容，不可每次排程都再啟動前景服務。
     assertEquals(0L, transfer.progress.value.total)
+  }
+
+  @Test
+  fun rollbackDuringRestoreRequiresAnotherPreviewAndOnlyConfirmedSelectionClearsWarning() = background {
+    downloaded("2222")
+    val plan = restore.preview(game(), Source.LATEST)
+    generation = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"
+    assertThrows(IllegalStateException::class.java) { restore.apply(plan) }
+    assertUntouched("1111")
+    assertTrue(library.historyWarning("g") != null)
+    restore.apply(restore.preview(game(), Source.LATEST))
+    assertEquals("2222", save())
+    assertNull(library.historyWarning("g"))
+    assertEquals("v2", library.dao.upload("g")?.base)
   }
 
   @Test
