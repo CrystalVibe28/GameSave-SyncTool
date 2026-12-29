@@ -151,6 +151,8 @@ class Backups(private val library: Library, private val documents: Documents, pr
     }
     dao.saveBackup(backup)
     library.settings.edit().putString(key, "$fingerprint:${backup.id}").apply()
+    // 遊玩期間只輪替已有副本的備份，保留預先下載的版本。
+    if (dao.pending() == null) pruneBackups()
   }
 
   // checkCancel 只在備份期間呼叫。verify 通過後開始換檔，不再中斷。
@@ -310,6 +312,10 @@ class Backups(private val library: Library, private val documents: Documents, pr
   private fun cleanup() {
     if (dao.pending() != null) return
     stage.deleteRecursively()
+    pruneBackups()
+  }
+
+  private fun pruneBackups() {
     val rows = dao.backups(gameId)
     val expired = backupsToPrune(rows, library.backupLimit).toSet()
     if (expired.isEmpty()) return
@@ -320,19 +326,16 @@ class Backups(private val library: Library, private val documents: Documents, pr
 
     // 只用這一輪確定會保留的副本作證，避免兩份互相作證後一起消失。
     val kept = rows.filterNot { it in expired }.mapNotNull(::readCopy).groupBy { it.contentKey() }
-    val verified = mutableMapOf<String, Boolean>()
+    fun intact(copy: OfflineBackup): Boolean = try {
+      val dir = File(copies, copy.id)
+      copy.files.map { it.blob }.toSet().all { it.matches(File(dir, it.hash)) }
+    } catch (_: Exception) { false }
+
     for (row in expired) {
       val old = readCopy(row) ?: continue
       val matches = kept[old.contentKey()] ?: continue
-      val safe = matches.any { other ->
-        verified.getOrPut(other.id) {
-          try {
-            val dir = File(copies, other.id)
-            other.files.map { it.blob }.toSet().all { it.matches(File(dir, it.hash)) }
-          } catch (_: Exception) { false }
-        }
-      }
-      if (!safe) continue
+      // 只靠索引不能證明待清理的檔案仍與副本相同。
+      if (!matches.any(::intact) || !intact(old)) continue
       val dir = File(copies, row.id)
       val names = old.files.map { it.blob.hash }.toSet() + "manifest.json"
       if (dir.listFiles()?.all { it.isFile && it.name in names } != true) continue

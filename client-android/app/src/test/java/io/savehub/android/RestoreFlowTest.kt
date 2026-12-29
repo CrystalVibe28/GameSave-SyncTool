@@ -372,6 +372,40 @@ class RestoreFlowTest {
   }
 
   @Test
+  fun playBackupRotatesOnlyVerifiedDuplicatesWithoutDiscardingTheStage() = background {
+    library.setBackupLimit(1)
+    val backup = Backups(library, documents, "g")
+    downloaded("staged")
+    fun saveProgress(text: String) {
+      tree.write(SAVE, text.toByteArray())
+      backup.saveProgress(Upload(library, api, documents).scan(game())) {}
+    }
+    saveProgress("1111")
+    val first = library.dao.backups("g").single()
+    saveProgress("2222")
+    val unique = library.dao.backups("g").single { it.id != first.id }
+    saveProgress("1111")
+    val kept = library.dao.backups("g")
+    assertTrue(first !in kept && unique in kept)
+    assertEquals(2, kept.size)
+    assertEquals("staged", File(directory, "stage/${"staged".sha256()}").readText())
+    assertEquals("1111", save())
+  }
+
+  @Test
+  fun rotationLeavesAnAlteredBackupAloneEvenIfItsIndexMatches() = background {
+    library.setBackupLimit(1)
+    val altered = seedBackup(library, mapOf("slot" to "save"), "g", created = 1)
+    seedBackup(library, mapOf("slot" to "save"), "g", created = 2, pinned = true)
+    val changed = File(directory, "backups/${altered.id}/${"save".sha256()}")
+    changed.writeText("mine")
+    downloaded("2222")
+    restore.apply(restore.preview(game(), Source.LATEST))
+    assertTrue(altered in library.dao.backups("g"))
+    assertEquals("mine", changed.readText())
+  }
+
+  @Test
   fun backupLimitProtectsUniqueProgressAndRequiresAnIntactCopy() = background {
     library.setBackupLimit(1)
     val unique = seedBackup(library, mapOf("save" to "only"), "g", created = 1)
