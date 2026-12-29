@@ -148,8 +148,13 @@ class BackgroundSync internal constructor(
   val scope: String? get() = synchronized(lock) { prefs.getString(SCOPE, null) }
 
   fun state() = synchronized(lock) {
+    val enabled = prefs.getString(SCOPE, null) != null
+    // 升級前已開啟排程但沒有起算時間，從首次讀取起計算，避免誤報或永遠不提醒。
+    if (enabled && !prefs.contains(ENABLED_AT)) {
+      prefs.edit().putLong(ENABLED_AT, System.currentTimeMillis()).apply()
+    }
     BackgroundState(
-      prefs.getString(SCOPE, null) != null, prefs.getBoolean(UNMETERED, false), prefs.getBoolean(CHARGING, false),
+      enabled, prefs.getBoolean(UNMETERED, false), prefs.getBoolean(CHARGING, false),
       prefs.getLong(LAST_RUN, 0).takeIf { it > 0 }?.let(Instant::ofEpochMilli),
       prefs.getBoolean(RETRYING, false), prefs.getString(ATTENTION, null).orEmpty(),
       prefs.getLong(ENABLED_AT, 0)
