@@ -2296,6 +2296,20 @@ fn first_sync_reports_conflict_when_existing_target_is_behind_and_new_target_upl
 }
 
 #[test]
+fn switching_account_cannot_discard_recovery_after_bindings_are_lost() {
+    let (Some((one, _two)), Some((url, other))) = (pair(), user()) else {
+        return;
+    };
+    let store = &one.engine.store;
+    store.game("detached").unwrap();
+    let journal = restore::Journal { targets: vec![], backup_id: "original".into(), paused: None };
+    store.set_journal("detached", Some(&journal)).unwrap();
+    assert!(one.engine.login(&url, &other, PASSWORD, "one").is_err());
+    assert_eq!(store.game("detached").unwrap().journal.unwrap().backup_id, "original");
+    assert!(!store.all_paths().unwrap().is_empty());
+}
+
+#[test]
 fn switching_account_forgets_bindings_but_not_files() {
     let (Some((one, _two)), Some((url, other))) = (pair(), user()) else {
         return;

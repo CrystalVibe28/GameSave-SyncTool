@@ -773,11 +773,11 @@ impl Engine {
         let server = normalize_server(server)?;
         let account = format!("{username}@{server}");
         if self.store.setting("account")?.is_some_and(|old| old != account) {
+            if self.store.has_journal()? {
+                return Err(Error::Invalid("切換帳號前請先處理中斷的復原".into()));
+            }
             for (game_id, _) in self.store.all_paths()? {
                 self.require_stopped(&game_id)?;
-                if self.store.game(&game_id)?.journal.is_some() {
-                    return Err(Error::Invalid("切換帳號前請先處理中斷的復原".into()));
-                }
             }
         }
         let device = self
