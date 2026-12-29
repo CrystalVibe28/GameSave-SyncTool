@@ -189,6 +189,8 @@ func TestRestoreRejectsDelayedComplete(t *testing.T) {
 			created := a.do("POST", "/games/"+game+"/snapshots", body).want(201)
 			a.uploadMissing(created, saves)
 			id := created.str("snapshotId")
+			// 被還原的資料庫可能很舊。啟動清理後也應保留失敗結果供原操作查證。
+			e.exec(`UPDATE snapshots SET expires_at = $2 WHERE id = $1`, id, daysAgo(30))
 			switch mode {
 			case "game":
 				a.do("DELETE", "/games/"+game, nil).want(204)
@@ -203,6 +205,7 @@ func TestRestoreRejectsDelayedComplete(t *testing.T) {
 				a.do("POST", "/games/"+game+"/archive", nil).want(200)
 				a.do("POST", "/games/"+game+"/unarchive", nil).want(200)
 			}
+			e.cleanup()
 			a.do("POST", "/snapshots/"+id+"/complete", nil).want(409, "snapshot_already_failed")
 			replay := a.do("POST", "/games/"+game+"/snapshots", body).want(200)
 			if replay.str("status") != "failed" || replay.str("snapshotId") != id {
