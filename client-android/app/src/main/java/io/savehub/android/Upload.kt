@@ -221,17 +221,21 @@ open class Upload(private val library: Library, private val api: Api, private va
     // PUT linked=true 和建立版本不是同一筆交易。斷線後仍要讓使用者重新確認這些目標。
     val linking = current.targets.filter { it.target.key in review.first }
     val linkingIds = linking.takeIf { it.isNotEmpty() }?.joinToString(",") { it.target.id }
-    val prepared = state.copy(operation = operation, digest = digest, linkingIds = linkingIds)
-    dao.saveUpload(prepared)
     api.transfer.value?.check()
-    if (linking.isNotEmpty()) library.link(linking)
+    if (linking.isNotEmpty()) {
+      // 連結期間取消仍需重新確認目標，但尚未建立的新版本不能標成可續傳。
+      dao.saveUpload(state.copy(linkingIds = linkingIds))
+      library.link(linking)
+      api.transfer.value?.check()
+    }
 
-    // 從這裡起視為已選版。回應遺失時要能照常確認原請求。
+    // 從這裡起視為已選版。記錄待確認請求到送出之間不可再因取消退出，
+    // 否則下次比對會把從未送出的請求當成回應遺失而重送。
     if (library.deferred(game.id)) library.setDeferred(game.id, false)
     // 送出前先保存完整請求。即使內容無變更而回應遺失，且其他裝置已推進最新版，也能原樣重送。
+    val prepared = state.copy(operation = operation, digest = digest, linkingIds = linkingIds)
     val pending = prepared.copy(pendingCreateDigest = library.savePendingCreate(game.id, payload))
     dao.saveUpload(pending)
-    api.transfer.value?.check()
     val created = library.create(pending, body)
     when (created.getString("status")) {
       "completed" -> {
@@ -261,12 +265,12 @@ open class Upload(private val library: Library, private val api: Api, private va
     library.checkHistory(game.id, fresh, api)
     check(library.historyWarning(game.id) == review.historyWarning && !fresh.archived() &&
       fresh.getInt("configVersion") == game.configVersion) { "NAS 或同步設定已變更，已停止完成上傳" }
-    // 送出 complete 前先保存 snapshotId，回應遺失時才能確認結果。
+    // 取消時保留已建立版本的續傳資訊，不可讓下次比對代為送出 complete。
+    api.transfer.value?.check()
     val ready = prepared.copy(pendingSnapshot = created.getString("snapshotId"))
     // 若成為衝突，使用者選擇採用本機後才能確認這次的設定。
     if (settleConfig) library.rememberSubmission(game.id, created.getString("snapshotId"), game.configVersion)
     dao.saveUpload(ready)
-    api.transfer.value?.check()
     library.complete(ready)
     accepted()
   }

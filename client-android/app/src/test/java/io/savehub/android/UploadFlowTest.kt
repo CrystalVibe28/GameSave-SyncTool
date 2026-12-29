@@ -273,6 +273,73 @@ class UploadFlowTest {
   private fun postponed() = protection().getBoolean("deferred:g", false)
 
   @Test
+  fun cancelledBeforeLinkDoesNotOfferAnUploadThatNeverStarted() = withLibrary { library ->
+    target("save", linked = false)
+    local = mapOf("save" to files("a" to "mine"))
+    server.publish("s1", "save" to files("a" to "old"))
+    library.start("s1", 1)
+    val review = library.compare()
+    val transfer = Transfer("上傳", stopped = { server.calls.last() == "GET /games/g" })
+    assertThrows(TransferCancelled::class.java) {
+      server.track(transfer) { library.send(review) }
+    }
+    assertFalse(server.targets.getValue("save").linked)
+    assertTrue(server.creates.isEmpty())
+    assertEquals(UploadState("g", base = "s1"), library.dao.upload("g"))
+  }
+
+  @Test
+  fun cancelledBeforeCreateDoesNotReplayAnUnsentRequest() {
+    target("save", linked = false)
+    local = mapOf("save" to files("a" to "mine"))
+    server.publish("s1", "save" to files("a" to "old"))
+    withLibrary { library ->
+      library.start("s1", 1)
+      postpone()
+      val review = library.compare()
+      val transfer = Transfer("上傳", stopped = { "PUT /sync-targets/t-save/binding" in server.calls })
+      assertThrows(TransferCancelled::class.java) {
+        server.track(transfer) { library.send(review) }
+      }
+      assertTrue(server.creates.isEmpty())
+    }
+    withLibrary { library ->
+      val review = library.compare()
+      assertTrue("重新比對不可送出已取消的 create", server.creates.isEmpty())
+      assertTrue(postponed())
+      assertEquals(setOf("save"), review.first)
+      assertEquals(UploadState("g", base = "s1", linkingIds = "t-save"), library.dao.upload("g"))
+    }
+  }
+
+  @Test
+  fun cancelledBeforeCompleteDoesNotPublishOnNextComparison() {
+    target("save")
+    local = mapOf("save" to files("a" to "mine"))
+    server.publish("s1", "save" to files("a" to "old"))
+    withLibrary { library ->
+      library.start("s1", 1)
+      val review = library.compare()
+      // 最後一次檢查遠端歷史時收到取消。create 已成功，complete 尚未送出。
+      val transfer = Transfer("上傳", stopped = {
+        server.creates.isNotEmpty() && server.calls.last() == "GET /games/g"
+      })
+      assertThrows(TransferCancelled::class.java) {
+        server.track(transfer) { library.send(review) }
+      }
+      assertEquals(1, server.creates.size)
+      assertEquals("s1", server.latest)
+    }
+    withLibrary { library ->
+      library.compare()
+      assertFalse("重新比對不可送出已取消的 complete", server.calls.any { it.endsWith("/complete") })
+      assertTrue(checkNotNull(library.dao.upload("g")).resumableUpload())
+      assertEquals("s1", library.dao.upload("g")?.base)
+      assertEquals("s1", server.latest)
+    }
+  }
+
+  @Test
   fun postponedChoiceKeepsThePendingRequestAcrossRestartUntilResumed() {
     target("save")
     local = mapOf("save" to files("a" to "mine"))
