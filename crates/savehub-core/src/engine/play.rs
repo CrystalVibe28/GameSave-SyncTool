@@ -58,7 +58,7 @@ impl Engine {
     }
 
     pub(super) fn local_bindings(&self, game_id: &str) -> Result<Vec<Bound>> {
-        self.store
+        let bound = self.store
             .paths(game_id)?
             .into_iter()
             .map(|r| {
@@ -69,7 +69,9 @@ impl Engine {
                     linked: true,
                 })
             })
-            .collect()
+            .collect::<Result<Vec<_>>>()?;
+        self.require_separate_paths(bound.iter().map(|b| &b.target))?;
+        Ok(bound)
     }
 
     fn lease(&self, id: &str, body: Option<Value>) -> Result<Lease> {

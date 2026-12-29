@@ -3194,6 +3194,11 @@ fn alias_path_switched_after_binding_must_not_upload_another_games_progress() {
     assert_eq!(one.engine.api.game(&other).unwrap().latest.unwrap().id, old);
     assert!(matches!(status, Status::Error { .. }));
     assert_eq!(one.read("a"), "private progress");
+    one.engine.set_deferred(&other, true).unwrap();
+    let held = one.engine.sync_background(&other);
+    assert!(one.engine.store.backups(&other).unwrap().is_empty());
+    assert!(held.is_err());
+    assert!(one.engine.preview_play(&other).is_err());
 }
 
 #[test]
