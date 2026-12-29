@@ -12,7 +12,7 @@ use savehub_cli::credentials::{
     LinuxTokenStore, SecretString, TokenBackend, TokenStorePreference, load_token_file, save_token_file,
 };
 use savehub_cli::paths::{DataPaths, InstanceLock, resolve_daemon_socket_with, resolve_data_dir_with};
-use savehub_cli::watch::fingerprint_target;
+use savehub_cli::watch::{WatchTarget, fingerprint_target};
 use savehub_core::api::TokenStore;
 use savehub_core::scanner::Kind;
 
@@ -245,12 +245,13 @@ fn watch_fingerprint_tracks_save_files_without_reading_savehub_internals() {
     fs::write(save.join("save01.dat"), "abc").unwrap();
     fs::write(save.join(".savehub/backups/old"), "123").unwrap();
 
-    let before = fingerprint_target(&save, Kind::Directory).unwrap();
+    let target = WatchTarget::new(save.clone(), Kind::Directory, &[], &[]).unwrap();
+    let before = fingerprint_target(&target).unwrap();
     fs::write(save.join(".savehub/backups/new"), "456").unwrap();
-    assert_eq!(before, fingerprint_target(&save, Kind::Directory).unwrap());
+    assert_eq!(before, fingerprint_target(&target).unwrap());
 
     fs::write(save.join("save01.dat"), "abcdef").unwrap();
-    assert_ne!(before, fingerprint_target(&save, Kind::Directory).unwrap());
+    assert_ne!(before, fingerprint_target(&target).unwrap());
 }
 
 #[test]

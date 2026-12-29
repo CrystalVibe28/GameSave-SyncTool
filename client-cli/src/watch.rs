@@ -17,14 +17,13 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant, SystemTime};
 
-use savehub_core::api::Game;
+use savehub_core::api::{Game, SyncTarget};
 use savehub_core::engine::{Engine, Status};
 use savehub_core::events::{
     ConnectionState, DEFAULT_CONNECTED_POLL_INTERVAL, EventConfig, EventNotice, EventSubscriber, StopReason,
 };
-use savehub_core::manifest::fold;
-use savehub_core::scanner::Kind;
-use savehub_core::{APP_DIR, Error as CoreError};
+use savehub_core::Error as CoreError;
+use savehub_core::scanner::{Kind, Rules};
 use serde::Serialize;
 
 use crate::app::{AppContext, resolve_game_from_list};
@@ -416,20 +415,45 @@ fn alert_archived(last_alerts: &mut HashMap<String, String>, sink: &mut dyn Watc
 pub type TargetFingerprint = BTreeMap<String, (u64, Option<SystemTime>)>;
 pub type GameFingerprint = BTreeMap<PathBuf, Option<TargetFingerprint>>;
 
+/// 本機已綁定的目標；納入範圍與核心 `scanner` 相同。
+pub struct WatchTarget {
+    path: PathBuf,
+    kind: Kind,
+    rules: Rules,
+    /// 只含排除規則，用來判斷目錄是否整個略過；納入規則只針對檔案。
+    dirs: Rules,
+}
+
+impl WatchTarget {
+    pub fn new(path: PathBuf, kind: Kind, include: &[String], exclude: &[String]) -> Result<Self, CoreError> {
+        Ok(Self {
+            path,
+            kind,
+            rules: Rules::new(include, exclude)?,
+            dirs: Rules::new(&[], exclude)?,
+        })
+    }
+}
+
+/// 遊戲 ID 對應的已綁定目標。
+pub(crate) type WatchTargets = HashMap<String, Vec<WatchTarget>>;
+
 /// 計算單一同步目標的中繼資料指紋：目標根路徑本身比照核心 `scanner` 跟隨符號連結，
-/// 目標目錄內部則忽略 `.savehub` 與子符號連結。發生 I/O 錯誤時回傳 `None`，避免誤判未掛載磁碟為空。
-pub fn fingerprint_target(path: &Path, kind: Kind) -> Option<TargetFingerprint> {
-    fingerprint_target_with(path, kind, &mut |_| {})
+/// 目標目錄內部則忽略排除的檔案與目錄、`.savehub` 及子符號連結。
+/// 發生 I/O 錯誤時回傳 `None`，避免誤判未掛載磁碟為空。
+pub fn fingerprint_target(target: &WatchTarget) -> Option<TargetFingerprint> {
+    fingerprint_target_with(target, &mut |_| {})
 }
 
 /// `on_dir` 在讀取每個目錄之前呼叫；先加入 inotify 監看再讀取，才不會漏掉兩者之間的變更。
-fn fingerprint_target_with(path: &Path, kind: Kind, on_dir: &mut dyn FnMut(&Path)) -> Option<TargetFingerprint> {
+fn fingerprint_target_with(target: &WatchTarget, on_dir: &mut dyn FnMut(&Path)) -> Option<TargetFingerprint> {
+    let path = target.path.as_path();
     let mut out = BTreeMap::new();
-    if kind == Kind::File {
+    if target.kind == Kind::File {
         // 檔案可能以改名取代，因此監看所在目錄。以符號連結綁定的檔案只靠定期掃描發現
         on_dir(path.parent().unwrap_or(Path::new("/")));
     }
-    match kind {
+    match target.kind {
         Kind::File => match fs::metadata(path) {
             Ok(meta) => {
                 if !meta.is_file() {
@@ -449,13 +473,14 @@ fn fingerprint_target_with(path: &Path, kind: Kind, on_dir: &mut dyn FnMut(&Path
             Err(_) => None,
         },
         Kind::Directory => {
-            walk_fingerprint(path, "", &mut out, on_dir).ok()?;
+            walk_fingerprint(target, path, "", &mut out, on_dir).ok()?;
             Some(out)
         }
     }
 }
 
 fn walk_fingerprint(
+    target: &WatchTarget,
     dir: &Path,
     prefix: &str,
     out: &mut TargetFingerprint,
@@ -470,9 +495,6 @@ fn walk_fingerprint(
         }
         let name = entry.file_name();
         let name_str = name.to_string_lossy();
-        if fold(&name_str) == APP_DIR {
-            continue;
-        }
         let rel = if prefix.is_empty() {
             name_str.into_owned()
         } else {
@@ -480,8 +502,10 @@ fn walk_fingerprint(
         };
         let path = entry.path();
         if ft.is_dir() {
-            walk_fingerprint(&path, &rel, out, on_dir)?;
-        } else if ft.is_file() {
+            if target.dirs.allows(&rel) {
+                walk_fingerprint(target, &path, &rel, out, on_dir)?;
+            }
+        } else if ft.is_file() && target.rules.allows(&rel) {
             let meta = entry.metadata()?;
             out.insert(rel, (meta.len(), meta.modified().ok()));
         }
@@ -489,10 +513,10 @@ fn walk_fingerprint(
     Ok(())
 }
 
-fn fingerprint_game(targets: &[(PathBuf, Kind)], on_dir: &mut dyn FnMut(&Path)) -> GameFingerprint {
+fn fingerprint_game(targets: &[WatchTarget], on_dir: &mut dyn FnMut(&Path)) -> GameFingerprint {
     targets
         .iter()
-        .map(|(path, kind)| (path.clone(), fingerprint_target_with(path, *kind, on_dir)))
+        .map(|target| (target.path.clone(), fingerprint_target_with(target, on_dir)))
         .collect()
 }
 
@@ -843,7 +867,7 @@ pub(crate) fn run_with_sink(
 
         // 2. 掃描本機已綁定目標的中繼資料指紋
         // 讀不到綁定時必須失敗，否則會安靜地不監看任何遊戲
-        let paths_by_game = group_watch_paths(ctx.engine.watch_paths()?);
+        let paths_by_game = watch_targets(ctx)?;
         let mut realtime = watch_dir.is_some();
         for game in &games {
             let named = requests.games.contains(&game.id);
@@ -1065,18 +1089,23 @@ fn select_watched_games(remote: &[Game], filters: &[String]) -> Result<Vec<Game>
     Ok(out)
 }
 
-fn group_watch_paths(rows: Vec<(String, PathBuf, Kind)>) -> HashMap<String, Vec<(PathBuf, Kind)>> {
-    let mut map: HashMap<String, Vec<(PathBuf, Kind)>> = HashMap::new();
-    for (game_id, path, kind) in rows {
-        map.entry(game_id).or_default().push((path, kind));
+/// 規則取自最後一次取得的目標設定，與離線掃描相同；同步時若規則改變，下一輪會重新比對。
+fn watch_targets(ctx: &AppContext) -> Result<WatchTargets, CoreError> {
+    let mut map = WatchTargets::new();
+    for (game_id, row) in ctx.engine.store.all_paths()? {
+        let config: SyncTarget = serde_json::from_str(&row.target)?;
+        // 規則無法解析時改為監看全部檔案，由同步回報錯誤，不影響其他遊戲
+        let target = WatchTarget::new(row.path.clone(), config.kind, &config.include_patterns, &config.exclude_patterns)
+            .or_else(|_| WatchTarget::new(row.path, config.kind, &[], &[]))?;
+        map.entry(game_id).or_default().push(target);
     }
-    map
+    Ok(map)
 }
 
 fn should_watch_game(
     ctx: &AppContext,
     game: &Game,
-    paths_by_game: &HashMap<String, Vec<(PathBuf, Kind)>>,
+    paths_by_game: &WatchTargets,
     include_disabled: bool,
 ) -> bool {
     if !paths_by_game.contains_key(&game.id) {
@@ -1138,6 +1167,56 @@ pub(crate) mod signals {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn target(path: &Path, kind: Kind, include: &[&str], exclude: &[&str]) -> WatchTarget {
+        let list = |p: &[&str]| p.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        WatchTarget::new(path.into(), kind, &list(include), &list(exclude)).unwrap()
+    }
+
+    fn fingerprint_target(path: &Path, kind: Kind) -> Option<TargetFingerprint> {
+        super::fingerprint_target(&target(path, kind, &[], &[]))
+    }
+
+    #[test]
+    fn fingerprint_covers_the_same_files_as_the_scanner() {
+        use savehub_core::scanner::{HashCache, Target, scan};
+
+        let dir = tempfile::tempdir().unwrap();
+        for path in ["a.sav", "a.SAV.log", "Logs/x.sav", "sub/b.sav", "sub/logs/c.sav", "sub/.SaveHub/d.sav", "note.txt"] {
+            let path = dir.path().join(path);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, "1").unwrap();
+        }
+        let (include, exclude) = (["**/*.sav".to_string(), "**/*.log".into()], ["logs".to_string(), "**/*.log".into()]);
+        let watched = WatchTarget::new(dir.path().into(), Kind::Directory, &include, &exclude).unwrap();
+        let mut seen = Vec::new();
+        let keys: Vec<_> = fingerprint_target_with(&watched, &mut |d| seen.push(d.to_path_buf()))
+            .unwrap()
+            .into_keys()
+            .collect();
+        let core = Target {
+            id: "t1".into(),
+            key: "save".into(),
+            kind: Kind::Directory,
+            path: dir.path().into(),
+            rules: Rules::new(&include, &exclude).unwrap(),
+        };
+        let scanned: Vec<_> = scan(&core, &mut HashCache::new()).unwrap().into_iter().map(|e| e.path).collect();
+        assert_eq!(keys, scanned);
+        assert_eq!(keys, ["a.sav", "sub/b.sav", "sub/logs/c.sav"]);
+        assert!(!seen.contains(&dir.path().join("Logs")), "整個排除的目錄不可監看");
+
+        // 目錄改名或刪除必須視為變更，包括改成排除的名稱
+        let print = || super::fingerprint_target(&watched);
+        let before = print();
+        fs::rename(dir.path().join("sub"), dir.path().join("sub2")).unwrap();
+        let renamed = print();
+        assert_ne!(before, renamed);
+        fs::remove_dir_all(dir.path().join("Logs")).unwrap();
+        assert_eq!(renamed, print(), "刪除排除的目錄不算變更");
+        fs::rename(dir.path().join("sub2"), dir.path().join("logs")).unwrap();
+        assert_ne!(renamed, print());
+    }
 
     #[test]
     fn fingerprint_detects_changes_and_ignores_savehub_dir_and_symlinks() {
@@ -1231,11 +1310,11 @@ mod tests {
         fs::create_dir_all(save.join("slots")).unwrap();
         fs::create_dir_all(save.join(".savehub/staging")).unwrap();
         let mut seen = Vec::new();
-        fingerprint_target_with(&save, Kind::Directory, &mut |d| seen.push(d.to_path_buf())).unwrap();
+        fingerprint_target_with(&target(&save, Kind::Directory, &[], &[]), &mut |d| seen.push(d.to_path_buf())).unwrap();
         assert_eq!(seen, [save.clone(), save.join("slots")]);
 
         seen.clear();
-        fingerprint_target_with(&save.join("slot.sav"), Kind::File, &mut |d| seen.push(d.to_path_buf())).unwrap();
+        fingerprint_target_with(&target(&save.join("slot.sav"), Kind::File, &[], &[]), &mut |d| seen.push(d.to_path_buf())).unwrap();
         assert_eq!(seen, [save]);
     }
 
