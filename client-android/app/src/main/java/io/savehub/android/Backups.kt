@@ -121,7 +121,9 @@ class Backups(private val library: Library, private val documents: Documents, pr
 
   fun saveProgress(scan: Scan, verify: () -> Unit) {
     val fingerprint = scan.targets.flatMap { part ->
-      part.entries.map { listOf(part.target.id, it.path, it.hash, it.size.toString()).joinToString("\u0000") }
+      // 空目標也表示當時沒有存檔，不可和未收錄該目標的備份視為同一份。
+      val target = part.target.id + "\u0000" + part.target.key
+      listOf(target) + part.entries.map { listOf(target, it.path, it.hash, it.size.toString()).joinToString("\u0000") }
     }.sorted().joinToString("\n").sha256()
     val key = "progress:$gameId"
     val previous = library.settings.getString(key, null)

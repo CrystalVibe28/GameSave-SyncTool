@@ -299,6 +299,24 @@ class RestoreFlowTest {
   }
 
   @Test
+  fun newEmptyTargetMustBeRecordedInTheNextPlayBackup() = background {
+    val scan = Upload(library, api, documents).scan(game())
+    val backup = Backups(library, documents, "g")
+    backup.saveProgress(scan) {}
+    val first = library.dao.backups("g").single()
+    val part = scan.targets.single()
+    val empty = part.copy(target = part.target.copy(id = "extra", key = "extra"),
+      binding = part.binding.copy(targetId = "extra"), entries = emptyList())
+    val extended = scan.copy(targets = scan.targets + empty)
+    backup.saveProgress(extended) {}
+    backup.saveProgress(extended.copy(targets = extended.targets.reversed())) {}
+    val newer = library.dao.backups("g").single { it.id != first.id }
+    val keys = backup.manifest(newer).getJSONArray("targetKeys")
+    assertEquals(setOf("saves", "extra"), List(keys.length()) { keys.getString(it) }.toSet())
+    assertEquals("1111", save())
+  }
+
+  @Test
   fun backupLimitProtectsUniqueProgressAndRequiresAnIntactCopy() = background {
     library.setBackupLimit(1)
     val unique = seedBackup(library, mapOf("save" to "only"), "g", created = 1)
