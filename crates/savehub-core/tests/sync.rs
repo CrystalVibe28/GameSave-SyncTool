@@ -3164,3 +3164,26 @@ fn alias_path_from_an_older_binding_must_not_be_restored_during_play() {
     assert_eq!(one.read("a"), "playing");
     assert!(one.engine.store.game("other").unwrap().journal.is_some());
 }
+
+#[cfg(unix)]
+#[test]
+fn alias_path_switched_after_binding_must_not_upload_another_games_progress() {
+    let Some((one, _)) = pair() else { return };
+    let other = one.engine.api.create_game("other").unwrap().id;
+    let alias = one.dir.path().join("alias");
+    let save = alias.join("save");
+    fs::create_dir_all(&save).unwrap();
+    fs::write(save.join("a"), "other").unwrap();
+    one.engine.add_target(&other, "second", Kind::Directory, save.to_str().unwrap()).unwrap();
+    assert_eq!(one.engine.sync(&other).unwrap(), Status::Synced);
+    let old = one.engine.api.game(&other).unwrap().latest.unwrap().id;
+    let preview = one.engine.preview_play(&one.game).unwrap();
+    one.engine.start_play(&one.game, &preview.token, false).unwrap();
+    fs::rename(&alias, one.dir.path().join("previous")).unwrap();
+    std::os::unix::fs::symlink(one.dir.path(), &alias).unwrap();
+    one.write("a", "private progress");
+    let status = one.engine.sync_background(&other).unwrap();
+    assert_eq!(one.engine.api.game(&other).unwrap().latest.unwrap().id, old);
+    assert!(matches!(status, Status::Error { .. }));
+    assert_eq!(one.read("a"), "private progress");
+}

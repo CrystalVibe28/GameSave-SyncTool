@@ -987,6 +987,7 @@ impl Engine {
                 linked: binding.linked,
             });
         }
+        self.require_separate_paths(out.iter().map(|b| &b.target))?;
         Ok(out)
     }
 
@@ -1455,6 +1456,7 @@ impl Engine {
             None => self.expected(game)?,
         };
         self.verify_stable(bound, local)?;
+        self.require_separate_paths(bound.iter().map(|b| &b.target))?;
         self.recheck(&game.id, &expected, false)?;
         let mut full = local.clone();
         for b in bound {
