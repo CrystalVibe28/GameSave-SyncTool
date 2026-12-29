@@ -248,6 +248,8 @@ struct Lossy {
     /// 收到的 HEAD 次數，也就是檢查 blob 的次數。
     heads: Arc<AtomicUsize>,
     latest_reads: Arc<AtomicUsize>,
+    list_hook: Arc<Mutex<Option<Box<dyn FnOnce() + Send>>>>,
+    gets: Arc<AtomicUsize>,
     rollback: Arc<AtomicBool>,
     missing_file: Arc<AtomicBool>,
 }
@@ -274,11 +276,15 @@ impl Lossy {
             missing: Arc::default(),
             heads: Arc::default(),
             latest_reads: Arc::default(),
+            list_hook: Arc::default(),
+            gets: Arc::default(),
             rollback: Arc::default(),
             missing_file: Arc::default(),
         };
         let (lose, posts) = (proxy.lose.clone(), proxy.posts.clone());
         let latest_reads = proxy.latest_reads.clone();
+        let list_hook = proxy.list_hook.clone();
+        let gets = proxy.gets.clone();
         let rollback = proxy.rollback.clone();
         let missing_file = proxy.missing_file.clone();
         let (missing, heads) = (proxy.missing.clone(), proxy.heads.clone());
@@ -334,6 +340,12 @@ impl Lossy {
                 }
                 if missing_file.load(Ordering::SeqCst) && first.contains("/blobs/") {
                     reply = b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_vec();
+                }
+                if first.starts_with("GET ") {
+                    gets.fetch_add(1, Ordering::SeqCst);
+                    if first.contains("/games?") && let Some(hook) = list_hook.lock().unwrap().take() {
+                        hook();
+                    }
                 }
                 if first.starts_with("GET ") && first.contains("/latest ") {
                     latest_reads.fetch_add(1, Ordering::SeqCst);
@@ -3020,4 +3032,71 @@ fn comparing_backups_while_playing_makes_no_remote_request() {
     let reads = proxy.latest_reads.load(Ordering::SeqCst);
     assert!(one.engine.compare_backups(&one.game).is_err());
     assert_eq!(proxy.latest_reads.load(Ordering::SeqCst), reads);
+}
+
+#[test]
+fn polling_archived_game_keeps_an_unanswered_request_blocked_after_switching_back() {
+    let Some((mut one, two, proxy, user)) = lossy_pair() else { return };
+    one.write("a", "mine");
+    proxy.lose("/snapshots");
+    assert!(matches!(one.sync(), Status::Offline { .. }));
+    let pending = one.pending().unwrap();
+    let posts = proxy.posts("/snapshots");
+    two.engine.set_archived(&two.game, true).unwrap();
+    proxy.rollback.store(true, Ordering::SeqCst);
+    let gets = proxy.gets.load(Ordering::SeqCst);
+    assert!(one.engine.poll_games().unwrap()[0].is_archived());
+    assert_eq!(proxy.gets.load(Ordering::SeqCst), gets + 1);
+    proxy.rollback.store(false, Ordering::SeqCst);
+    two.engine.set_archived(&two.game, false).unwrap();
+    one.restart(&user);
+    assert_eq!(one.engine.sync(&one.game).unwrap(), Status::HistoryChanged);
+    assert_eq!(proxy.posts("/snapshots"), posts);
+    assert_eq!(one.pending(), Some(pending));
+    assert_eq!(one.read("a"), "mine");
+    let plan = one.engine.preview_history(&one.game).unwrap();
+    assert_eq!(one.engine.choose_history(&one.game, &plan.token, false).unwrap(), Status::Synced);
+}
+
+#[test]
+fn polling_revision_rollback_stays_blocked_even_after_the_revision_recovers() {
+    let Some((one, _)) = pair() else { return };
+    let key = format!("history:{}", one.game);
+    let original = one.engine.store.setting(&key).unwrap().unwrap();
+    let mut marker: serde_json::Value = serde_json::from_str(&original).unwrap();
+    marker["revision"] = json!(2);
+    one.engine.store.set_setting(&key, &marker.to_string()).unwrap();
+    one.engine.poll_games().unwrap();
+    one.engine.store.set_setting(&key, &original).unwrap();
+    assert_eq!(one.engine.sync(&one.game).unwrap(), Status::HistoryChanged);
+}
+
+fn poll_while_revision_advances(rollback: bool, expected: Status) {
+    let Some((one, _, proxy, _)) = lossy_pair() else { return };
+    let key = format!("history:{}", one.game);
+    let original = one.engine.store.setting(&key).unwrap().unwrap();
+    let mut advanced: serde_json::Value = serde_json::from_str(&original).unwrap();
+    advanced["revision"] = json!(2);
+    let store = Store::open(&one.dir.path().join("client.db")).unwrap();
+    let new = advanced.to_string();
+    let update_key = key.clone();
+    *proxy.list_hook.lock().unwrap() = Some(Box::new(move || {
+        store.set_setting(&update_key, &new).unwrap();
+    }));
+    proxy.rollback.store(rollback, Ordering::SeqCst);
+    one.engine.poll_games().unwrap();
+    proxy.rollback.store(false, Ordering::SeqCst);
+    assert_eq!(one.engine.store.setting(&key).unwrap().unwrap(), advanced.to_string());
+    one.engine.store.set_setting(&key, &original).unwrap();
+    assert_eq!(one.engine.sync(&one.game).unwrap(), expected);
+}
+
+#[test]
+fn polling_a_slow_list_does_not_flag_a_revision_advanced_while_waiting() {
+    poll_while_revision_advances(false, Status::Synced);
+}
+
+#[test]
+fn polling_a_different_generation_is_still_unsafe_if_revision_advanced_while_waiting() {
+    poll_while_revision_advances(true, Status::HistoryChanged);
 }

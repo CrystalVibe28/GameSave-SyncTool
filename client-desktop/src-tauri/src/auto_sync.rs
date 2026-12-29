@@ -625,7 +625,7 @@ fn create_watcher(sender: &Sender<Message>) -> notify::Result<RecommendedWatcher
 }
 
 fn poll(engine: &Engine, remote: &Mutex<Remote>) {
-    let result = engine.api.games();
+    let result = engine.poll_games();
     // 關閉自動同步的遊戲不會自行同步，被解封後由這裡清除過期的封存狀態
     for game in result.iter().flatten().filter(|g| !g.is_archived()) {
         engine.clear_archived_status(&game.id);

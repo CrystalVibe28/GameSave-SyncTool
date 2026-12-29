@@ -530,30 +530,36 @@ impl Api {
     }
 
     pub fn games(&self) -> Result<Vec<Game>> {
-        self.list_games(false)
+        self.list_games(false, Ok)
     }
 
     /// 已刪除、仍在寬限期內可救回的遊戲。
     /// 舊版 server 若忽略 `deleted=true` 而回傳現存遊戲，只保留帶有刪除時間的項目。
     pub fn deleted_games(&self) -> Result<Vec<Game>> {
         Ok(self
-            .list_games(true)?
+            .list_games(true, Ok)?
             .into_iter()
             .filter(|game| game.deleted_at.is_some())
             .collect())
     }
 
-    fn list_games(&self, deleted: bool) -> Result<Vec<Game>> {
+    pub(crate) fn list_games<T: DeserializeOwned>(
+        &self,
+        deleted: bool,
+        mut read_game: impl FnMut(T) -> Result<Game>,
+    ) -> Result<Vec<Game>> {
         #[derive(Deserialize)]
-        struct List {
-            games: Vec<Game>,
+        struct List<T> {
+            games: Vec<T>,
         }
         let mut out = Vec::new();
         for page in 1.. {
             let path = format!("/games?deleted={deleted}&perPage=100&page={page}");
-            let list: List = self.call(Method::GET, &path, None)?;
+            let list: List<T> = self.call(Method::GET, &path, None)?;
             let last = list.games.len() < 100;
-            out.extend(list.games);
+            for game in list.games {
+                out.push(read_game(game)?);
+            }
             if last {
                 break;
             }

@@ -463,10 +463,37 @@ impl Store {
         Ok(())
     }
 
+    /// 只列出本機已有核對基準、且未進入選版保護的遊戲。不在網路請求期間持有資料庫鎖。
+    pub(crate) fn poll_history(&self) -> Result<std::collections::HashMap<String, String>> {
+        let db = self.db();
+        let mut query = db.prepare(
+            "SELECT g.id, h.value FROM games g
+             JOIN settings h ON h.key = 'history:' || g.id
+             LEFT JOIN settings r ON r.key = 'review-history:' || g.id
+             WHERE r.value IS NOT 'true'",
+        )?;
+        let rows = query.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
     /// 跨世代不重送。將舊請求、舊基準與當時的 NAS 標記一起留下，明確選版時才移出待辦。
     pub(crate) fn preserve_requests(&self, id: &str, detach: bool) -> Result<()> {
+        self.preserve_requests_if(id, detach, |_| Ok(true))
+    }
+
+    pub(crate) fn preserve_requests_if(
+        &self,
+        id: &str,
+        detach: bool,
+        applicable: impl FnOnce(Option<&str>) -> Result<bool>,
+    ) -> Result<()> {
         let mut db = self.db();
         let tx = db.transaction()?;
+        let marker: Option<String> = tx.query_row("SELECT value FROM settings WHERE key = ?",
+            [format!("history:{id}")], |r| r.get(0)).optional()?;
+        if !applicable(marker.as_deref())? {
+            return Ok(());
+        }
         let (base, pending, publishing): (Option<String>, Option<String>, Option<String>) =
             tx.query_row("SELECT base_id, pending, publishing FROM games WHERE id = ?", [id],
                 |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?;
@@ -474,8 +501,6 @@ impl Store {
             tx.execute("INSERT OR REPLACE INTO settings VALUES (?, 'true')", [format!("review-history:{id}")])?;
         }
         if pending.is_some() || publishing.is_some() {
-            let marker: Option<String> = tx.query_row("SELECT value FROM settings WHERE key = ?",
-                [format!("history:{id}")], |r| r.get(0)).optional()?;
             let value = serde_json::json!({"base":base, "pending":pending, "publishing":publishing, "history":marker}).to_string();
             let key = format!("archived-request:{id}:{}", crate::hashing::hash_bytes(value.as_bytes()));
             tx.execute("INSERT OR IGNORE INTO settings (key,value) VALUES (?,?)", params![key,value])?;

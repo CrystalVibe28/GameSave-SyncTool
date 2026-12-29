@@ -99,6 +99,27 @@ impl Engine {
         Ok(())
     }
 
+    /// 清單可能是唯一見到歷史回退的機會（例如遊戲已封存，不會進入同步）。
+    /// 只和發出請求前的紀錄比對，避免網路延遲誤判。首次驗證及推進基準仍由同步處理。
+    pub fn poll_games(&self) -> Result<Vec<Game>> {
+        let _gate = self.running();
+        let before = self.store.poll_history()?;
+        self.api.list_games(false, |view: VersionedGame| {
+            let id = &view.game.id;
+            if let Some(recorded) = before.get(id) {
+                let previous = serde_json::from_str(recorded)?;
+                if !view.marker().follows(&previous) {
+                    // 手動選版切換至另一世代後，舊請求不再適用。同一世代內的版號前進則不能掩蓋異常。
+                    self.store.preserve_requests_if(id, false, |now| {
+                        let Some(now) = now else { return Ok(false) };
+                        Ok(now == recorded || serde_json::from_str::<Marker>(now)?.follows(&previous))
+                    })?;
+                }
+            }
+            Ok(view.game)
+        })
+    }
+
     fn versioned_game(&self, id: &str) -> Result<VersionedGame> {
         let view: VersionedGame = self.api.call(Method::GET, &format!("/games/{id}"), None)?;
         if view.game.id != id {

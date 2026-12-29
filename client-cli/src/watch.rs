@@ -849,7 +849,7 @@ pub(crate) fn run_with_sink(
         // 1. 定期輪詢伺服器遊戲清單與版本標記
         if Instant::now() >= next_poll {
             let was_online = online;
-            match ctx.engine.api.games() {
+            match ctx.engine.poll_games() {
                 Ok(remote_games) => {
                     if let Ok(text) = serde_json::to_string(&remote_games) {
                         let _ = ctx.engine.store.set_setting("games", &text);
