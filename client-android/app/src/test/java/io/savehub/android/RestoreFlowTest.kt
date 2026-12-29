@@ -51,6 +51,7 @@ class RestoreFlowTest {
   private val executor = Executors.newSingleThreadExecutor()
   private var remote = mapOf("slot1.sav" to "2222", "keep.sav" to "keep")
   private var generation = "55555555-5555-4555-8555-555555555555"
+  private var lease: (JSONObject?) -> JSONObject = { error("未預期的遊玩請求") }
   private var slept = 0L
   private var onSleep: (Long) -> Unit = {}
   private lateinit var library: Library
@@ -58,6 +59,7 @@ class RestoreFlowTest {
 
   private val api = object : Api(SessionStore(app)) {
     override fun json(method: String, path: String, body: JSONObject?): JSONObject = when (path) {
+      "/games/g/play-session" -> lease(body)
       "/games/g" -> JSONObject().put("id", "g").put("name", "Fake RPG").put("configVersion", 1)
         .put("serverGeneration", generation).put("latestRevision", 2)
         .put("openConflictCount", 0).put("latest", snapshot())
@@ -132,6 +134,45 @@ class RestoreFlowTest {
     assertTrue(library.dao.backups("g").isEmpty())
     assertNull(library.dao.pending())
     assertTrue(File(directory, "backups").list().orEmpty().isEmpty())
+  }
+
+  @Test
+  fun emulatorRestartAndFailedRenewalKeepTheOriginalBaseAndLocalProtection() = background {
+    val game = game()
+    lease = { body ->
+      if (body == null) JSONObject().put("revision", 7)
+        .put("session", JSONObject().put("sessionId", "peer").put("deviceName", "desktop"))
+      else {
+        assertEquals("start", body.getString("action"))
+        assertEquals("peer", body.getString("expectedSessionId"))
+        assertEquals(7L, body.getLong("expectedRevision"))
+        assertEquals("v2", body.getString("expectedLatestSnapshotId"))
+        JSONObject().put("revision", 8)
+          .put("session", JSONObject().put("sessionId", body.getString("sessionId")))
+      }
+    }
+    val play = PlayProtection(library, api, documents)
+    val plan = play.preview(game)
+    assertThrows(IllegalStateException::class.java) { play.start(plan, takeOver = false) }
+    assertNull(library.playing("g"))
+    assertTrue(play.start(plan, takeOver = true))
+    val account = library.account
+    library.close()
+    library = Library(app, account, api)
+    assertEquals("v1", library.playing("g")!!.getString("baseId"))
+    tree.write(SAVE, "3333".toByteArray())
+    lease = { body ->
+      assertEquals("renew", body!!.getString("action"))
+      assertEquals(8L, body.getLong("expectedRevision"))
+      throw ApiError(409, "play_session_changed", "已逾時")
+    }
+    PlayProtection(library, api, documents).renew(game)
+    assertTrue(library.playing("g")!!.getBoolean("unconfirmed"))
+    assertThrows(IllegalStateException::class.java) { library.requireWritable("g") }
+    assertEquals("v1", library.dao.upload("g")?.base)
+    val backup = library.dao.backups("g").single()
+    assertEquals("3333", File(directory, "backups/${backup.id}/${"3333".sha256()}").readText())
+    assertEquals("3333", save())
   }
 
   @Test
