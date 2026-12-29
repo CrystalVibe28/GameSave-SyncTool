@@ -1235,6 +1235,10 @@ pub(crate) mod signals {
     }
 }
 
+#[cfg(all(test, target_os = "linux"))]
+#[path = "../../tests/save-safety/measure.rs"]
+mod measurement;
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1850,6 +1854,97 @@ mod tests {
         });
         ctx.engine.store.set_path("g1", "t1", save.to_str().unwrap(), &target.to_string()).unwrap();
         ctx
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    #[ignore = "實際等待穩定期與 30 秒退避，單獨執行才能量測程序耗用"]
+    fn offline_watch_workload() {
+        use savehub_core::{backup_location, backup_restore::backup_file};
+
+        struct Sink<'a> {
+            control: &'a WatchControl,
+            changes: Vec<String>,
+            failures: Vec<Instant>,
+        }
+        impl WatchEventSink for Sink<'_> {
+            fn emit(&mut self, event: &WatchEvent) {
+                match event {
+                    WatchEvent::LocalChangeDetected { game_id, .. } => self.changes.push(game_id.clone()),
+                    WatchEvent::SyncError { game_id, .. } => {
+                        assert_eq!(game_id, "g2");
+                        self.failures.push(Instant::now());
+                        if self.failures.len() == 2 {
+                            self.control.request_stop();
+                        }
+                    }
+                    WatchEvent::SyncResult { game_id, status, .. } => {
+                        assert_eq!(game_id, "g1");
+                        assert_eq!(*status, Status::Held);
+                    }
+                    _ => {}
+                }
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let save = dir.path().join("save");
+        fs::create_dir(&save).unwrap();
+        let slot = save.join("slot.sav");
+        fs::write(&slot, b"v1").unwrap();
+        let modified = fs::metadata(&slot).unwrap().modified().unwrap();
+        let ctx = unreachable_context(dir.path(), &save);
+        let store = &ctx.engine.store;
+        let mut games: Vec<Game> = serde_json::from_str(&store.setting("games").unwrap().unwrap()).unwrap();
+        let mut missing = games[0].clone();
+        missing.id = "g2".into();
+        missing.name = "missing".into();
+        games.push(missing);
+        store.set_setting("games", &serde_json::to_string(&games).unwrap()).unwrap();
+        let target = serde_json::json!({
+            "id":"t2", "key":"save", "kind":"directory", "includePatterns":[], "excludePatterns":[]
+        });
+        store.set_path("g2", "t2", dir.path().join("missing").to_str().unwrap(), &target.to_string()).unwrap();
+        for game in &games {
+            ctx.engine.set_deferred(&game.id, true).unwrap();
+        }
+        // 先取得第一份獨立副本，量測期間只應為真正的變動再建一份。
+        assert_eq!(ctx.engine.sync_background("g1").unwrap(), Status::Held);
+        let control = WatchControl::default();
+        let mut sink = Sink { control: &control, changes: vec![], failures: vec![] };
+        let config = WatchConfig::from_cli(vec![], 1, 10, 60, false, true);
+        measurement::measure("offline watch", || thread::scope(|scope| {
+            let writer = scope.spawn(|| {
+                for tick in 0..60 {
+                    thread::sleep(Duration::from_secs(1));
+                    if control.stopping() {
+                        return;
+                    }
+                    fs::write(save.join("game.log"), tick.to_string()).unwrap();
+                    if tick == 2 {
+                        fs::write(&slot, b"v2").unwrap();
+                        fs::File::options().write(true).open(&slot).unwrap().set_modified(modified).unwrap();
+                    }
+                }
+                control.request_stop();
+            });
+            run_with_sink(&ctx, config, &mut sink, &control, None).unwrap();
+            writer.join().unwrap();
+        }));
+        assert_eq!(sink.changes, ["g1"]);
+        assert_eq!(sink.failures.len(), 2);
+        let delay = sink.failures[1] - sink.failures[0];
+        eprintln!("retry {delay:?}");
+        assert!(delay >= retry_delay(1));
+        let copies = store.backups("g1").unwrap();
+        assert_eq!(copies.len(), 2);
+        for (copy, bytes) in copies.iter().zip([b"v2", b"v1"]) {
+            backup_location::verify(copy).unwrap();
+            assert_eq!(copy.targets[0].entries.len(), 1);
+            assert_eq!(fs::read(backup_file(&copy.targets[0].dir, "slot.sav")).unwrap(), bytes);
+        }
+        assert!(store.backups("g2").unwrap().is_empty());
+        assert_eq!(fs::read(&slot).unwrap(), b"v2");
     }
 
     /// 背景限速只由背景同步讀取，因此以無效的設定值辨別每種觸發方式走哪條路徑。
