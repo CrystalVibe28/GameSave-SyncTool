@@ -279,6 +279,22 @@ impl Engine {
         self.store.take_backup_reminder(id)
     }
 
+    /// 離線退避到期時只補做本機備份。等待遊戲鎖期間若已解除暫停，不可轉成同步。
+    pub fn retry_progress_backup(&self, id: &str) -> Result<bool> {
+        let _gate = self.running();
+        let game = self.game_lock(id);
+        let _guard = lock(&game);
+        if !self.progress_backup_failed(id)?
+            || self.needs_recovery(id)?
+            || self.playing(id)?.is_some()
+            || !(self.fixed(id)? || self.deferred(id)?)
+        {
+            return Ok(false);
+        }
+        self.backup_progress(id)?;
+        Ok(true)
+    }
+
     pub(super) fn backup_progress(&self, id: &str) -> Result<()> {
         let result = self.save_progress(id);
         // 遊戲仍在寫入時先保留既有狀態，等下一輪取得穩定副本。

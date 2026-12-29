@@ -2523,6 +2523,34 @@ mod tests {
     }
 
     #[test]
+    fn offline_backup_retry_rechecks_protection_without_starting_sync() {
+        let dir = tempfile::tempdir().unwrap();
+        let save = dir.path().join("unavailable");
+        let engine = offline_engine(dir.path()).with_wait(|_| {});
+        let target = json!({"id":"t", "key":"save", "kind":"directory", "includePatterns":[], "excludePatterns":[]});
+        engine.store.set_path("g", "t", save.to_str().unwrap(), &target.to_string()).unwrap();
+        engine.set_deferred("g", true).unwrap();
+        assert!(engine.sync_background("g").is_err());
+        assert!(engine.retry_progress_backup("g").is_err());
+        std::fs::create_dir(&save).unwrap();
+        std::fs::write(save.join("slot"), "local").unwrap();
+        engine.set_deferred("g", false).unwrap();
+        assert!(!engine.retry_progress_backup("g").unwrap());
+        engine.set_fixed("g", true).unwrap();
+        engine.store.set_setting("play:g", &json!({
+            "sessionId":"s1", "startedAt":"2026-01-01T00:00:00Z"
+        }).to_string()).unwrap();
+        assert!(!engine.retry_progress_backup("g").unwrap());
+        engine.store.set_setting("play:g", "null").unwrap();
+        assert!(engine.store.backups("g").unwrap().is_empty());
+        assert!(engine.retry_progress_backup("g").unwrap());
+        assert!(!engine.retry_progress_backup("g").unwrap());
+        assert_eq!(engine.store.backups("g").unwrap().len(), 1);
+        assert!(engine.fixed("g").unwrap());
+        assert!(engine.store.game("g").unwrap().base_id.is_none());
+    }
+
+    #[test]
     fn reminders_survive_restart_and_rearm_after_success() {
         let dir = tempfile::tempdir().unwrap();
         let engine = offline_engine(dir.path());
