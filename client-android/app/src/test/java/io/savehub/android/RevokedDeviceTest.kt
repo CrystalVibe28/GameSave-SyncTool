@@ -164,6 +164,28 @@ class RevokedDeviceTest {
   private fun File.readBytesOf(name: String) = File(this, name).readBytes()
 
   @Test
+  fun corruptClaimDestinationDoesNotDestroyTheOnlyGoodSource() {
+    val rows = seedOld(pending = true)
+    val job = onLibrary(app, old) { checkNotNull(it.dao.pending()) }
+    now { library, revoked ->
+      for (row in listOf(rows[0], Backup(job.backupId, "g1", 3, 1, job.digest))) {
+        val source = File(app.noBackupFilesDir, "${old.scope}/${"g1".sha256()}/backups/${row.id}")
+        val target = backupDirectory(library, "g1", row.id)
+        source.copyRecursively(target)
+        target.listFiles()!!.first { it.name != "manifest.json" }.writeText("broken")
+        library.dao.saveBackup(row)
+      }
+      val result = revoked.claim(revoked.find().single())
+      assertEquals(2, result.damaged)
+    }
+    onLibrary(app, old) {
+      assertEquals(job, it.dao.pending())
+      assertTrue(rows[0] in it.dao.allBackups())
+      assertEquals("one", File(backupDirectory(it, "g1", rows[0].id), "one".sha256()).readText())
+    }
+  }
+
+  @Test
   fun damagedBackupStaysInTheOldLocation() {
     val rows = seedOld()
     val damaged = File(app.noBackupFilesDir, "${old.scope}/${"g1".sha256()}/backups/${rows[0].id}/${"one".sha256()}")

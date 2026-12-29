@@ -63,8 +63,9 @@ class RevokedDevices(
     if (job != null) {
       val row = Backup(job.backupId, job.gameId, 0, 0, job.digest)
       // 已有同一份備份代表上次認領後已完成復原，只差刪除舊紀錄，不可再復原一次。
-      val done = dao.allBackups().any { it.id == job.backupId }
-      if (done || copy(source, row)) {
+      val existing = dao.allBackups().find { it.id == job.backupId }
+      val done = existing != null && verified(existing, row)
+      if (done || (existing == null && copy(source, row))) {
         if (!done) {
           // 復原需要暫存的新內容，才能辨認只寫到一半的檔案。
           val stage = File(old.gameDirectory(job.gameId), "stage")
@@ -82,7 +83,7 @@ class RevokedDevices(
     for (row in rows) {
       transfer?.check()
       val existing = dao.allBackups().find { it.id == row.id }
-      if (existing != null && existing.digest != row.digest || existing == null && !copy(source, row)) {
+      if (existing != null && !verified(existing, row) || existing == null && !copy(source, row)) {
         damaged++
         continue
       }
@@ -95,6 +96,22 @@ class RevokedDevices(
       source.directory(row.gameId, row.id).deleteRecursively()
     }
     return ClaimResult(claimed, damaged, recovery)
+  }
+
+  // 上次中斷後，索引仍在不代表新副本完整。刪來源前須重新讀取目的地清單與內容。
+  private fun verified(existing: Backup, source: Backup): Boolean {
+    if (existing.gameId != source.gameId || existing.digest != source.digest) return false
+    val target = OfflineBackups(library)
+    val dir = target.directory(existing.gameId, existing.id)
+    return try {
+      target.read(existing).files.map { it.blob }.toSet().all { blob ->
+        blob.matches(File(dir, blob.hash)) { transfer?.check() }
+      }
+    } catch (e: TransferCancelled) {
+      throw e
+    } catch (_: Exception) {
+      false
+    }
   }
 
   private fun File.size() = walkTopDown().filter { it.isFile }.sumOf { it.length() }
@@ -122,6 +139,7 @@ class RevokedDevices(
         it.write(File(from, "manifest.json").readBytes())
         it.fd.sync()
       }
+      if (!verified(row, row)) throw DamagedBackup("新位置的備份驗證失敗")
       return true
     } catch (e: Exception) {
       to.deleteRecursively()
