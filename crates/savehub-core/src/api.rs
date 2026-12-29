@@ -745,6 +745,17 @@ impl Api {
 
     /// 上傳一個檔案，從 server 已收到的位置續傳。
     pub fn upload(&self, hash: &str, path: &Path, size: u64, max_chunk: u64) -> Result<()> {
+        self.upload_checked(hash, path, size, max_chunk, || Ok(()))
+    }
+
+    pub(crate) fn upload_checked(
+        &self,
+        hash: &str,
+        path: &Path,
+        size: u64,
+        max_chunk: u64,
+        before_put: impl Fn() -> Result<()>,
+    ) -> Result<()> {
         if size > 0 && max_chunk == 0 {
             return Err(Error::Invalid("單次上傳大小上限不可為 0".into()));
         }
@@ -784,6 +795,8 @@ impl Api {
         loop {
             let end = size.min(offset.saturating_add(max_chunk));
             let chunk_len = end - offset;
+            // 驗證暫存副本與等待續傳可能很久，重試同一段時也必須重新確認。
+            before_put()?;
             let (server, token) = self.access(None)?;
             let mut request = Request::builder()
                 .method(Method::PUT)

@@ -1649,8 +1649,12 @@ fn publish_refused_while_archived_keeps_an_earlier_unanswered_one() {
     assert_eq!((one.latest(), one.read("a").as_str()), (published, "1"));
 }
 
-/// 只供補傳使用的假 server：最新版缺少所有 blob，收到第一個上傳後遊戲就被封存。回傳網址與收到的上傳次數。
-fn archived_after_first_upload(save: &Path, entries: &[FileEntry]) -> (String, Arc<Mutex<usize>>) {
+/// 最新版缺少所有 blob，收到第一段後改變遊戲狀態。
+fn repair_server(
+    save: &Path,
+    entries: &[FileEntry],
+    after_first_put: fn(&mut serde_json::Value),
+) -> (String, Arc<Mutex<usize>>) {
     let now = Timestamp::now();
     let mut latest = json!({
         "id": "s", "deviceId": "d", "deviceName": "one", "status": "completed", "pinned": false,
@@ -1707,20 +1711,27 @@ fn archived_after_first_upload(save: &Path, entries: &[FileEntry]) -> (String, A
                 ),
                 "GET /games/g" => {
                     let mut game = game.clone();
-                    game["archivedAt"] = json!((*uploads > 0).then_some(now));
+                    if *uploads > 0 {
+                        after_first_put(&mut game);
+                    }
                     ("200 OK", game.to_string())
                 }
                 "GET /games/g/sync-targets" => ("200 OK", targets.to_string()),
                 "GET /snapshots/s" => ("200 OK", latest.to_string()),
                 put if put.starts_with("PUT /blobs/") => {
                     *uploads += 1;
-                    ("204 No Content", String::new())
+                    if *uploads == 1 && length == 1 << 20 {
+                        ("202 Accepted", String::new())
+                    } else {
+                        ("204 No Content", String::new())
+                    }
                 }
                 _ => ("404 Not Found", String::new()),
             };
             // 204 不可帶 Content-Length
             let length = match status {
                 "204 No Content" => String::new(),
+                "202 Accepted" => format!("Upload-Offset: {length}\r\nContent-Length: 0\r\n"),
                 _ => format!("Content-Length: {}\r\n", body.len()),
             };
             let head = format!("HTTP/1.1 {status}\r\nConnection: close\r\nContent-Type: application/json\r\n{length}\r\n");
@@ -1730,13 +1741,12 @@ fn archived_after_first_upload(save: &Path, entries: &[FileEntry]) -> (String, A
     (url, uploads)
 }
 
-#[test]
-fn repairing_missing_blobs_stops_once_archived() {
+fn interrupted_repair(files: &[&[u8]], after_first_put: fn(&mut serde_json::Value)) -> Status {
     let dir = tempfile::tempdir().unwrap();
     let save = dir.path().join("save");
     fs::create_dir(&save).unwrap();
-    for name in ["a", "b", "c"] {
-        fs::write(save.join(name), name).unwrap();
+    for (i, data) in files.iter().enumerate() {
+        fs::write(save.join(i.to_string()), data).unwrap();
     }
     let target = Target {
         id: "t".into(),
@@ -1746,7 +1756,7 @@ fn repairing_missing_blobs_stops_once_archived() {
         rules: Rules::new(&[], &[]).unwrap(),
     };
     let entries = scan(&target, &mut HashCache::new()).unwrap();
-    let (url, uploads) = archived_after_first_upload(&save, &entries);
+    let (url, uploads) = repair_server(&save, &entries, after_first_put);
 
     let store = Store::open(&dir.path().join("client.db")).unwrap();
     store.set_setting("device_id", "d").unwrap();
@@ -1759,8 +1769,49 @@ fn repairing_missing_blobs_stops_once_archived() {
     store.set_config_version("g", 1).unwrap();
     let tokens = Memory(Mutex::new(Some("x".into())));
     let engine = Engine::new(store, Api::new(url, Box::new(tokens)), Box::new(|| {})).with_wait(|_| {});
-    assert_eq!(engine.sync("g").unwrap(), Status::Archived { pending: false });
+    let status = engine.sync("g").unwrap();
     assert_eq!(*uploads.lock().unwrap(), 1);
+    assert_eq!(engine.store.game("g").unwrap().base_id.as_deref(), Some("s"));
+    assert_eq!(scan(&target, &mut HashCache::new()).unwrap(), entries);
+    status
+}
+
+#[test]
+fn repairing_missing_blobs_stops_once_archived() {
+    let status = interrupted_repair(&[b"a", b"b", b"c"], |game| game["archivedAt"] = json!(Timestamp::now()));
+    assert_eq!(status, Status::Archived { pending: false });
+}
+
+#[test]
+fn repairing_missing_blobs_does_not_report_success_for_a_different_generation() {
+    let status = interrupted_repair(&[b"a"], |game| {
+        game["serverGeneration"] = json!("22222222-2222-4222-8222-222222222222");
+        game["hasMissingBlobs"] = json!(false);
+    });
+    assert_eq!(status, Status::HistoryChanged);
+}
+
+#[test]
+fn repairing_missing_blobs_stops_between_chunks_if_archived() {
+    let status = interrupted_repair(&[&vec![42; (1 << 20) + 1]], |game| game["archivedAt"] = json!(Timestamp::now()));
+    assert_eq!(status, Status::Archived { pending: false });
+}
+
+#[test]
+fn repairing_missing_blobs_stops_between_chunks_if_generation_changes() {
+    let status = interrupted_repair(&[&vec![42; (1 << 20) + 1]], |game| {
+        game["serverGeneration"] = json!("22222222-2222-4222-8222-222222222222");
+    });
+    assert_eq!(status, Status::HistoryChanged);
+}
+
+#[test]
+fn repairing_missing_blobs_stops_between_chunks_if_latest_changes() {
+    let status = interrupted_repair(&[&vec![42; (1 << 20) + 1]], |game| {
+        game["latestRevision"] = json!(2);
+        game["latest"]["id"] = json!("new");
+    });
+    assert!(matches!(status, Status::Error { .. }));
 }
 
 #[test]

@@ -117,7 +117,7 @@ impl Engine {
     }
 
     // 比對、等待、備份與傳輸都可能耗時。送出請求或替換前再次檢查原本看到的版本。
-    pub(super) fn recheck(&self, id: &str, expected: &Expected, completing: bool) -> Result<()> {
+    pub(super) fn recheck(&self, id: &str, expected: &Expected, completing: bool) -> Result<Game> {
         let view = self.versioned_game(id)?;
         let current = view.marker();
         if current != expected.marker && !current.follows(&expected.marker) {
@@ -130,7 +130,7 @@ impl Engine {
         if view.game.config_version != expected.config || (!completing && current != expected.marker) {
             return Err(Error::Invalid("遠端版本或設定已變更，請重新比對".into()));
         }
-        Ok(())
+        Ok(view.game)
     }
 
     pub(super) fn checked_game(&self, id: &str) -> Result<Game> {

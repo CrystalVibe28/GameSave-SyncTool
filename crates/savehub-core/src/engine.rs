@@ -1554,14 +1554,14 @@ impl Engine {
         if total > 0 {
             self.verify_stable(bound, local)?;
         }
+        // 直接補傳 blob 不帶遊戲 ID，伺服器無法代為檢查。每段都要對照原先比對的版本。
+        let expected = self.expected(game)?;
+        let check_game = || self.recheck(&game.id, &expected, false);
         let mut in_progress = false;
         for (done, (hash, (target, entry))) in sources.into_iter().enumerate() {
-            // blob 上傳不屬於任何遊戲，server 不會因封存而拒絕；補傳可能很久，每個檔案前都要重查
-            if self.api.game(&game.id)?.is_archived() {
-                return Ok(self.archived_status(&game.id));
-            }
             self.set_status(&game.id, Status::Syncing { done, total });
-            if let Err(e) = self.api.upload(hash, &target.resolve(&entry.path), entry.size, REPAIR_CHUNK) {
+            let path = target.resolve(&entry.path);
+            if let Err(e) = self.api.upload_checked(hash, &path, entry.size, REPAIR_CHUNK, || check_game().map(drop)) {
                 // 另一台裝置正在補同一個 blob 不算同步失敗；不進錯誤退避，交給最後的旗標重讀判斷
                 if e.code() == "upload_in_progress" {
                     in_progress = true;
@@ -1574,10 +1574,7 @@ impl Engine {
             }
         }
 
-        let fresh = self.api.game(&game.id)?;
-        if fresh.is_archived() {
-            return Ok(self.archived_status(&game.id));
-        }
+        let fresh = check_game()?;
         if !fresh.has_missing_blobs {
             lock(&self.repair_misses).remove(&game.id);
             return Ok(Status::Synced);
