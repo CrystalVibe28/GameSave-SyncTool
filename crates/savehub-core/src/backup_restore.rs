@@ -99,9 +99,18 @@ fn staging_dir(target: &Target) -> PathBuf {
 }
 
 /// 目的地或其上層（目標根目錄以下）若是 symlink，寫入會跑到目標以外。
-fn refuse_symlinks(root: &Path, destination: &Path) -> Result<()> {
+pub(crate) fn refuse_symlinks(root: &Path, destination: &Path) -> Result<()> {
     for path in destination.ancestors().take_while(|p| p.starts_with(root)) {
-        if fs::symlink_metadata(path).is_ok_and(|m| m.is_symlink()) {
+        let meta = match fs::symlink_metadata(path) {
+            Ok(meta) => meta,
+            Err(e) if matches!(e.kind(), std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory) => continue,
+            Err(e) => return Err(Error::io(path)(e)),
+        };
+        #[cfg(windows)]
+        let linked = std::os::windows::fs::MetadataExt::file_attributes(&meta) & 0x400 != 0; // FILE_ATTRIBUTE_REPARSE_POINT
+        #[cfg(not(windows))]
+        let linked = meta.is_symlink();
+        if linked {
             return Err(Error::Invalid(format!("{} 是連結，無法安全寫入", path.display())));
         }
     }
@@ -269,6 +278,17 @@ pub fn copy_verified(from: &Path, to: &Path, entry: &FileEntry) -> Result<()> {
         .open(to)
         .map_err(Error::io(to))?;
     copy_to(from, &mut writer, to, entry)
+}
+
+/// 目的地可能是先前搬移留下的檔案或硬連結，驗證完成之前不能開啟它寫入。
+pub(crate) fn migrate_file(from: &Path, to: &Path, entry: &FileEntry) -> Result<()> {
+    let parent = to.parent().expect("備份檔一定在備份目錄內");
+    fs::create_dir_all(parent).map_err(Error::io(parent))?;
+    ensure(to, entry.size)?;
+    let mut temp = tempfile::NamedTempFile::new_in(parent).map_err(Error::io(parent))?;
+    copy_to(from, temp.as_file_mut(), to, entry)?;
+    temp.persist(to).map_err(|e| Error::io(to)(e.error))?;
+    Ok(())
 }
 
 fn copy_to(from: &Path, writer: &mut File, to: &Path, entry: &FileEntry) -> Result<()> {

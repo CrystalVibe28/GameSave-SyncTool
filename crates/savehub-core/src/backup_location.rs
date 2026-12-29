@@ -13,7 +13,7 @@ use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 use crate::api::Api;
-use crate::backup_restore::{Change, backup_dir, backup_file, copy_verified};
+use crate::backup_restore::{Change, backup_dir, backup_file, copy_verified, migrate_file, refuse_symlinks};
 use crate::disk_space::ensure_all;
 use crate::hashing::hash_file;
 use crate::manifest::{FileEntry, Files, check_paths, fold, same};
@@ -288,6 +288,9 @@ pub fn verify(backup: &Backup) -> Result<()> {
     for target in &backup.targets {
         for entry in &target.entries {
             let path = backup_file(&target.dir, &entry.path);
+            if let Some(folder) = target.dir.parent() {
+                refuse_symlinks(folder, &path)?;
+            }
             let meta = fs::symlink_metadata(&path).map_err(Error::io(&path))?;
             if !meta.is_file() || meta.len() != entry.size || hash_file(&path)? != entry.hash {
                 return invalid(format!("備份檔案 {} 已損毀", path.display()));
@@ -425,6 +428,10 @@ fn remove_folder(dir: &Path, id: &str) -> Result<()> {
 
 // ── 搬移與重建索引 ────────────────────────────
 
+fn same_dir(a: &Path, b: &Path) -> bool {
+    a == b || matches!((fs::canonicalize(a), fs::canonicalize(b)), (Ok(a), Ok(b)) if a == b)
+}
+
 /// 還不在目前備份位置的備份：遊戲 ID 與備份 ID。
 pub fn outside(store: &Store) -> Result<Vec<(String, String)>> {
     let Some(root) = root(store)? else { return Ok(vec![]) };
@@ -433,7 +440,7 @@ pub fn outside(store: &Store) -> Result<Vec<(String, String)>> {
         for backup in store.backups(&game_id)? {
             if folders(&backup.targets)
                 .into_iter()
-                .any(|dir| dir.parent() != Some(&root))
+                .any(|dir| !dir.parent().is_some_and(|parent| same_dir(parent, &root)))
             {
                 out.push((game_id.clone(), backup.id));
             }
@@ -454,21 +461,36 @@ pub fn relocate(store: &Store, game_id: &str, backup_id: &str) -> Result<()> {
     let Some(old) = find()? else { return Ok(()) };
     let folder = root.join(&old.id);
     let left: Vec<PathBuf> = folders(&old.targets).into_iter().map(Into::into).collect();
-    if left.iter().all(|dir| *dir == folder) {
+    refuse_symlinks(&folder, &folder)?;
+    if left.iter().all(|dir| same_dir(dir, &folder)) {
         return Ok(());
     }
     let mut moved = old.clone();
     for target in &mut moved.targets {
         target.dir = target_dir(&root, &old.id, &target.key);
     }
-    ensure_all(moved.targets.iter().map(|t| (t.dir.clone(), size(t))))?;
-    for (from, to) in old.targets.iter().zip(&moved.targets) {
-        for entry in &from.entries {
-            let source = backup_file(&from.dir, &entry.path);
-            copy_verified(&source, &backup_file(&to.dir, &entry.path), entry).map_err(|e| match e {
-                Error::LocalChanged => Error::Invalid(format!("備份檔案 {} 已損毀，保留在原位置", source.display())),
-                e => e,
-            })?;
+    let manifest = folder.join(MANIFEST);
+    if manifest.try_exists().map_err(Error::io(&manifest))? {
+        // 回到曾使用的位置。即使現用磁碟已經損毀，舊副本也可能仍然完整。
+        refuse_symlinks(&folder, &manifest)?;
+        let (owner, existing) = load(&folder)?;
+        if owner != game_id || !same_contents(&files(&existing), &old)
+            || !old.targets.iter().all(|t| existing.targets.iter().any(|e| e.key == t.key && e.kind == t.kind))
+        {
+            return invalid("目的地已有不同的備份，已保留兩邊內容");
+        }
+    } else {
+        ensure_all(moved.targets.iter().map(|t| (t.dir.clone(), size(t))))?;
+        for (from, to) in old.targets.iter().zip(&moved.targets) {
+            for entry in &from.entries {
+                let source = backup_file(&from.dir, &entry.path);
+                let dest = backup_file(&to.dir, &entry.path);
+                refuse_symlinks(&folder, &dest)?;
+                migrate_file(&source, &dest, entry).map_err(|e| match e {
+                    Error::LocalChanged => Error::Invalid(format!("備份檔案 {} 已損毀，保留在原位置", source.display())),
+                    e => e,
+                })?;
+            }
         }
     }
     // 複製期間使用者可能改變了釘選
@@ -861,6 +883,72 @@ mod tests {
         c.store.set_journal("other", None).unwrap();
         clear_leftover(&c.store, dir).unwrap();
         assert!(!dir.exists());
+    }
+
+    #[test]
+    fn relocation_recovers_the_intact_copy_without_overwriting_it_from_a_damaged_source() {
+        let c = case();
+        let first = c.use_root("first");
+        let original = c.backup();
+        c.use_root("second");
+        relocate(&c.store, "g", &original.id).unwrap();
+        let damaged = c.saved(&original.id);
+        fs::write(damaged.targets[0].dir.join("slot"), "damaged").unwrap();
+        c.use_root("first");
+        let result = relocate(&c.store, "g", &original.id);
+        assert_eq!(text(&original), "1", "不可先用損毀來源覆蓋唯一完好的舊副本");
+        result.unwrap();
+        assert_eq!(text(&c.saved(&original.id)), "1");
+        assert!(clear_leftover(&c.store, &first.join(&original.id)).is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn relocation_through_an_alias_never_truncates_the_active_backup() {
+        let c = case();
+        let root = c.use_root("real");
+        let original = c.backup();
+        std::os::unix::fs::symlink(&root, c.path("alias")).unwrap();
+        c.use_root("alias");
+        let result = relocate(&c.store, "g", &original.id);
+        assert_eq!(text(&original), "1");
+        result.unwrap();
+        assert!(c.store.backup_leftovers().unwrap().is_empty());
+        assert!(outside(&c.store).unwrap().is_empty());
+    }
+
+    #[test]
+    fn relocation_does_not_write_through_a_hard_link_in_a_partial_destination() {
+        let c = case();
+        c.use_root("first");
+        let original = c.backup();
+        let next = c.use_root("next");
+        let dest = next.join(&original.id).join("target-save");
+        fs::create_dir_all(&dest).unwrap();
+        let unrelated = c.path("independent");
+        fs::write(&unrelated, "unrelated").unwrap();
+        fs::hard_link(&unrelated, dest.join("slot")).unwrap();
+        relocate(&c.store, "g", &original.id).unwrap();
+        assert_eq!(fs::read_to_string(unrelated).unwrap(), "unrelated");
+        assert_eq!(text(&c.saved(&original.id)), "1");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn relocation_rejects_a_linked_destination_subdirectory() {
+        let c = case();
+        c.use_root("first");
+        let original = c.backup();
+        let next = c.use_root("next").join(&original.id);
+        fs::create_dir(&next).unwrap();
+        let other = c.path("other");
+        fs::create_dir(&other).unwrap();
+        fs::write(other.join("slot"), "other").unwrap();
+        std::os::unix::fs::symlink(&other, next.join("target-save")).unwrap();
+        let result = relocate(&c.store, "g", &original.id);
+        assert_eq!(fs::read_to_string(other.join("slot")).unwrap(), "other");
+        assert!(result.is_err());
+        assert_eq!(text(&original), "1");
     }
 
     #[test]
