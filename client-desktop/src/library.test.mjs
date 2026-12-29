@@ -57,3 +57,11 @@ test("調低份數預覽不計釘選，確認前名單改變就停止", () => {
   assert.throws(() => library.checkRetentionPreview([...backups, { id: "e" }], 1, shown), /重新/);
   assert.doesNotThrow(() => library.checkRetentionPreview(backups, 1, shown));
 });
+
+test("背景限速僅接受整數 KiB/s，空白不可意外停用限速", () => {
+  assert.equal(library.backgroundLimit("0"), 0);
+  assert.equal(library.backgroundLimit("2048"), 2048);
+  for (const text of ["", "-1", "1.2", "1e2", "4294967296"]) {
+    assert.throws(() => library.backgroundLimit(text), /KiB/);
+  }
+});

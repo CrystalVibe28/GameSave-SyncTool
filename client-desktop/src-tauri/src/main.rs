@@ -122,6 +122,7 @@ struct GameView {
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 struct AppView {
+    background_kib: u32,
     logged_in: bool,
     server: String,
     username: String,
@@ -163,6 +164,7 @@ fn state(app: State<'_, App>) -> Reply<AppView> {
         device_name = std::env::var("COMPUTERNAME").unwrap_or_else(|_| "我的電腦".into());
     }
     Ok(AppView {
+        background_kib: setting("background_kib").parse().unwrap_or(0),
         logged_in: app.engine.api.logged_in(),
         server: setting("server"),
         username: setting("username"),
@@ -269,6 +271,11 @@ async fn revoke_device(app: State<'_, App>, device_id: String) -> Reply<()> {
 async fn storage(app: State<'_, App>) -> Reply<Value> {
     let engine = app.engine.clone();
     read(move || engine.api.storage()).await
+}
+
+#[tauri::command]
+fn set_background_limit(app: State<'_, App>, kib: u32) -> Reply<()> {
+    app.engine.store.set_setting("background_kib", &kib.to_string()).map_err(|e| e.to_string())
 }
 
 #[tauri::command]
@@ -863,6 +870,7 @@ fn main() {
             storage,
             autostart,
             set_autostart,
+            set_background_limit,
             export_diagnostics,
             targets,
             pick_path,

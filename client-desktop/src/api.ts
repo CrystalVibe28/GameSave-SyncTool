@@ -110,7 +110,13 @@ export interface Storage {
   quotaUsedBytes?: number;
 }
 
+export function backgroundLimit(text: string): number {
+  if (!/^\d+$/.test(text) || Number(text) > 0xffff_ffff) throw new Error("背景限速請輸入非負整數（KiB/s），0 表示不限速。");
+  return Number(text);
+}
+
 export interface AppState {
+  backgroundKib: number;
   loggedIn: boolean;
   server: string;
   username: string;
@@ -231,6 +237,7 @@ export const api = {
   revokeDevice: (deviceId: string) => invoke<void>("revoke_device", { deviceId }),
   storage: () => invoke<Storage>("storage"),
   autostart: () => invoke<boolean>("autostart"),
+  setBackgroundLimit: (kib: number) => invoke<void>("set_background_limit", { kib }),
   setAutostart: (enabled: boolean) => invoke<void>("set_autostart", { enabled }),
   exportDiagnostics: () => invoke<boolean>("export_diagnostics"),
   createGame: (name: string) => invoke<Game>("create_game", { name }),

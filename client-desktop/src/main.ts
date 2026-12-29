@@ -1,5 +1,5 @@
 import { listen } from "@tauri-apps/api/event";
-import { api, filterGames, setupTargets, localSummary, retentionCandidates, checkRetentionPreview, overdue, type LibraryFilter, reverseDiffs, type AppState, type Backup, type Conflict, type DeletedGame, type Device, type Diffs, type Game, type HistoryStatus, type Kind, type Source, type Status, type Storage, type Summary, type Target } from "./api";
+import { api, backgroundLimit, filterGames, setupTargets, localSummary, retentionCandidates, checkRetentionPreview, overdue, type LibraryFilter, reverseDiffs, type AppState, type Backup, type Conflict, type DeletedGame, type Device, type Diffs, type Game, type HistoryStatus, type Kind, type Source, type Status, type Storage, type Summary, type Target } from "./api";
 import { ask, askVersion, edit, h, size, time } from "./dom";
 import { renderBackupLocation } from "./backups";
 import { createCatalogController } from "./catalog";
@@ -1270,8 +1270,17 @@ function renderApp(autostart: boolean) {
     done.textContent = "";
     if (await api.exportDiagnostics()) done.textContent = "診斷資料已匯出";
   };
+  const rate = h("input", { type: "number", min: 0, step: 1, value: state.backgroundKib });
+  const saveRate = async () => {
+    const kib = backgroundLimit(rate.value);
+    await api.setBackgroundLimit(kib);
+    done.textContent = kib ? `背景上下載合計上限為 ${kib} KiB/s` : "背景傳輸不限速";
+  };
   appBox.replaceChildren(
     h("h2", {}, "這台電腦與帳號"),
+    h("label", {}, "背景上下載合計上限（KiB/s）", rate),
+    h("p", { class: "hint" }, "0 表示不限速。下一款遊戲開始背景同步時套用，手動同步不受影響。"),
+    button("儲存限速", saveRate),
     h("label", { class: "check" }, start, "開機時自動啟動，並留在通知區同步"),
     h("div", { class: "actions start" }, button("修改密碼", () => changePassword(done)), button("匯出診斷資料", diagnose), done),
     h("p", { class: "hint" }, "診斷資料用於回報問題，不含密碼、登入狀態、遊戲名稱與存檔內容。"),

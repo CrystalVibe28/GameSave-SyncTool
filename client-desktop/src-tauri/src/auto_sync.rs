@@ -521,7 +521,7 @@ pub fn run(
             }
             // 先清除，同步期間的新變動才會再觸發一次
             dirty.remove(&game.id);
-            let result = engine.sync(&game.id);
+            let result = engine.sync_background(&game.id);
             if let Ok(status) = &result
                 && let Ok(Some(reason)) = engine.reminder(&game.id, status)
             {
