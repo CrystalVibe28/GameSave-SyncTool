@@ -459,6 +459,27 @@ class LibraryStorageTest {
   }
 
   @Test
+  fun pollingRejectsFractionalAndStringRevisionsWithoutReplaying() {
+    val server = object : Api(SessionStore(app)) {
+      override fun json(method: String, path: String, body: JSONObject?): JSONObject =
+        error("不可重送原請求")
+    }
+    withLibrary(server) { library ->
+      for ((index, invalid) in listOf(3.9, "3").withIndex()) {
+        val id = "game$index"
+        val game = JSONObject().put("id", id).put("serverGeneration", "55555555-5555-4555-8555-555555555555")
+          .put("latestRevision", 1).put("latest", JSONObject().put("id", "v1"))
+        assertTrue(library.checkHistory(id, game, server))
+        val pending = UploadState(id, base = "v1", pendingSnapshot = "unknown")
+        library.dao.saveUpload(pending)
+        library.observeHistory(id, game.put("latestRevision", invalid), server)
+        assertNotNull(library.historyWarning(id))
+        assertEquals(pending, library.dao.upload(id))
+      }
+    }
+  }
+
+  @Test
   fun pollingRemembersTheHighestRevisionWithoutChangingTheBase() {
     val server = object : Api(SessionStore(app)) {
       override fun json(method: String, path: String, body: JSONObject?): JSONObject =

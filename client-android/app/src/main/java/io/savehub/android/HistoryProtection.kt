@@ -7,6 +7,8 @@ import java.util.UUID
 internal fun Library.historyWarning(id: String) = settings.getString("review-history:$id", null)
 
 private fun JSONObject.completeMarker(): Boolean {
+  val revision = opt("revision")
+  if (revision !is Int && revision !is Long) return false
   val generation = optString("generation")
   return runCatching { UUID.fromString(generation).toString().equals(generation, ignoreCase = true) }.getOrDefault(false) &&
     if (isNull("latest")) optLong("revision", -1) == 0L else optLong("revision", -1) > 0L
