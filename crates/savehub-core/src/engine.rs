@@ -2066,6 +2066,20 @@ impl Engine {
         self.api.export_snapshot(snapshot_id, to)
     }
 
+    /// 核對只讀一次最新清單，不經過同步、待確認請求或基準更新。
+    pub fn compare_backups(&self, game_id: &str) -> Result<BTreeMap<String, Option<bool>>> {
+        let _running = self.running();
+        let game_lock = self.game_lock(game_id);
+        let _guard = lock(&game_lock);
+        self.require_stopped(game_id)?;
+        let latest = self.api.call(ureq::http::Method::GET, &format!("/games/{game_id}/latest"), None)?;
+        let files = owned(game_id, latest)?.comparison_files()?;
+        Ok(self.store.backups(game_id)?.into_iter().map(|backup| {
+            let result = backup_location::compare_latest(game_id, &backup, &files);
+            (backup.id, result)
+        }).collect())
+    }
+
     /// 變更目標或路徑，不接著同步；首次同步可能很久，由呼叫端安排。上傳結果未確認或衝突未解決時不可進行，否則會套用到錯的路徑。
     fn configure(&self, game_id: &str, action: impl FnOnce() -> Result<()>) -> Result<()> {
         let _running = self.running();

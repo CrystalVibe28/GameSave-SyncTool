@@ -501,6 +501,12 @@ async fn history(app: State<'_, App>, game_id: String, page: u32, status: Option
 }
 
 #[tauri::command]
+async fn compare_backups(app: State<'_, App>, game_id: String) -> Reply<std::collections::BTreeMap<String, Option<bool>>> {
+    let engine = app.engine.clone();
+    read(move || engine.compare_backups(&game_id)).await
+}
+
+#[tauri::command]
 async fn backups(app: State<'_, App>, game_id: String) -> Reply<Vec<Backup>> {
     app.engine.store.backups(&game_id).map_err(|e| e.to_string())
 }
@@ -896,6 +902,7 @@ fn main() {
             set_retention,
             history,
             backups,
+            compare_backups,
             pin,
             preview,
             preview_current,

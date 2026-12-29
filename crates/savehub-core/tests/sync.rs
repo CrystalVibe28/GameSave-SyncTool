@@ -247,6 +247,7 @@ struct Lossy {
     missing: Arc<AtomicBool>,
     /// 收到的 HEAD 次數，也就是檢查 blob 的次數。
     heads: Arc<AtomicUsize>,
+    latest_reads: Arc<AtomicUsize>,
     rollback: Arc<AtomicBool>,
     missing_file: Arc<AtomicBool>,
 }
@@ -272,10 +273,12 @@ impl Lossy {
             posts: Arc::default(),
             missing: Arc::default(),
             heads: Arc::default(),
+            latest_reads: Arc::default(),
             rollback: Arc::default(),
             missing_file: Arc::default(),
         };
         let (lose, posts) = (proxy.lose.clone(), proxy.posts.clone());
+        let latest_reads = proxy.latest_reads.clone();
         let rollback = proxy.rollback.clone();
         let missing_file = proxy.missing_file.clone();
         let (missing, heads) = (proxy.missing.clone(), proxy.heads.clone());
@@ -331,6 +334,9 @@ impl Lossy {
                 }
                 if missing_file.load(Ordering::SeqCst) && first.contains("/blobs/") {
                     reply = b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_vec();
+                }
+                if first.starts_with("GET ") && first.contains("/latest ") {
+                    latest_reads.fetch_add(1, Ordering::SeqCst);
                 }
                 if first.starts_with("HEAD ") {
                     heads.fetch_add(1, Ordering::SeqCst);
@@ -2923,4 +2929,44 @@ fn archived_conflict_is_rejected_before_sending_a_resolution() {
     two.engine.set_archived(&two.game, true).unwrap();
     assert_eq!(one.engine.resolve(&one.game, &conflict_id, false, &latest).unwrap_err().code(), "game_archived");
     assert!(proxy.posts("/resolve").is_empty());
+}
+
+#[test]
+fn comparing_backups_only_reads_latest_once_and_never_replays_or_advances() {
+    let Some((one, _, proxy, _)) = lossy_pair() else { return };
+    one.engine.set_deferred(&one.game, true).unwrap();
+    for text in ["1", "2", "3"] {
+        one.write("a", text);
+        assert_eq!(one.engine.sync(&one.game).unwrap(), Status::Held);
+    }
+    let backups = one.engine.store.backups(&one.game).unwrap();
+    assert_eq!(backups.len(), 3);
+    fs::write(backups[0].targets[0].dir.join("a"), "x").unwrap();
+    let base = one.engine.store.game(&one.game).unwrap().base_id.unwrap();
+    let (request, files) = one.create_request(&base);
+    let pending = Pending::Create { request, files };
+    one.engine.store.set_pending(&one.game, Some(&pending)).unwrap();
+    let posts = proxy.posts("/snapshots");
+    let reads = proxy.latest_reads.load(Ordering::SeqCst);
+    let comparison = one.engine.compare_backups(&one.game).unwrap();
+    assert_eq!(comparison[&backups[0].id], None);
+    assert_eq!(comparison[&backups[1].id], Some(false));
+    assert_eq!(comparison[&backups[2].id], Some(true));
+    assert_eq!(proxy.latest_reads.load(Ordering::SeqCst), reads + 1);
+    assert_eq!(one.pending(), Some(pending));
+    assert_eq!(one.engine.store.game(&one.game).unwrap().base_id, Some(base));
+    assert_eq!(proxy.posts("/snapshots"), posts);
+    assert!(one.engine.deferred(&one.game).unwrap());
+    assert_eq!(one.read("a"), "3");
+    assert_eq!(one.engine.store.backups(&one.game).unwrap().len(), 3);
+}
+
+#[test]
+fn comparing_backups_while_playing_makes_no_remote_request() {
+    let Some((one, _, proxy, _)) = lossy_pair() else { return };
+    let plan = one.engine.preview_play(&one.game).unwrap();
+    one.engine.start_play(&one.game, &plan.token, false).unwrap();
+    let reads = proxy.latest_reads.load(Ordering::SeqCst);
+    assert!(one.engine.compare_backups(&one.game).is_err());
+    assert_eq!(proxy.latest_reads.load(Ordering::SeqCst), reads);
 }

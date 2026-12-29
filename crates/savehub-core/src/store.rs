@@ -112,7 +112,7 @@ pub struct Backup {
     pub targets: Vec<BackupTarget>,
 }
 
-#[derive(Clone, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
 pub struct BackupTarget {
     pub key: String,
     pub kind: Kind,

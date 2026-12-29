@@ -1,5 +1,5 @@
 import { listen } from "@tauri-apps/api/event";
-import { api, backgroundLimit, filterGames, setupTargets, localSummary, retentionCandidates, checkRetentionPreview, overdue, type LibraryFilter, reverseDiffs, type AppState, type Backup, type Conflict, type DeletedGame, type Device, type Diffs, type Game, type HistoryStatus, type Kind, type Source, type Status, type Storage, type Summary, type Target } from "./api";
+import { api, backupMatchLabel, backgroundLimit, filterGames, setupTargets, localSummary, retentionCandidates, checkRetentionPreview, overdue, type LibraryFilter, reverseDiffs, type AppState, type Backup, type Conflict, type DeletedGame, type Device, type Diffs, type Game, type HistoryStatus, type Kind, type Source, type Status, type Storage, type Summary, type Target } from "./api";
 import { ask, askVersion, edit, h, size, time } from "./dom";
 import { renderBackupLocation } from "./backups";
 import { createCatalogController } from "./catalog";
@@ -1011,9 +1011,22 @@ async function confirmRetention(g: Game, keep: number) {
 }
 
 function renderBackups(g: Game, backups: Backup[]) {
+  const labels = new Map(backups.map(b => [b.id, h("span", { class: "tag" }, backupMatchLabel(undefined))]));
+  const compare = button("核對伺服器最新版", async () => {
+    for (const label of labels.values()) label.textContent = "核對中…";
+    let results: Record<string, boolean | null> = {};
+    try {
+      results = await api.compareBackups(g.id);
+    } finally {
+      for (const [id, label] of labels) label.textContent = backupMatchLabel(results[id] ?? null);
+    }
+  });
   backupBox.replaceChildren(
     h("h2", {}, "這台電腦的備份"),
     h("p", { class: "hint" }, `保留最近 ${g.backupKeep} 份，以及已釘選、復原中或無法驗證另有副本的備份。`),
+    ...(backups.length && g.status?.state !== "playing"
+      ? [compare, h("p", { class: "hint" }, "只核對當下的最新版清單。相符不代表伺服器檔案可還原，核對結果不會用來清理備份。")]
+      : []),
     backups.length
       ? h(
           "ul",
@@ -1025,7 +1038,7 @@ function renderBackups(g: Game, backups: Backup[]) {
               { class: "slot" },
               h("strong", {}, time(b.createdAt)),
               h("span", { class: "quiet" }, reasons[b.reason]),
-              h("span", { class: "tag" }, "可能含未上傳的進度"),
+              labels.get(b.id)!,
               b.pinned && h("span", { class: "tag" }, "已釘選"),
               h(
                 "span",

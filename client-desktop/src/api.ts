@@ -208,6 +208,12 @@ export interface Backup {
   pinned: boolean;
 }
 
+export function backupMatchLabel(match: boolean | null | undefined) {
+  if (match === undefined) return "尚未核對";
+  if (match === null) return "無法核對";
+  return match ? "與最新版相符" : "與最新版不同，可能含未上傳進度";
+}
+
 // 清單由新到舊。只有存檔核心才能在清理時驗證另一份副本是否真的可還原。
 export function retentionCandidates(backups: Backup[], keep: number): Backup[] {
   return backups.filter(backup => !backup.pinned).slice(keep);
@@ -268,6 +274,7 @@ export const api = {
   setRetention: (gameId: string, value: Retention) => invoke<Retention>("set_retention", { gameId, value }),
   history: (gameId: string, page: number, status: HistoryStatus = "completed") =>
     invoke<{ snapshots: Summary[]; meta: { totalPages: number } }>("history", { gameId, page, status }),
+  compareBackups: (gameId: string) => invoke<Record<string, boolean | null>>("compare_backups", { gameId }),
   backups: (gameId: string) => invoke<Backup[]>("backups", { gameId }),
   pin: (source: Source, pinned: boolean) => invoke<void>("pin", { source, pinned }),
   preview: (gameId: string, source: Source) => invoke<Preview>("preview", { gameId, source }),

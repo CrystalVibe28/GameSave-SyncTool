@@ -388,6 +388,19 @@ fn files(backup: &Backup) -> Files {
     targets.map(|t| (t.key.clone(), t.entries.clone())).collect()
 }
 
+/// 只供使用者核對，損毀或清單與索引不符時不能判定。不可據此清理備份。
+pub(crate) fn compare_latest(game_id: &str, backup: &Backup, latest: &Files) -> Option<bool> {
+    let dirs = folders(&backup.targets);
+    if dirs.len() != 1 {
+        return None;
+    }
+    let (owner, saved) = load(dirs.first()?).ok()?;
+    if owner != game_id || saved.id != backup.id || saved.targets != backup.targets {
+        return None;
+    }
+    Some(same_contents(latest, &saved))
+}
+
 // 舊版刻意缺少的檔案也是進度的一部分。還原點必須包含相同的目標（含空目標）及精確路徑。
 fn same_contents(files: &Files, backup: &Backup) -> bool {
     fn entries(list: &[FileEntry]) -> BTreeSet<(&str, u64, &str)> {
@@ -654,6 +667,17 @@ mod tests {
             remote: vec![],
         };
         Case { dir, store, change }
+    }
+
+    #[test]
+    fn comparison_rejects_wrong_backup_index_even_under_the_right_parent() {
+        let c = case();
+        c.use_root("backups");
+        let mut backup = c.backup();
+        let expected = files(&backup);
+        assert_eq!(compare_latest("g", &backup, &expected), Some(true));
+        backup.targets[0].dir.set_file_name("target-old");
+        assert_eq!(compare_latest("g", &backup, &expected), None);
     }
 
     impl Case {

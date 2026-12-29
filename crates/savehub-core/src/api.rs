@@ -92,6 +92,35 @@ struct ManifestEntry {
 }
 
 impl Snapshot {
+    pub(crate) fn comparison_files(&self) -> Result<Files> {
+        let files = self.files();
+        let entries = &self.manifest.entries;
+        let keys: HashSet<_> = self.target_keys.iter().collect();
+        if self.summary.status != "completed"
+            || self.summary.id.is_empty()
+            || self.summary.purge_at.is_some()
+            || keys.is_empty()
+            || keys.iter().any(|key| crate::catalog::validate_target_key(key).is_err())
+            || keys.len() != self.target_keys.len()
+            || files.len() != keys.len()
+            || entries.len() as u64 != self.summary.file_count
+            || entries.iter().try_fold(0u64, |sum, e| sum.checked_add(e.file.size)) != Some(self.summary.total_bytes)
+        {
+            return Err(Error::Invalid("伺服器最新版清單不完整".into()));
+        }
+        for group in files.values() {
+            if let [file] = group.as_slice()
+                && file.path == "."
+                && file.hash.len() == 64
+                && file.hash.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+            {
+                continue;
+            }
+            crate::manifest::check_paths(group)?;
+        }
+        Ok(files)
+    }
+
     /// 依目標分組；沒有檔案的目標是空清單，未涵蓋的目標不會出現。
     pub fn files(&self) -> Files {
         let mut out: Files = self.target_keys.iter().map(|k| (k.clone(), vec![])).collect();
@@ -1153,6 +1182,29 @@ mod tests {
     use crate::disk_space::{TEST_AVAILABLE, is_full};
     use crate::hashing::hash_bytes;
     use crate::manifest::FileEntry;
+
+    #[test]
+    fn comparison_rejects_an_incomplete_or_ambiguous_latest_manifest() {
+        let original: super::Snapshot = serde_json::from_value(json!({
+            "gameId":"g", "id":"v1", "deviceId":"d", "deviceName":"desktop",
+            "status":"completed", "pinned":false, "fileCount":1, "totalBytes":1,
+            "createdAt":"2026-01-01T00:00:00Z", "targetKeys":["save","config"],
+            "manifest":{"entries":[{"targetKey":"save","path":".","hash":"1".repeat(64),
+              "size":1,"modifiedAt":"2026-01-01T00:00:00Z"}]}
+        })).unwrap();
+        assert_eq!(original.comparison_files().unwrap()["config"].len(), 0);
+        for keys in [vec!["save","save"], vec!["unknown"], vec!["save","../other"]] {
+            let mut invalid = original.clone();
+            invalid.target_keys = keys.into_iter().map(str::to_owned).collect();
+            assert!(invalid.comparison_files().is_err());
+        }
+        let mut invalid = original.clone();
+        invalid.summary.total_bytes = 0;
+        assert!(invalid.comparison_files().is_err());
+        let mut invalid = original;
+        invalid.summary.status = "conflicted".into();
+        assert!(invalid.comparison_files().is_err());
+    }
 
     struct DummyTokens;
 

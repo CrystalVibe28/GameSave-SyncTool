@@ -71,3 +71,10 @@ test("選版摘要只核對本機部分，仍需保留來源版本的確認資�
   assert.equal(library.localSummary(current, "local:source", ["save"]).count, 0);
   assert.throws(() => library.localSummary(current, "different:source", ["save"]), /重新比對/);
 });
+
+test("未核對、無法核對、相符及不同的備份要清楚區分", () => {
+  assert.equal(library.backupMatchLabel(undefined), "尚未核對");
+  assert.equal(library.backupMatchLabel(null), "無法核對");
+  assert.equal(library.backupMatchLabel(true), "與最新版相符");
+  assert.equal(library.backupMatchLabel(false), "與最新版不同，可能含未上傳進度");
+});
