@@ -55,6 +55,18 @@ class RevokedDeviceTest {
   }
 
   @Test
+  fun unresolvedMixedProgressSurvivesRevocationAndClaim() {
+    seedOld()
+    onLibrary(app, old) { check(it.settings.edit().putBoolean("mixed:g1", true).commit()) }
+    now { library, revoked ->
+      assertThrows(IllegalStateException::class.java) { library.requireWritable("g1") }
+      revoked.claim(revoked.find().single())
+      library.requireWritable("g1")
+      assertTrue(library.needsRecoveryChoice("g1"))
+    }
+  }
+
+  @Test
   fun earlierRecoveryBlocksOnlyItsGameAndAccount() {
     seedOld(pending = true)
     now { library, _ ->

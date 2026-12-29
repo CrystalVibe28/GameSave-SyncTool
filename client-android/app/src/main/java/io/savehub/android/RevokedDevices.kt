@@ -4,7 +4,7 @@ import android.content.Context
 import android.net.Uri
 import java.io.File
 
-data class RevokedDevice(val account: Account, val backups: Int, val pending: Boolean)
+data class RevokedDevice(val account: Account, val backups: Int, val pending: Boolean, val mixed: Boolean = false)
 
 data class ClaimResult(val claimed: Int, val damaged: Int, val recovery: Boolean)
 
@@ -40,13 +40,17 @@ class RevokedDevices(
       account
     }
 
+  private fun Library.mixedKeys() = settings.all.filter { (key, value) ->
+    key.startsWith("mixed:") && value == true
+  }.keys
+
   fun find(): List<RevokedDevice> = earlierAccounts().mapNotNull { account ->
-    open(account) { RevokedDevice(account, it.dao.allBackups().size, it.dao.pending() != null) }
-      .takeIf { it.backups > 0 || it.pending }
+    open(account) { RevokedDevice(account, it.dao.allBackups().size, it.dao.pending() != null, it.mixedKeys().isNotEmpty()) }
+      .takeIf { it.backups > 0 || it.pending || it.mixed }
   }
 
   internal fun hasRecovery(gameId: String): Boolean =
-    earlierAccounts().any { account -> open(account) { it.dao.pending()?.gameId == gameId } }
+    earlierAccounts().any { account -> open(account) { it.dao.pending()?.gameId == gameId || it.needsRecoveryChoice(gameId) } }
 
   /** 需要連線，由伺服器確認目前登入有效且舊裝置已撤銷。可重複執行以接續中斷的認領。 */
   fun claim(device: RevokedDevice): ClaimResult {
@@ -60,6 +64,16 @@ class RevokedDevices(
   }
 
   private fun move(old: Library): ClaimResult {
+    // 復原進度可能已推進到略過不明檔案，甚至已結束 journal。先把選版要求寫到新裝置。
+    val mixed = old.mixedKeys()
+    if (mixed.isNotEmpty()) {
+      val edit = library.settings.edit()
+      mixed.forEach { edit.putBoolean(it, true) }
+      check(edit.commit()) { "無法保留中斷復原的選版要求" }
+      val clear = old.settings.edit()
+      mixed.forEach { clear.remove(it) }
+      check(clear.commit()) { "舊裝置仍有選版紀錄，請重新找回" }
+    }
     val rows = old.dao.allBackups()
     val job = old.dao.pending()
     val source = OfflineBackups(old)

@@ -154,9 +154,13 @@ class OfflineBackupController(private val model: SaveHubModel) {
 
   // 認領後可能出現待復原的操作，由主畫面重新讀取並切換到復原頁。
   fun claim(device: RevokedDevice) = run("確認裝置並找回備份", after = model::refresh) { api, library, context, _ ->
-    val result = RevokedDevices(context, library, api).claim(device)
+    val devices = RevokedDevices(context, library, api)
+    val result = devices.claim(device)
+    val blocked = device.pending && devices.find().any { it.account == device.account && it.pending }
     list(api, library, context, buildString {
       append("已找回 ${result.claimed} 份備份。還原前請重新指定各遊戲的存檔位置。")
+      if (blocked) append("\n舊裝置的復原備份未通過驗證。受影響遊戲仍暫停同步與換檔，請保留原資料，可先匯出其他完好備份。")
+      if (device.mixed) append("\n中斷復原後的進度仍須重新比對選版。")
       if (result.damaged > 0) append("\n有 ${result.damaged} 份內容損毀或衝突，已保留在原處。")
     })
   }
@@ -173,7 +177,11 @@ private fun Title(text: String) = Text(text, style = MaterialTheme.typography.ti
 
 private fun revokedText(devices: List<RevokedDevice>) =
   "找到這台手機在裝置撤銷前留下的 ${devices.sumOf { it.backups }} 份備份" +
-    if (devices.any { it.pending }) "，以及尚未復原的中斷還原。請先找回並復原，再同步存檔。" else "。"
+    when {
+      devices.any { it.pending } -> "，以及尚未復原的中斷還原。請先找回並復原，再同步存檔。"
+      devices.any { it.mixed } -> "，以及尚未確認的混合進度。請先找回並重新比對選版。"
+      else -> "。"
+    }
 
 @Composable
 fun OfflineBackupEntry(model: SaveHubModel) {
