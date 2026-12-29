@@ -212,6 +212,11 @@ class Library(context: Context, val account: Account, private val api: Api) {
   private val storage = File(context.noBackupFilesDir, scope)
   internal val settings = context.getSharedPreferences("library-$scope", Context.MODE_PRIVATE)
   val dao = db.dao()
+  internal val earlierDevices = RevokedDevices(context, this, api)
+
+  internal fun requireEarlierRecoveryDone(gameId: String) {
+    check(!earlierDevices.hasRecovery(gameId)) { "這款遊戲有舊裝置中斷的還原。請先從「離線備份」找回並完成復原。" }
+  }
   private val historyCache = HistoryCache(db, account)
   val root: String? get() = settings.getString("root", null)
   val backupLimit: Int get() = settings.getInt("backupLimit", DEFAULT_BACKUP_LIMIT)
@@ -289,6 +294,7 @@ class Library(context: Context, val account: Account, private val api: Api) {
     if (dao.games().any { it.id == gameId && it.isArchived }) return
     val state = dao.upload(gameId) ?: return
     if (state.pendingCreateDigest == null && state.pendingSnapshot == null) return
+    if (earlierDevices.hasRecovery(gameId)) return
     if (!checkHistory(gameId, api.json("GET", "/games/$gameId"), api)) return
     try {
       when {
@@ -546,6 +552,7 @@ class Library(context: Context, val account: Account, private val api: Api) {
   }
 
   fun bind(target: Target, binding: Binding) {
+    requireEarlierRecoveryDone(target.gameId)
     requireStopped(target.gameId)
     val path = binding.relativePath
     val bindings = dao.bindings()
@@ -569,6 +576,7 @@ class Library(context: Context, val account: Account, private val api: Api) {
   }
 
   fun unbind(target: Target) {
+    requireEarlierRecoveryDone(target.gameId)
     requireStopped(target.gameId)
     api.json("DELETE", "/sync-targets/${target.id}/binding")
     db.runInTransaction {

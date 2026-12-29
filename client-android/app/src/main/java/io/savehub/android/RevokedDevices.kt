@@ -32,14 +32,21 @@ class RevokedDevices(
   }
 
   // 資料位置是伺服器、使用者與裝置的雜湊。以目前登入的帳號重算不符，就是其他帳號的資料，不會開啟。
-  fun find(): List<RevokedDevice> =
+  private fun earlierAccounts(): List<Account> =
     context.getSharedPreferences(LIBRARY_DEVICES, Context.MODE_PRIVATE).all.mapNotNull { (scope, id) ->
       val account = library.account.copy(deviceId = id as? String ?: return@mapNotNull null)
       if (account.scope != scope || account == library.account ||
         !context.getDatabasePath("library-$scope.db").exists()) return@mapNotNull null
-      open(account) { RevokedDevice(account, it.dao.allBackups().size, it.dao.pending() != null) }
-        .takeIf { it.backups > 0 || it.pending }
+      account
     }
+
+  fun find(): List<RevokedDevice> = earlierAccounts().mapNotNull { account ->
+    open(account) { RevokedDevice(account, it.dao.allBackups().size, it.dao.pending() != null) }
+      .takeIf { it.backups > 0 || it.pending }
+  }
+
+  internal fun hasRecovery(gameId: String): Boolean =
+    earlierAccounts().any { account -> open(account) { it.dao.pending()?.gameId == gameId } }
 
   /** 需要連線，由伺服器確認目前登入有效且舊裝置已撤銷。可重複執行以接續中斷的認領。 */
   fun claim(device: RevokedDevice): ClaimResult {

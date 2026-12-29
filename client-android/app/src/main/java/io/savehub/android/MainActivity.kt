@@ -1290,7 +1290,7 @@ private fun Recovery(model: SaveHubModel, job: RestoreJob, authorize: () -> Unit
       Hint("原遊戲庫　${treeDisplay(job.root)}")
       Row(verticalAlignment = Alignment.CenterVertically) {
         Checkbox(checked = confirmed, onCheckedChange = { confirmed = it })
-        Text("已關閉遊戲，同意回復已寫入和未寫完的存檔")
+        Text("已核對原遊戲庫並關閉遊戲，同意回復已寫入和未寫完的存檔")
       }
       Button(onClick = model::recover, enabled = confirmed, modifier = Modifier.fillMaxWidth()) { Text("復原中斷的操作") }
       OutlinedButton(onClick = authorize, modifier = Modifier.fillMaxWidth()) { Text("重新授權原遊戲庫") }

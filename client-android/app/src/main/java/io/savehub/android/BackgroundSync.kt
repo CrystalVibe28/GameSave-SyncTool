@@ -29,6 +29,7 @@ import java.util.concurrent.TimeUnit
 enum class Attention(val text: String) {
   PROTECTED("本機進度受保護或版本尚未確認，請先開啟 app 比對"),
   RECOVERY("上次還原中斷，請先復原"),
+  OLD_RECOVERY("請先從離線備份找回舊裝置的中斷紀錄並完成復原"),
   ACCESS("無法存取遊戲庫，請重新授權原本的資料夾"),
   PENDING("先前的上傳結果待確認"),
   ARCHIVED("遊戲已封存，同步已暫停"),
@@ -299,6 +300,7 @@ class BackgroundSyncWorker(context: Context, params: WorkerParameters) : Corouti
   }
 
   private fun syncGame(library: Library, documents: Documents, gameId: String) {
+    if (library.earlierDevices.hasRecovery(gameId)) throw NeedsUser(Attention.OLD_RECOVERY)
     if (library.playing(gameId) != null || library.fixed(gameId)) throw NeedsUser(Attention.PROTECTED)
     // 必須先於任何會寫入伺服器的步驟；比對會重送待確認的上傳，因此待確認時也要在這裡停下。
     requireActive(gameId)

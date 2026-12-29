@@ -23,6 +23,7 @@ internal fun Library.requireStopped(id: String) {
 }
 
 internal fun Library.requireWritable(id: String) {
+  requireEarlierRecoveryDone(id)
   requireStopped(id)
   check(!fixed(id)) { "使用本機固定版本中，請先解除固定並重新比對" }
 }
@@ -34,6 +35,7 @@ internal class PlayProtection(private val library: Library, private val api: Api
 
   fun preview(game: Game): PlayPreview {
     val id = game.id
+    library.requireEarlierRecoveryDone(id)
     library.requireStopped(id)
     check(dao.pending() == null && !library.needsRecoveryChoice(id)) { "請先處理中斷復原並選擇版本" }
     val state = dao.upload(id)

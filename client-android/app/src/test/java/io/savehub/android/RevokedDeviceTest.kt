@@ -55,6 +55,17 @@ class RevokedDeviceTest {
   }
 
   @Test
+  fun earlierRecoveryBlocksOnlyItsGameAndAccount() {
+    seedOld(pending = true)
+    now { library, _ ->
+      library.requireWritable("g2")
+      assertThrows(IllegalStateException::class.java) { library.requireWritable("g1") }
+    }
+    now(current.copy(userId = "u2")) { library, _ -> library.requireWritable("g1") }
+    now(current.copy(server = "https://another.example.com")) { library, _ -> library.requireWritable("g1") }
+  }
+
+  @Test
   fun untrackedDestinationIsNeverRemovedDuringClaim() {
     val rows = seedOld()
     now { library, revoked ->
