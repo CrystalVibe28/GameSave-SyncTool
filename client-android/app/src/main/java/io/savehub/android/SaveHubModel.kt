@@ -60,6 +60,7 @@ data class Screen(
   val playing: Boolean = false,
   val localProtectionOnly: Boolean = false,
   val fixed: Boolean = false,
+  val deferred: Boolean = false,
   val playPreview: PlayPreview? = null,
   val backupLimit: Int = DEFAULT_BACKUP_LIMIT
 )
@@ -101,7 +102,7 @@ class SaveHubModel(application: Application) : AndroidViewModel(application) {
           val lib = library ?: return@withLock
           if (lib.dao.pending() != null) return@withLock
           for (game in lib.dao.games()) {
-            if (lib.playing(game.id) == null && !lib.fixed(game.id)) continue
+            if (lib.playing(game.id) == null && !lib.fixed(game.id) && !lib.deferred(game.id)) continue
             try {
               PlayProtection(lib, api, documents()).renew(game)
             } catch (e: CancellationException) {
@@ -320,6 +321,7 @@ class SaveHubModel(application: Application) : AndroidViewModel(application) {
     return Screen(
       account = current.account, root = current.root, rootAccess = rootAccess(current.root),
       games = games, game = selected, playing = session != null, fixed = id?.let(current::fixed) == true,
+      deferred = id?.let(current::deferred) == true,
       localProtectionOnly = session != null && (session.isNull("revision") || session.optBoolean("unconfirmed")),
       targets = selected?.let { current.dao.targets(it.id) }.orEmpty(),
       bindings = current.dao.bindings(), backupLimit = current.backupLimit
@@ -518,6 +520,20 @@ class SaveHubModel(application: Application) : AndroidViewModel(application) {
     if (!fixed) current.hold(uploader().scan(game))
     check(current.settings.edit().putBoolean("fixed:${game.id}", fixed).commit())
     cached(game.id).copy(message = if (fixed) "已固定本機進度並暫停同步" else "請重新掃描並比對後，再選擇同步方向")
+  }
+
+  // 只有這個選項會暫停。取消對話框走 back()，不改變任何狀態。
+  fun defer(deferred: Boolean) = action(if (deferred) "保留兩份並暫停同步" else "恢復同步") {
+    val id = checkNotNull(it.game).id
+    current.setDeferred(id, deferred)
+    cached(id).copy(message = if (deferred) "已保留兩份並暫停這款遊戲的同步。本機與伺服器都未變更。"
+      else "已恢復同步。請重新掃描並比對進度。")
+  }
+
+  fun backupNow() = action("備份本機進度") {
+    val game = checkNotNull(it.game)
+    val saved = PlayProtection(current, api, documents()).backup(game)
+    cached(game.id).copy(message = if (saved) "已備份目前的本機進度" else "目前沒有可備份的存檔")
   }
 
   private fun uploader() = Upload(current, api, documents())

@@ -424,7 +424,8 @@ private fun GameDetail(model: SaveHubModel, state: Screen, game: Game, pickRoot:
   LazyColumn(contentPadding = insets, verticalArrangement = spacing) {
     item {
       Panel {
-        Heading(if (state.playing) "遊玩保護中" else if (state.fixed) "已固定本機版本" else "手動同步")
+        Heading(if (state.playing) "遊玩保護中" else if (state.fixed) "已固定本機版本"
+          else if (state.deferred) "已保留兩份，等待選版" else "手動同步")
         Latest(game)
         if (state.playing) {
           Hint(if (state.localProtectionOnly) "目前僅保護本機，無法確認其他裝置的占用狀態。"
@@ -434,6 +435,15 @@ private fun GameDetail(model: SaveHubModel, state: Screen, game: Game, pickRoot:
           Button(onClick = model::previewPlay) { Text("開始遊玩") }
           OutlinedButton(onClick = { model.fixLocal(!state.fixed) }) {
             Text(if (state.fixed) "解除固定並重新比對" else "固定本機版本，暫停同步")
+          }
+        }
+        if (state.deferred) {
+          Hint("已暫停同步，重新開啟後仍有效。可重新掃描並比對後選版，或恢復同步。")
+          Row(horizontalArrangement = spacing) {
+            OutlinedButton(onClick = { model.defer(false) }) { Text("恢復同步") }
+            TextButton(
+              onClick = model::backupNow, enabled = state.root != null && state.targets.any { it.hint != null }
+            ) { Text("備份本機進度") }
           }
         }
         game.archivedAt?.let {
@@ -450,7 +460,7 @@ private fun GameDetail(model: SaveHubModel, state: Screen, game: Game, pickRoot:
           } else "請先解封，再從持有相同檔案的裝置補傳。")
           OutlinedButton(
             onClick = model::repairMissing,
-            enabled = writable && state.root != null && state.targets.any { it.hint != null },
+            enabled = writable && !state.deferred && state.root != null && state.targets.any { it.hint != null },
             modifier = Modifier.fillMaxWidth()
           ) { Text("補傳遺失的存檔") }
         }
@@ -900,6 +910,12 @@ private fun Browser(model: SaveHubModel, state: Screen, folder: Folder) {
 }
 
 @Composable
+private fun DeferChoice(model: SaveHubModel) {
+  TextButton(onClick = { model.defer(true) }, modifier = Modifier.fillMaxWidth()) { Text("保留兩份，稍後決定") }
+  Hint("不更動任何一邊，並暫停這款遊戲的同步。")
+}
+
+@Composable
 private fun ChooseDirection(model: SaveHubModel, review: Review, chooseLocal: () -> Unit) {
   val latest = review.latest
   val keys = review.downloadKeys
@@ -964,6 +980,7 @@ private fun ChooseDirection(model: SaveHubModel, review: Review, chooseLocal: ()
           Hint(if (review.willConflict) "其他進度也有變更。上傳後需在衝突清單選擇要保留的版本。"
             else "上傳會包含這台裝置所有已綁定的目標。原本的遠端版本會留在歷史中。")
         }
+        DeferChoice(model)
       }
     },
     confirmButton = { TextButton(onClick = model::back) { Text("取消") } }
@@ -1022,6 +1039,7 @@ private fun ConfirmUpload(model: SaveHubModel, review: Review) {
           }
         }
         Hint("請先關閉遊戲。上傳前會再次檢查本機存檔。")
+        if (review.changed > 0 || review.removed.isNotEmpty()) DeferChoice(model)
       }
     },
     confirmButton = {
@@ -1261,6 +1279,7 @@ private fun ConfirmRestore(model: SaveHubModel, plan: RestorePlan) {
               )
             }
           }
+          if (latest) DeferChoice(model)
         }
       }
     },
@@ -1324,6 +1343,7 @@ private fun ConflictList(model: SaveHubModel, conflicts: List<Conflict>) {
       Heading("同步衝突")
       Hint(if (conflicts.isEmpty()) "目前沒有待處理的衝突。" else
         "請比較存檔時間與上傳時間。衝突版本是上傳當時的副本，不包含之後的本機變更。")
+      if (conflicts.isNotEmpty()) DeferChoice(model)
     }
     items(conflicts, key = { it.id }) { conflict ->
       Panel {
