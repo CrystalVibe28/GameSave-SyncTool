@@ -434,7 +434,10 @@ async function compareHistory(g: Game) {
     ...(plan.latestId ? [{ value: "remote", label: "改用伺服器版", swaps: true }] : []),
     { value: "pause", label: "暫時不同步" },
   ]);
-  if (answer === "remote" || answer === "local") await api.chooseHistory(g.id, plan.token, answer === "remote");
+  if (answer === "remote" || answer === "local") {
+    const next = await api.chooseHistory(g.id, plan.token, answer === "remote");
+    if (next.state === "confirmEmpty") await confirmEmpty(g, next.keys, next.token);
+  }
 }
 
 async function startPlay(g: Game) {

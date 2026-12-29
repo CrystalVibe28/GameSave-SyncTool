@@ -2646,3 +2646,25 @@ fn unsynced_progress_outlives_the_backup_limit() {
     assert!(kept.iter().any(|b| b.id == unique.id));
     assert_eq!(fs::read_to_string(unique.targets[0].dir.join("a")).unwrap(), "only here");
 }
+
+#[test]
+fn history_choice_never_silently_clears_remote_or_discards_unresolved_request() {
+    let Some((one, _two, proxy, _)) = lossy_pair() else { return };
+    one.write("a", "mine");
+    proxy.lose("/snapshots");
+    assert!(matches!(one.sync(), Status::Offline { .. }));
+    let request = one.pending();
+    fs::remove_file(one.path("a")).unwrap();
+    let key = format!("history:{}", one.game);
+    let marker = json!({"generation":Uuid::new_v4().to_string(), "revision":1, "latest":one.latest()});
+    one.engine.store.set_setting(&key, &marker.to_string()).unwrap();
+    assert_eq!(one.engine.sync(&one.game).unwrap(), Status::HistoryChanged);
+    let plan = one.engine.preview_history(&one.game).unwrap();
+    let Status::ConfirmEmpty { token, .. } = one.engine.choose_history(&one.game, &plan.token, false).unwrap() else {
+        panic!("清空遠端前應要求另行確認")
+    };
+    assert_eq!(one.versions(), 1);
+    assert_eq!(one.pending(), request);
+    assert_eq!(one.engine.sync_confirm_empty(&one.game, &token).unwrap(), Status::Synced);
+    assert_eq!(one.versions(), 2);
+}

@@ -1505,6 +1505,9 @@ fn handle_history(
         return stop("已取消，這台電腦與伺服器的存檔都沒有變更".into(), preview);
     }
     let next = ctx.engine.choose_history(&game.id, &preview.token, use_remote)?;
+    if let Status::ConfirmEmpty { keys, token } = next {
+        return handle_confirm_empty(ctx, game, keys, token, false, false);
+    }
     let note = if use_remote {
         "已備份本機並改用伺服器版本"
     } else {

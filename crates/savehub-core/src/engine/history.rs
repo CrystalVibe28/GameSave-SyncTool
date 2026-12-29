@@ -18,6 +18,11 @@ struct Marker {
     latest: Option<String>,
 }
 
+pub(super) struct Expected {
+    marker: Marker,
+    config: i64,
+}
+
 impl VersionedGame {
     fn marker(&self) -> Marker {
         Marker {
@@ -90,6 +95,32 @@ impl Engine {
         Ok(view)
     }
 
+    pub(super) fn history_blocked(&self, id: &str) -> Result<bool> {
+        Ok(self.store.setting(&format!("review-history:{id}"))?.as_deref() == Some("true"))
+    }
+
+    pub(super) fn expected(&self, game: &Game) -> Result<Expected> {
+        let recorded = self.store.setting(&format!("history:{}", game.id))?.ok_or(Error::HistoryChanged)?;
+        Ok(Expected { marker: serde_json::from_str(&recorded)?, config: game.config_version })
+    }
+
+    // 比對、等待、備份與傳輸都可能耗時。送出請求或替換前再次檢查原本看到的版本。
+    pub(super) fn recheck(&self, id: &str, expected: &Expected, completing: bool) -> Result<()> {
+        let view = self.versioned_game(id)?;
+        if view.game.is_archived() {
+            return Err(archived_error());
+        }
+        let current = view.marker();
+        if current != expected.marker && !current.follows(&expected.marker) {
+            self.store.preserve_requests(id, false)?;
+            return Err(Error::HistoryChanged);
+        }
+        if view.game.config_version != expected.config || (!completing && current != expected.marker) {
+            return Err(Error::Invalid("遠端版本或設定已變更，請重新比對".into()));
+        }
+        Ok(())
+    }
+
     pub(super) fn checked_game(&self, id: &str) -> Result<Game> {
         let view = self.versioned_game(id)?;
         if view.game.is_archived() {
@@ -98,7 +129,7 @@ impl Engine {
         let marker = view.marker();
         let key = format!("history:{id}");
         let row = self.store.game(id)?;
-        let confirmed = if !marker.valid() || (row.base_id.is_some() && marker.latest.is_none()) {
+        let confirmed = if self.history_blocked(id)? || !marker.valid() || (row.base_id.is_some() && marker.latest.is_none()) {
             false
         } else if let Some(last) = self.store.setting(&key)? {
             marker.follows(&serde_json::from_str(&last)?)
@@ -176,6 +207,10 @@ impl Engine {
     }
 
     pub fn choose_history(&self, id: &str, seen: &str, use_remote: bool) -> Result<Status> {
+        self.confirm_history(id, seen, use_remote, false)
+    }
+
+    pub(super) fn confirm_history(&self, id: &str, seen: &str, use_remote: bool, clear: bool) -> Result<Status> {
         {
             let _gate = self.running();
             let game = self.game_lock(id);
@@ -185,7 +220,7 @@ impl Engine {
                 return Err(Error::LocalChanged);
             }
             let marker = view.marker();
-            self.store.preserve_requests(id, true)?;
+            let expected = Expected { marker: view.marker(), config: view.game.config_version };
             if use_remote {
                 let latest = marker
                     .latest
@@ -199,13 +234,22 @@ impl Engine {
                 if keys.len() != bound.len() {
                     return Err(Error::Invalid("遠端缺少部分目標，已保留兩邊存檔".into()));
                 }
-                self.take(id, &bound, &keys, &remote, Some(latest), Some(&local))?;
+                self.take(id, &bound, &keys, &remote, Some(latest), Some((&local, expected)))?;
+                self.store.preserve_requests(id, true)?;
             } else {
-                self.upload(&view.game, &bound, &local, &remote, marker.latest.clone())?;
+                let keys: Vec<_> = bound.iter().filter(|b| {
+                    local[&b.target.key].is_empty() && covered(&b.target, &remote).is_some_and(|files| !files.is_empty())
+                }).map(|b| b.target.key.clone()).collect();
+                if !keys.is_empty() && !clear {
+                    return Ok(Status::ConfirmEmpty { keys, token: format!("history-{}", preview.token) });
+                }
+                self.upload(&view.game, &bound, &local, &remote, marker.latest.clone(), Some(expected))?;
+                self.store.set_held(id, None)?;
             }
             if marker.valid() {
                 self.store
                     .set_setting(&format!("history:{id}"), &serde_json::to_string(&marker)?)?;
+                self.store.set_setting(&format!("review-history:{id}"), "false")?;
             }
         }
         self.sync(id)

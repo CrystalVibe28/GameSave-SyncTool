@@ -464,6 +464,7 @@ impl Engine {
         if let Ok(Some(interrupted)) = self.interrupted(game_id) {
             return Some(interrupted);
         }
+        if self.history_blocked(game_id).unwrap_or(false) { return Some(Status::HistoryChanged); }
         if matches!(status, Some(Status::Archived { .. } | Status::Conflict { .. })) {
             return status;
         }
@@ -614,6 +615,9 @@ impl Engine {
 
     /// 使用者確認要清空遠端目標。`seen` 是 `ConfirmEmpty` 的 token，已過期時會重新詢問。
     pub fn sync_confirm_empty(&self, game_id: &str, seen: &str) -> Result<Status> {
+        if let Some(token) = seen.strip_prefix("history-") {
+            return self.confirm_history(game_id, token, false, true);
+        }
         self.run(game_id, Some(seen), || Ok(()))
     }
 
@@ -1136,7 +1140,7 @@ impl Engine {
                     Some(id) if from_base => self.api.snapshot(id)?.files(),
                     _ => remote,
                 };
-                self.upload(&game, &bound, &local, &remote, base)?;
+                self.upload(&game, &bound, &local, &remote, base, None)?;
                 Ok(None)
             }
         }
@@ -1211,7 +1215,7 @@ impl Engine {
         keys: &[String],
         remote: &Files,
         latest: Option<&str>,
-        local: Option<&Files>,
+        local: Option<(&Files, history::Expected)>,
     ) -> Result<()> {
         let chosen: Vec<_> = bound.iter().filter(|b| keys.contains(&b.target.key)).collect();
         let bases: Vec<_> = chosen
@@ -1222,10 +1226,10 @@ impl Engine {
         let base_id = latest.filter(|_| advances(bound, remote, &taken));
         match local {
             None => self.store.finish(game_id, &bases, base_id, None)?,
-            Some(local) => {
+            Some((local, expected)) => {
                 self.verify_stable(bound, local)?;
                 let changes = download_changes(bound, keys, remote, local);
-                self.apply(game_id, changes, "download", latest, &mut |_, e, to| self.api.download(e, to))?;
+                self.apply(game_id, changes, "download", Some(&expected), &mut |_, e, to| self.api.download(e, to))?;
                 self.store.finish(game_id, &bases, base_id, None)?;
                 self.prune(game_id)?;
             }
@@ -1242,7 +1246,7 @@ impl Engine {
         game_id: &str,
         changes: Vec<Change>,
         reason: &str,
-        expected_latest: Option<&str>,
+        expected: Option<&history::Expected>,
         fetch: &mut dyn FnMut(&Target, &FileEntry, &Path) -> Result<()>,
     ) -> Result<()> {
         let total = changes
@@ -1260,14 +1264,8 @@ impl Engine {
             fetch(target, entry, to)
         })?;
         // 下載可能很久，期間封存就不再覆寫本機。Server 封存時仍允許下載，只有這裡擋得住
-        if let Some(latest) = expected_latest {
-            let game = self.api.game(game_id)?;
-            if game.is_archived() {
-                return Err(archived_error());
-            }
-            if game.latest.as_ref().map(|s| s.id.as_str()) != Some(latest) {
-                return Err(Error::Invalid("遠端版本已變更，請重新比對".into()));
-            }
+        if let Some(expected) = expected {
+            self.recheck(game_id, expected, false)?;
         }
         for c in &changes {
             if !same(&scan(&c.target, &mut HashCache::new())?, &c.local) {
@@ -1284,6 +1282,12 @@ impl Engine {
                 return Err(e);
             }
         };
+        if let Some(expected) = expected
+            && let Err(error) = self.recheck(game_id, expected, false)
+        {
+            let _ = backup_location::discard(&backup);
+            return Err(error);
+        }
         let has_files = changes.iter().any(|c| !c.local.is_empty());
         let mut journal = restore::journal_into(&staged, &backup);
         // 這次若也失敗，回復後仍是使用者還沒處理的內容
@@ -1325,8 +1329,15 @@ impl Engine {
         local: &Files,
         remote: &Files,
         base_id: Option<String>,
+        selected: Option<history::Expected>,
     ) -> Result<()> {
+        let choosing = selected.is_some();
+        let expected = match selected {
+            Some(expected) => expected,
+            None => self.expected(game)?,
+        };
         self.verify_stable(bound, local)?;
+        self.recheck(&game.id, &expected, false)?;
         let mut full = local.clone();
         for b in bound {
             let theirs = remote.get(&b.target.key).into_iter().flatten();
@@ -1348,6 +1359,9 @@ impl Engine {
             request: request.clone(),
             files: local.clone(),
         };
+        if choosing {
+            self.store.preserve_requests(&game.id, true)?;
+        }
         self.store.set_pending(&game.id, Some(&pending))?;
         let result = self.api.create_snapshot(&game.id, request);
         if result.as_ref().is_err_and(paused) {
@@ -1402,6 +1416,7 @@ impl Engine {
                 return Err(changed.err().unwrap_or(Error::LocalChanged));
             }
         }
+        self.recheck(&game.id, &expected, true)?;
         let pending = Pending::Complete {
             snapshot_id: created.snapshot_id.clone(),
             files: local.clone(),
@@ -1691,7 +1706,7 @@ impl Engine {
             let confirmed_all = states(&bound, &local, &remote).iter().all(|s| {
                 keys.contains(&s.key) || s.local.is_empty() || s.remote.as_ref().is_none_or(|r| same(&s.local, r))
             });
-            self.take(game_id, &bound, keys, &remote, Some(snapshot_id), use_remote.then_some(&local))?;
+            self.take(game_id, &bound, keys, &remote, Some(snapshot_id), use_remote.then_some((&local, self.expected(&game)?)))?;
             if confirmed_all {
                 self.store.set_config_version(game_id, game.config_version)?;
             }
@@ -1849,6 +1864,7 @@ impl Engine {
     /// 沒成功而最新版已改變就被拒絕，不會蓋掉之後的新進度。使用者看到的是失敗，因此不自行重送。
     pub fn publish(&self, game_id: &str, snapshot_id: &str, expected_latest: &str) -> Result<Status> {
         self.act(game_id, || {
+            self.checked_game(game_id)?;
             let (expected, retried) = match self.store.game(game_id)?.publishing {
                 Some((id, expected)) if id == snapshot_id => (expected, true),
                 _ => (expected_latest.into(), false),

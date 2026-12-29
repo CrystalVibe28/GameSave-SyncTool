@@ -456,6 +456,9 @@ impl Store {
         let (base, pending, publishing): (Option<String>, Option<String>, Option<String>) =
             tx.query_row("SELECT base_id, pending, publishing FROM games WHERE id = ?", [id],
                 |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?;
+        if !detach {
+            tx.execute("INSERT OR REPLACE INTO settings VALUES (?, 'true')", [format!("review-history:{id}")])?;
+        }
         if pending.is_some() || publishing.is_some() {
             let marker: Option<String> = tx.query_row("SELECT value FROM settings WHERE key = ?",
                 [format!("history:{id}")], |r| r.get(0)).optional()?;
