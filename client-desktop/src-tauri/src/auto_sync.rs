@@ -254,6 +254,40 @@ fn due_game(dirty: Option<&Dirty>, last: Option<&Last>, online: bool, current: &
     online && (l.marker != *current || now.saturating_duration_since(l.at) >= FULL_SCAN)
 }
 
+fn run_due(
+    engine: &Engine,
+    game: &Game,
+    dirty: &mut HashMap<String, Dirty>,
+    last: &mut HashMap<String, Last>,
+    online: bool,
+    now: Instant,
+) -> Option<savehub_core::Result<Status>> {
+    let id = &game.id;
+    if due_game(dirty.get(id), last.get(id), online, &marker(game), now) {
+        // 先清除，同步期間的新變動才會再觸發一次
+        dirty.remove(id);
+        return Some(engine.sync_background(id));
+    }
+    // NAS 離線時，備份磁碟仍可能重新接上。只補做本機備份，且不更新遠端比對時間或標記。
+    if !online
+        && !dirty.contains_key(id)
+        && let Some(l) = last.get_mut(id)
+        && !l.quota_paused
+        && !l.writing
+        && l.failures > 0
+        && now >= l.next_retry
+        && engine.progress_backup_failed(id).unwrap_or(false)
+    {
+        match engine.retry_progress_backup(id) {
+            Ok(true) => l.failures = 0,
+            Ok(false) => {} // 取得鎖時保護狀態已改變，不改成執行同步
+            Err(_) => l.failures += 1,
+        }
+        l.next_retry = now.max(Instant::now()) + retry_delay(l.failures, false);
+    }
+    None
+}
+
 fn record_outcome(
     last: &mut HashMap<String, Last>,
     dirty: &mut HashMap<String, Dirty>,
@@ -533,12 +567,9 @@ pub fn run(
             if !engine.store.game(&game.id).is_ok_and(|g| g.auto_sync) {
                 continue;
             }
-            if !due_game(dirty.get(&game.id), last.get(&game.id), online, &marker(&game), Instant::now()) {
+            let Some(result) = run_due(&engine, &game, &mut dirty, &mut last, online, Instant::now()) else {
                 continue;
-            }
-            // 先清除，同步期間的新變動才會再觸發一次
-            dirty.remove(&game.id);
-            let result = engine.sync_background(&game.id);
+            };
             notify_reminders(&engine, &game.id, result.as_ref().ok(), |reason| notify_attention(&game, reason));
             let outcome = classify(&result);
             let at = Instant::now();
@@ -812,8 +843,7 @@ fn filtered_owner<'a>(
 mod tests {
     use super::*;
 
-    #[test]
-    fn backup_failures_notify_once_without_hiding_other_reminders() {
+    fn offline_backup_fixture() -> (Engine, PathBuf, PathBuf) {
         use savehub_core::{api::{Api, TokenStore}, store::Store};
 
         struct Offline;
@@ -830,6 +860,62 @@ mod tests {
         store.set_path("g", "t", save.to_str().unwrap(), target).unwrap();
         let engine = Engine::new(store, Api::new("http://127.0.0.1:1".into(), Box::new(Offline)), Box::new(|| {}));
         engine.set_deferred("g", true).unwrap();
+        (engine.with_wait(|_| {}), dir, save)
+    }
+
+    #[test]
+    fn offline_retries_only_the_failed_local_backup_when_due() {
+        let (engine, dir, save) = offline_backup_fixture();
+        let game = game("g", false, false);
+        let start = Instant::now();
+        let mut dirty = HashMap::new();
+        let mut last = HashMap::new();
+        let failed = engine.sync_background("g");
+        assert!(failed.is_err() && engine.progress_backup_failed("g").unwrap());
+        record_outcome(&mut last, &mut dirty, "g", marker(&game), &classify(&failed), start);
+        let retry = start + RETRY[0];
+        let check = |dirty: &mut _, last: &mut _, now| {
+            assert!(run_due(&engine, &game, dirty, last, false, now).is_none(), "不可執行一般同步");
+        };
+        check(&mut dirty, &mut last, retry - Duration::from_secs(1));
+        assert_eq!(last["g"].failures, 1);
+        check(&mut dirty, &mut last, retry);
+        assert_eq!(last["g"].failures, 2, "備份位置仍無法使用時應再次退避");
+        assert!(last["g"].next_retry >= retry + RETRY[1]);
+        let retry = last["g"].next_retry;
+        std::fs::create_dir(&save).unwrap();
+        std::fs::write(save.join("slot"), "new").unwrap();
+        last.get_mut("g").unwrap().quota_paused = true;
+        check(&mut dirty, &mut last, retry);
+        last.get_mut("g").unwrap().quota_paused = false;
+        dirty.insert("g".into(), Dirty { first: retry, last: retry });
+        check(&mut dirty, &mut last, retry);
+        assert!(dirty.contains_key("g") && engine.store.backups("g").unwrap().is_empty());
+        dirty.clear();
+        engine.set_deferred("g", false).unwrap();
+        check(&mut dirty, &mut last, retry);
+        assert!(engine.store.backups("g").unwrap().is_empty(), "使用者已解除暫停");
+        engine.set_fixed("g", true).unwrap();
+        let retry = last["g"].next_retry;
+        check(&mut dirty, &mut last, retry);
+        assert_eq!(engine.store.backups("g").unwrap().len(), 1);
+        assert!(!engine.progress_backup_failed("g").unwrap());
+        assert_eq!(last["g"].failures, 0);
+        assert_eq!(last["g"].at, start, "本機備份不能視為與 NAS 比對成功");
+        engine.set_fixed("g", false).unwrap();
+        let offline = classify(&Ok(Status::Offline { pending: true }));
+        record_outcome(&mut last, &mut dirty, "g", marker(&game), &offline, retry);
+        let deadline = last["g"].next_retry;
+        check(&mut dirty, &mut last, deadline);
+        assert_eq!(last["g"].failures, 1);
+        assert_eq!(last["g"].next_retry, deadline, "離線時不重試一般傳輸");
+        drop(engine);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn backup_failures_notify_once_without_hiding_other_reminders() {
+        let (engine, dir, save) = offline_backup_fixture();
         let mut sent = Vec::new();
         for _ in 0..2 {
             let result = engine.sync_background("g");
