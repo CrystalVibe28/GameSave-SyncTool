@@ -314,6 +314,7 @@ impl WatchEventSink for TerminalSink {
                         println!("[{game_name}] 離線，稍後重試。");
                     }
                 }
+                Status::Playing { .. } => println!("[{game_name}] 遊玩保護中，已暫停同步。"),
                 Status::Held => {
                     println!(
                         "[{game_name}] 目前為本機還原保留狀態（Held），已暫停自動同步；上傳請執行 `savehub upload {game_id} --from-held`。"
@@ -527,6 +528,7 @@ fn alert_signature(status: &Status) -> Option<String> {
         Status::Interrupted { backup_id } => {
             Some(format!("interrupted:{}", backup_id.as_deref().unwrap_or("")))
         }
+        Status::Playing { .. } => Some("playing".into()),
         Status::Held => Some("held".into()),
         Status::AwaitingStart => Some("awaiting_start".into()),
         Status::MissingBlobs { message } => Some(format!("missing_blobs:{message}")),
@@ -561,6 +563,7 @@ fn once_error_for_status(game_name: &str, status: &Status) -> Option<CliError> {
             "遊戲「{game_name}」處於中斷復原暫停狀態（backupId：{}）",
             backup_id.as_deref().unwrap_or("none")
         ))),
+        Status::Playing { .. } => Some(CliError::action_required("遊玩保護中，已暫停同步")),
         Status::Held => Some(CliError::action_required(format!(
             "遊戲「{game_name}」處於本機還原保留狀態（Held）"
         ))),

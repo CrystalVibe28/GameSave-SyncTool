@@ -123,6 +123,8 @@ function statusText(g: Game): string {
       return s.total ? `同步中 ${s.done}/${s.total}` : "同步中";
     case "offline":
       return s.pending ? "離線，有變更待上傳" : "離線";
+    case "playing":
+      return "遊玩保護中";
     case "held":
       return "使用還原的版本";
     case "conflict":
@@ -148,6 +150,12 @@ function statusPanel(g: Game, s: Status | null): (Node | string)[] {
     h("div", { class: "actions" }, ...actions),
   ];
   const syncNow = button("立即同步", () => api.sync(g.id));
+  if (s?.state === "playing") {
+    return line("遊玩保護中", s.localOnly
+      ? "目前只有本機保護。伺服器尚未確認占用，其他裝置可能同時遊玩。"
+      : "遊玩期間只備份本機進度。關閉遊戲後，請結束遊玩並同步。",
+      button("結束遊玩並同步", () => endPlay(g), { class: "primary" }));
+  }
   if (showsArchived(g)) {
     const pending = (s?.state === "archived" || s?.state === "offline") && s.pending;
     return line(
@@ -376,6 +384,27 @@ async function exportVersion(g: Game, snapshot: Summary) {
   } finally {
     exportBox.textContent = result;
   }
+}
+
+async function startPlay(g: Game) {
+  const plan = await api.previewPlay(g.id);
+  const warning = plan.offline ? "目前離線，尚未確認其他裝置的進度。"
+    : plan.revision === null ? "伺服器不支援遊玩租約，只有本機保護。"
+    : plan.differs ? "本機和伺服器的進度不同。若要使用伺服器版，請先取消並同步。" : "本機進度與伺服器相同。";
+  const occupied = plan.occupant;
+  const answer = await ask(`從這台電腦開始遊玩「${g.name}」？`, [
+    h("p", {}, warning),
+    h("p", {}, "開始後暫停上下傳及換檔，直到你手動結束遊玩。"),
+    ...(occupied ? [h("p", {}, `「${occupied.deviceName}」正在遊玩。接管只解除占用，兩台的進度可能分岔。`)] : []),
+  ], [{ value: "yes", label: occupied ? "接管並使用本機進度" : "使用本機進度開始遊玩", primary: !occupied }]);
+  if (answer) await api.startPlay(g.id, plan.token, !!occupied);
+}
+
+async function endPlay(g: Game) {
+  const answer = await ask("確定已關閉遊戲？", [
+    h("p", {}, "會先備份穩定的存檔，再依開始遊玩時的基準比對。遠端有新進度時仍需確認換檔。"),
+  ], [{ value: "yes", label: "已關閉遊戲，結束並同步", primary: true }]);
+  if (answer) await api.endPlay(g.id);
 }
 
 async function archiveGame(g: Game) {
@@ -1301,6 +1330,9 @@ function render() {
   const panel = statusPanel(g, g.status);
   statusBox.dataset.state = showsArchived(g) ? "archived" : (g.status?.state ?? "");
   statusBox.replaceChildren(...panel);
+  if (!isArchived(g) && !["playing", "syncing", "interrupted", "conflict", "awaitingStart", "noTargets"].includes(g.status?.state ?? "")) {
+    statusBox.append(button("開始遊玩", () => startPlay(g)));
+  }
   if (state.watcherError) {
     statusBox.append(h("p", { class: "hint" }, `檔案即時監看提示：${state.watcherError}（自動同步與定期掃描仍會運作）`));
   }

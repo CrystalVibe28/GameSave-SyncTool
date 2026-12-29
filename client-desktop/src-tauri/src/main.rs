@@ -206,7 +206,12 @@ async fn update_game(app: State<'_, App>, game_id: String, name: String) -> Repl
 #[tauri::command]
 async fn delete_game(app: State<'_, App>, game_id: String) -> Reply<()> {
     let id = game_id.clone();
-    blocking(&app, move |e| e.api.delete_game(&id)).await?;
+    blocking(&app, move |e| {
+        if e.playing(&id)?.is_some() {
+            return Err(Error::Invalid("請先結束遊玩，再刪除遊戲".into()));
+        }
+        e.api.delete_game(&id)
+    }).await?;
     app.remote
         .lock()
         .unwrap_or_else(|e| e.into_inner())
@@ -362,6 +367,21 @@ async fn update_target(
 #[tauri::command]
 async fn delete_target(app: State<'_, App>, game_id: String, target_id: String) -> Reply<()> {
     configure(&app, game_id, move |e, id| e.delete_target(id, &target_id)).await
+}
+
+#[tauri::command]
+async fn preview_play(app: State<'_, App>, game_id: String) -> Reply<savehub_core::engine::PlayPreview> {
+    blocking(&app, move |e| e.preview_play(&game_id)).await
+}
+
+#[tauri::command]
+async fn start_play(app: State<'_, App>, game_id: String, token: String, take_over: bool) -> Reply<()> {
+    blocking(&app, move |e| e.start_play(&game_id, &token, take_over).map(|_| ())).await
+}
+
+#[tauri::command]
+async fn end_play(app: State<'_, App>, game_id: String) -> Reply<Status> {
+    sync_blocking(&app, game_id.clone(), move |e| e.end_play(&game_id)).await
 }
 
 #[tauri::command]
@@ -677,6 +697,23 @@ fn setup(app: &mut tauri::App) -> Result<(), Box<dyn StdError>> {
         catalog: catalog_ui::CatalogState::new(dir.join("catalog-cache")),
     });
     updater::init(app);
+    // 租約與自動同步開關獨立，啟動時先為尚未結束的階段續期。
+    let playing = Arc::downgrade(&engine);
+    std::thread::Builder::new().name("play-session".into()).spawn(move || {
+        while let Some(engine) = playing.upgrade() {
+            let next = Instant::now() + std::time::Duration::from_secs(300);
+            if let Ok(paths) = engine.store.all_paths() {
+                let ids: std::collections::HashSet<_> = paths.into_iter().map(|(id, _)| id).collect();
+                for id in ids {
+                    if let Err(e) = engine.renew_play(&id) {
+                        eprintln!("遊玩備份未完成，仍保護本機存檔：{e}");
+                    }
+                }
+            }
+            drop(engine);
+            std::thread::sleep(next.saturating_duration_since(Instant::now()));
+        }
+    })?;
     let handle = app.handle().clone();
     app.notification().on_action(move |_| show(&handle))?;
     let handle = app.handle().clone();
@@ -765,6 +802,9 @@ fn main() {
             update_target,
             delete_target,
             sync,
+            preview_play,
+            start_play,
+            end_play,
             repair,
             keep_interrupted,
             upload_held,

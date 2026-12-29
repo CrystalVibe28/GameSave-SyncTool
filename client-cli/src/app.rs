@@ -1471,6 +1471,10 @@ fn handle_sync_status(
                 format!("遊戲「{}」目前離線，無法連線至伺服器。", game.name)
             }),
         )),
+        active @ Status::Playing { .. } => Ok(SyncOutcome::with_err(
+            active,
+            CliError::action_required("遊玩保護中，請先關閉遊戲並結束遊玩"),
+        )),
         Status::Held => {
             if matches!(intent, SyncIntent::Pull { use_remote: true, .. }) {
                 let st = back_to_latest(ctx, game, None)?;
@@ -1858,6 +1862,10 @@ fn finish_followup_status(
             }
             Ok(SyncOutcome::ok(Status::Synced, Some(note.into())))
         }
+        active @ Status::Playing { .. } => Ok(SyncOutcome::with_err(
+            active,
+            CliError::action_required("遊玩保護中，請先關閉遊戲並結束遊玩"),
+        )),
         Status::Held => {
             if !ctx.global.json {
                 println!("[{}] {note}（目前狀態：Held，僅還原到本機）", game.name);

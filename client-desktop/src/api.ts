@@ -23,6 +23,7 @@ export interface Summary {
 export type Status =
   /** `awaitingStart` 表示套用過清單規則，要由使用者明確開始首次同步。 */
   | { state: "noTargets" | "awaitingStart" | "synced" | "held" }
+  | { state: "playing"; localOnly: boolean }
   | { state: "syncing"; done: number; total: number }
   | { state: "offline"; pending: boolean }
   | { state: "conflict"; conflictId: string }
@@ -189,6 +190,13 @@ export const api = {
   previewCurrent: (gameId: string) => invoke<Preview>("preview_current", { gameId }),
   restore: (gameId: string, source: Source, token: string) =>
     invoke<Status>("restore", { gameId, source, token }),
+  previewPlay: (gameId: string) => invoke<{
+    token: string; offline: boolean; differs: boolean; revision: number | null;
+    occupant: { deviceName: string; expiresAt: string } | null;
+  }>("preview_play", { gameId }),
+  startPlay: (gameId: string, token: string, takeOver: boolean) =>
+    invoke<void>("start_play", { gameId, token, takeOver }),
+  endPlay: (gameId: string) => invoke<Status>("end_play", { gameId }),
   firstSync: (gameId: string) => invoke<FirstSync>("first_sync", { gameId }),
   startFirstSync: (gameId: string, token: string) => invoke<Status>("start_first_sync", { gameId, token }),
   choose: (gameId: string, keys: string[], useRemote: boolean, snapshotId: string, token: string) =>
