@@ -1780,6 +1780,20 @@ fn crash_during_swap_is_rolled_back_before_sync() {
 }
 
 #[test]
+fn recovery_requires_original_binding_before_touching_files() {
+    let dir = tempfile::tempdir().unwrap();
+    let engine = offline(dir.path());
+    let save = dir.path().join("save");
+    fs::create_dir(&save).unwrap();
+    fs::write(save.join("a"), "original").unwrap();
+    engine.store.set_path("game", "moved", "another", "{}").unwrap();
+    crash_after_swap(&engine.store, "game", &save, &[("a", "new")]);
+    let _ = engine.sync("game");
+    assert_eq!(fs::read_to_string(save.join("a")).unwrap(), "new");
+    assert!(engine.store.game("game").unwrap().journal.is_some());
+}
+
+#[test]
 fn changes_during_an_interrupted_swap_pause_sync() {
     for changed in [None, Some("a"), Some("same"), Some("created")] {
         let dir = tempfile::tempdir().unwrap();

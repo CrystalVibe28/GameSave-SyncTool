@@ -606,14 +606,16 @@ impl Engine {
         let Some(mut journal) = journal.filter(|j| !j.targets.is_empty()) else {
             return Ok(());
         };
-        restore::recover(&journal)?;
+        // 先核對所有路徑，不能回寫已不再屬於這款遊戲的目錄，也不能丟掉復原依據。
         let rows = self.store.paths(game_id)?;
+        let targets = journal.targets.iter().map(|t| {
+            let row = rows.iter().find(|r| r.path == t.root)
+                .ok_or_else(|| Error::Invalid("復原位置已變更，請確認原存檔位置".into()))?;
+            local_target(row, &serde_json::from_str(&row.target)?)
+        }).collect::<Result<Vec<_>>>()?;
+        restore::recover(&journal)?;
         let mut mixed = false;
-        for t in std::mem::take(&mut journal.targets) {
-            let Some(row) = rows.iter().find(|r| r.path == t.root) else {
-                continue;
-            };
-            let target = local_target(row, &serde_json::from_str(&row.target)?)?;
+        for (t, target) in std::mem::take(&mut journal.targets).into_iter().zip(targets) {
             // 快取可能是替換途中的內容，不可使用
             let now = scan(&target, &mut HashCache::new())?;
             mixed |= !same(&now, &target.covered(&t.before));
@@ -1139,7 +1141,7 @@ impl Engine {
             return Err(archived_error());
         }
         for c in &changes {
-            if !same(&self.scan(&c.target)?, &c.local) {
+            if !same(&scan(&c.target, &mut HashCache::new())?, &c.local) {
                 return Err(Error::LocalChanged);
             }
         }
@@ -1172,15 +1174,18 @@ impl Engine {
         let has_files = changes.iter().any(|c| !c.local.is_empty());
         let mut journal = restore::journal(&staged, &backup.id);
         // 這次若也失敗，回復後仍是使用者還沒處理的內容
+        journal.track_progress();
         journal.paused = self.store.game(game_id)?.journal.and_then(|j| j.paused);
         self.store
             .begin_apply(game_id, has_files.then_some(&backup), &journal)?;
-        if let Err(e) = restore::swap(&staged) {
+        if let Err(e) = restore::swap_recorded(&staged, &mut journal, |next| {
+            self.store.set_journal(game_id, Some(next))
+        }) {
             self.recover(game_id)?;
             // 完全回復時這份備份沒有用處；反覆重試不應擠掉較早的備份
             if changes
                 .iter()
-                .all(|c| self.scan(&c.target).is_ok_and(|now| same(&now, &c.local)))
+                .all(|c| scan(&c.target, &mut HashCache::new()).is_ok_and(|now| same(&now, &c.local)))
             {
                 self.delete_backup(&backup)?;
             }
