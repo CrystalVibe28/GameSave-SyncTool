@@ -273,3 +273,23 @@ browser("切換遊戲時捨棄遲到的預覽，並取消已開啟的選版", as
   check(!document.querySelector("dialog[open]"), "切換到乙還能確認甲的選版");
   check(!calls.some(c => ["set_deferred", "choose", "sync"].includes(c.cmd)), "取消時誤改同步狀態");
 });
+
+browser("釘選與解除後即時更新標記，下一次點擊送出相反操作", async ({
+  games, commands, calls, refresh, find, next, check,
+}) => {
+  let pinned = true;
+  commands.backups = () => [{ id: "keep", reason: "play", pinned }];
+  commands.pin = args => { pinned = args.pinned; };
+  games[0].backupCount = 1;
+  await refresh();
+  const hasTag = () => [...document.querySelectorAll("li.slot .tag")].some(el => el.textContent === "已釘選");
+  check(hasTag(), "未載入釘選備份");
+  find("取消釘選").click();
+  await next();
+  check(!hasTag() && find("釘選"), "已解除釘選仍顯示受保護");
+  find("釘選").click();
+  await next();
+  check(hasTag() && find("取消釘選"), "已釘選但未顯示保護");
+  const sent = calls.filter(c => c.cmd === "pin").map(c => c.args.pinned);
+  check(sent.join() === "false,true", "重複送出同一方向的釘選");
+});

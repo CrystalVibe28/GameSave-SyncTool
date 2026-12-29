@@ -1085,7 +1085,7 @@ function renderBackups(g: Game, backups: Backup[]) {
                 { class: "actions" },
                 button(b.pinned ? "取消釘選" : "釘選", async () => {
                   await api.pin(source, !b.pinned);
-                  detailShown = "";
+                  detailRevision++;
                 }),
                 canRestore(g) && button("還原", () => restore(g, source, time(b.createdAt)), { "aria-label": `還原 ${time(b.createdAt)} 的備份` }),
               ),
