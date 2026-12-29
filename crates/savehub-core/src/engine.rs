@@ -85,7 +85,7 @@ pub enum Status {
     },
 }
 
-#[derive(Clone, Debug, Deserialize)]
+#[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(tag = "type", rename_all = "camelCase")]
 pub enum Source {
     Snapshot { id: String },
@@ -103,7 +103,7 @@ pub struct FileSource {
 
 #[derive(Debug, Serialize)]
 pub struct Preview {
-    /// 使用者看到的本機內容；執行時不同就拒絕。
+    /// 本機內容與綁定的摘要。選版和整版還原另附來源摘要，執行時兩者都要核對。
     pub token: String,
     pub targets: BTreeMap<String, Diff>,
 }
@@ -159,8 +159,24 @@ pub struct ConflictView {
 /// 本裝置已綁定的目標，以及它在 server 的連結狀態。
 struct Bound {
     target: Target,
+    /// 包含目標 ID、種類及未編譯的篩選規則，不含其他裝置的綁定。
+    config: String,
     base: Option<Vec<FileEntry>>,
     linked: bool,
+}
+
+// 檔案內容相同不代表使用者同意替換另一個位置。即使目標沒有檔案也必須列入。
+fn local_preview_token(id: &str, bound: &[Bound], files: &Files) -> String {
+    let bindings: BTreeMap<_, _> = bound.iter().map(|b| {
+        let path = &b.target.path;
+        (&b.target.id, (path, fs::canonicalize(path).ok(), &b.config, b.linked))
+    }).collect();
+    hash_bytes(json!([id, bindings, token(files)]).to_string().as_bytes())
+}
+
+fn version_token(local: &str, source: &Source, files: &Files) -> String {
+    let selected = json!([source, files.keys().collect::<Vec<_>>(), token(files)]);
+    format!("{local}:{}", hash_bytes(selected.to_string().as_bytes()))
 }
 
 fn retry_busy<T>(wait: impl Fn(std::time::Duration), mut read: impl FnMut() -> Result<T>) -> Result<T> {
@@ -835,7 +851,7 @@ impl Engine {
     /// 使用者確認以中斷後的目前內容繼續同步。要改用其他內容時使用 `restore`。
     pub fn keep_interrupted(&self, game_id: &str, seen: &str) -> Result<Status> {
         self.act(game_id, || {
-            self.confirmed(game_id, seen)?;
+            self.confirmed(game_id, seen, None)?;
             self.store.set_journal(game_id, None)
         })
     }
@@ -954,10 +970,11 @@ impl Engine {
             }
             // 被排除的檔案不再追蹤；之後放寬規則時當成新檔案，不會誤認為任何一邊刪除了它
             let base = row.base.as_deref().map(|b| local.covered(b));
-            self.store
-                .set_target(&target.id, &serde_json::to_string(&config)?, base.as_deref())?;
+            let config = serde_json::to_string(&config)?;
+            self.store.set_target(&target.id, &config, base.as_deref())?;
             out.push(Bound {
                 target: local,
+                config,
                 base,
                 linked: binding.linked,
             });
@@ -1177,7 +1194,7 @@ impl Engine {
             self.store.set_config_version(game_id, game.config_version)?;
         }
         if let Plan::ConfirmEmpty(keys) = &action {
-            let now = json!([latest, game.config_version, keys, token(&local)]).to_string();
+            let now = json!([latest, game.config_version, keys, local_preview_token(game_id, &bound, &local)]).to_string();
             let now = hash_bytes(now.as_bytes());
             if confirm_empty != Some(now.as_str()) {
                 return Ok(Some(Status::ConfirmEmpty {
@@ -1572,10 +1589,16 @@ impl Engine {
     }
 
     /// 掃描目前內容，並確認仍是使用者在畫面上看到的那份。
-    fn confirmed(&self, game_id: &str, seen: &str) -> Result<(Vec<Bound>, Files)> {
+    fn confirmed(&self, game_id: &str, seen: &str, source: Option<(&Source, &Files)>) -> Result<(Vec<Bound>, Files)> {
         let bound = self.bound(game_id)?;
         let local = self.scan_all(&bound)?;
-        if token(&local) != seen {
+        let current = local_preview_token(game_id, &bound, &local);
+        let matches = match source {
+            Some((source, files)) => version_token(&current, source, files) == seen,
+            // 保留中斷後的本機內容時，畫面可能同時列出與舊副本的差異，但不會套用該副本。
+            None => seen.split_once(':').map_or(seen, |(local, _)| local) == current,
+        };
+        if !matches {
             return Err(Error::LocalChanged);
         }
         Ok((bound, local))
@@ -1612,7 +1635,7 @@ impl Engine {
             })
             .collect();
         Ok(Preview {
-            token: token(&local),
+            token: version_token(&local_preview_token(game_id, &bound, &local), source, &files),
             targets,
         })
     }
@@ -1621,9 +1644,10 @@ impl Engine {
     pub fn preview_current(&self, game_id: &str) -> Result<Preview> {
         let game_lock = self.game_lock(game_id);
         let _guard = lock(&game_lock);
-        let local = self.scan_all(&self.bound(game_id)?)?;
+        let bound = self.bound(game_id)?;
+        let local = self.scan_all(&bound)?;
         Ok(Preview {
-            token: token(&local),
+            token: local_preview_token(game_id, &bound, &local),
             targets: local.iter().map(|(key, files)| (key.clone(), diff(&[], files))).collect(),
         })
     }
@@ -1784,12 +1808,13 @@ impl Engine {
                 return Err(archived_error());
             }
             let snapshot = owned(game_id, self.api.snapshot(snapshot_id)?)?;
-            let (bound, local) = self.confirmed(game_id, seen)?;
+            let source = Source::Snapshot { id: snapshot_id.into() };
+            let remote = snapshot.files();
+            let (bound, local) = self.confirmed(game_id, seen, Some((&source, &remote)))?;
             let game = self.checked_game(game_id)?;
             if game.latest.as_ref().map(|s| s.id.as_str()) != Some(snapshot_id) {
                 return Err(Error::Invalid("遠端版本已變更，請重新比對".into()));
             }
-            let remote = snapshot.files();
             let confirmed_all = states(&bound, &local, &remote).iter().all(|s| {
                 keys.contains(&s.key) || s.local.is_empty() || s.remote.as_ref().is_none_or(|r| same(&s.local, r))
             });
@@ -1805,7 +1830,7 @@ impl Engine {
     pub fn restore(&self, game_id: &str, source: &Source, seen: &str) -> Result<Status> {
         self.act(game_id, || {
             let (files, backup) = self.source_files(game_id, source)?;
-            let (bound, mut local) = self.confirmed(game_id, seen)?;
+            let (bound, mut local) = self.confirmed(game_id, seen, Some((source, &files)))?;
             let changes: Vec<_> = bound
                 .iter()
                 .filter_map(|b| {
@@ -1888,7 +1913,7 @@ impl Engine {
         if !target.covers(&entry) {
             return Err(refuse("它已被過濾規則排除"));
         }
-        let seen = json!([source.snapshot_id, target.key, target.path, entry, token(&local)]).to_string();
+        let seen = json!([source.snapshot_id, target.key, target.path, entry, local_preview_token(game_id, &bound, &local)]).to_string();
         let mine = local[&target.key].clone();
         let mut after = mine.clone();
         // 採用本機的大小寫，才不會改名或多出只差大小寫的目錄
@@ -2238,6 +2263,7 @@ mod tests {
     fn bound(key: &str, exclude: &[&str]) -> Bound {
         let rules = Rules::new(&["**/*".into()], &exclude.iter().map(|s| s.to_string()).collect::<Vec<_>>()).unwrap();
         Bound {
+            config: String::new(),
             target: Target {
                 id: format!("id-{key}"),
                 key: key.into(),

@@ -64,6 +64,7 @@ impl Engine {
             .map(|r| {
                 Ok(Bound {
                     target: local_target(&r, &serde_json::from_str(&r.target)?)?,
+                    config: r.target,
                     base: r.base,
                     linked: true,
                 })

@@ -165,7 +165,8 @@ export interface Preview {
 
 /** previewCurrent 把每個本機檔案列在 added，不能拿伺服器版本的差異數代替本機檔案總數。 */
 export function localSummary(current: Preview, shown: string, keys: string[]) {
-  if (shown !== current.token || keys.some(key => !Object.hasOwn(current.targets, key))) {
+  // 選版的完整確認碼另綁定來源。這裡只核對本機摘要，送出時仍傳完整確認碼。
+  if (shown.split(":", 1)[0] !== current.token || keys.some(key => !Object.hasOwn(current.targets, key))) {
     throw new Error("本機存檔或位置已改變，請重新比對。");
   }
   let count = 0;

@@ -65,3 +65,9 @@ test("背景限速僅接受整數 KiB/s，空白不可意外停用限速", () =>
     assert.throws(() => library.backgroundLimit(text), /KiB/);
   }
 });
+
+test("選版摘要只核對本機部分，仍需保留來源版本的確認資料", () => {
+  const current = { token: "local", targets: { save: { added: [] } } };
+  assert.equal(library.localSummary(current, "local:source", ["save"]).count, 0);
+  assert.throws(() => library.localSummary(current, "different:source", ["save"]), /重新比對/);
+});

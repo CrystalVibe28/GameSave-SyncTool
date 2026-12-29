@@ -2825,3 +2825,62 @@ fn background_limit_paces_upload_and_staging_without_replacing_the_save() {
     let staged = two.path(".savehub/staging/target-save").join(hash_bytes(payload.as_bytes()));
     assert_eq!(fs::read_to_string(staged).unwrap(), payload);
 }
+
+#[test]
+fn stale_preview_cannot_replace_a_rebound_directory_with_identical_content() {
+    let Some((one, two)) = pair() else { return };
+    one.write("a", "2");
+    assert_eq!(one.sync(), Status::Synced);
+    let latest = one.latest();
+    let source = Source::Snapshot { id: latest.clone() };
+    let preview = two.engine.preview(&two.game, &source).unwrap();
+    let moved = two.dir.path().join("moved");
+    fs::create_dir(&moved).unwrap();
+    fs::write(moved.join("a"), "1").unwrap();
+    let target = two.engine.api.targets(&two.game).unwrap().remove(0);
+    two.engine.bind(&two.game, &target, moved.to_str().unwrap()).unwrap();
+    let result = two.engine.choose(&two.game, &["save".into()], true, &latest, &preview.token);
+    assert_eq!(fs::read_to_string(moved.join("a")).unwrap(), "1");
+    assert!(matches!(result, Err(Error::LocalChanged)));
+    assert!(matches!(two.engine.restore(&two.game, &source, &preview.token), Err(Error::LocalChanged)));
+    assert_eq!(two.read("a"), "1");
+}
+
+#[test]
+fn stale_preview_does_not_restore_an_unseen_remote_file_after_rules_change() {
+    let Some((one, two)) = pair() else { return };
+    one.write("hidden.txt", "remote");
+    assert_eq!(one.sync(), Status::Synced);
+    let source = Source::Snapshot { id: one.latest() };
+    one.exclude(&["*.txt"]);
+    let preview = two.engine.preview(&two.game, &source).unwrap();
+    assert!(preview.targets["save"].added.is_empty());
+    one.exclude(&[]);
+    let result = two.engine.restore(&two.game, &source, &preview.token);
+    assert!(!two.path("hidden.txt").exists());
+    assert!(matches!(result, Err(Error::LocalChanged)));
+}
+
+#[test]
+fn stale_preview_cannot_approve_a_new_empty_target() {
+    let Some((one, _)) = pair() else { return };
+    let before = one.engine.preview_current(&one.game).unwrap();
+    let empty = one.dir.path().join("empty");
+    fs::create_dir(&empty).unwrap();
+    one.engine.add_target(&one.game, "other", Kind::Directory, empty.to_str().unwrap()).unwrap();
+    let after = one.engine.preview_current(&one.game).unwrap();
+    assert_ne!(before.token, after.token);
+}
+
+#[test]
+fn stale_preview_cannot_be_reused_for_a_different_snapshot() {
+    let Some((one, _)) = pair() else { return };
+    let first = Source::Snapshot { id: one.latest() };
+    one.write("a", "2");
+    assert_eq!(one.sync(), Status::Synced);
+    let second = Source::Snapshot { id: one.latest() };
+    let seen = one.engine.preview(&one.game, &second).unwrap();
+    let result = one.engine.restore(&one.game, &first, &seen.token);
+    assert_eq!(one.read("a"), "2");
+    assert!(matches!(result, Err(Error::LocalChanged)));
+}
