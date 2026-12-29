@@ -359,8 +359,8 @@ fn expired_with(store: &Store, game_id: &str, on_server: &mut dyn FnMut(&str) ->
             && recent > game.backup_keep
             && (snapshot_of(&backup)
                 .and_then(|id| on_server(&id))
-                .is_some_and(|files| contains(&files, &backup))
-                || kept.iter().any(|k| contains(&files(k), &backup) && verify(k).is_ok()));
+                .is_some_and(|files| same_contents(&files, &backup))
+                || kept.iter().any(|k| same_contents(&files(k), &backup) && verify(k).is_ok()));
         if proven {
             out.push(backup);
         } else {
@@ -375,15 +375,17 @@ fn files(backup: &Backup) -> Files {
     targets.map(|t| (t.key.clone(), t.entries.clone())).collect()
 }
 
-fn contains(files: &Files, backup: &Backup) -> bool {
-    backup.targets.iter().all(|t| {
-        t.entries.iter().all(|e| {
-            let saved = files.get(&t.key).into_iter().flatten();
-            saved
-                .into_iter()
-                .any(|f| (&f.path, f.size, &f.hash) == (&e.path, e.size, &e.hash))
+// 舊版刻意缺少的檔案也是進度的一部分。還原點必須包含相同的目標（含空目標）及精確路徑。
+fn same_contents(files: &Files, backup: &Backup) -> bool {
+    fn entries(list: &[FileEntry]) -> BTreeSet<(&str, u64, &str)> {
+        list.iter().map(|e| (e.path.as_str(), e.size, e.hash.as_str())).collect()
+    }
+    files.len() == backup.targets.len()
+        && backup.targets.iter().all(|target| {
+            files.get(&target.key).is_some_and(|saved| {
+                saved.len() == target.entries.len() && entries(saved) == entries(&target.entries)
+            })
         })
-    })
 }
 
 /// 刪除備份檔案與記錄。磁碟離線時失敗並保留記錄，否則檔案會留在磁碟上而無從得知。
@@ -731,6 +733,33 @@ mod tests {
         fs::write(c.path("save/slot"), "changed").unwrap();
         assert!(create(&c.store, "g", "restore", std::slice::from_ref(&c.change)).is_err());
         assert_eq!(fs::read_dir(root).unwrap().count(), 1, "只剩識別檔");
+    }
+
+    #[test]
+    fn adding_a_slot_does_not_duplicate_the_older_restore_point() {
+        let mut c = case();
+        c.use_root("backups");
+        let base = c.change.local.clone();
+        c.store.finish("g", &[("id".into(), base)], Some("s1"), None).unwrap();
+        let old = c.backup();
+        fs::write(c.path("save/extra"), "new slot").unwrap();
+        c.change.local = scan(&c.change.target, &mut HashCache::new()).unwrap();
+        let newer = c.backup();
+        assert!(c.expired(&|_| None).is_empty(), "後來多出一個檔案，不能清掉原本只有一個檔案的版本");
+        assert!(c.expired(&|_| Some(files(&newer))).is_empty());
+        assert_eq!(c.expired(&|_| Some(files(&old))), [old.id.clone()]);
+    }
+
+    #[test]
+    fn an_empty_target_is_a_distinct_restore_point() {
+        let mut c = case();
+        c.use_root("backups");
+        fs::remove_file(c.path("save/slot")).unwrap();
+        c.change.local.clear();
+        c.backup();
+        c.write("first slot");
+        c.backup();
+        assert!(c.expired(&|_| None).is_empty(), "空目標和非空目標不能互相取代");
     }
 
     #[test]
