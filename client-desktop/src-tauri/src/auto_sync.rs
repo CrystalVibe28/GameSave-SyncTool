@@ -8,14 +8,14 @@ use std::time::{Duration, Instant};
 
 use notify::event::{EventKind, ModifyKind};
 use notify::{RecommendedWatcher, RecursiveMode, Watcher};
-use savehub_core::api::Game;
+use savehub_core::api::{Game, SyncTarget};
 use savehub_core::engine::{Engine, Status};
 use savehub_core::events::{
     ConnectionState, DEFAULT_CONNECTED_POLL_INTERVAL, DEFAULT_MAX_PENDING_EVENTS, EventConfig, EventNotice,
     EventReceiver, EventSubscriber, ReloadPlan,
 };
 use savehub_core::manifest::fold;
-use savehub_core::scanner::Kind;
+use savehub_core::scanner::{Kind, Rules};
 use savehub_core::{APP_DIR, Error};
 
 /// 遊戲常連續寫入多個檔案，靜止這麼久才視為存檔完成。
@@ -341,6 +341,7 @@ pub fn run(
     let mut watcher = create_watcher(&sender).ok();
     let mut watched_roots: BTreeMap<PathBuf, RecursiveMode> = BTreeMap::new();
     let mut watched: Vec<(String, PathBuf, Kind)> = engine.watch_paths().unwrap_or_default();
+    let mut filters = watch_filters(&engine);
     let mut dirty: HashMap<String, Dirty> = HashMap::new();
     let mut last: HashMap<String, Last> = HashMap::new();
     let mut next_poll = Instant::now();
@@ -357,7 +358,7 @@ pub fn run(
         loop {
             match message {
                 Ok(Message::Changed(path)) => {
-                    if let Some(game_id) = owner(&watched, &path) {
+                    if let Some(game_id) = filtered_owner(&watched, &filters, &path) {
                         let now = Instant::now();
                         dirty
                             .entry(game_id.to_string())
@@ -452,6 +453,7 @@ pub fn run(
                 watcher_error = Some("檔案監看回報異常，將於下一次監看重整時重建並補掃描".into());
             }
             watched = wanted;
+            filters = watch_filters(&engine);
 
             let mut manual_markers = None;
             if do_poll {
@@ -733,26 +735,66 @@ fn watch(
     report
 }
 
+fn watch_filters(engine: &Engine) -> HashMap<String, Rules> {
+    engine.store.all_paths().unwrap_or_default().into_iter().filter_map(|(_, row)| {
+        let target: SyncTarget = serde_json::from_str(&row.target).ok()?;
+        let rules = Rules::new(&target.include_patterns, &target.exclude_patterns).ok()?;
+        Some((fold_key(&row.path), rules))
+    }).collect()
+}
+
+#[cfg(test)]
 fn owner<'a>(watched: &'a [(String, PathBuf, Kind)], path: &Path) -> Option<&'a str> {
+    filtered_owner(watched, &HashMap::new(), path)
+}
+
+fn filtered_owner<'a>(
+    watched: &'a [(String, PathBuf, Kind)],
+    filters: &HashMap<String, Rules>,
+    path: &Path,
+) -> Option<&'a str> {
     let key = fold_key(path);
     if key.split('/').any(|part| part == APP_DIR) {
         return None;
     }
-    watched
-        .iter()
-        .find(|(_, root, kind)| {
-            let root_key = fold_key(root.as_path());
-            match kind {
-                Kind::Directory => key.starts_with(&format!("{root_key}/")),
-                Kind::File => key == root_key,
+    watched.iter().find_map(|(game_id, root, kind)| {
+        let root_key = fold_key(root);
+        match kind {
+            Kind::File => (key == root_key).then_some(game_id.as_str()),
+            Kind::Directory => {
+                let rel = key.strip_prefix(&root_key)?.strip_prefix('/')?;
+                // 只有確定是一般檔案才依規則略過。目錄改名、刪除或無法讀取時仍補掃。
+                if filters.get(&root_key).is_some_and(|rules| !rules.allows(rel)) && path.is_file() {
+                    return None;
+                }
+                Some(game_id.as_str())
             }
-        })
-        .map(|hit| hit.0.as_str())
+        }
+    })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn excluded_writes_do_not_restart_debounce_but_unknown_paths_still_rescan() {
+        let root = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+        std::fs::create_dir_all(root.join("logs")).unwrap();
+        let watched = [("game".to_string(), root.clone(), Kind::Directory)];
+        let rules = Rules::new(&["**/*.sav".to_string()], &["logs".to_string()]).unwrap();
+        let filters = HashMap::from([(fold_key(&root), rules)]);
+        let hit = |rel: &str| filtered_owner(&watched, &filters, &root.join(rel));
+        for rel in ["slot.sav", "writing.log", "logs/file.sav"] {
+            std::fs::write(root.join(rel), "v2").unwrap();
+        }
+        assert_eq!(hit("slot.sav"), Some("game"));
+        assert_eq!(hit("writing.log"), None);
+        assert_eq!(hit("logs/file.sav"), None);
+        assert_eq!(hit("logs"), Some("game"));
+        assert_eq!(hit("removed"), Some("game"));
+        std::fs::remove_dir_all(root).unwrap();
+    }
 
     #[test]
     fn events_map_to_games_and_ignore_own_files() {
