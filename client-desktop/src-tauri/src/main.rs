@@ -110,6 +110,11 @@ struct GameView {
     held: bool,
     fixed: bool,
     deferred: bool,
+    last_played: Option<String>,
+    last_compared: Option<String>,
+    bound_targets: u32,
+    backup_count: u32,
+    base_id: Option<String>,
     revision: u64,
 }
 
@@ -134,7 +139,13 @@ fn state(app: State<'_, App>) -> Reply<AppView> {
     let mut games = Vec::new();
     for game in &remote.games {
         let row = store.game(&game.id).map_err(|e| e.to_string())?;
+        let (bound_targets, backup_count) = store.library_counts(&game.id).map_err(|e| e.to_string())?;
         games.push(GameView {
+            last_played: store.setting(&format!("last-played:{}", game.id)).map_err(|e| e.to_string())?,
+            last_compared: store.setting(&format!("last-compared:{}", game.id)).map_err(|e| e.to_string())?,
+            base_id: row.base_id,
+            bound_targets,
+            backup_count,
             status: app.engine.status(&game.id),
             game: game.clone(),
             auto_sync: row.auto_sync,

@@ -55,8 +55,34 @@ export interface Game {
   held: boolean;
   fixed: boolean;
   deferred: boolean;
+  lastPlayed: string | null;
+  lastCompared: string | null;
+  boundTargets: number;
+  backupCount: number;
+  baseId: string | null;
   /** 歷史版本或同步目標收到變更提示時遞增。 */
   revision: number;
+}
+
+export type LibraryFilter = "all" | "recent" | "attention" | "archived";
+
+export function overdue(game: Game, now = Date.now()): boolean {
+  return game.autoSync && !!game.lastCompared && now - Date.parse(game.lastCompared) >= 86_400_000;
+}
+
+export function filterGames(games: Game[], filter: LibraryFilter, now = Date.now()): Game[] {
+  const archived = (g: Game) => !!g.archivedAt || g.status?.state === "archived";
+  if (filter === "archived") return games.filter(archived);
+  if (filter === "recent") return games.filter(g => !archived(g) && g.lastPlayed)
+    .sort((a, b) => Date.parse(b.lastPlayed!) - Date.parse(a.lastPlayed!));
+  if (filter === "attention") return games.filter(g => {
+    const status = g.status?.state;
+    if (status === "recoveryRequired" || status === "interrupted") return true;
+    return !archived(g) && (g.deferred || g.boundTargets === 0 || g.openConflictCount > 0 ||
+      g.hasMissingBlobs || overdue(g, now) || (g.status?.state === "offline" && g.status.pending) ||
+      ["historyChanged", "conflict", "choose", "staged", "confirmEmpty", "missingBlobs", "error", "awaitingStart"].includes(status ?? ""));
+  });
+  return [...games].sort((a, b) => Number(archived(a)) - Number(archived(b)));
 }
 
 export interface DeletedGame {

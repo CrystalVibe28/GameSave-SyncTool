@@ -295,6 +295,16 @@ impl Store {
         Ok(tx.commit()?)
     }
 
+    /// 遊戲庫只顯示份數，不需載入每一份備份的完整檔案清單。
+    pub fn library_counts(&self, game_id: &str) -> Result<(u32, u32)> {
+        Ok(self.db().query_row(
+            "SELECT (SELECT count(*) FROM game_paths WHERE game_id = ?1),
+                    (SELECT count(*) FROM backups WHERE game_id = ?1)",
+            [game_id],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )?)
+    }
+
     pub fn paths(&self, game_id: &str) -> Result<Vec<PathRow>> {
         let db = self.db();
         let mut query =

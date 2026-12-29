@@ -1,5 +1,5 @@
 import { listen } from "@tauri-apps/api/event";
-import { api, reverseDiffs, type AppState, type Backup, type Conflict, type DeletedGame, type Device, type Diffs, type Game, type HistoryStatus, type Kind, type Source, type Status, type Storage, type Summary, type Target } from "./api";
+import { api, filterGames, overdue, type LibraryFilter, reverseDiffs, type AppState, type Backup, type Conflict, type DeletedGame, type Device, type Diffs, type Game, type HistoryStatus, type Kind, type Source, type Status, type Storage, type Summary, type Target } from "./api";
 import { ask, askVersion, edit, h, size, time } from "./dom";
 import { renderBackupLocation } from "./backups";
 import { createCatalogController } from "./catalog";
@@ -7,6 +7,7 @@ import { renderUpdater } from "./updater";
 
 let state: AppState;
 let selected: string | null = null;
+let libraryFilter: LibraryFilter = "all";
 /** 顯示 SaveHub 設定而不是遊戲。 */
 let settings = false;
 /** 顯示遊戲規則清單（搜尋、自動偵測、套用與投稿）。 */
@@ -122,7 +123,7 @@ function statusText(g: Game): string {
     case "awaitingStart":
       return "等待開始首次同步";
     case "synced":
-      return state.offline ? "離線" : "已同步";
+      return overdue(g) ? "超過 24 小時未比對" : state.offline ? "離線" : "已同步";
     case "syncing":
       return s.total ? `同步中 ${s.done}/${s.total}` : "同步中";
     case "offline":
@@ -1271,11 +1272,21 @@ function renderSidebar() {
       catalogOpen = false;
       await refresh();
     });
+  const filters: Record<LibraryFilter, string> = { all: "全部遊戲", recent: "最近遊玩", attention: "需要處理", archived: "已封存" };
+  const select = h("select", { "aria-label": "篩選遊戲" },
+    ...Object.entries(filters).map(([value, label]) => h("option", { value, selected: value === libraryFilter }, label)));
+  select.addEventListener("change", () => {
+    libraryFilter = select.value as LibraryFilter;
+    renderSidebar();
+  });
+  const games = filterGames(state.games, libraryFilter);
   sidebar.replaceChildren(
+    select,
+    ...(!games.length ? [h("p", { class: "hint" }, "目前沒有符合條件的遊戲。")] : []),
     h(
       "ul",
       {},
-      ...[...state.games].sort((a, b) => Number(isArchived(a)) - Number(isArchived(b))).map((g) =>
+      ...games.map((g) =>
         h(
           "li",
           {},
@@ -1295,6 +1306,8 @@ function renderSidebar() {
             },
             h("strong", {}, g.name),
             h("span", {}, statusText(g)),
+            h("small", {}, `${g.boundTargets} 個位置 · ${g.backupCount} 份備份`),
+            libraryFilter === "recent" && h("small", {}, time(g.lastPlayed)),
           ),
         ),
       ),
@@ -1372,6 +1385,7 @@ function render() {
   const before: AppState | undefined = shown ? JSON.parse(shown)[0] : undefined;
   shown = view;
   if (!state.loggedIn) {
+    libraryFilter = "all";
     settings = false;
     catalogOpen = false;
     catalogView.reset();
@@ -1407,6 +1421,11 @@ function render() {
   const panel = statusPanel(g, g.status);
   statusBox.dataset.state = showsArchived(g) ? "archived" : (g.status?.state ?? "");
   statusBox.replaceChildren(...panel);
+  if (g.lastCompared || g.latest) {
+    const source = g.latest ? ` · 最新存檔 ${time(g.latest.latestFileModifiedAt)}（${g.latest.deviceName}）` : "";
+    const base = !g.baseId ? "尚未建立同步基準" : g.baseId === g.latest?.id ? "基準為伺服器最新版" : "基準與伺服器最新版不同";
+    statusBox.append(h("p", { class: "hint" }, `${base} · 上次成功比對 ${time(g.lastCompared)}${source}`));
+  }
   if (!isArchived(g) && !["playing", "syncing", "interrupted", "conflict", "awaitingStart", "noTargets"].includes(g.status?.state ?? "")) {
     statusBox.append(button("開始遊玩", () => startPlay(g)));
     if (!g.fixed) statusBox.append(button("固定本機版本", () => api.setFixed(g.id, true)));

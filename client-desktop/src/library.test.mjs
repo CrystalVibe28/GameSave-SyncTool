@@ -1,0 +1,27 @@
+import assert from "node:assert/strict";
+import { test } from "node:test";
+import * as library from "./api.ts";
+
+const now = Date.parse("2026-12-29T16:00:00Z");
+const game = { autoSync: true, status: { state: "synced" }, lastCompared: new Date(now).toISOString(), boundTargets: 1 };
+
+test("最近遊玩僅依本機手動開始時間排序，封存另列", () => {
+  const first = { ...game, lastPlayed: "2026-12-28T22:00:00+02:00" };
+  const second = { ...game, lastPlayed: "2026-12-28T21:00:00Z" };
+  const archived = { ...second, archivedAt: "2026-12-29T15:00:00Z" };
+  const games = [first, game, archived, second];
+  assert.deepEqual(library.filterGames(games, "recent", now), [second, first]);
+  assert.deepEqual(library.filterGames(games, "archived", now), [archived]);
+  assert.deepEqual(games, [first, game, archived, second]);
+});
+
+test("需要處理只對自動同步啟用 24 小時未比對提醒，仍顯示手動遊戲的復原、待選與缺少位置", () => {
+  const lastCompared = new Date(now - 86_400_001).toISOString();
+  const overdue = { ...game, lastCompared };
+  const manual = { ...overdue, autoSync: false };
+  const cases = [{ ...manual, boundTargets: 0 }, { ...manual, deferred: true },
+    ...["recoveryRequired", "historyChanged", "conflict", "choose", "staged", "interrupted", "error"].map(state => ({ ...manual, status: { state } }))];
+  const games = [game, manual, overdue, ...cases];
+  assert.deepEqual(library.filterGames(games, "attention", now), [overdue, ...cases]);
+  assert.deepEqual(library.filterGames([overdue], "attention", now - 2), []);
+});
