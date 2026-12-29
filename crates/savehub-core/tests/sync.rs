@@ -2702,3 +2702,45 @@ fn temporary_write_during_scan_does_not_release_restored_progress() {
     assert_eq!(one.versions(), 2);
     assert_eq!(one.read("a"), "1");
 }
+
+#[test]
+fn deferred_choice_survives_restart_without_replaying_pending_uploads() {
+    let Some((mut one, _two, proxy, through)) = lossy_pair() else { return };
+    one.write("a", "unconfirmed");
+    proxy.lose("/snapshots");
+    assert!(matches!(one.sync(), Status::Offline { .. }));
+    let pending = one.pending().unwrap();
+    let before = proxy.posts("/snapshots");
+    one.engine.set_deferred(&one.game, true).unwrap();
+    one.restart(&through);
+    one.write("a", "later");
+    assert_eq!(one.engine.sync(&one.game).unwrap(), Status::Held);
+    assert_eq!(one.engine.sync_repair(&one.game).unwrap(), Status::Held);
+    assert_eq!(one.pending(), Some(pending));
+    assert_eq!(proxy.posts("/snapshots"), before);
+    assert_eq!(one.read("a"), "later");
+    assert!(!one.engine.store.backups(&one.game).unwrap().is_empty());
+}
+
+#[test]
+fn deferred_choice_requires_fresh_comparison_and_keeps_remote_changes_staged() {
+    let Some((one, two)) = pair() else { return };
+    let key = format!("deferred:{}", one.game);
+    one.engine.set_deferred(&one.game, true).unwrap();
+    two.write("a", "remote");
+    assert_eq!(two.sync(), Status::Synced);
+    let base = one.engine.store.game(&one.game).unwrap().base_id;
+    assert_eq!(one.engine.sync(&one.game).unwrap(), Status::Held);
+    let id = two.latest();
+    let compare = || one.engine.preview(&one.game, &Source::Snapshot { id: id.clone() }).unwrap();
+    let stale = compare();
+    one.write("a", "local");
+    let select = |seen: &str| one.engine.choose(&one.game, &["save".into()], true, &id, seen);
+    assert!(select(&stale.token).is_err());
+    assert_eq!(one.engine.store.setting(&key).unwrap().as_deref(), Some("true"));
+    assert_eq!(one.engine.store.game(&one.game).unwrap().base_id, base);
+    assert_eq!(one.read("a"), "local");
+    assert_eq!(select(&compare().token).unwrap(), Status::Synced);
+    assert_eq!(one.read("a"), "remote");
+    assert_eq!(one.engine.store.setting(&key).unwrap().as_deref(), Some("false"));
+}

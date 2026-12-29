@@ -60,6 +60,18 @@ pub struct HistoryPreview {
 }
 
 impl Engine {
+    pub fn deferred(&self, id: &str) -> Result<bool> {
+        Ok(self.store.setting(&format!("deferred:{id}"))?.as_deref() == Some("true"))
+    }
+
+    /// 「稍後決定」只暫停傳輸。不改動基準、固定版本、待復原紀錄或自動同步設定。
+    pub fn set_deferred(&self, id: &str, deferred: bool) -> Result<()> {
+        let _gate = self.running();
+        let game = self.game_lock(id);
+        let _guard = lock(&game);
+        self.store.set_setting(&format!("deferred:{id}"), if deferred { "true" } else { "false" })
+    }
+
     pub fn fixed(&self, id: &str) -> Result<bool> {
         Ok(self.store.setting(&format!("fixed:{id}"))?.as_deref() == Some("true"))
     }
@@ -245,6 +257,9 @@ impl Engine {
                 }
                 self.upload(&view.game, &bound, &local, &remote, marker.latest.clone(), Some(expected))?;
                 self.store.set_held(id, None)?;
+            }
+            if self.deferred(id)? {
+                self.store.set_setting(&format!("deferred:{id}"), "false")?;
             }
             if marker.valid() {
                 self.store

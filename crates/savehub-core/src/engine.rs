@@ -424,6 +424,13 @@ fn first_actions(states: &[State], comparison: Comparison) -> Vec<FirstSyncActio
         .collect()
 }
 
+#[derive(PartialEq)]
+enum RunMode {
+    Sync,
+    Repair,
+    Choose,
+}
+
 impl Engine {
     /// `changed` 在任何狀態改變時呼叫，供 UI 重新整理。
     pub fn new(store: Store, api: Api, changed: Box<dyn Fn() + Send + Sync>) -> Engine {
@@ -472,6 +479,9 @@ impl Engine {
             && let Some(conflict_id) = row.conflict_id
         {
             return Some(Status::Conflict { conflict_id });
+        }
+        if self.deferred(game_id).unwrap_or(false) {
+            return Some(Status::Held);
         }
         // 重新啟動後或自動同步關閉時不會先跑一輪同步，仍要讓使用者看到等待開始
         if self.awaiting_start(game_id).unwrap_or(false) {
@@ -530,17 +540,14 @@ impl Engine {
     }
 
     /// 執行一個操作後接著同步。操作失敗時回傳錯誤；同步的錯誤只反映在狀態上。
-    fn run(&self, game_id: &str, confirm_empty: Option<&str>, action: impl FnOnce() -> Result<()>) -> Result<Status> {
-        self.run_with_repair(game_id, confirm_empty, false, action)
-    }
-
-    fn run_with_repair(
+    fn run(
         &self,
         game_id: &str,
         confirm_empty: Option<&str>,
-        force_repair: bool,
+        mode: RunMode,
         action: impl FnOnce() -> Result<()>,
     ) -> Result<Status> {
+        let force_repair = mode == RunMode::Repair;
         let _running = self.running();
         let game_lock = self.game_lock(game_id);
         let _guard = lock(&game_lock);
@@ -550,7 +557,8 @@ impl Engine {
         if let Some(session) = self.playing(game_id)? {
             return Ok(Status::Playing { local_only: session.revision.is_none() });
         }
-        if self.fixed(game_id)? {
+        let deferred = self.deferred(game_id)?;
+        if self.fixed(game_id)? || (deferred && mode != RunMode::Choose) {
             self.backup_progress(game_id)?;
             return Ok(Status::Held);
         }
@@ -569,6 +577,9 @@ impl Engine {
                     self.set_status(game_id, status.unwrap_or(Status::Error { message: e.to_string() }));
                     return Err(e);
                 }
+                if deferred {
+                    self.store.set_setting(&format!("deferred:{game_id}"), "false")?;
+                }
                 self.sync_locked(game_id, confirm_empty, force_repair)
             }
         };
@@ -585,8 +596,12 @@ impl Engine {
 
     /// 執行使用者指定的操作後接著同步。上次的結果無法先確認時不會執行，必須回傳錯誤，否則呼叫端會以為已完成。
     fn act(&self, game_id: &str, action: impl FnOnce() -> Result<()>) -> Result<Status> {
+        self.act_with_mode(game_id, RunMode::Sync, action)
+    }
+
+    fn act_with_mode(&self, game_id: &str, mode: RunMode, action: impl FnOnce() -> Result<()>) -> Result<Status> {
         let mut ran = false;
-        let status = self.run(game_id, None, || {
+        let status = self.run(game_id, None, mode, || {
             ran = true;
             action()
         })?;
@@ -596,6 +611,7 @@ impl Engine {
             }
             Status::RecoveryRequired if !ran => Err(Error::Invalid("請先關閉遊戲並確認復原".into())),
             Status::HistoryChanged if !ran => Err(Error::HistoryChanged),
+            Status::Held if !ran && self.deferred(game_id)? => Err(Error::Invalid("已選擇稍後決定，請重新比對選版或恢復同步".into())),
             Status::Held if !ran => Err(Error::Invalid("請先解除固定本機版本".into())),
             Status::Playing { .. } if !ran => Err(Error::Invalid("遊玩保護中，請先關閉遊戲並結束遊玩".into())),
             Status::Error { message } if !ran => Err(Error::Invalid(message)),
@@ -604,13 +620,13 @@ impl Engine {
     }
 
     pub fn sync(&self, game_id: &str) -> Result<Status> {
-        self.run(game_id, None, || Ok(()))
+        self.run(game_id, None, RunMode::Sync, || Ok(()))
     }
 
     /// 使用者明確要求重新檢查缺檔。force 在取得同一遊戲鎖後才生效，並傳到
     /// `skip_cached_repair`；背景同步維持 false。後續判斷仍走 held、排除規則與 UpToDate 保護。
     pub fn sync_repair(&self, game_id: &str) -> Result<Status> {
-        self.run_with_repair(game_id, None, true, || Ok(()))
+        self.run(game_id, None, RunMode::Repair, || Ok(()))
     }
 
     /// 使用者確認要清空遠端目標。`seen` 是 `ConfirmEmpty` 的 token，已過期時會重新詢問。
@@ -618,7 +634,7 @@ impl Engine {
         if let Some(token) = seen.strip_prefix("history-") {
             return self.confirm_history(game_id, token, false, true);
         }
-        self.run(game_id, Some(seen), || Ok(()))
+        self.run(game_id, Some(seen), RunMode::Sync, || Ok(()))
     }
 
     /// 把只還原到本機的內容當成新變更上傳。
@@ -928,6 +944,9 @@ impl Engine {
         let Some(pending) = self.store.game(game_id)?.pending else {
             return Ok(());
         };
+        if self.deferred(game_id)? {
+            return Err(Error::Invalid("請先恢復同步以確認先前的上傳結果".into()));
+        }
         if self.checked_game(game_id)?.is_archived() {
             return Ok(());
         }
@@ -1686,7 +1705,7 @@ impl Engine {
         snapshot_id: &str,
         seen: &str,
     ) -> Result<Status> {
-        self.act(game_id, || {
+        self.act_with_mode(game_id, RunMode::Choose, || {
             if self.interrupted(game_id)?.is_some() {
                 return Err(Error::Invalid("請先選擇中斷後要使用的存檔".into()));
             }
@@ -1926,7 +1945,7 @@ impl Engine {
 
     pub fn resolve(&self, game_id: &str, conflict_id: &str, keep_local: bool, expected_latest: &str) -> Result<Status> {
         let resolution = if keep_local { "keep_local" } else { "keep_remote" };
-        self.act(game_id, || {
+        self.act_with_mode(game_id, RunMode::Choose, || {
             self.checked_game(game_id)?;
             owned(game_id, self.api.conflict(conflict_id)?.local_snapshot)?;
             self.api.resolve(conflict_id, resolution, expected_latest)
