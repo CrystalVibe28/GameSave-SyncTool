@@ -88,6 +88,13 @@ class SaveHubModel(application: Application) : AndroidViewModel(application) {
 
   var background by mutableStateOf(schedule.state())
     private set
+  var attentionRequested by mutableStateOf(false)
+
+  fun showAttention() {
+    background = schedule.state()
+    attentionRequested = true
+  }
+
   private var foreground = false
   private var followed: Account? = null
   private var live: Job? = null
@@ -412,6 +419,7 @@ class SaveHubModel(application: Application) : AndroidViewModel(application) {
 
   // 登出後不留下匯出暫存與離線歷史。必須在清除登入資訊前呼叫，程序若中途被終止才不會留下已登出帳號的資料。綁定、同步基準與本機備份仍保留，同一帳號在這台裝置重新登入後可繼續使用。
   private fun leaveLibrary(): String? {
+    attentionRequested = false
     failures.clear()
     snapshotExporter.cleanupAll()
     val failure = runCatching { current.clearHistoryCache() }.exceptionOrNull()

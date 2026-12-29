@@ -1,5 +1,6 @@
 package io.savehub.android
 
+import android.content.Intent
 import android.os.Build
 import android.os.Bundle
 import android.provider.DocumentsContract
@@ -17,6 +18,7 @@ import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
@@ -44,6 +46,11 @@ import java.time.format.DateTimeFormatter
 class MainActivity : ComponentActivity() {
   private val model by lazy { ViewModelProvider(this)[SaveHubModel::class.java] }
 
+  override fun onNewIntent(intent: Intent) {
+    super.onNewIntent(intent)
+    if (intent.action == SHOW_ATTENTION) model.showAttention()
+  }
+
   override fun onStart() {
     super.onStart()
     model.onForeground(true)
@@ -56,6 +63,7 @@ class MainActivity : ComponentActivity() {
 
   override fun onCreate(savedInstanceState: Bundle?) {
     super.onCreate(savedInstanceState)
+    if (savedInstanceState == null && intent.action == SHOW_ATTENTION) model.showAttention()
     enableEdgeToEdge()
     setContent {
       val colors = if (isSystemInDarkTheme()) darkColorScheme(
@@ -277,7 +285,17 @@ private fun Games(model: SaveHubModel, state: Screen, pickRoot: () -> Unit) {
   var filter by rememberSaveable(account.scope) { mutableStateOf("全部") }
   val now = System.currentTimeMillis()
   val games = state.filteredGames(filter, model.background, now)
-  LazyColumn(contentPadding = insets, verticalArrangement = spacing) {
+  val list = rememberLazyListState()
+  // 只在回到遊戲庫時消耗通知，不關閉復原、選版或授權畫面。
+  LaunchedEffect(model.attentionRequested, state.busy, account.scope) {
+    if (model.attentionRequested && state.busy == null) {
+      filter = "需要處理"
+      // 前兩項為遊戲庫設定與離線備份，接著是保留完整錯誤原因的背景同步面板。
+      list.scrollToItem(2)
+      model.attentionRequested = false
+    }
+  }
+  LazyColumn(state = list, contentPadding = insets, verticalArrangement = spacing) {
     item {
       Panel {
         Heading(account.user)

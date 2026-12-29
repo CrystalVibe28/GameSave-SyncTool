@@ -20,6 +20,8 @@ import kotlinx.coroutines.delay
 // 超過此大小才需要前景服務；較小的傳輸在一般背景時限內即可完成。
 const val LARGE_TRANSFER = 32L * 1024 * 1024
 
+internal const val SHOW_ATTENTION = "io.savehub.android.SHOW_ATTENTION"
+
 class SyncNotices(private val context: Context) {
   private companion object {
     const val PROGRESS_CHANNEL = "transfer"
@@ -40,6 +42,8 @@ class SyncNotices(private val context: Context) {
   private fun builder(channel: String): Notification.Builder {
     val open = Intent(context, MainActivity::class.java)
       .setFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP or Intent.FLAG_ACTIVITY_SINGLE_TOP)
+    // PendingIntent 依 action 區分用途，不攜帶帳號、遊戲或路徑。
+    if (channel == ATTENTION_CHANNEL) open.action = SHOW_ATTENTION
     return Notification.Builder(context, channel)
       .setSmallIcon(android.R.drawable.stat_notify_sync)
       .setContentIntent(PendingIntent.getActivity(context, 0, open, PendingIntent.FLAG_IMMUTABLE))
