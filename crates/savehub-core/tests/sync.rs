@@ -2668,3 +2668,19 @@ fn history_choice_never_silently_clears_remote_or_discards_unresolved_request() 
     assert_eq!(one.engine.sync_confirm_empty(&one.game, &token).unwrap(), Status::Synced);
     assert_eq!(one.versions(), 2);
 }
+
+#[test]
+fn temporary_write_during_scan_does_not_release_restored_progress() {
+    let Some((mut one, _two)) = pair() else { return };
+    let source = Source::Snapshot { id: one.latest() };
+    one.write("a", "latest");
+    assert_eq!(one.sync(), Status::Synced);
+    let seen = one.engine.preview(&one.game, &source).unwrap();
+    assert_eq!(one.engine.restore(&one.game, &source, &seen.token).unwrap(), Status::Held);
+    one.write("temp", "writing");
+    let temp = one.path("temp");
+    one.engine = one.engine.with_wait(move |_| { let _ = fs::remove_file(&temp); });
+    assert_eq!(one.engine.sync(&one.game).unwrap(), Status::Held);
+    assert_eq!(one.versions(), 2);
+    assert_eq!(one.read("a"), "1");
+}

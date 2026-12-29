@@ -1073,6 +1073,8 @@ impl Engine {
             if is_held(&bound, &local, &remote, held, settled) {
                 return Ok(Some(Status::Held));
             }
+            // 存檔短暫消失或多出寫入中的檔案，不能當作解除還原保護的證據。
+            self.verify_stable(&bound, &local)?;
             self.store.set_held(game_id, None)?;
         }
 
