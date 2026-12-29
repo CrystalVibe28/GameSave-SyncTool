@@ -49,6 +49,13 @@ class RevokedDevices(
       .takeIf { it.backups > 0 || it.pending || it.mixed }
   }
 
+  internal fun recoveryGames(): Set<String> = buildSet {
+    for (account in earlierAccounts()) open(account) { old ->
+      old.dao.pending()?.let { add(it.gameId) }
+      old.mixedKeys().forEach { add(it.removePrefix("mixed:")) }
+    }
+  }
+
   internal fun hasRecovery(gameId: String): Boolean =
     earlierAccounts().any { account -> open(account) { it.dao.pending()?.gameId == gameId || it.needsRecoveryChoice(gameId) } }
 

@@ -12,6 +12,7 @@ import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts.CreateDocument
 import androidx.compose.foundation.Image
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
@@ -273,7 +274,9 @@ private fun Games(model: SaveHubModel, state: Screen, pickRoot: () -> Unit) {
   var adding by rememberSaveable { mutableStateOf(false) }
   var catalogOpen by rememberSaveable { mutableStateOf(false) }
   var catalogInitialTab by rememberSaveable { mutableStateOf(CatalogInitialTab.SEARCH) }
-  val (archived, active) = state.games.partition { it.isArchived }
+  var filter by rememberSaveable(account.scope) { mutableStateOf("全部") }
+  val now = System.currentTimeMillis()
+  val games = state.filteredGames(filter, model.background, now)
   LazyColumn(contentPadding = insets, verticalArrangement = spacing) {
     item {
       Panel {
@@ -306,7 +309,7 @@ private fun Games(model: SaveHubModel, state: Screen, pickRoot: () -> Unit) {
     item { Panel { DiagnosticsExport(model) } }
     item {
       Row(verticalAlignment = Alignment.CenterVertically) {
-        Heading("我的遊戲 · ${active.size}")
+        Heading("我的遊戲 · ${games.size}")
         Spacer(Modifier.weight(1f))
         TextButton(onClick = {
           catalogInitialTab = CatalogInitialTab.SEARCH
@@ -316,10 +319,19 @@ private fun Games(model: SaveHubModel, state: Screen, pickRoot: () -> Unit) {
         Button(onClick = { adding = true }) { Text("新增遊戲") }
       }
     }
-    if (state.games.isEmpty()) item { Hint("尚無遊戲。新增遊戲後，指定要同步的存檔位置。") }
-    items(active, key = { it.id }) { GameCard(it) { model.select(it) } }
-    if (archived.isNotEmpty()) item { Heading("已封存 · ${archived.size}") }
-    items(archived, key = { it.id }) { GameCard(it) { model.select(it) } }
+    item {
+      Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = spacing) {
+        for (label in listOf("全部", "最近遊玩", "需要處理", "已封存")) {
+          FilterChip(selected = filter == label, onClick = { filter = label }, label = { Text(label) })
+        }
+      }
+    }
+    if (games.isEmpty()) item {
+      Hint(if (state.games.isEmpty()) "尚無遊戲。新增遊戲後，指定要同步的存檔位置。" else "目前沒有符合條件的遊戲。")
+    }
+    items(games, key = { it.id }) {
+      GameCard(it, state.activity[it.id], state.issue(it, model.background, now)) { model.select(it) }
+    }
   }
   if (adding) AddDialog(null, { adding = false }) { name, _ ->
     adding = false
@@ -331,11 +343,19 @@ private fun Games(model: SaveHubModel, state: Screen, pickRoot: () -> Unit) {
 }
 
 @Composable
-private fun GameCard(game: Game, open: () -> Unit) {
+private fun GameCard(game: Game, activity: GameActivity?, issue: String?, open: () -> Unit) {
   Surface(onClick = open, shape = MaterialTheme.shapes.large) {
     Column(Modifier.fillMaxWidth().padding(18.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
       Heading(game.name)
       Latest(game)
+      if (game.isArchived) Hint("已封存")
+      if (issue != null) Text(issue, color = MaterialTheme.colorScheme.error)
+      activity?.let {
+        val locations = if (it.total == 0) "待確認" else "${it.bound}/${it.total}"
+        Hint("本機位置 $locations · 本機備份 ${it.backups} 份")
+        Hint("本機基準 ${it.base?.takeLast(8) ?: "未建立"} · 遠端 ${game.latestId?.takeLast(8) ?: "無"}")
+        if (it.compared > 0) Hint("上次比對 ${localTime(Instant.ofEpochMilli(it.compared).toString())}")
+      }
     }
   }
 }
@@ -504,14 +524,11 @@ private fun GameDetail(model: SaveHubModel, state: Screen, game: Game, pickRoot:
       }
     }
     item {
-      Row(verticalAlignment = Alignment.CenterVertically) {
-        Heading("同步目標")
-        Spacer(Modifier.weight(1f))
-        TextButton(onClick = { adding = true }, enabled = writable) { Text("新增目標") }
-      }
+      Heading("同步目標")
+      if (state.targets.isNotEmpty()) Hint("若其他裝置已建立目標，請直接指定這台裝置的位置。")
     }
-    items(state.targets, key = { it.id }) { target ->
-      val binding = state.bindings.find { it.targetId == target.id && it.root == state.root && it.hint == target.hint }
+    items(state.setupTargets(), key = { it.id }) { target ->
+      val binding = state.bindingFor(target)
       Panel {
         Heading("${target.key} · ${if (target.directory) "資料夾" else "檔案"}")
         Hint(binding?.relativePath ?: if (target.hint == null) "尚未指定本機位置" else "請重新指定本機位置")
@@ -523,6 +540,11 @@ private fun GameDetail(model: SaveHubModel, state: Screen, game: Game, pickRoot:
         if (target.directory) {
           TextButton(onClick = { editingTarget = target }, enabled = writable) { Text("編輯篩選規則") }
         }
+      }
+    }
+    item {
+      TextButton(onClick = { adding = true }, enabled = writable) {
+        Text(if (state.targets.isEmpty()) "新增同步目標" else "新增另一個同步目標")
       }
     }
   }

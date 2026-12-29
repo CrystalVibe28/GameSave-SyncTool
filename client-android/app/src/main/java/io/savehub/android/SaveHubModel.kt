@@ -35,6 +35,7 @@ data class Screen(
   val root: String? = null,
   val rootAccess: RootAccess = RootAccess.NONE,
   val games: List<Game> = emptyList(),
+  val activity: Map<String, GameActivity> = emptyMap(),
   val game: Game? = null,
   val targets: List<Target> = emptyList(),
   val bindings: List<Binding> = emptyList(),
@@ -244,7 +245,7 @@ class SaveHubModel(application: Application) : AndroidViewModel(application) {
     val library = library ?: return null
     if (library.account != before.account || library.dao.pending() != null) return null
     library.refreshGames()
-    val id = before.game?.id ?: return before.copy(games = library.dao.games())
+    val id = before.game?.id ?: return before.withGame(cached())
     if (library.dao.games().none { it.id == id }) return cached().copy(message = "這款遊戲已從伺服器移除", storage = before.storage)
     library.refreshGame(id)
     return before.withGame(cached(id)).copy(
@@ -261,7 +262,7 @@ class SaveHubModel(application: Application) : AndroidViewModel(application) {
     val same = game?.isArchived == fresh.game?.isArchived
     return copy(
       scan = scan.takeIf { same }, review = review.takeIf { same },
-      games = fresh.games, game = fresh.game, targets = fresh.targets, bindings = fresh.bindings
+      games = fresh.games, activity = fresh.activity, rootAccess = fresh.rootAccess, game = fresh.game, targets = fresh.targets, bindings = fresh.bindings
     )
   }
 
@@ -317,6 +318,7 @@ class SaveHubModel(application: Application) : AndroidViewModel(application) {
   private fun cached(id: String? = null): Screen {
     val games = current.dao.games()
     val selected = games.find { it.id == id }
+    val bindings = current.dao.bindings()
     val session = id?.let { current.playing(it) }
     return Screen(
       account = current.account, root = current.root, rootAccess = rootAccess(current.root),
@@ -324,7 +326,7 @@ class SaveHubModel(application: Application) : AndroidViewModel(application) {
       deferred = id?.let(current::deferred) == true,
       localProtectionOnly = session != null && (session.isNull("revision") || session.optBoolean("unconfirmed")),
       targets = selected?.let { current.dao.targets(it.id) }.orEmpty(),
-      bindings = current.dao.bindings(), backupLimit = current.backupLimit
+      bindings = bindings, activity = current.gameActivity(games, bindings), backupLimit = current.backupLimit
     )
   }
 

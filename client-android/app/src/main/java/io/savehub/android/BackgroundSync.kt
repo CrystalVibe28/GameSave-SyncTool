@@ -95,7 +95,7 @@ internal fun JSONObject.archived() = !isNull("archivedAt")
 
 data class BackgroundState(
   val enabled: Boolean = false, val unmetered: Boolean = false, val charging: Boolean = false,
-  val lastRun: Instant? = null, val retrying: Boolean = false, val attention: String = ""
+  val lastRun: Instant? = null, val retrying: Boolean = false, val attention: String = "", val enabledAt: Long = 0
 )
 
 /** 使用者明確開啟的背景同步設定與排程。沒有保存帳號範圍就代表關閉。 */
@@ -121,6 +121,7 @@ class BackgroundSync internal constructor(
     const val SCOPE = "scope"
     const val UNMETERED = "unmetered"
     const val CHARGING = "charging"
+    const val ENABLED_AT = "enabledAt"
     const val LAST_RUN = "lastRun"
     const val RETRYING = "retrying"
     const val ATTENTION = "attention"
@@ -136,7 +137,8 @@ class BackgroundSync internal constructor(
     BackgroundState(
       prefs.getString(SCOPE, null) != null, prefs.getBoolean(UNMETERED, false), prefs.getBoolean(CHARGING, false),
       prefs.getLong(LAST_RUN, 0).takeIf { it > 0 }?.let(Instant::ofEpochMilli),
-      prefs.getBoolean(RETRYING, false), prefs.getString(ATTENTION, null).orEmpty()
+      prefs.getBoolean(RETRYING, false), prefs.getString(ATTENTION, null).orEmpty(),
+      prefs.getLong(ENABLED_AT, 0)
     )
   }
 
@@ -144,6 +146,7 @@ class BackgroundSync internal constructor(
     val switched = prefs.getString(SCOPE, null) != account.scope
     val editor = prefs.edit()
     if (switched) {
+      editor.putLong(ENABLED_AT, System.currentTimeMillis())
       editor.remove(LAST_RUN).remove(RETRYING).remove(ATTENTION)
       onClearAttention()
     }
