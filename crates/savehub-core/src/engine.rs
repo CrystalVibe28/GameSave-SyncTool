@@ -1976,7 +1976,7 @@ impl Engine {
     /// 沒成功而最新版已改變就被拒絕，不會蓋掉之後的新進度。使用者看到的是失敗，因此不自行重送。
     pub fn publish(&self, game_id: &str, snapshot_id: &str, expected_latest: &str) -> Result<Status> {
         self.act(game_id, || {
-            self.checked_game(game_id)?;
+            self.require_active_history(game_id)?;
             let (expected, retried) = match self.store.game(game_id)?.publishing {
                 Some((id, expected)) if id == snapshot_id => (expected, true),
                 _ => (expected_latest.into(), false),
@@ -1989,7 +1989,7 @@ impl Engine {
                 }
                 return Err(e);
             }
-            self.checked_game(game_id)?;
+            self.require_active_history(game_id)?;
             self.store.set_publishing(game_id, Some((snapshot_id, expected.as_str())))?;
             let result = self.api.publish(snapshot_id, &expected);
             // 封存時的拒絕只說明這一次沒有生效，先前結果不明的那次仍要保留
@@ -2037,9 +2037,10 @@ impl Engine {
     pub fn resolve(&self, game_id: &str, conflict_id: &str, keep_local: bool, expected_latest: &str) -> Result<Status> {
         let resolution = if keep_local { "keep_local" } else { "keep_remote" };
         self.act_with_mode(game_id, RunMode::Resolve, || {
-            self.checked_game(game_id)?;
+            self.require_active_history(game_id)?;
             let submitted = owned(game_id, self.api.conflict(conflict_id)?.local_snapshot)?;
             let mine = submitted.summary.device_id == self.device_id()?;
+            self.require_active_history(game_id)?;
             self.api.resolve(conflict_id, resolution, expected_latest)?;
             if mine && self.deferred(game_id)? {
                 if keep_local {

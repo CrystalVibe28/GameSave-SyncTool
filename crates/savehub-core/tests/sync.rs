@@ -1631,8 +1631,10 @@ fn publish_refused_while_archived_keeps_an_earlier_unanswered_one() {
     assert!(one.engine.publish(&one.game, &first, &latest).is_err());
     two.engine.set_archived(&two.game, true).unwrap();
     let published = two.latest();
+    let before = proxy.posts("/publish");
     let refused = one.engine.publish(&one.game, &first, &published).unwrap_err();
     assert_eq!(refused.code(), "game_archived");
+    assert_eq!(proxy.posts("/publish").len(), before.len(), "已知封存不能送出重試");
     let kept = one.engine.store.game(&one.game).unwrap().publishing;
     assert_eq!(kept, Some((first.clone(), latest)));
 
@@ -2883,4 +2885,42 @@ fn stale_preview_cannot_be_reused_for_a_different_snapshot() {
     let result = one.engine.restore(&one.game, &first, &seen.token);
     assert_eq!(one.read("a"), "2");
     assert!(matches!(result, Err(Error::LocalChanged)));
+}
+
+#[test]
+fn archived_generation_change_stays_blocked_after_switching_back() {
+    let Some((one, two, proxy, _)) = lossy_pair() else { return };
+    let first = one.latest();
+    one.write("a", "2");
+    assert_eq!(one.sync(), Status::Synced);
+    let latest = one.latest();
+    proxy.lose("/publish");
+    assert!(one.engine.publish(&one.game, &first, &latest).is_err());
+    let before = proxy.posts("/publish");
+    let key = format!("history:{}", one.game);
+    let original = one.engine.store.setting(&key).unwrap().unwrap();
+    let changed = json!({"generation":Uuid::new_v4().to_string(), "revision":1, "latest":latest});
+    one.engine.store.set_setting(&key, &changed.to_string()).unwrap();
+    two.engine.set_archived(&two.game, true).unwrap();
+    assert!(matches!(one.sync(), Status::Archived { .. }));
+    assert!(one.engine.publish(&one.game, &first, &latest).is_err());
+    assert_eq!(proxy.posts("/publish").len(), before.len());
+    one.engine.store.set_setting(&key, &original).unwrap();
+    two.engine.set_archived(&two.game, false).unwrap();
+    assert_eq!(one.sync(), Status::HistoryChanged);
+    assert_eq!(one.engine.store.game(&one.game).unwrap().publishing, Some((first, latest)));
+    assert_eq!(one.read("a"), "2");
+}
+
+#[test]
+fn archived_conflict_is_rejected_before_sending_a_resolution() {
+    let Some((one, two, proxy, _)) = lossy_pair() else { return };
+    one.write("a", "one");
+    two.write("a", "two");
+    assert_eq!(one.sync(), Status::Synced);
+    let Status::Conflict { conflict_id } = two.sync() else { panic!("應為衝突") };
+    let latest = one.latest();
+    two.engine.set_archived(&two.game, true).unwrap();
+    assert_eq!(one.engine.resolve(&one.game, &conflict_id, false, &latest).unwrap_err().code(), "game_archived");
+    assert!(proxy.posts("/resolve").is_empty());
 }

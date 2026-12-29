@@ -119,13 +119,13 @@ impl Engine {
     // 比對、等待、備份與傳輸都可能耗時。送出請求或替換前再次檢查原本看到的版本。
     pub(super) fn recheck(&self, id: &str, expected: &Expected, completing: bool) -> Result<()> {
         let view = self.versioned_game(id)?;
-        if view.game.is_archived() {
-            return Err(archived_error());
-        }
         let current = view.marker();
         if current != expected.marker && !current.follows(&expected.marker) {
             self.store.preserve_requests(id, false)?;
             return Err(Error::HistoryChanged);
+        }
+        if view.game.is_archived() {
+            return Err(archived_error());
         }
         if view.game.config_version != expected.config || (!completing && current != expected.marker) {
             return Err(Error::Invalid("遠端版本或設定已變更，請重新比對".into()));
@@ -135,9 +135,6 @@ impl Engine {
 
     pub(super) fn checked_game(&self, id: &str) -> Result<Game> {
         let view = self.versioned_game(id)?;
-        if view.game.is_archived() {
-            return Ok(view.game);
-        }
         let marker = view.marker();
         let key = format!("history:{id}");
         let row = self.store.game(id)?;
@@ -157,6 +154,10 @@ impl Engine {
         };
         if !confirmed {
             self.store.preserve_requests(id, false)?;
+            // 封存時仍記住曾看過的異常世代。保留本機還原入口，解封後才要求選版。
+            if view.game.is_archived() {
+                return Ok(view.game);
+            }
             return Err(Error::HistoryChanged);
         }
         let value = serde_json::to_string(&marker)?;
@@ -164,6 +165,13 @@ impl Engine {
             self.store.set_setting(&key, &value)?;
         }
         Ok(view.game)
+    }
+
+    pub(super) fn require_active_history(&self, id: &str) -> Result<()> {
+        if self.checked_game(id)?.is_archived() {
+            return Err(archived_error());
+        }
+        Ok(())
     }
 
     fn compare_history(&self, id: &str) -> Result<(HistoryPreview, VersionedGame, Vec<Bound>, Files, Files)> {
