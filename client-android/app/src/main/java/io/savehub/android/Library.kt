@@ -534,9 +534,14 @@ class Library(context: Context, val account: Account, private val api: Api) {
     return game
   }
 
-  fun refreshGame(id: String): Game = refreshConfig(id).game
+  fun refreshGame(id: String): Game {
+    // 重新開啟遊戲詳情時仍要保留開始遊玩時的位置，直到最後一次本機備份完成。
+    if (playing(id) != null) return checkNotNull(dao.games().find { it.id == id }) { "找不到遊玩中的本機遊戲" }
+    return refreshConfig(id).game
+  }
 
   fun refreshConfig(id: String): SyncConfig {
+    requireStopped(id)
     val current = api.json("GET", "/games/$id")
     val game = parseGame(current)
     check(game.id == id)

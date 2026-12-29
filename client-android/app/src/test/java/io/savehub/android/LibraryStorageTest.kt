@@ -425,6 +425,40 @@ class LibraryStorageTest {
   }
 
   @Test
+  fun refreshingDuringPlayCannotReleaseAnActiveLocation() {
+    val calls = mutableListOf<String>()
+    val server = object : Api(SessionStore(app)) {
+      override fun json(method: String, path: String, body: JSONObject?): JSONObject {
+        calls += path
+        if (path == "/games/g1/sync-targets") return JSONObject("""{"syncTargets":[]}""")
+        check(method == "GET" && path == "/games/g1")
+        return JSONObject("""
+          {"id":"g1","name":"Fake RPG","configVersion":2,"openConflictCount":0,
+           "serverGeneration":"55555555-5555-4555-8555-555555555555","latestRevision":1,
+           "latest":{"id":"v1","deviceName":"desktop","completedAt":"2026-01-01T00:00:00Z","fileCount":1}}
+        """)
+      }
+    }
+    withLibrary(server) { library ->
+      val target = Target("t1", game.id, "save", true, "[]", "[]", "SAF/save")
+      val binding = Binding(target.id, "content://root", "save", "doc-1", "SAF/save")
+      library.dao.saveGames(listOf(game))
+      library.dao.saveTargets(listOf(target))
+      library.dao.bind(binding)
+      library.settings.edit().putString("play:g1", "{}").commit()
+      library.refreshGame(game.id)
+      assertEquals(listOf(target), library.dao.targets(game.id))
+      assertEquals(listOf(binding), library.dao.bindings())
+      assertTrue(calls.isEmpty())
+      assertThrows(IllegalStateException::class.java) { library.refreshConfig(game.id) }
+      library.settings.edit().remove("play:g1").commit()
+      library.refreshGame(game.id)
+      assertTrue(library.dao.targets(game.id).isEmpty())
+      assertTrue(library.dao.bindings().isEmpty())
+    }
+  }
+
+  @Test
   fun pollingRemembersTheHighestRevisionWithoutChangingTheBase() {
     val server = object : Api(SessionStore(app)) {
       override fun json(method: String, path: String, body: JSONObject?): JSONObject =
