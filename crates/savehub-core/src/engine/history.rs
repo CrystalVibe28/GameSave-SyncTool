@@ -100,7 +100,7 @@ impl Engine {
     }
 
     /// 清單可能是唯一見到歷史回退的機會（例如遊戲已封存，不會進入同步）。
-    /// 只和發出請求前的紀錄比對，避免網路延遲誤判。首次驗證及推進基準仍由同步處理。
+    /// 以發出請求前的紀錄判斷回退。僅記住已驗證世代的最高版號，不推進同步基準。
     pub fn poll_games(&self) -> Result<Vec<Game>> {
         let _gate = self.running();
         let before = self.store.poll_history()?;
@@ -108,12 +108,24 @@ impl Engine {
             let id = &view.game.id;
             if let Some(recorded) = before.get(id) {
                 let previous = serde_json::from_str(recorded)?;
-                if !view.marker().follows(&previous) {
+                let observed = view.marker();
+                if !observed.follows(&previous) {
                     // 手動選版切換至另一世代後，舊請求不再適用。同一世代內的版號前進則不能掩蓋異常。
                     self.store.preserve_requests_if(id, false, |now| {
                         let Some(now) = now else { return Ok(false) };
                         Ok(now == recorded || serde_json::from_str::<Marker>(now)?.follows(&previous))
                     })?;
+                } else if observed != previous {
+                    // 不改寫正在同步的預期版號，也不讓遲到的清單覆蓋同步期間看見的新版。
+                    let game = self.game_lock(id);
+                    let _guard = lock(&game);
+                    let key = format!("history:{id}");
+                    if let Some(now) = self.store.setting(&key)? {
+                        let current: Marker = serde_json::from_str(&now)?;
+                        if observed != current && observed.follows(&current) && !self.history_blocked(id)? {
+                            self.store.set_setting(&key, &serde_json::to_string(&observed)?)?;
+                        }
+                    }
                 }
             }
             Ok(view.game)

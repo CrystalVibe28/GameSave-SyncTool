@@ -251,6 +251,7 @@ struct Lossy {
     list_hook: Arc<Mutex<Option<Box<dyn FnOnce() + Send>>>>,
     gets: Arc<AtomicUsize>,
     rollback: Arc<AtomicBool>,
+    advanced_list: Arc<AtomicBool>,
     missing_file: Arc<AtomicBool>,
 }
 
@@ -279,6 +280,7 @@ impl Lossy {
             list_hook: Arc::default(),
             gets: Arc::default(),
             rollback: Arc::default(),
+            advanced_list: Arc::default(),
             missing_file: Arc::default(),
         };
         let (lose, posts) = (proxy.lose.clone(), proxy.posts.clone());
@@ -286,6 +288,7 @@ impl Lossy {
         let list_hook = proxy.list_hook.clone();
         let gets = proxy.gets.clone();
         let rollback = proxy.rollback.clone();
+        let advanced_list = proxy.advanced_list.clone();
         let missing_file = proxy.missing_file.clone();
         let (missing, heads) = (proxy.missing.clone(), proxy.heads.clone());
         thread::spawn(move || {
@@ -330,6 +333,11 @@ impl Lossy {
                 server.read_to_end(&mut reply).unwrap();
                 if missing.load(Ordering::SeqCst) {
                     flag_missing(&mut reply);
+                }
+                if first.contains("/games?") && advanced_list.load(Ordering::SeqCst) {
+                    let key = br#""latestRevision":2"#;
+                    let pos = reply.windows(key.len()).position(|w| w == key).unwrap();
+                    reply[pos + key.len() - 1] = b'3';
                 }
                 if rollback.load(Ordering::SeqCst) {
                     let key = br#""serverGeneration":""#;
@@ -3186,4 +3194,35 @@ fn alias_path_switched_after_binding_must_not_upload_another_games_progress() {
     assert_eq!(one.engine.api.game(&other).unwrap().latest.unwrap().id, old);
     assert!(matches!(status, Status::Error { .. }));
     assert_eq!(one.read("a"), "private progress");
+}
+
+#[test]
+fn polling_remembers_the_highest_revision_without_advancing_the_base() {
+    for same_revision in [false, true] {
+        let Some((mut one, two, proxy, user)) = lossy_pair() else { return };
+        let base = one.latest();
+        one.write("a", "unsent");
+        proxy.lose("/snapshots");
+        assert!(matches!(one.sync(), Status::Offline { .. }));
+        let pending = one.pending().unwrap();
+        let posts = proxy.posts("/snapshots");
+        two.write("a", "other");
+        assert_eq!(two.sync(), Status::Synced);
+        proxy.advanced_list.store(true, Ordering::SeqCst);
+        one.engine.poll_games().unwrap();
+        assert_eq!(one.engine.store.game(&one.game).unwrap().base_id, Some(base.clone()));
+        assert_ne!(one.engine.status(&one.game), Some(Status::HistoryChanged));
+        one.restart(&user);
+        proxy.advanced_list.store(false, Ordering::SeqCst);
+        if same_revision {
+            two.write("a", "different version at revision 3");
+            assert_eq!(two.sync(), Status::Synced);
+        }
+        one.engine.poll_games().unwrap();
+        assert_eq!(one.engine.status(&one.game), Some(Status::HistoryChanged));
+        assert_eq!(one.engine.sync(&one.game).unwrap(), Status::HistoryChanged);
+        assert_eq!(one.engine.store.game(&one.game).unwrap().base_id, Some(base));
+        assert_eq!(one.pending(), Some(pending));
+        assert_eq!(proxy.posts("/snapshots"), posts);
+    }
 }
