@@ -149,6 +149,13 @@ interface LibraryDao {
   @Insert
   fun saveBackup(backup: Backup)
 
+  // 同一筆交易寫入，整批成功才算登記。
+  @Insert
+  fun saveBackups(backups: List<Backup>)
+
+  @Query("SELECT * FROM Backup ORDER BY gameId, created DESC, id DESC")
+  fun allBackups(): List<Backup>
+
   @Query("SELECT * FROM Backup WHERE gameId = :gameId ORDER BY created DESC, id DESC")
   fun backups(gameId: String): List<Backup>
 
