@@ -475,6 +475,22 @@ class LibraryStorageTest {
   }
 
   @Test
+  fun backgroundNoticesIgnoreReorderingAndOnlyRepeatAfterRecovery() {
+    val notices = mutableListOf<List<String>>()
+    val schedule = BackgroundSync(app, { _, _ -> }, {}, { notices += it }, {})
+    schedule.enable(account, unmetered = false, charging = false)
+    fun finish(vararg items: String) = schedule.finish(account.scope, items.toList(), retrying = false)
+    finish("A：衝突", "B：缺檔")
+    finish("B：缺檔", "A：衝突")
+    finish("A：衝突")
+    assertEquals(1, notices.size)
+    finish("A：衝突", "B：缺檔")
+    assertEquals(listOf("B：缺檔"), notices.last())
+    assertTrue(schedule.state().attention.contains("A：衝突"))
+    schedule.disable()
+  }
+
+  @Test
   fun backgroundSyncStateAndNoticesNeverLeakAcrossLogoutOrAccountSwitch() {
     val accountB = account.copy(userId = "u2")
     val notices = mutableListOf<List<String>>()

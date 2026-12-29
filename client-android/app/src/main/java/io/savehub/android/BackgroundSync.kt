@@ -189,11 +189,13 @@ class BackgroundSync internal constructor(
   // 相同的待處理事項只提醒一次，畫面上仍會持續顯示。若已登出或換帳號則不寫回狀態與通知。
   fun finish(expectedScope: String, attention: List<String>, retrying: Boolean): Boolean = synchronized(lock) {
     if (prefs.getString(SCOPE, null) != expectedScope) return false
-    val text = attention.joinToString("\n")
-    val changed = text != prefs.getString(ATTENTION, null).orEmpty()
+    val previous = prefs.getString(ATTENTION, null).orEmpty().lines().toSet()
+    val items = attention.distinct()
+    val fresh = items.filterNot { it in previous }
+    val text = items.joinToString("\n")
     prefs.edit().putLong(LAST_RUN, System.currentTimeMillis()).putBoolean(RETRYING, retrying)
       .putString(ATTENTION, text).apply()
-    if (attention.isEmpty()) onClearAttention() else if (changed) onAttention(attention)
+    if (attention.isEmpty()) onClearAttention() else if (fresh.isNotEmpty()) onAttention(fresh)
     true
   }
 }
