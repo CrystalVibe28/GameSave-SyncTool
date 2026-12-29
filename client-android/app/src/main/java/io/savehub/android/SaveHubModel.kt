@@ -284,9 +284,9 @@ class SaveHubModel(application: Application) : AndroidViewModel(application) {
     state.withGame(cached(id))
   }.getOrDefault(state)
 
-  fun setBackground(enabled: Boolean, unmetered: Boolean, charging: Boolean) {
+  fun setBackground(enabled: Boolean, unmetered: Boolean, charging: Boolean, backgroundKiB: Int) {
     val account = screen.account ?: return
-    if (enabled) schedule.enable(account, unmetered, charging) else schedule.disable()
+    if (enabled) schedule.enable(account, unmetered, charging, backgroundKiB) else schedule.disable()
     background = schedule.state()
   }
 

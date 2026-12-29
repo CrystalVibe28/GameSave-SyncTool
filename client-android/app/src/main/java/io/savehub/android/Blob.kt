@@ -34,8 +34,11 @@ fun InputStream.digest(hashed: (Int) -> Unit = {}): Blob {
   return Blob(digest.digest().hex(), size)
 }
 
-fun InputStream.copyExactly(output: OutputStream, bytes: Long, copied: (Int) -> Unit = {}) {
-  val buffer = ByteArray(64 * 1024)
+fun InputStream.copyExactly(output: OutputStream, bytes: Long, copied: (Int) -> Unit = {}) =
+  copyExactly(output, bytes, 64 * 1024, copied)
+
+private fun InputStream.copyExactly(output: OutputStream, bytes: Long, blockSize: Int, copied: (Int) -> Unit) {
+  val buffer = ByteArray(blockSize)
   var left = bytes
   while (left > 0) {
     val count = read(buffer, 0, minOf(left, buffer.size.toLong()).toInt())
@@ -94,7 +97,10 @@ internal class Download(
         (if (gzip) GZIPInputStream(raw) else raw).use { input ->
           FileOutputStream(file, append).use { output ->
             if (append) transfer?.advance(offset)
-            input.copyExactly(output, expected) { transfer?.advance(it.toLong()) }
+            input.copyExactly(output, expected, transfer?.blockSize(65536) ?: 65536) {
+              transfer?.consume(it)
+              transfer?.advance(it.toLong())
+            }
             output.fd.sync()
           }
         }

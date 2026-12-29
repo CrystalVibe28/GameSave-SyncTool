@@ -174,7 +174,19 @@ open class Api(private val store: SessionStore) {
         connection.doOutput = true
         connection.setRequestProperty("Content-Type", if (blob) "application/octet-stream" else "application/json")
         connection.setFixedLengthStreamingMode(body.size)
-        connection.outputStream.use { it.write(body) }
+        val active = if (blob) transfer.value else null
+        connection.outputStream.use { output ->
+          if (active == null) output.write(body) else {
+            var offset = 0
+            while (offset < body.size) {
+              active.check()
+              val length = active.blockSize(body.size - offset)
+              active.consume(length)
+              output.write(body, offset, length)
+              offset += length
+            }
+          }
+        }
       }
       val status = connection.responseCode
       val text = when {

@@ -26,9 +26,14 @@ class Transfer(
   private val stopped: () -> Boolean = { false },
   // 匯出不支援續傳，取消後會清除已傳輸的內容。
   val resumable: Boolean = true,
+  backgroundKiB: Int = 0,
   private val onBegin: (Transfer) -> Unit = {}
 ) {
   data class Progress(val done: Long = 0, val total: Long = 0)
+
+  private val rate = BackgroundRate(backgroundKiB)
+  internal fun blockSize(size: Int) = rate.blockSize(size)
+  internal fun consume(bytes: Int) = rate.consume(bytes, ::check)
 
   val progress = MutableStateFlow(Progress())
   @Volatile private var cancelled = false

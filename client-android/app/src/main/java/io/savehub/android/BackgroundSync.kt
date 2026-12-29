@@ -95,7 +95,8 @@ internal fun JSONObject.archived() = !isNull("archivedAt")
 
 data class BackgroundState(
   val enabled: Boolean = false, val unmetered: Boolean = false, val charging: Boolean = false,
-  val lastRun: Instant? = null, val retrying: Boolean = false, val attention: String = "", val enabledAt: Long = 0
+  val lastRun: Instant? = null, val retrying: Boolean = false, val attention: String = "", val enabledAt: Long = 0,
+  val backgroundKiB: Int = 0
 )
 
 // 同一輪退避只重試暫時失敗的遊戲。未重新比對的遊戲保留既有提醒。
@@ -133,6 +134,7 @@ class BackgroundSync internal constructor(
     const val SCOPE = "scope"
     const val UNMETERED = "unmetered"
     const val CHARGING = "charging"
+    const val RATE = "backgroundKiB"
     const val ENABLED_AT = "enabledAt"
     const val LAST_RUN = "lastRun"
     const val FAILED = "failedGames"
@@ -157,11 +159,12 @@ class BackgroundSync internal constructor(
       enabled, prefs.getBoolean(UNMETERED, false), prefs.getBoolean(CHARGING, false),
       prefs.getLong(LAST_RUN, 0).takeIf { it > 0 }?.let(Instant::ofEpochMilli),
       prefs.getBoolean(RETRYING, false), prefs.getString(ATTENTION, null).orEmpty(),
-      prefs.getLong(ENABLED_AT, 0)
+      prefs.getLong(ENABLED_AT, 0), prefs.getInt(RATE, 0)
     )
   }
 
-  fun enable(account: Account, unmetered: Boolean, charging: Boolean) = synchronized(lock) {
+  fun enable(account: Account, unmetered: Boolean, charging: Boolean, backgroundKiB: Int = 0) = synchronized(lock) {
+    require(backgroundKiB >= 0)
     val switched = prefs.getString(SCOPE, null) != account.scope
     val editor = prefs.edit()
     if (switched) {
@@ -169,7 +172,7 @@ class BackgroundSync internal constructor(
       editor.remove(LAST_RUN).remove(RETRYING).remove(ATTENTION).remove(FAILED).remove(ISSUES)
       onClearAttention()
     }
-    editor.putString(SCOPE, account.scope).putBoolean(UNMETERED, unmetered).putBoolean(CHARGING, charging).apply()
+    editor.putInt(RATE, backgroundKiB).putString(SCOPE, account.scope).putBoolean(UNMETERED, unmetered).putBoolean(CHARGING, charging).apply()
     val constraints = Constraints.Builder()
       .setRequiredNetworkType(if (unmetered) NetworkType.UNMETERED else NetworkType.CONNECTED)
       .setRequiresBatteryNotLow(true)
@@ -261,7 +264,8 @@ class BackgroundSyncWorker(context: Context, params: WorkerParameters) : Corouti
   override suspend fun doWork(): Result = coroutineScope {
     var follower: Job? = null
     // 登出、換帳號或關閉設定後，已排入或執行中的作業都視為過期。
-    val transfer = Transfer("背景同步", { isStopped || scope == null || settings.scope != scope }) {
+    val transfer = Transfer("背景同步", { isStopped || scope == null || settings.scope != scope },
+      backgroundKiB = settings.state().backgroundKiB) {
       if (it.progress.value.total > LARGE_TRANSFER && follower == null) {
         enterForeground(it)
         follower = launch { notices.follow(api, it) }
