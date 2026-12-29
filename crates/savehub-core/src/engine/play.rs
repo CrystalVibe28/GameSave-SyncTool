@@ -220,6 +220,10 @@ impl Engine {
 
     pub fn renew_play(&self, id: &str) -> Result<()> {
         let _gate = self.running();
+        // 逐款續期時別等未遊玩遊戲的大量傳輸。取得鎖後仍要重讀，避免遊玩已結束。
+        if self.playing(id)?.is_none() {
+            return Ok(());
+        }
         let game = self.game_lock(id);
         let _guard = lock(&game);
         let Some(mut session) = self.playing(id)? else {

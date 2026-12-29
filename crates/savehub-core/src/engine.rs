@@ -2429,6 +2429,21 @@ mod tests {
     }
 
     #[test]
+    fn renewal_skips_a_busy_game_that_is_not_being_played() {
+        let dir = tempfile::tempdir().unwrap();
+        let engine = offline_engine(dir.path());
+        let busy = engine.game_lock("uploading");
+        let guard = lock(&busy);
+        let (sent, received) = std::sync::mpsc::channel();
+        std::thread::scope(|scope| {
+            scope.spawn(|| sent.send(engine.renew_play("uploading")).unwrap());
+            let result = received.recv_timeout(std::time::Duration::from_secs(2));
+            drop(guard);
+            result.expect("未遊玩的遊戲不應阻擋下一款遊戲續期").unwrap();
+        });
+    }
+
+    #[test]
     fn waiting_game_does_nothing_until_the_user_starts_even_after_restart() {
         let dir = tempfile::tempdir().unwrap();
         let engine = offline_engine(dir.path());
