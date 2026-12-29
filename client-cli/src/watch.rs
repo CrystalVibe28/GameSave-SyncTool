@@ -433,6 +433,21 @@ impl WatchTarget {
             dirs: Rules::new(&[], exclude)?,
         })
     }
+
+    /// 監看事件是否可能改變指紋。目錄事件不看納入規則，因為底下可能有納入的檔案。
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    pub(crate) fn affected_by(&self, path: &Path, is_dir: bool) -> bool {
+        let Ok(rel) = path.strip_prefix(&self.path) else {
+            return false;
+        };
+        match rel.to_str() {
+            Some("") => true,
+            _ if self.kind == Kind::File => false,
+            Some(rel) if is_dir => self.dirs.allows(rel),
+            Some(rel) => self.rules.allows(rel),
+            None => true,
+        }
+    }
 }
 
 /// 遊戲 ID 對應的已綁定目標。
@@ -779,8 +794,15 @@ fn is_logged_out_status(status: &Status) -> bool {
     matches!(status, Status::Error { message } if message == "請重新登入")
 }
 
-/// 將目錄加入即時監看，回傳是否成功。重複加入同一目錄必須無副作用。
-pub(crate) type WatchDir<'a> = &'a dyn Fn(&Path) -> bool;
+/// 即時監看。每輪掃描都重新登記全部目錄，因此改名、刪除與規則變更後的範圍都以最新一輪為準。
+pub(crate) trait DirWatcher {
+    /// 開始新的一輪；`targets` 用來判斷哪些事件與存檔有關。
+    fn begin_scan(&self, targets: Arc<WatchTargets>);
+    /// 登記目錄，回傳是否成功。重複登記同一目錄必須無副作用。
+    fn watch(&self, dir: &Path) -> bool;
+    /// 結束這一輪，並停止監看這一輪沒有登記的目錄。
+    fn finish_scan(&self);
+}
 
 /// 回傳已檢查過的遊戲數。
 pub(crate) fn run_with_sink(
@@ -788,7 +810,7 @@ pub(crate) fn run_with_sink(
     config: WatchConfig,
     sink: &mut dyn WatchEventSink,
     control: &WatchControl,
-    watch_dir: Option<WatchDir<'_>>,
+    watcher: Option<&dyn DirWatcher>,
 ) -> Result<usize, CliError> {
     sink.emit(&WatchEvent::Started {
         data_dir: ctx.paths.root.display().to_string(),
@@ -867,8 +889,11 @@ pub(crate) fn run_with_sink(
 
         // 2. 掃描本機已綁定目標的中繼資料指紋
         // 讀不到綁定時必須失敗，否則會安靜地不監看任何遊戲
-        let paths_by_game = watch_targets(ctx)?;
-        let mut realtime = watch_dir.is_some();
+        let paths_by_game = Arc::new(watch_targets(ctx)?);
+        let mut realtime = watcher.is_some();
+        if let Some(watcher) = watcher {
+            watcher.begin_scan(paths_by_game.clone());
+        }
         for game in &games {
             let named = requests.games.contains(&game.id);
             let watched = should_watch_game(ctx, game, &paths_by_game, config.include_disabled);
@@ -885,10 +910,12 @@ pub(crate) fn run_with_sink(
             }
             let targets = paths_by_game.get(&game.id).map(Vec::as_slice).unwrap_or(&[]);
             let current = fingerprint_game(targets, &mut |dir| {
-                if let Some(watch) = watch_dir {
-                    realtime &= watch(dir);
+                if let Some(watcher) = watcher {
+                    realtime &= watcher.watch(dir);
                 }
             });
+            // 掃描中斷時可能還有目錄沒登記，改用較短的掃描間隔
+            realtime &= current.values().all(Option::is_some);
             match fingerprints.get(&game.id) {
                 None => {
                     fingerprints.insert(game.id.clone(), current);
@@ -907,6 +934,9 @@ pub(crate) fn run_with_sink(
             }
         }
 
+        if let Some(watcher) = watcher {
+            watcher.finish_scan();
+        }
         control.report(online, realtime);
 
         // 3. 檢查每一款到期遊戲並執行安全三方同步
@@ -1677,6 +1707,28 @@ mod tests {
 
     #[test]
     fn excluded_writes_do_not_postpone_a_changed_save() {
+        sync_while_excluded_files_change(&WatchControl::default(), None);
+    }
+
+    /// inotify 有效時備援掃描間隔為 30 秒，因此必須由事件喚醒才能及時同步。
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn inotify_wakes_for_a_changed_save_among_excluded_writes() {
+        let control = Arc::new(WatchControl::default());
+        let inotify = Arc::new(crate::inotify::Inotify::new().unwrap());
+        let (waker, events) = (control.clone(), inotify.clone());
+        thread::spawn(move || {
+            while let Ok(rescan) = events.wait() {
+                if rescan {
+                    waker.local_changed();
+                }
+            }
+        });
+        sync_while_excluded_files_change(&control, Some(&*inotify));
+        assert!(control.health().1, "所有目錄都應由 inotify 涵蓋");
+    }
+
+    fn sync_while_excluded_files_change(control: &WatchControl, watcher: Option<&dyn DirWatcher>) {
         struct Sink<'a> {
             control: &'a WatchControl,
             synced: &'a std::sync::atomic::AtomicUsize,
@@ -1727,9 +1779,8 @@ mod tests {
             debounce: Duration::from_secs(1),
             ..WatchConfig::from_cli(Vec::new(), 1, 1, 60, false, true)
         };
-        let control = WatchControl::default();
         let synced = AtomicUsize::new(0);
-        let mut sink = Sink { control: &control, synced: &synced, changes: 0 };
+        let mut sink = Sink { control, synced: &synced, changes: 0 };
         thread::scope(|scope| {
             scope.spawn(|| {
                 let start = Instant::now();
@@ -1753,7 +1804,7 @@ mod tests {
                 }
                 control.request_stop();
             });
-            run_with_sink(&ctx, config, &mut sink, &control, None).unwrap();
+            run_with_sink(&ctx, config, &mut sink, control, watcher).unwrap();
         });
         assert_eq!(synced.load(Ordering::SeqCst), 2, "排除檔持續寫入時，存檔靜止後仍須同步");
         assert_eq!(sink.changes, 1, "只有存檔算本機變更");

@@ -8,7 +8,7 @@ use std::io::{self, BufRead, BufReader, Read, Write};
 use std::os::fd::AsRawFd;
 use std::os::unix::fs::{FileTypeExt, PermissionsExt};
 use std::os::unix::net::{UnixListener, UnixStream};
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant};
@@ -75,16 +75,20 @@ pub fn run(global: GlobalOptions, mut config: WatchConfig) -> Result<(), CliErro
         let control = control.clone();
         thread::spawn(move || {
             loop {
-                if let Err(e) = inotify.wait() {
-                    eprintln!("savehubd：inotify 讀取失敗，只保留定期掃描：{e}");
-                    return;
+                match inotify.wait() {
+                    Ok(true) => control.local_changed(),
+                    Ok(false) => {}
+                    Err(e) => {
+                        eprintln!("savehubd：inotify 讀取失敗，只保留定期掃描：{e}");
+                        // 立即重新掃描，並改用較短的掃描間隔
+                        control.local_changed();
+                        return;
+                    }
                 }
-                control.local_changed();
                 thread::sleep(WAKE_GAP);
             }
         });
     }
-    let watch_dir = |dir: &Path| inotify.as_ref().is_some_and(|i| i.watch(dir));
 
     let mut sink = TerminalSink { json: ctx.global.json };
     let realtime = watch::start_realtime(ctx.engine.clone(), control.clone(), config.once);
@@ -94,7 +98,7 @@ pub fn run(global: GlobalOptions, mut config: WatchConfig) -> Result<(), CliErro
         config,
         &mut sink,
         &control,
-        inotify.is_some().then_some(&watch_dir as watch::WatchDir),
+        inotify.as_deref().map(|i| i as &dyn watch::DirWatcher),
     );
     watch::stop_play_renewal(renewal);
     watch::stop_realtime(realtime);
@@ -389,6 +393,8 @@ fn describe(status: &Value) -> String {
 
 #[cfg(test)]
 mod tests {
+    use std::path::Path;
+
     use super::*;
     use crate::credentials::TokenBackend;
 
