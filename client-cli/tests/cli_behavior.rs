@@ -26,6 +26,7 @@ fn covers_all_planned_cli_commands_and_help_topics() {
         Some("password"),
         Some("device"),
         Some("storage"),
+        Some("options"),
         Some("game"),
         Some("play"),
         Some("target"),

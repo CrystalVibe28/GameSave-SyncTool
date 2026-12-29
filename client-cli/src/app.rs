@@ -216,6 +216,10 @@ pub fn execute(inv: Invocation) -> Result<(), CliError> {
             let ctx = AppContext::open(inv.global, None)?;
             cmd_storage(&ctx)
         }
+        Command::Options { background_kib } => {
+            let ctx = AppContext::open(inv.global, None)?;
+            cmd_options(&ctx, background_kib)
+        }
         Command::Game(sub) => {
             let ctx = AppContext::open(inv.global, None)?;
             cmd_game(&ctx, sub)
@@ -739,6 +743,24 @@ fn cmd_storage(ctx: &AppContext) -> Result<(), CliError> {
     if info.status != "unavailable" {
         println!("  NAS 剩餘空間：{}", ui::format_bytes(info.free_bytes));
         println!("  NAS 總空間：{}", ui::format_bytes(info.total_bytes));
+    }
+    Ok(())
+}
+
+fn cmd_options(ctx: &AppContext, background_kib: Option<u32>) -> Result<(), CliError> {
+    let store = &ctx.engine.store;
+    if let Some(limit) = background_kib {
+        store.set_setting("background_kib", &limit.to_string())?;
+    }
+    let limit: u32 = store.setting("background_kib")?.and_then(|v| v.parse().ok()).unwrap_or(0);
+    if ctx.global.json {
+        return ui::print_json(&json!({ "backgroundKib": limit }));
+    }
+    println!("這台裝置的設定：");
+    if limit == 0 {
+        println!("  background_kib：不限速");
+    } else {
+        println!("  background_kib：背景同步上傳與下載合計最多 {limit} KiB/s");
     }
     Ok(())
 }
@@ -3704,6 +3726,22 @@ mod tests {
             ..Default::default()
         };
         AppContext::open(global, Some(TokenBackend::File)).unwrap()
+    }
+
+    #[test]
+    fn background_limit_is_saved_without_login_and_kept_when_only_viewed() {
+        let dir = tempfile::tempdir().unwrap();
+        offline_context(dir.path()).engine.store.set_setting("token_store", "file").unwrap();
+        let data = dir.path().join("data");
+        let run = |args: &[&str]| {
+            let args = ["--json", "--data-dir", data.to_str().unwrap(), "options"].into_iter().chain(args.iter().copied());
+            execute(crate::cli::parse_args(args).unwrap()).unwrap();
+            offline_context(dir.path()).engine.store.setting("background_kib").unwrap()
+        };
+        assert_eq!(run(&[]), None, "只檢視時不寫入設定");
+        assert_eq!(run(&["--background-kib", "512"]).as_deref(), Some("512"));
+        assert_eq!(run(&[]).as_deref(), Some("512"));
+        assert_eq!(run(&["--background-kib", "0"]).as_deref(), Some("0"));
     }
 
     #[test]

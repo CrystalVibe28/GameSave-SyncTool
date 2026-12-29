@@ -169,6 +169,11 @@ pub enum Command {
     Password,
     Device(DeviceCommand),
     Storage,
+    /// 這台裝置的設定；全部省略時只檢視。
+    Options {
+        /// 背景同步上傳與下載合計的限速（KiB/s），0 為不限。
+        background_kib: Option<u32>,
+    },
     Game(GameCommand),
     Target(TargetCommand),
     Sync {
@@ -504,6 +509,7 @@ where
             expect_no_args("storage", sub)?;
             Command::Storage
         }
+        "options" => parse_options(sub)?,
         "game" | "games" => Command::Game(parse_game(sub)?),
         "target" | "targets" => Command::Target(parse_target(sub)?),
         "sync" => parse_sync(sub)?,
@@ -692,6 +698,29 @@ fn parse_status(args: &[String]) -> Result<Command, CliError> {
         });
     }
     Err(CliError::usage("用法：savehub status [<遊戲 ID 或名稱>]"))
+}
+
+fn parse_options(args: &[String]) -> Result<Command, CliError> {
+    let mut background_kib = None;
+    let mut i = 0;
+    while i < args.len() {
+        let (flag, inline) = split_flag(&args[i]);
+        match flag {
+            "--background-kib" => {
+                let raw = take_val(args, &mut i, "--background-kib", inline)?;
+                background_kib = Some(raw.parse::<u32>().map_err(|_| {
+                    CliError::usage(format!("--background-kib 必須為 0 到 {} 的整數（KiB/s，0 為不限）", u32::MAX))
+                })?);
+            }
+            other => {
+                return Err(CliError::usage(format!(
+                    "`savehub options` 不認識參數「{other}」。用法：savehub options [--background-kib <KiB/s>]"
+                )));
+            }
+        }
+        i += 1;
+    }
+    Ok(Command::Options { background_kib })
 }
 
 fn parse_device(args: &[String]) -> Result<DeviceCommand, CliError> {
@@ -2307,6 +2336,7 @@ pub fn help_text(topic: Option<&str>) -> &'static str {
         Some("password") => HELP_PASSWORD,
         Some("device") | Some("device list") | Some("device revoke") => HELP_DEVICE,
         Some("storage") => HELP_STORAGE,
+        Some("options") => HELP_OPTIONS,
         Some("game")
         | Some("game add")
         | Some("game list")
@@ -2381,6 +2411,7 @@ SaveHub Linux CLI — 個人自架遊戲存檔同步管理工具
   password              修改帳號密碼（其他裝置會立即登出）
   device list|revoke    列出或撤銷已登入裝置
   storage               檢視伺服器儲存空間狀態
+  options               檢視或設定這台裝置的背景同步限速
 
 遊戲與同步目標：
   game add|list|rename|archive|unarchive|fix|unfix|delete|restore|options|retention
@@ -2469,6 +2500,18 @@ const HELP_STORAGE: &str = "\
   顯示伺服器端 NAS 儲存空間使用量、剩餘空間與健康狀態（ok / low_space / unavailable），
   以及目前帳號的儲存配額。配額只能由 NAS 管理員在本機調整；用量包含寬限期內的版本，
   因此刪除遊戲或降低保留版數後，要等寬限期結束才會釋放。";
+
+const HELP_OPTIONS: &str = "\
+用法：
+  savehub options [--background-kib <KiB/s>]
+
+選項：
+  --background-kib <KiB/s>  背景同步上傳與下載合計的限速（0 到 4294967295，預設 0 為不限）
+
+說明：
+  檢視或變更這台裝置的設定，不影響其他裝置；不帶選項時只檢視。不需要登入或連線。
+  限速適用於 watch 與 savehubd 的自動同步。sync、upload、pull、`watch --once` 與
+  `daemon sync` 等手動操作不受限。savehubd 執行期間須先停止它才能變更。";
 
 const HELP_GAME: &str = "\
 用法：
@@ -2980,6 +3023,25 @@ mod tests {
                 confirm: false
             }
         );
+    }
+
+    #[test]
+    fn options_accepts_only_a_u32_background_limit() {
+        for ok in [
+            &["options"][..],
+            &["options", "--background-kib", "0"],
+            &["options", "--background-kib=4294967295"],
+        ] {
+            assert!(parse(ok).is_ok(), "{ok:?}");
+        }
+        for bad in ["-1", "4294967296", "1.5", "1M", ""] {
+            let err = parse(&["options", "--background-kib", bad]).unwrap_err();
+            assert_eq!(err.code, exit_code::USAGE);
+            assert!(err.message.contains("--background-kib"), "{bad:?}：{err}");
+        }
+        assert!(parse(&["options", "g1"]).is_err());
+        assert!(help_text(Some("options")).contains("--background-kib"));
+        assert!(help_text(None).contains("options"));
     }
 
     #[test]

@@ -37,6 +37,7 @@ savehub password
 savehub device list
 savehub device revoke <DEVICE_ID>
 savehub storage                             # NAS 空間與帳號配額
+savehub options [--background-kib 512]      # 這台裝置的背景同步限速（KiB/s，0 為不限）
 savehub logout
 
 # 遊戲與同步目標
@@ -137,6 +138,14 @@ SQLite 的 WAL 模式會記在資料庫檔頭。正常關閉後 `-wal`／`-shm` 
 
 寫檔時絕不覆寫既有檔案，拒絕目的地或任一祖先為符號連結，也不寫進資料目錄、`client.db` 與其 WAL／SHM、鎖定檔、token 檔或已綁定的存檔位置。單檔目標只阻擋同一個檔案；備份的 `dir` 一律視為目錄。換帳號後只剩備份的遊戲仍列入報告。若無法讀取資料庫而掌握不了綁定位置，會拒絕寫入。先寫入同目錄暫存檔並以不覆寫方式完成；檔案系統若不支援安全的不覆寫操作則明確失敗。失敗不留下半成品；新檔權限為 `0600`。`--json` 時預覽與寫入結果都包在 `written` 與 `diagnostics`；指定 `--output` 但未 `--confirm` 時仍只輸出一份含 `exitCode` 的 JSON。檢查與寫入之間仍可能有競態；無法取得一致唯讀內容時會拒絕，不會改用較寬鬆的開啟方式。
 
+## 背景同步限速
+
+`savehub options --background-kib <KiB/s>` 限制這台裝置背景同步的速度，上傳與下載合計。預設為 `0`（不限），不帶選項時只檢視。設定只存在本機資料目錄，不影響其他裝置，也不需要登入或連線。
+
+- 受限：`watch` 與 `savehubd` 的自動同步。
+- 不受限：`sync`、`upload`、`pull`、還原、匯出、`watch --once` 與 `savehub daemon sync`。
+- `savehubd` 或 `watch` 執行期間會占用資料目錄，須先停止才能變更。
+
 ## JSON 輸出
 
 加上 `--json` 後，結果與錯誤都寫到 stdout，`exitCode` 與程序退出碼相同。
@@ -146,6 +155,7 @@ SQLite 的 WAL 模式會記在資料庫檔頭。正常關閉後 `-wal`／`-shm` 
 - `sync`、`upload`、`pull` 未指定遊戲時，封存的遊戲以 `archived: true` 與 `exitCode: 0` 列出；明確指定時為錯誤與退出碼 `3`。
 - `game archive`／`game unarchive` 輸出遊戲欄位，另有 `status`：接著同步的結果，沒有同步時為 `null`。解封已生效但後續同步需要處理時，同時有 `error` 與 `exitCode`，並以 `archivedAt: null` 表示已解封。
 - `status` 的每款遊戲另有 `fixed` 與 `playing`（沒有遊玩時為 `null`）。`play start` 輸出 `playing`、`localOnly` 與比對結果 `preview`；`game unfix` 的 `preview` 是改用伺服器版本時的變動，無法比較時為 `null` 並附上 `previewError`。
+- `options` 輸出 `backgroundKib`，`0` 為不限。
 - `restore` 的 `restored: true` 表示本機已換掉。若同時有 `error`，代表還原後的同步離線、失敗或需要處理。沒有執行還原時只有 `error` 與 `exitCode`。整版還原的 JSON 另有 `uncoveredTargetKeys`；預覽沒有可套用目標時以錯誤結束，不會回報 `restored: true`。
 - `publish`、`conflict resolve` 與 `restore --publish` 的 `published`／`resolved`：`true` 表示伺服器上的操作已生效，後續同步的問題另見 `status`、`error` 與 `exitCode`；`null` 表示結果不明，例如送出後斷線，或先前一次發布結果不明、封存期間再次發布被拒；`false` 表示確定沒有執行（取消、或伺服器明確拒絕）。`publish` 會先確認 snapshot 屬於指定遊戲。本機已還原但發布結果不明時，會是 `restored: true`、`published: null`。
 - `watch` 與 `savehubd` 每行輸出一個事件，最後一行一定是 `finished`，包含 `exitCode`、`error`、`cancelled`（收到結束訊號或 `savehub daemon stop`）與 `checkedGames`。`watch --once` 被中斷而沒有做完時，若取消前已有衝突、離線或登入失效等錯誤，會保留該錯誤與退出碼；否則退出碼為 `1`。同步途中登入失效時退出碼為 `5`。
