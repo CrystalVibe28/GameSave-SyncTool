@@ -412,7 +412,29 @@ fn alert_archived(last_alerts: &mut HashMap<String, String>, sink: &mut dyn Watc
 }
 
 /// 單一目標的輕量檔案中繼資料指紋（不讀檔、不計算 SHA-256，降低閒置 I/O）。
-pub type TargetFingerprint = BTreeMap<String, (u64, Option<SystemTime>)>;
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FileFingerprint {
+    size: u64,
+    modified: Option<SystemTime>,
+    // 遊戲可能在寫入後恢復原修改時間，或以同大小檔案原子取代。
+    #[cfg(target_os = "linux")]
+    change: (u64, u64, i64, i64),
+}
+
+impl From<&fs::Metadata> for FileFingerprint {
+    fn from(meta: &fs::Metadata) -> Self {
+        #[cfg(target_os = "linux")]
+        use std::os::unix::fs::MetadataExt;
+        Self {
+            size: meta.len(),
+            modified: meta.modified().ok(),
+            #[cfg(target_os = "linux")]
+            change: (meta.dev(), meta.ino(), meta.ctime(), meta.ctime_nsec()),
+        }
+    }
+}
+
+pub type TargetFingerprint = BTreeMap<String, FileFingerprint>;
 pub type GameFingerprint = BTreeMap<PathBuf, Option<TargetFingerprint>>;
 
 /// 本機已綁定的目標；納入範圍與核心 `scanner` 相同。
@@ -474,7 +496,7 @@ fn fingerprint_target_with(target: &WatchTarget, on_dir: &mut dyn FnMut(&Path)) 
                 if !meta.is_file() {
                     return None;
                 }
-                out.insert(".".into(), (meta.len(), meta.modified().ok()));
+                out.insert(".".into(), FileFingerprint::from(&meta));
                 Some(out)
             }
             Err(e) if e.kind() == io::ErrorKind::NotFound => {
@@ -522,7 +544,7 @@ fn walk_fingerprint(
             }
         } else if ft.is_file() && target.rules.allows(&rel) {
             let meta = entry.metadata()?;
-            out.insert(rel, (meta.len(), meta.modified().ok()));
+            out.insert(rel, FileFingerprint::from(&meta));
         }
     }
     Ok(())
@@ -1282,6 +1304,26 @@ mod tests {
         }
     }
 
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn fingerprint_detects_rewrites_even_when_size_and_mtime_are_preserved() {
+        let dir = tempfile::tempdir().unwrap();
+        let slot = dir.path().join("slot.sav");
+        fs::write(&slot, "v1").unwrap();
+        let stamp = fs::metadata(&slot).unwrap().modified().unwrap();
+        let prints = || (
+            fingerprint_target(&slot, Kind::File).unwrap(),
+            fingerprint_target(dir.path(), Kind::Directory).unwrap(),
+        );
+        let before = prints();
+        thread::sleep(Duration::from_millis(20));
+        fs::write(&slot, "v2").unwrap();
+        fs::File::options().write(true).open(&slot).unwrap().set_modified(stamp).unwrap();
+        let after = prints();
+        assert_ne!(before.0, after.0, "單檔目標");
+        assert_ne!(before.1, after.1, "目錄目標");
+    }
+
     #[test]
     fn fingerprint_missing_directory_returns_none_but_missing_file_returns_empty() {
         let dir = tempfile::tempdir().unwrap();
@@ -1630,10 +1672,12 @@ mod tests {
 
     #[test]
     fn only_watched_games_are_rechecked_after_changing_during_sync() {
+        let file = tempfile::tempfile().unwrap();
+        let entry = FileFingerprint::from(&file.metadata().unwrap());
         let before = GameFingerprint::from([(PathBuf::from("/saves/g1"), Some(TargetFingerprint::new()))]);
         let after = GameFingerprint::from([(
             PathBuf::from("/saves/g1"),
-            Some(TargetFingerprint::from([("slot.sav".into(), (4, None))])),
+            Some(TargetFingerprint::from([("slot.sav".into(), entry)])),
         )]);
         assert!(needs_recheck(true, Some(&before), &after));
         assert!(!needs_recheck(true, Some(&after), &after));
