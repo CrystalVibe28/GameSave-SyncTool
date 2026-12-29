@@ -330,8 +330,23 @@ pub(crate) fn set_pinned(targets: &[BackupTarget], pinned: bool) -> Result<()> {
 
 /// 超過保留份數且可以自動刪除的備份。釘選、替換尚未復原，或無法證明內容另有可復原副本的都不列入。
 pub fn expired(store: &Store, api: &Api, game_id: &str) -> Result<Vec<Backup>> {
+    let mut out = Vec::new();
+    visit_expired(store, Some(api), game_id, |backup| out.push(backup))?;
+    Ok(out)
+}
+
+// 核對後立刻處理這一份，避免排隊等待其他備份的網路驗證時，唯一的完整副本已經離線。
+pub(crate) fn prune(store: &Store, api: Option<&Api>, game_id: &str) -> Result<()> {
+    visit_expired(store, api, game_id, |backup| {
+        let _ = delete(store, &backup);
+    })
+}
+
+// 遊玩、固定或稍後決定期間不提供 API，只用已驗證的本機副本。
+fn visit_expired(store: &Store, api: Option<&Api>, game_id: &str, visit: impl FnMut(Backup)) -> Result<()> {
     let mut verified = HashSet::new();
     expired_with(store, game_id, &mut |id| {
+        let api = api?;
         let snapshot = api.snapshot(id).ok()?;
         let kept = snapshot.game_id == game_id
             && snapshot.summary.status == "completed"
@@ -350,38 +365,37 @@ pub fn expired(store: &Store, api: &Api, game_id: &str) -> Result<Vec<Backup>> {
             }
         }
         Some(files)
-    })
+    }, visit)
 }
 
-/// 遊玩、固定或稍後決定期間只使用已驗證的本機副本，不讀取 NAS 快照或 blob。
-pub(crate) fn expired_local(store: &Store, game_id: &str) -> Result<Vec<Backup>> {
-    expired_with(store, game_id, &mut |_| None)
-}
-
-fn expired_with(store: &Store, game_id: &str, on_server: &mut dyn FnMut(&str) -> Option<Files>) -> Result<Vec<Backup>> {
+fn expired_with(
+    store: &Store,
+    game_id: &str,
+    on_server: &mut dyn FnMut(&str) -> Option<Files>,
+    mut visit: impl FnMut(Backup),
+) -> Result<()> {
     let game = store.game(game_id)?;
     if game.journal.is_some() || ready(store).is_err() {
-        return Ok(vec![]);
+        return Ok(());
     }
     let mut recent = 0;
     let mut kept: Vec<Backup> = Vec::new();
-    let mut out = Vec::new();
     for backup in store.backups(game_id)? {
         recent += u32::from(!backup.pinned);
         let proven = !backup.pinned
             && recent > game.backup_keep
-            && matches_index(game_id, &backup)
             && (snapshot_of(&backup)
                 .and_then(|id| on_server(&id))
                 .is_some_and(|files| same_contents(&files, &backup))
-                || kept.iter().any(|k| same_contents(&files(k), &backup) && matches_index(game_id, k)));
+                || kept.iter().any(|k| same_contents(&files(k), &backup) && matches_index(game_id, k)))
+            && matches_index(game_id, &backup);
         if proven {
-            out.push(backup);
+            visit(backup);
         } else {
             kept.push(backup);
         }
     }
-    Ok(out)
+    Ok(())
 }
 
 fn files(backup: &Backup) -> Files {
@@ -653,6 +667,12 @@ mod tests {
     }
 
     /// `save/slot` 為 `1`，遠端為空；這款遊戲只保留最近 1 份備份。
+    fn expired_local(store: &Store, game_id: &str) -> Result<Vec<Backup>> {
+        let mut out = Vec::new();
+        visit_expired(store, None, game_id, |backup| out.push(backup))?;
+        Ok(out)
+    }
+
     fn case() -> Case {
         let dir = tempfile::tempdir().unwrap();
         let save = dir.path().join("save");
@@ -723,8 +743,9 @@ mod tests {
         }
 
         fn expired(&self, server: &dyn Fn(&str) -> Option<Files>) -> Vec<String> {
-            let found = expired_with(&self.store, "g", &mut |id| server(id)).unwrap();
-            found.into_iter().map(|b| b.id).collect()
+            let mut found = Vec::new();
+            expired_with(&self.store, "g", &mut |id| server(id), |b| found.push(b.id)).unwrap();
+            found
         }
 
         fn go_offline(&self, rel: &str) {
@@ -875,6 +896,23 @@ mod tests {
         delete(&c.store, &stale).unwrap();
         assert!(!c.ids().contains(&old.id));
         assert!(c.store.pin_backup(&old.id, true).is_err());
+    }
+
+    #[test]
+    fn rotation_rechecks_the_candidate_after_waiting_for_the_nas() {
+        let mut c = case();
+        c.use_root("backups");
+        let base = c.change.local.clone();
+        c.store.finish("g", &[("id".into(), base)], Some("s1"), None).unwrap();
+        let old = c.backup();
+        c.write("new");
+        c.backup();
+        let expired = c.expired(&|_| {
+            fs::write(old.targets[0].dir.join("slot"), "2").unwrap();
+            Some(files(&old))
+        });
+        assert_eq!(text(&old), "2");
+        assert!(expired.is_empty());
     }
 
     #[test]

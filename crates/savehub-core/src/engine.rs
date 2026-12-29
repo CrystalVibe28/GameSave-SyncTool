@@ -1431,10 +1431,7 @@ impl Engine {
     }
 
     fn prune(&self, game_id: &str) -> Result<()> {
-        for backup in backup_location::expired(&self.store, &self.api, game_id)? {
-            let _ = backup_location::delete(&self.store, &backup);
-        }
-        Ok(())
+        backup_location::prune(&self.store, Some(&self.api), game_id)
     }
 
     /// 呼叫端必須已確認清空。其餘的空目標一律帶 `confirmEmpty`：遠端在 base 之後新增的檔案
