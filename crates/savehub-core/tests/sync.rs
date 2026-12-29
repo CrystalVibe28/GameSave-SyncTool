@@ -2802,3 +2802,26 @@ fn play_backup_retention_does_not_fetch_or_rely_on_the_nas() {
     assert!(backups.iter().any(|b| b.id == first.id), "遊玩中只依本機副本輪替，不應連 NAS 下載驗證");
     assert_eq!(one.read("a"), "during play");
 }
+
+/// 走真正的 API 與 blob 串流，測試裝置只略過存檔穩定性等待。
+#[test]
+fn background_limit_paces_upload_and_staging_without_replacing_the_save() {
+    let Some((one, two)) = pair() else { return };
+    for device in [&one, &two] {
+        device.engine.store.set_setting("background_kib", "128").unwrap();
+    }
+    let payload = Uuid::new_v4().simple().to_string().repeat(8192);
+    one.write("a", &payload);
+    let start = std::time::Instant::now();
+    assert_eq!(one.engine.sync_background(&one.game).unwrap(), Status::Synced);
+    let upload = start.elapsed();
+    let start = std::time::Instant::now();
+    assert!(matches!(two.engine.sync_background(&two.game).unwrap(), Status::Staged { .. }));
+    let download = start.elapsed();
+    eprintln!("256 KiB at 128 KiB/s: upload {upload:?}, staging {download:?}");
+    assert!(upload >= Duration::from_secs(2));
+    assert!(download >= Duration::from_secs(2));
+    assert_eq!(two.read("a"), "1");
+    let staged = two.path(".savehub/staging/target-save").join(hash_bytes(payload.as_bytes()));
+    assert_eq!(fs::read_to_string(staged).unwrap(), payload);
+}
