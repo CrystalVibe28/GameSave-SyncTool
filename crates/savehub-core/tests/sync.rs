@@ -2763,3 +2763,26 @@ fn library_activity_counts_manual_play_only_and_keeps_last_success_after_restart
     one.engine.end_play(&one.game).unwrap();
     assert_eq!(time(&one, "last-played"), Some(session.started_at.to_string()));
 }
+
+#[test]
+fn resolving_a_conflict_does_not_resume_deferred_downloads_before_confirmation() {
+    let Some((one, two)) = pair() else { return };
+    one.write("a", "from one");
+    two.write("a", "from two");
+    assert_eq!(one.sync(), Status::Synced);
+    let Status::Conflict { conflict_id } = two.sync() else { panic!("應為衝突") };
+    let id = one.latest();
+    let base = two.engine.store.game(&two.game).unwrap().base_id;
+    two.engine.set_deferred(&two.game, true).unwrap();
+    one.engine.set_deferred(&one.game, true).unwrap();
+    two.engine.resolve(&two.game, &conflict_id, false, &id).unwrap();
+    assert!(two.engine.deferred(&two.game).unwrap());
+    assert_eq!(two.engine.sync(&two.game).unwrap(), Status::Held);
+    assert_eq!(two.read("a"), "from two");
+    assert_eq!(two.engine.store.game(&two.game).unwrap().base_id, base);
+    let preview = two.engine.preview(&two.game, &Source::Snapshot { id: id.clone() }).unwrap();
+    two.engine.choose(&two.game, &["save".into()], true, &id, &preview.token).unwrap();
+    assert_eq!(two.read("a"), "from one");
+    assert!(!two.engine.deferred(&two.game).unwrap());
+    assert!(one.engine.deferred(&one.game).unwrap());
+}

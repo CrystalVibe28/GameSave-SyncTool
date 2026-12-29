@@ -429,6 +429,7 @@ enum RunMode {
     Sync,
     Repair,
     Choose,
+    Resolve,
 }
 
 impl Engine {
@@ -558,7 +559,7 @@ impl Engine {
             return Ok(Status::Playing { local_only: session.revision.is_none() });
         }
         let deferred = self.deferred(game_id)?;
-        if self.fixed(game_id)? || (deferred && mode != RunMode::Choose) {
+        if self.fixed(game_id)? || (deferred && matches!(mode, RunMode::Sync | RunMode::Repair)) {
             self.backup_progress(game_id)?;
             return Ok(Status::Held);
         }
@@ -577,7 +578,12 @@ impl Engine {
                     self.set_status(game_id, status.unwrap_or(Status::Error { message: e.to_string() }));
                     return Err(e);
                 }
-                if deferred {
+                if deferred && mode == RunMode::Resolve && self.deferred(game_id)? {
+                    // 解決伺服器上的衝突不代表已確認套用到這台裝置。
+                    self.set_status(game_id, Status::Held);
+                    return Ok(Status::Held);
+                }
+                if deferred && mode == RunMode::Choose {
                     self.store.set_setting(&format!("deferred:{game_id}"), "false")?;
                 }
                 self.sync_locked(game_id, confirm_empty, force_repair)
@@ -1949,10 +1955,19 @@ impl Engine {
 
     pub fn resolve(&self, game_id: &str, conflict_id: &str, keep_local: bool, expected_latest: &str) -> Result<Status> {
         let resolution = if keep_local { "keep_local" } else { "keep_remote" };
-        self.act_with_mode(game_id, RunMode::Choose, || {
+        self.act_with_mode(game_id, RunMode::Resolve, || {
             self.checked_game(game_id)?;
-            owned(game_id, self.api.conflict(conflict_id)?.local_snapshot)?;
-            self.api.resolve(conflict_id, resolution, expected_latest)
+            let submitted = owned(game_id, self.api.conflict(conflict_id)?.local_snapshot)?;
+            let mine = submitted.summary.device_id == self.device_id()?;
+            self.api.resolve(conflict_id, resolution, expected_latest)?;
+            if mine && self.deferred(game_id)? {
+                if keep_local {
+                    self.store.set_setting(&format!("deferred:{game_id}"), "false")?;
+                } else {
+                    self.store.set_conflict(game_id, None)?;
+                }
+            }
+            Ok(())
         })
     }
 
