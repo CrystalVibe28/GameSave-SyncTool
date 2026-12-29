@@ -36,14 +36,14 @@ class RevokedDeviceTest {
   private fun <T> now(account: Account = current, api: Api = server, work: (Library, RevokedDevices) -> T): T =
     onLibrary(app, account, api) { work(it, RevokedDevices(app, it, api)) }
 
-  private fun seedOld(pending: Boolean = false): List<Backup> = onLibrary(app, old) { library ->
+  private fun seedOld(pending: Boolean = false, original: String = "before"): List<Backup> = onLibrary(app, old) { library ->
     library.setRoot("content://root")
     library.dao.saveGames(listOf(OFFLINE_GAME))
     library.dao.saveTargets(listOf(Target("t1", "g1", "save", true, "[]", "[]", "SAF/save")))
     library.dao.bind(Binding("t1", "content://root", "save", "doc", "SAF/save"))
     library.dao.saveUpload(UploadState("g1", base = "v1", operation = "op"))
     if (pending) {
-      val job = seedBackup(library, mapOf("a.sav" to "before"), register = false)
+      val job = seedBackup(library, mapOf("a.sav" to original), register = false)
       File(library.gameDirectory("g1"), "stage").mkdirs()
       File(library.gameDirectory("g1"), "stage/${"after".sha256()}").writeText("after")
       library.dao.begin(RestoreJob(gameId = "g1", backupId = job.id, root = "content://root", digest = job.digest, started = 1, writing = 1))
@@ -162,6 +162,37 @@ class RevokedDeviceTest {
       assertTrue(revoked.find().isEmpty())
     }
     onLibrary(app, old) { assertEquals(null, it.dao.pending()) }
+  }
+
+  @Test
+  fun missingEmptyFileKeepsOldRecoveryBlockedButOtherBackupsCanBeClaimedAndExported() {
+    val rows = seedOld(pending = true, original = "")
+    val job = onLibrary(app, old) { library ->
+      checkNotNull(library.dao.pending()).also {
+        check(File(backupDirectory(library, "g1", it.backupId), "".sha256()).delete())
+      }
+    }
+    now { library, revoked ->
+      assertEquals(ClaimResult(2, 1, false), revoked.claim(revoked.find().single()))
+      assertEquals(null, library.dao.pending())
+      assertThrows(IllegalStateException::class.java) { library.requireWritable("g1") }
+      library.requireWritable("g2")
+      assertEquals(rows.toSet(), library.dao.allBackups().toSet())
+      val offline = OfflineBackups(library)
+      offline.export(offline.load(rows), java.io.ByteArrayOutputStream())
+    }
+    onLibrary(app, old) { assertEquals(job, it.dao.pending()) }
+  }
+
+  @Test
+  fun intactEmptyFileIsMovedWithTheRecovery() {
+    seedOld(pending = true, original = "")
+    now { library, revoked ->
+      assertEquals(ClaimResult(2, 0, true), revoked.claim(revoked.find().single()))
+      val job = checkNotNull(library.dao.pending())
+      val file = File(backupDirectory(library, "g1", job.backupId), "".sha256())
+      assertTrue(Blob("".sha256(), 0).matches(file))
+    }
   }
 
   @Test

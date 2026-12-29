@@ -157,7 +157,8 @@ class RevokedDevices(
       check(diskBytes(blobs) < space(context.noBackupFilesDir)) { "手機空間不足，請釋出空間後再繼續找回" }
       for (blob in blobs) {
         val file = File(from, blob.hash)
-        if (file.length() != blob.size) throw DamagedBackup("備份缺少檔案")
+        // 遺失的檔案也會回報長度 0，不能當成有效的空存檔。
+        if (!file.isFile || file.length() != blob.size) throw DamagedBackup("備份缺少檔案")
         file.inputStream().use { input ->
           File(temp, blob.hash).outputStream().use {
             input.copyVerified(it, blob, transfer)
