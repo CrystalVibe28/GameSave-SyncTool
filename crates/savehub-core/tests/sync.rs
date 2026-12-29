@@ -3131,3 +3131,36 @@ fn protected_path_survives_remote_deletion_while_waiting_for_recovery_choice() {
     assert_eq!(one.engine.store.paths(&one.game).unwrap().len(), 1);
     assert!(one.engine.store.game(&one.game).unwrap().journal.is_some());
 }
+
+#[cfg(unix)]
+#[test]
+fn alias_path_cannot_be_bound_to_a_second_game() {
+    let Some((one, _)) = pair() else { return };
+    let other = one.engine.api.create_game("other").unwrap().id;
+    let alias = one.dir.path().join("alias");
+    std::os::unix::fs::symlink(one.dir.path(), &alias).unwrap();
+    let save = alias.join("save");
+    for (kind, path) in [(Kind::Directory, save.clone()), (Kind::File, save.join("missing"))] {
+        assert!(one.engine.add_target(&other, "second", kind, path.to_str().unwrap()).is_err());
+    }
+    assert!(one.engine.api.targets(&other).unwrap().is_empty());
+}
+
+#[cfg(unix)]
+#[test]
+fn alias_path_from_an_older_binding_must_not_be_restored_during_play() {
+    let Some((one, _)) = pair() else { return };
+    let alias = one.dir.path().join("alias");
+    std::os::unix::fs::symlink(one.dir.path(), &alias).unwrap();
+    let preview = one.engine.preview_play(&one.game).unwrap();
+    one.engine.start_play(&one.game, &preview.token, false).unwrap();
+    let path = alias.join("save");
+    let target = json!({
+        "id": "target", "key": "save", "kind": "directory", "includePatterns": [], "excludePatterns": [],
+    });
+    one.engine.store.set_path("other", "target", path.to_str().unwrap(), &target.to_string()).unwrap();
+    crash_after_swap(&one.engine.store, "other", &path, &[("a", "playing")]);
+    assert!(one.engine.recover_confirmed("other").is_err());
+    assert_eq!(one.read("a"), "playing");
+    assert!(one.engine.store.game("other").unwrap().journal.is_some());
+}

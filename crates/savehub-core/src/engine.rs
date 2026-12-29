@@ -339,6 +339,13 @@ fn located(path: &Path) -> PathBuf {
     PathBuf::from(fold(&real.unwrap_or(path).to_string_lossy()))
 }
 
+// 保留原路徑的巢狀檢查，也要攔截透過父目錄連結或 .. 指向同一存檔的位置。
+fn paths_overlap(a: &Path, b: &Path) -> bool {
+    let nested = |a: PathBuf, b: PathBuf| a.starts_with(&b) || b.starts_with(&a);
+    let folded = |p: &Path| PathBuf::from(fold(&p.to_string_lossy()));
+    nested(folded(a), folded(b)) || nested(located(a), located(b))
+}
+
 /// 版本 ID 由呼叫端指定，寫入本機或伺服器前必須先確認它屬於這款遊戲。
 fn owned(game_id: &str, snapshot: Snapshot) -> Result<Snapshot> {
     if snapshot.game_id != game_id {
@@ -823,6 +830,7 @@ impl Engine {
                 .ok_or_else(|| Error::Invalid("復原位置已變更，請確認原存檔位置".into()))?;
             local_target(row, &serde_json::from_str(&row.target)?)
         }).collect::<Result<Vec<_>>>()?;
+        self.require_separate_paths(targets.iter())?;
         restore::recover(&journal)?;
         let mut mixed = false;
         for (t, target) in std::mem::take(&mut journal.targets).into_iter().zip(targets) {
@@ -1226,6 +1234,7 @@ impl Engine {
             }
             Plan::Download(keys) => {
                 let changes = download_changes(&bound, &keys, &remote, &local);
+                self.require_separate_paths(changes.iter().map(|change| &change.target))?;
                 let backup_root = backup_location::required(&self.store, &changes)?;
                 restore::stage_into(&changes, backup_root.as_deref(), &mut |_, entry, to| self.api.download(entry, to))?;
                 Ok(Some(Status::Staged { keys }))
@@ -1361,6 +1370,7 @@ impl Engine {
             })
             .sum();
         let mut done = 0;
+        self.require_separate_paths(changes.iter().map(|change| &change.target))?;
         let backup_root = backup_location::required(&self.store, &changes)?;
         let staged = restore::stage_into(&changes, backup_root.as_deref(), &mut |target, entry, to| {
             self.set_status(game_id, Status::Syncing { done, total });
@@ -1389,6 +1399,10 @@ impl Engine {
         if let Some(expected) = expected
             && let Err(error) = self.recheck(game_id, expected, false)
         {
+            let _ = backup_location::discard(&backup);
+            return Err(error);
+        }
+        if let Err(error) = self.require_separate_paths(changes.iter().map(|change| &change.target)) {
             let _ = backup_location::discard(&backup);
             return Err(error);
         }
@@ -2097,6 +2111,17 @@ impl Engine {
         action()
     }
 
+    // 舊版可能已綁定同一目錄的不同名稱，連結也可能在綁定後才更改。
+    fn require_separate_paths<'a>(&self, targets: impl Iterator<Item = &'a Target>) -> Result<()> {
+        let rows = self.store.all_paths()?;
+        for target in targets {
+            if rows.iter().any(|(_, row)| row.target_id != target.id && paths_overlap(&target.path, &row.path)) {
+                return Err(Error::Invalid("存檔位置與另一個同步目標重疊，請先確認綁定位置".into()));
+            }
+        }
+        Ok(())
+    }
+
     fn check_path(&self, game_id: &str, target_id: &str, kind: Kind, path: &str) -> Result<()> {
         let bad = |why: &str| Err(Error::Invalid(format!("無法使用 {path}：{why}")));
         let new = PathBuf::from(path);
@@ -2113,11 +2138,8 @@ impl Engine {
         if !expected {
             return bad("位置不存在或類型不符");
         }
-        let folded = |p: &Path| PathBuf::from(crate::manifest::fold(&p.to_string_lossy()));
-        let new = folded(&new);
         for (other, row) in self.store.all_paths()? {
-            let old = folded(&row.path);
-            if row.target_id == target_id || !(new.starts_with(&old) || old.starts_with(&new)) {
+            if row.target_id == target_id || !paths_overlap(&new, &row.path) {
                 continue;
             }
             // 另一款遊戲可能正在開始遊玩或建立復原紀錄。已持有本款遊戲鎖，不可互等。
