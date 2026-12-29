@@ -197,11 +197,13 @@
 
 | 項目 | 本機驗證 | 尚待確認 |
 |---|---|---|
-| 01–02 | Rust、Kotlin 使用 [共用決策案例](../../tests/save-safety/sync.json)。另測失聯重送、封存、規則變動、同大小與同時間寫入、逐檔驗證與空間預檢。 | Windows 檔案占用與不同 SAF 提供者的實際行為。 |
-| 03–04 | 在隔離 PostgreSQL 執行 Go 競態測試，另演練備份回復、換發世代和寬限期。Rust 工作區接上隔離 API，317 項測試通過，含 CLI 及離線分岔、固定、接管、重啟與拒絕跨世代重送。 | Winlator／mtool 暫停程序、裝置斷網及多機交替遊玩。 |
-| 05–06 | Rust 測試涵蓋換檔中斷、保留遊戲原有的 `.recover`、綁定遺失。Android 以 Robolectric 驗證中斷後新寫入、離線 ZIP、重複匯入、撤銷後認領、舊裝置復原與損毀封鎖。 | 實機 SAF 提供者、強制停止、取消與裝置儲存空間不足。 |
+| 01–02 | Rust、Kotlin 使用同一組 [19 項比對與 3 項重送案例](../../tests/save-safety/sync.json)。另測失聯重送、封存、規則變動、同大小與同時間寫入、逐檔驗證與空間預檢。 | Windows 檔案占用與不同 SAF 提供者的實際行為。 |
+| 03–04 | 在隔離 PostgreSQL 執行 Go 競態測試，另演練備份回復、換發世代和寬限期。Rust 工作區接上隔離 API，331 項測試通過（另有 1 項預設略過的合成量測已獨立執行），含 CLI 及離線分岔、固定、接管、重啟與拒絕跨世代重送。 | Winlator／mtool 暫停程序、裝置斷網及多機交替遊玩。 |
+| 05–06 | Rust 測試涵蓋換檔中斷、保留遊戲原有的 `.recover`、綁定遺失。Android 單元測試共 249 項通過，含 Robolectric 驗證中斷後新寫入、離線 ZIP、重複匯入、撤銷後認領、舊裝置復原與損毀封鎖。 | 實機 SAF 提供者、強制停止、取消與裝置儲存空間不足。 |
 | 07 | 共用核心測試涵蓋遷移、重建、磁碟離線與唯一副本保護。新版增加存檔槽或填入原本的空目標，都不能作為清掉舊版的依據。NSIS 掛鉤做過獨立語法編譯。 | Windows 實際安裝、升級、解除安裝、外接磁碟中斷及還原。 |
-| 08–10 | 桌面前端 `node --test src/*.test.mjs` 通過 12 項，`npm run build` 成功。 | Windows 通知點擊、權限拒絕、安裝簽章與 Android 實機均未驗收。未執行 GitHub Actions。 |
+| 08–10 | 桌面前端 `node --test src/*.test.mjs` 通過 14 項，`npm run build` 成功。桌面 Rust 以 `cargo check --all-targets --target x86_64-pc-windows-gnu` 交叉檢查通過。Android 通知分流測試通過，`:app:compileDebugAndroidTestKotlin` 和 `:app:assembleDebug` 成功。 | Windows 通知點擊、權限拒絕、安裝簽章與 Android 實機均未驗收。未執行 GitHub Actions。 |
+
+Linux 監看排除事件的回歸測試與修正同時提交。另以修正前的 `inotify.rs` 隔離重現排除檔案仍喚醒監看的問題，再以工作分支驗證通過。
 
 #### 09 背景傳輸實測
 
