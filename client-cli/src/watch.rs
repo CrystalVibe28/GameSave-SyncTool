@@ -962,6 +962,7 @@ pub(crate) fn run_with_sink(
         control.report(online, realtime);
 
         // 3. 檢查每一款到期遊戲並執行安全三方同步
+        let mut scheduled = Vec::new();
         for game in &games {
             if control.stopping() {
                 sink.emit(&WatchEvent::Stopping);
@@ -971,6 +972,9 @@ pub(crate) fn run_with_sink(
             let watched = should_watch_game(ctx, game, &paths_by_game, config.include_disabled);
             if !may_sync_game(game, named, watched) {
                 continue;
+            }
+            if watched {
+                scheduled.push(game.id.as_str());
             }
             let forced = named || requests.sync_all;
             let marker = remote_marker(game);
@@ -1112,20 +1116,32 @@ pub(crate) fn run_with_sink(
             };
         }
 
-        control.wait(if realtime {
-            idle_wait(Instant::now(), next_poll, dirty.values().min().map(|at| *at + config.debounce))
-        } else {
-            config.interval
-        });
+        // 重新取得每款遊戲執行後的期限。已停用或只指定手動執行的項目不喚醒排程。
+        let next_sync = scheduled.into_iter().filter_map(|id| {
+            if let Some(at) = dirty.get(id) {
+                return Some(*at + config.debounce);
+            }
+            let l = last.get(id)?;
+            if l.quota_paused {
+                None
+            } else if l.failures > 0 {
+                Some(l.at + retry_delay(l.failures))
+            } else {
+                online.then(|| l.at + config.full_scan)
+            }
+        }).min();
+        let scan = if realtime { IDLE_SCAN } else { config.interval };
+        control.wait(idle_wait(Instant::now(), next_poll, next_sync, scan));
     }
 }
 
-/// inotify 會喚醒變更，因此只需等到下一次輪詢、靜止等待到期或備援掃描。
-fn idle_wait(now: Instant, next_poll: Instant, debounce_end: Option<Instant>) -> Duration {
-    debounce_end
+/// 即時監看失效時仍須遵守輪詢、靜止等待、失敗重試與完整掃描的期限。
+fn idle_wait(now: Instant, next_poll: Instant, next_sync: Option<Instant>, scan: Duration) -> Duration {
+    next_sync
         .map_or(next_poll, |end| end.min(next_poll))
         .saturating_duration_since(now)
-        .clamp(Duration::from_secs(1), IDLE_SCAN)
+        .max(Duration::from_secs(1))
+        .min(scan)
 }
 
 fn select_watched_games(remote: &[Game], filters: &[String]) -> Result<Vec<Game>, CliError> {
@@ -1370,11 +1386,14 @@ mod tests {
     fn idle_wait_follows_nearest_deadline_within_bounds() {
         let now = Instant::now();
         let after = |s| now + Duration::from_secs(s);
-        assert_eq!(idle_wait(now, after(60), None), IDLE_SCAN);
-        assert_eq!(idle_wait(now, after(60), Some(after(10))), Duration::from_secs(10));
-        assert_eq!(idle_wait(now, after(5), Some(after(10))), Duration::from_secs(5));
+        assert_eq!(idle_wait(now, after(60), None, IDLE_SCAN), IDLE_SCAN);
+        assert_eq!(idle_wait(now, after(60), Some(after(10)), IDLE_SCAN), Duration::from_secs(10));
+        assert_eq!(idle_wait(now, after(5), Some(after(10)), IDLE_SCAN), Duration::from_secs(5));
+        let slow = Duration::from_secs(3600);
+        assert_eq!(idle_wait(now, after(5), None, slow), Duration::from_secs(5));
+        assert_eq!(idle_wait(now, after(600), Some(now + retry_delay(1)), slow), retry_delay(1));
         // 已到期時仍至少等待一秒，避免空轉
-        assert_eq!(idle_wait(now, now, Some(now)), Duration::from_secs(1));
+        assert_eq!(idle_wait(now, now, Some(now), IDLE_SCAN), Duration::from_secs(1));
     }
 
     #[test]
@@ -1753,7 +1772,12 @@ mod tests {
 
     #[test]
     fn excluded_writes_do_not_postpone_a_changed_save() {
-        sync_while_excluded_files_change(&WatchControl::default(), None);
+        sync_while_excluded_files_change(&WatchControl::default(), None, Duration::from_millis(100));
+    }
+
+    #[test]
+    fn polling_fallback_wakes_for_debounce_before_a_long_scan_interval() {
+        sync_while_excluded_files_change(&WatchControl::default(), None, Duration::from_secs(3600));
     }
 
     /// inotify 有效時備援掃描間隔為 30 秒，因此必須由事件喚醒才能及時同步。
@@ -1770,7 +1794,7 @@ mod tests {
                 }
             }
         });
-        sync_while_excluded_files_change(&control, Some(&*inotify));
+        sync_while_excluded_files_change(&control, Some(&*inotify), Duration::from_millis(100));
         assert!(control.health().1, "所有目錄都應由 inotify 涵蓋");
     }
 
@@ -1834,7 +1858,7 @@ mod tests {
         assert_eq!(limited(false, Some(Vec::new())), [false], "daemon sync 全部遊戲");
     }
 
-    fn sync_while_excluded_files_change(control: &WatchControl, watcher: Option<&dyn DirWatcher>) {
+    fn sync_while_excluded_files_change(control: &WatchControl, watcher: Option<&dyn DirWatcher>, interval: Duration) {
         struct Sink<'a> {
             control: &'a WatchControl,
             synced: &'a std::sync::atomic::AtomicUsize,
@@ -1862,10 +1886,11 @@ mod tests {
         let ctx = unreachable_context(dir.path(), &save);
 
         let config = WatchConfig {
-            interval: Duration::from_millis(100),
+            interval,
             debounce: Duration::from_secs(1),
             ..WatchConfig::from_cli(Vec::new(), 1, 1, 60, false, true)
         };
+        let wake_on_write = interval > config.debounce;
         let synced = AtomicUsize::new(0);
         let mut sink = Sink { control, synced: &synced, changes: 0 };
         thread::scope(|scope| {
@@ -1884,6 +1909,10 @@ mod tests {
                         let at = *first_sync.get_or_insert_with(Instant::now);
                         if !saved && at.elapsed() > Duration::from_millis(500) {
                             fs::write(save.join("slot.sav"), "v2-changed").unwrap();
+                            if wake_on_write {
+                                // 最後一次事件喚醒後監看失效，後續只能依賴排程。
+                                control.local_changed();
+                            }
                             saved = true;
                         }
                     }
