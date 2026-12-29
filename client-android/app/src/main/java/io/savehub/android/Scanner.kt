@@ -35,8 +35,6 @@ private fun patterns(json: String): List<Regex> {
   }
 }
 
-private const val CHANGED = "掃描期間存檔已變動，請關閉遊戲後重新掃描"
-
 // 與 Go strings.ToLower 一樣逐碼點處理，不套用字串層級的語境規則。
 internal fun fold(name: String) = buildString {
   var i = 0
@@ -71,7 +69,7 @@ class TargetRules(target: Target) {
   }
 }
 
-class Scanner(private val documents: Documents) {
+class Scanner(private val documents: Documents, private val transfer: Transfer? = null) {
   fun scan(targets: List<Target>, bindings: List<Binding>): List<ScannedTarget> {
     documents.verifyAccess()
     val bound = targets.filter { it.hint != null }
@@ -92,6 +90,7 @@ class Scanner(private val documents: Documents) {
       val pending = ArrayDeque<Pair<Node, String>>()
       pending.add(root to if (root.directory) "" else ".")
       while (pending.isNotEmpty()) {
+        transfer?.check()
         val (node, path) = pending.removeLast()
         check(!node.virtual) { "不支援虛擬檔案「${node.name}」，請移出同步目錄或加入排除規則" }
         check(seen.add(node.id) && !node.partial) { "「${node.name}」重複出現或尚未完整下載" }
@@ -114,8 +113,8 @@ class Scanner(private val documents: Documents) {
   }
 
   private fun read(node: Node, path: String): Entry {
-    val blob = documents.open(node.id).use { it.digest() }
-    check((node.size == null || node.size == blob.size) && node == documents.stat(node.id)) { CHANGED }
+    val blob = documents.open(node.id).use { it.digest { transfer?.check() } }
+    if ((node.size != null && node.size != blob.size) || node != documents.stat(node.id)) throw SaveChangedDuringScan()
     val time = Instant.ofEpochMilli(maxOf(315_532_800_000L, node.modified ?: 0L))
     return Entry(path, blob.hash, blob.size, time.toString(), node.id)
   }

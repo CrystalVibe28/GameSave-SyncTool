@@ -36,7 +36,7 @@ enum class Attention(val text: String) {
   MISSING_BLOBS("伺服器最新版缺少檔案，請手動檢查"),
   EMPTIES("上傳會清空遠端目標，請確認"),
   REMOVES("上傳會從遠端移除檔案，請確認"),
-  OVERWRITES("遠端有新進度，下載會取代或移除本機存檔，請確認"),
+  STAGED("遠端有新進度，已暫存。請關閉遊戲後開啟 app，確認下載最新版"),
   CONFIG("同步設定已變更，請開啟 app 確認要保留的內容"),
   QUOTA("已超過使用者儲存配額，自動上傳已暫停"),
   LARGE("傳輸量較大，請開啟 app 手動同步")
@@ -44,9 +44,9 @@ enum class Attention(val text: String) {
 
 class NeedsUser(val attention: Attention) : Exception(attention.text)
 
-enum class AutoStep { NOTHING, UPLOAD, DOWNLOAD }
+enum class AutoStep { NOTHING, UPLOAD, STAGE }
 
-// 只放行手動畫面中不需選邊、也不需勾選確認的操作。下載是否會覆寫本機，要等還原計劃產生後才能判斷。
+// 即使只會新增檔案，也不能從背景把存檔寫進遊戲目錄。
 internal fun autoStep(review: Review): AutoStep {
   val game = review.scan.game
   val attention = when {
@@ -58,7 +58,7 @@ internal fun autoStep(review: Review): AutoStep {
       review.changed > 0 || review.changedPaths.isNotEmpty() || review.removed.isNotEmpty() ||
         review.emptied.isNotEmpty() || review.remoteChanges.isNotEmpty()
       ) -> Attention.CONFIG
-    review.remoteChanges.isNotEmpty() -> if (review.downloadOnly) return AutoStep.DOWNLOAD else Attention.CONFLICT
+    review.remoteChanges.isNotEmpty() -> if (review.downloadOnly) return AutoStep.STAGE else Attention.CONFLICT
     review.emptied.isNotEmpty() -> Attention.EMPTIES
     review.removed.isNotEmpty() -> Attention.REMOVES
     // 內容相同但最新版已前進時仍要送出，讓伺服器確認後更新同步基準。
@@ -333,12 +333,12 @@ class BackgroundSyncWorker(context: Context, params: WorkerParameters) : Corouti
           throw e
         }
       }
-      AutoStep.DOWNLOAD -> {
+      AutoStep.STAGE -> {
         val restore = Restore(library, api, documents)
-        val plan = restore.preview(review.scan.game, Source.LATEST, review = review)
-        if (plan.changes.any { it.old != null }) throw NeedsUser(Attention.OVERWRITES)
-        // 封存期間伺服器仍允許下載，因此只能由這裡在寫入本機前再次確認。
-        restore.apply(plan) { requireActive(gameId) }
+        val plan = restore.preview(review.scan.game, Source.LATEST, review = review, stageOnly = true)
+        requireActive(gameId)
+        restore.prefetch(plan)
+        throw NeedsUser(Attention.STAGED)
       }
     }
   }

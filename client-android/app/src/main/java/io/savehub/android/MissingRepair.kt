@@ -27,7 +27,9 @@ class MissingRepair(private val library: Library, private val api: Api, private 
     }
 
     // Scanner 只掃已綁定且符合篩選規則的路徑，並核對本機 SAF binding、文件 id 與類型。
-    val scanned = Scanner(documents).scan(dao.targets(game.id), dao.bindings())
+    val scanner = Scanner(documents, api.transfer.value)
+    fun scan() = scanner.scan(dao.targets(game.id), dao.bindings())
+    val scanned = awaitStableSave(scan(), api.transfer.value, scan = ::scan)
     // 身份與版本限制：只處理剛剛確認過旗標的那個最新版本；manifestFor 也驗證 gameId 與 completed 狀態。
     val latestData = api.json("GET", "/games/${game.id}/latest")
     check(latestData.getString("id") == freshGame.latestId) { "版本已變更，請重新操作" }
@@ -36,10 +38,10 @@ class MissingRepair(private val library: Library, private val api: Api, private 
     // 只挑路徑、hash、size 都與遠端清單相同且符合篩選規則的本機檔案；本機新進度與排除路徑都不會被上傳。
     val candidates = linkedMapOf<String, Entry>()
     for (part in scanned) {
-      val localByPath = part.entries.associateBy { it.path }
+      val localByPath = part.entries.associateBy { fold(it.path) }
       val coveredRemote = remoteFiles(part.target, remote[part.target.key].orEmpty())
       for ((path, blob) in coveredRemote) {
-        val entry = localByPath[path]
+        val entry = localByPath[fold(path)]
         if (entry != null && entry.hash == blob.hash && entry.size == blob.size) {
           candidates.getOrPut(blob.hash) { entry }
         }
@@ -50,7 +52,13 @@ class MissingRepair(private val library: Library, private val api: Api, private 
     var inProgress = false
     for (entry in candidates.values) {
       try {
-        transfer(entry, BY_HASH_CHUNK)
+        val offset = api.offset(entry.hash, entry.size) ?: continue
+        val current = library.refreshGame(game.id)
+        current.requireActive()
+        check(current.latestId == freshGame.latestId) { "版本已變更，請重新操作" }
+        withStableUpload(library.gameDirectory(game.id), entry, api.transfer.value, documents::open) { copy ->
+          transfer(entry, BY_HASH_CHUNK, copy, offset)
+        }
       } catch (e: ApiError) {
         when (e.code) {
           // 其他裝置正在補同一個 blob；不當成失敗，最後統一重讀旗標
@@ -75,10 +83,10 @@ class MissingRepair(private val library: Library, private val api: Api, private 
     }
   }
 
-  private fun transfer(entry: Entry, limit: Long) {
-    var offset = api.offset(entry.hash, entry.size) ?: return
+  private fun transfer(entry: Entry, limit: Long, copy: java.io.File, start: Long) {
+    var offset = start
     check(offset == 0L || offset in 1 until entry.size) { "伺服器續傳位置異常" }
-    DataInputStream(documents.open(entry.documentId)).use { stream ->
+    DataInputStream(copy.inputStream()).use { stream ->
       var remaining = offset
       while (remaining > 0) {
         val skipped = stream.skip(remaining)

@@ -1157,7 +1157,7 @@ private fun ConfirmRestore(model: SaveHubModel, plan: RestorePlan) {
   val removed = changes.count { it.new == null }
   val overwritten = changes.size - added - removed
   val destructive = removed + overwritten > 0
-  val needsConfirm = if (single) changes.isNotEmpty() else destructive
+  val needsConfirm = changes.isNotEmpty()
   val ordered = remember(plan) { changes.sortedBy { it.new != null } }
   var confirmed by remember(plan) { mutableStateOf(false) }
   AlertDialog(
@@ -1209,7 +1209,7 @@ private fun ConfirmRestore(model: SaveHubModel, plan: RestorePlan) {
             Row(verticalAlignment = Alignment.CenterVertically) {
               Checkbox(checked = confirmed, onCheckedChange = { confirmed = it })
               Text(
-                if (single) "我確認只還原上述這一個檔案" else "我確認要取代或移除上述本機存檔",
+                if (single) "我已關閉遊戲，確認只還原上述這一個檔案" else "我已關閉遊戲，確認套用上述存檔變更",
                 color = MaterialTheme.colorScheme.error
               )
             }

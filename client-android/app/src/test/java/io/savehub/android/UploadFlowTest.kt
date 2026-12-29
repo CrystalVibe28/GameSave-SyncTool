@@ -158,11 +158,14 @@ class UploadFlowTest {
   private var server = FakeServer(app)
   private var local = emptyMap<String, Map<String, String>>()
 
+  private var scans = 0
+
   // 沿用正式的比對與上傳流程，只把 SAF 掃描換成 local 的內容。
   private inner class LocalUpload(private val source: Library) : Upload(
     source, server, Documents(app.contentResolver, DocumentsContract.buildTreeDocumentUri("io.savehub.test", "root"))
   ) {
-    override fun scan(game: Game) = Scan(game, source.dao.targets(game.id).filter { it.hint != null }.map { target ->
+    override fun pause(millis: Long) = Unit
+    override fun scan(game: Game) = Scan(game.also { scans++ }, source.dao.targets(game.id).filter { it.hint != null }.map { target ->
       val rules = TargetRules(target)
       val binding = Binding(target.id, "content://root", target.key, "doc-${target.key}", checkNotNull(target.hint))
       val entries = local[target.key].orEmpty().filterKeys { rules.allows(it, false) }
@@ -222,6 +225,17 @@ class UploadFlowTest {
     }
 
   @Test
+  fun rehashesAfterQuietPeriodBeforeCreatingVersion() = withLibrary { library ->
+    target("save")
+    local = mapOf("save" to files("a" to "new"))
+    library.start(null, 1)
+    val review = library.compare()
+    val before = scans
+    library.send(review)
+    assertTrue("等待後須重掃兩次，另在 complete 前驗證", scans - before >= 3)
+  }
+
+  @Test
   fun sharedSyncDecisions() = withLibrary { library ->
     for (case in sharedCases("compare")) {
       fun contents(field: String) = case.getJSONObject(field).run {
@@ -250,6 +264,9 @@ class UploadFlowTest {
         }
       }
       assertEquals(name, case.getString("expect"), direction)
+      if (direction in setOf("choose", "conflict", "confirmEmpty")) {
+        assertThrows(NeedsUser::class.java) { autoStep(review) }
+      }
       if (name == "case-first") {
         val before = server.latest
         library.send(review)

@@ -47,7 +47,10 @@ open class Upload(private val library: Library, private val api: Api, private va
 
   private val dao = library.dao
 
-  open fun scan(game: Game): Scan = Scan(game, Scanner(documents).scan(dao.targets(game.id), dao.bindings()))
+  protected open fun pause(millis: Long) = Thread.sleep(millis)
+
+  open fun scan(game: Game): Scan =
+    Scan(game, Scanner(documents, api.transfer.value).scan(dao.targets(game.id), dao.bindings()))
 
   private fun verify(scan: Scan): SyncConfig {
     val config = library.refreshConfig(scan.game.id)
@@ -150,7 +153,7 @@ open class Upload(private val library: Library, private val api: Api, private va
     check(game.latestId == expected.game.latestId && unlinked == review.unlinked) {
       "遠端版本或連結狀態已變更，請重新比對"
     }
-    val current = scan(game)
+    val current = Scan(game, awaitStableSave(expected.targets, api.transfer.value, ::pause) { scan(game).targets })
     check(current.targets == expected.targets) { "本機存檔已變更，請重新掃描" }
     // 掃描可能很久；取消後不可再連結、建立版本或送出 complete。
     api.transfer.value?.check()
@@ -220,7 +223,11 @@ open class Upload(private val library: Library, private val api: Api, private va
     val limit = created.getLong("maxUploadBytes").coerceAtMost(2L * 1024 * 1024)
     check(limit > 0)
     api.transfer.value?.begin(missing.sumOf { it.size })
-    for (entry in missing) transfer(entry, limit)
+    for (entry in missing) {
+      withStableUpload(library.gameDirectory(game.id), entry, api.transfer.value, documents::open) { copy ->
+        transfer(entry, limit, copy)
+      }
+    }
     check(scan(game).targets == current.targets) { "上傳期間存檔已變更，請重新掃描" }
     // 送出 complete 前先保存 snapshotId，回應遺失時才能確認結果。
     val ready = prepared.copy(pendingSnapshot = created.getString("snapshotId"))
@@ -243,14 +250,14 @@ open class Upload(private val library: Library, private val api: Api, private va
     dao.saveUpload(state.settled(linkingIds = state.linkingIds))
   }
 
-  private fun transfer(entry: Entry, limit: Long) {
+  private fun transfer(entry: Entry, limit: Long, copy: java.io.File) {
     var conflicts = 0
     var progressed = false
     while (true) {
       var offset = api.offset(entry.hash, entry.size) ?: return
       check(offset == 0L || offset in 1 until entry.size) { "伺服器續傳位置異常" }
       try {
-        DataInputStream(documents.open(entry.documentId)).use { stream ->
+        DataInputStream(copy.inputStream()).use { stream ->
           var remaining = offset
           while (remaining > 0) {
             val skipped = stream.skip(remaining)

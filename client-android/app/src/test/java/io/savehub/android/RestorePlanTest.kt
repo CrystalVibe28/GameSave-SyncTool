@@ -5,6 +5,7 @@ import org.json.JSONObject
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
+import org.junit.Assert.assertThrows
 import org.junit.Assert.assertTrue
 import org.junit.Assert.fail
 import org.junit.Test
@@ -86,6 +87,34 @@ class RestorePlanTest {
     assertEquals(oldBlob, plan.changes.single().old)
     assertEquals(newBlob, plan.changes.single().new)
     assertTrue(plan.advanceBase)
+  }
+
+  @Test
+  fun stagingOnlyNeedsMissingBytesButApplyAlsoNeedsAnEntireVerifiedBackup() {
+    val scan = directoryScan(local = listOf(localEntry("slot1.sav", oldBlob), localEntry("keep.sav", extraBlob)))
+    val data = snapshot(entries = listOf(
+      manifestEntry("saves", "slot1.sav", newBlob),
+      manifestEntry("saves", "slot2.sav", newBlob),
+      manifestEntry("saves", "keep.sav", extraBlob)
+    ))
+    val plan = planRestore(scan, Source.LATEST, data)
+    checkRestoreSpace(plan, 3L, applying = false) { newBlob.size - 2 }
+    assertThrows(IllegalStateException::class.java) {
+      checkRestoreSpace(plan, 1L, applying = false) { newBlob.size - 2 }
+    }
+    assertThrows(IllegalStateException::class.java) {
+      checkRestoreSpace(plan, oldBlob.size, applying = true) { newBlob.size }
+    }
+    // slot2 是新增檔案，換檔時遊戲目錄還會再變大。
+    val full = oldBlob.size + extraBlob.size + newBlob.size
+    assertThrows(IllegalStateException::class.java) {
+      checkRestoreSpace(plan, full, applying = true) { newBlob.size }
+    }
+    checkRestoreSpace(plan, full + 1, applying = true) { newBlob.size }
+    val huge = plan.changes.first().copy(new = Blob("0".repeat(64), Long.MAX_VALUE))
+    assertThrows(IllegalStateException::class.java) {
+      checkRestoreSpace(plan.copy(changes = plan.changes + huge), Long.MAX_VALUE, applying = true) { 0L }
+    }
   }
 
   @Test

@@ -1,0 +1,224 @@
+package io.savehub.android
+
+import android.app.Application
+import android.database.Cursor
+import android.net.Uri
+import android.provider.DocumentsContract
+import android.provider.DocumentsProvider
+import org.json.JSONArray
+import org.json.JSONObject
+import org.junit.After
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertThrows
+import org.junit.Assert.assertTrue
+import org.junit.Before
+import org.junit.Test
+import org.junit.runner.RunWith
+import org.robolectric.RobolectricTestRunner
+import org.robolectric.RuntimeEnvironment
+import org.robolectric.annotation.Config
+import org.robolectric.annotation.Implementation
+import org.robolectric.annotation.Implements
+import org.robolectric.annotation.RealObject
+import java.io.File
+import java.util.concurrent.Callable
+import java.util.concurrent.ExecutionException
+import java.util.concurrent.Executors
+
+private const val CREATED = "2026-01-01T00:00:00Z"
+private const val SAVE = "root/saves/slot1.sav"
+private const val KEEP = "root/saves/keep.sav"
+
+// Robolectric 仍以舊參數查詢供應者，實機會走 Bundle 版本，在此轉過去。
+@Implements(DocumentsProvider::class)
+class ShadowDocumentsProvider {
+  @RealObject lateinit var provider: DocumentsProvider
+
+  @Suppress("UNUSED_PARAMETER")
+  @Implementation
+  fun query(uri: Uri, columns: Array<String>?, selection: String?, args: Array<String>?, order: String?): Cursor? =
+    provider.query(uri, columns, null, null)
+}
+
+// 走正式的 SAF、Room 與檔案流程，只替換伺服器回應和等待時鐘。假供應者的修改時間固定，因此改寫只能靠內容發現。
+@RunWith(RobolectricTestRunner::class)
+@Config(sdk = [35], shadows = [ShadowDocumentsProvider::class])
+class RestoreFlowTest {
+  private val app: Application = RuntimeEnvironment.getApplication()
+  private val tree = FakeDocumentsProvider.tree
+  private val root = DocumentsContract.buildTreeDocumentUri(FakeDocumentsProvider.AUTHORITY, FakeDocumentsProvider.ROOT_ID)
+  private val executor = Executors.newSingleThreadExecutor()
+  private var remote = mapOf("slot1.sav" to "2222", "keep.sav" to "keep")
+  private var slept = 0L
+  private var onSleep: (Long) -> Unit = {}
+  private lateinit var library: Library
+  private lateinit var documents: Documents
+
+  private val api = object : Api(SessionStore(app)) {
+    override fun json(method: String, path: String, body: JSONObject?): JSONObject = when (path) {
+      "/games/g" -> JSONObject().put("id", "g").put("name", "Fake RPG").put("configVersion", 1)
+        .put("openConflictCount", 0).put("latest", snapshot())
+      "/games/g/sync-targets" -> JSONObject().put("syncTargets", JSONArray().put(
+        JSONObject().put("id", "t").put("gameId", "g").put("key", "saves").put("kind", "directory")
+          .put("includePatterns", JSONArray().put("**/*.sav")).put("excludePatterns", JSONArray().put("cache/**"))
+          .put("bindings", JSONArray().put(
+            JSONObject().put("deviceId", "d1").put("localPathHint", "SAF/saves").put("linked", true)))
+      ))
+      "/games/g/latest", "/snapshots/v2" -> snapshot()
+      "/sync-targets/t/binding" -> JSONObject()
+      else -> error("未預期的請求 $method $path")
+    }
+  }
+
+  private fun snapshot(): JSONObject {
+    val entries = JSONArray()
+    for ((path, text) in remote) entries.put(JSONObject().put("targetKey", "saves").put("path", path)
+      .put("hash", text.sha256()).put("size", text.length).put("modifiedAt", CREATED))
+    return JSONObject().put("id", "v2").put("gameId", "g").put("status", "completed").put("deviceName", "desktop")
+      .put("createdAt", CREATED).put("completedAt", CREATED).put("latestFileModifiedAt", CREATED)
+      .put("fileCount", entries.length()).put("targetKeys", JSONArray().put("saves"))
+      .put("manifest", JSONObject().put("entries", entries))
+  }
+
+  @Before
+  fun setUp() = background {
+    tree.attach(app.cacheDir)
+    tree.seedLibrary()
+    tree.write(SAVE, "1111".toByteArray())
+    documents = Documents(app.contentResolver, root)
+    documents.authorize()
+    library = Library(app, Account("https://save.example.com", "tester", "u1", "d1"), api)
+    library.setRoot(root.toString())
+    library.dao.saveUpload(UploadState("g", base = "v1"))
+    library.dao.bind(Binding("t", root.toString(), "saves", "root/saves", "SAF/saves"))
+  }
+
+  @After
+  fun tearDown() {
+    background { library.close() }
+    executor.shutdown()
+  }
+
+  // Library 與正式環境一樣禁止在主執行緒存取 Room。
+  private fun <T> background(work: () -> T): T = try {
+    executor.submit(Callable(work)).get()
+  } catch (e: ExecutionException) {
+    throw checkNotNull(e.cause)
+  }
+
+  private val restore get() = Restore(library, api, documents) {
+    slept += it
+    // AssertionError 不會被還原流程攔截，避免持續寫入時測試無限等待。
+    if (slept > 300_000L) throw AssertionError("等待沒有上限")
+    onSleep(slept)
+  }
+  private val directory get() = library.gameDirectory("g")
+  private fun game() = library.refreshGame("g")
+  private fun save() = tree.read(SAVE).toString(Charsets.UTF_8)
+
+  // 預先放入已下載的內容，測試不需連線。
+  private fun downloaded(vararg texts: String) = texts.forEach {
+    File(directory, "stage").mkdirs()
+    File(directory, "stage/${it.sha256()}").writeText(it)
+  }
+
+  private fun assertUntouched(expected: String) {
+    assertEquals(expected, save())
+    assertEquals("v1", library.dao.upload("g")?.base)
+    assertTrue(library.dao.backups("g").isEmpty())
+    assertNull(library.dao.pending())
+    assertTrue(File(directory, "backups").list().orEmpty().isEmpty())
+  }
+
+  @Test
+  fun backgroundOnlyKeepsTheNeededVerifiedStage() = background {
+    remote = remote + ("fresh.sav" to "4444")
+    downloaded("2222", "4444", "過期版本")
+    val transfer = Transfer("背景同步")
+    api.track(transfer) {
+      restore.prefetch(restore.preview(game(), Source.LATEST, stageOnly = true))
+    }
+    assertUntouched("1111")
+    assertNull(tree.node("root/saves/fresh.sav"))
+    assertEquals(setOf("2222".sha256(), "4444".sha256()), File(directory, "stage").list()?.toSet())
+    // 已暫存完成就沒有待傳輸的內容，不可每次排程都再啟動前景服務。
+    assertEquals(0L, transfer.progress.value.total)
+  }
+
+  @Test
+  fun manualApplyWaitsTenThenTwoSecondsAndAdvancesTheBaseOnce() = background {
+    downloaded("2222")
+    restore.apply(restore.preview(game(), Source.LATEST))
+    assertEquals(12_000L, slept)
+    assertEquals("2222", save())
+    assertEquals("v2", library.dao.upload("g")?.base)
+    assertEquals(1, library.dao.backups("g").size)
+  }
+
+  @Test
+  fun writeDuringTheQuietPeriodStopsBothManualAndBackupRestoreWithoutWaitingForever() = background {
+    downloaded("2222")
+    restore.apply(restore.preview(game(), Source.LATEST))
+    val backup = library.dao.backups("g").single()
+    for ((source, id) in listOf(Source.HISTORY to "v2", Source.BACKUP to backup.id)) {
+      for (at in listOf(5_000L, 11_000L)) {
+        tree.write(SAVE, "1212".toByteArray())
+        downloaded("2222")
+        val plan = restore.preview(game(), source, id)
+        slept = 0
+        // 大小與修改時間都不變，而且遊戲持續寫入。
+        onSleep = { if (it >= at) tree.write(SAVE, "%04d".format(it / 250 % 10_000).toByteArray()) }
+        val error = assertThrows(IllegalStateException::class.java) { restore.apply(plan) }
+        assertTrue(error.message.orEmpty(), error.message.orEmpty().contains("已變更"))
+        assertTrue("$source 等了 $slept", slept <= 12_000L)
+        assertEquals("%04d".format(slept / 250), save())
+        assertEquals(listOf(backup.id), library.dao.backups("g").map { it.id })
+        assertNull(library.dao.pending())
+        onSleep = {}
+      }
+    }
+  }
+
+  @Test
+  fun localBackupRestoreWaitsAndKeepsTheBase() = background {
+    downloaded("2222")
+    restore.apply(restore.preview(game(), Source.LATEST))
+    val backup = library.dao.backups("g").single()
+    slept = 0
+    restore.apply(restore.preview(game(), Source.BACKUP, backup.id))
+    assertEquals(12_000L, slept)
+    assertEquals("1111", save())
+    assertEquals("v2", library.dao.upload("g")?.base)
+  }
+
+  @Test
+  fun cancellingWhileBackingUpStopsAtTheCurrentFile() = background {
+    remote = remote + ("keep.sav" to "5555")
+    downloaded("2222", "5555")
+    var most = 0
+    val transfer = Transfer("還原", {
+      val copied = File(directory, "backups").walk().count { it.isFile && it.length() > 0 }
+      most = maxOf(most, copied)
+      copied > 0
+    })
+    assertThrows(TransferCancelled::class.java) {
+      api.track(transfer) { restore.apply(restore.preview(game(), Source.LATEST)) }
+    }
+    assertEquals("備份第一個檔案時就該停下", 1, most)
+    assertUntouched("1111")
+    assertEquals("keep", tree.read(KEEP).toString(Charsets.UTF_8))
+  }
+
+  @Test
+  fun unreadableSaveBacksOffThenLeavesEverythingInPlace() = background {
+    downloaded("2222")
+    val plan = restore.preview(game(), Source.LATEST)
+    slept = 0
+    onSleep = { tree.failOpen = true }
+    assertThrows(IllegalStateException::class.java) { restore.apply(plan) }
+    tree.failOpen = false
+    assertEquals(10_000L + 15_000 + 30_000 + 60_000 + 120_000, slept)
+    assertUntouched("1111")
+  }
+}

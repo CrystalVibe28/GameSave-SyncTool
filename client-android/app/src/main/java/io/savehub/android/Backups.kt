@@ -3,6 +3,7 @@ package io.savehub.android
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
+import java.io.InputStream
 import java.time.Instant
 import java.util.UUID
 
@@ -67,14 +68,22 @@ class Backups(private val library: Library, private val documents: Documents, pr
     copies.listFiles()?.filterNot { it.name in keep }?.forEach { it.deleteRecursively() }
   }
 
-  fun stageBackup(backup: Backup, blob: Blob) {
-    val source = File(File(copies, backup.id), blob.hash)
-    check(blob.matches(source)) { "本機備份驗證失敗" }
-    source.copyTo(File(stage, blob.hash), overwrite = true)
-    check(blob.matches(File(stage, blob.hash))) { "暫存檔驗證失敗" }
+  private fun copy(source: InputStream, file: File, size: Long, checkCancel: () -> Unit) = source.use { input ->
+    file.outputStream().use { output ->
+      input.copyExactly(output, size) { checkCancel() }
+      output.fd.sync()
+    }
   }
 
-  private fun save(plan: RestorePlan, dir: File): Backup {
+  fun stageBackup(backup: Backup, blob: Blob, checkCancel: () -> Unit = {}) {
+    val source = File(File(copies, backup.id), blob.hash)
+    check(blob.matches(source) { checkCancel() }) { "本機備份驗證失敗" }
+    val staged = File(stage, blob.hash)
+    copy(source.inputStream(), staged, blob.size, checkCancel)
+    check(blob.matches(staged) { checkCancel() }) { "暫存檔驗證失敗" }
+  }
+
+  private fun save(plan: RestorePlan, dir: File, checkCancel: () -> Unit): Backup {
     check(dir.mkdirs()) { "無法建立備份目錄" }
     val keys = JSONArray()
     val entries = JSONArray()
@@ -87,13 +96,8 @@ class Backups(private val library: Library, private val documents: Documents, pr
         val blob = Blob(entry.hash, entry.size)
         val file = File(dir, blob.hash)
         if (!file.exists()) {
-          documents.open(entry.documentId).use { input ->
-            file.outputStream().use { output ->
-              input.copyExactly(output, blob.size)
-              output.fd.sync()
-            }
-          }
-          check(blob.matches(file)) { "「${entry.path}」備份驗證失敗，已停止還原" }
+          copy(documents.open(entry.documentId), file, blob.size, checkCancel)
+          check(blob.matches(file) { checkCancel() }) { "「${entry.path}」備份驗證失敗，已停止還原" }
         }
         val time = Instant.parse(entry.modifiedAt)
         if (lastModified == null || time > lastModified) lastModified = time
@@ -117,7 +121,8 @@ class Backups(private val library: Library, private val documents: Documents, pr
     return backup
   }
 
-  fun apply(plan: RestorePlan, latest: String?, verify: () -> Unit) {
+  // checkCancel 只在備份期間呼叫。verify 通過後開始換檔，不再中斷。
+  fun apply(plan: RestorePlan, latest: String?, checkCancel: () -> Unit = {}, verify: () -> Unit) {
     if (plan.changes.isEmpty()) {
       verify()
       library.finishRestore(gameId, latest, null)
@@ -125,7 +130,7 @@ class Backups(private val library: Library, private val documents: Documents, pr
     }
     val dir = File(copies, UUID.randomUUID().toString())
     val backup = try {
-      val copy = save(plan, dir)
+      val copy = save(plan, dir, checkCancel)
       verify()
       copy
     } catch (e: Exception) {
