@@ -1,6 +1,7 @@
 pub mod api;
 pub mod backup_location;
 pub mod backup_restore;
+mod bandwidth;
 pub mod catalog;
 pub mod catalog_client;
 pub mod confirmation;

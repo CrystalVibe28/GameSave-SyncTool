@@ -14,6 +14,7 @@ use ureq::http::{Method, Request, Response};
 use ureq::tls::{RootCerts, TlsConfig};
 use ureq::{Agent, Body, SendBody};
 
+use crate::bandwidth::Paced;
 use crate::disk_space::ensure;
 use crate::hashing::{copy_hash, hash_file};
 use crate::manifest::{FileEntry, Files};
@@ -709,7 +710,7 @@ impl Api {
         if response.status().as_u16() != 200 || !has_identity_encoding(&response) {
             return false;
         }
-        let mut body = response.body_mut().as_reader().take(entry.size.saturating_add(1));
+        let mut body = Paced(response.body_mut().as_reader()).take(entry.size.saturating_add(1));
         copy_hash(&mut body, &mut std::io::sink()).is_ok_and(|hash| hash == entry.hash && body.limit() == 1)
     }
 
@@ -764,7 +765,7 @@ impl Api {
                 request = request.header("Content-Range", format!("bytes {offset}-{}/{size}", end - 1));
             }
             file.seek(SeekFrom::Start(offset)).map_err(Error::io(path))?;
-            let mut body = (&mut file).take(chunk_len);
+            let mut body = Paced((&mut file).take(chunk_len));
             let request = request
                 .body(SendBody::from_reader(&mut body))
                 .map_err(|e| Error::Invalid(format!("無法建立請求：{e}")))?;
@@ -946,7 +947,7 @@ impl Api {
                 file.set_len(write_offset)
                     .and_then(|()| file.seek(SeekFrom::Start(write_offset)))
                     .map_err(Error::io(to))?;
-                let mut body = response.body_mut().as_reader().take(expected_len.saturating_add(1));
+                let mut body = Paced(response.body_mut().as_reader()).take(expected_len.saturating_add(1));
                 let mut buf = vec![0; 256 * 1024];
                 let mut written = 0u64;
                 loop {
@@ -1421,6 +1422,36 @@ mod tests {
         assert_eq!(parse_content_range_416("bytes */10"), Some(10));
         assert_eq!(parse_content_range_416("bytes */0"), Some(0));
         assert_eq!(parse_content_range_416("bytes 0-9/10"), None);
+    }
+
+    #[test]
+    fn background_rate_covers_both_directions_without_affecting_manual_sync() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("save.bin");
+        let data = [23u8; 512];
+        fs::write(&file, data).unwrap();
+        let entry = FileEntry {
+            path: "save.bin".into(),
+            hash: hash_bytes(&data),
+            size: 512,
+            modified_at: Timestamp::UNIX_EPOCH,
+        };
+        let (url, handle) = spawn_mock(vec![
+            http_reply("404 Not Found", &[], b""),
+            http_reply("204 No Content", &[], b""),
+            http_reply("200 OK", &[], &data),
+            http_reply("200 OK", &[], &data),
+        ]);
+        let api = api_for(url);
+        let start = Instant::now();
+        crate::bandwidth::background(2, || {
+            api.upload(&entry.hash, &file, entry.size, 1024).unwrap();
+            api.download(&entry, &dir.path().join("copy")).unwrap();
+            assert!(api.verifies_blob(&entry));
+        });
+        assert!(start.elapsed() >= Duration::from_millis(749));
+        assert_eq!(crate::bandwidth::block_size(65536), 65536);
+        assert_eq!(handle.join().unwrap()[1].body, data);
     }
 
     #[test]

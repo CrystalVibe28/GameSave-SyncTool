@@ -678,6 +678,17 @@ impl Engine {
         self.run(game_id, None, RunMode::Sync, || Ok(()))
     }
 
+    /// 只供逐款執行的背景排程呼叫。每款遊戲開始前讀取這台裝置的上下載合計上限。
+    pub fn sync_background(&self, game_id: &str) -> Result<Status> {
+        let kib = self.store.setting("background_kib")?.unwrap_or_default();
+        let kib = if kib.is_empty() {
+            0
+        } else {
+            kib.parse::<u32>().map_err(|_| Error::Invalid("背景限速設定無效".into()))?
+        };
+        crate::bandwidth::background(kib, || self.sync(game_id))
+    }
+
     /// 使用者明確要求重新檢查缺檔。force 在取得同一遊戲鎖後才生效，並傳到
     /// `skip_cached_repair`；背景同步維持 false。後續判斷仍走 held、排除規則與 UpToDate 保護。
     pub fn sync_repair(&self, game_id: &str) -> Result<Status> {
