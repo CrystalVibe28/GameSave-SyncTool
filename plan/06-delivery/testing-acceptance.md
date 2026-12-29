@@ -236,6 +236,12 @@ Android 本輪 28 組單元測試共 269 項通過，無略過。已執行 `:app
 - Windows 在 Linux 上以 `cargo check --locked --all-targets --target x86_64-pc-windows-gnu` 通過交叉編譯檢查。桌面排程模組獨立執行 24 項測試，包含持續刪除排除目錄內檔案、備份失敗提醒、離線重試與寫入中退避。前端建置、16 項單元測試和 13 項模擬 Tauri 的 Chrome 互動測試通過。尚未在 Windows 實機驗證通知、換檔與安裝。
 - Android 手動核對伺服器最新版時，清單缺少必要修改時間或格式錯誤會回報無法核對。時間不同但檔案內容一致仍判為相符。這一輪 Android 單元測試 270 項通過。
 
+#### Android 取消傳輸與換檔補測
+
+在同一套隔離 SDK 中，先重現首次連結前取消、連結後誤送建立請求、完成前取消卻在重啟後發布、舊通知取消下一個同名傳輸、等待同步鎖的畫面可取消別人的作業。修正後上傳流程 40 項與通知 3 項通過。另以測試用 SAF 提供者在真正開啟寫入時檢查通知並模擬延遲取消，確認顯示換檔等待訊息、取消按鈕已移除、寫入完成且沒有遺留待復原紀錄。
+
+含上述案例的 `:app:testDebugUnitTest` 共 28 組 276 項通過，無略過。`:app:assembleDebug` 和 `:app:compileDebugAndroidTestKotlin` 通過。建置時 `libandroidx.graphics.path.so` 未移除偵錯符號，按原檔封裝。尚未以裝置執行測試，實際通知延遲、SAF 權限與系統暫停仍待驗收。
+
 #### 09 背景傳輸實測
 
 設定隔離 API 的 `SAVEHUB_TEST_URL` 後執行 `cargo test -p savehub-core --test sync background_limit_paces -- --nocapture`。兩台測試裝置各設 128 KiB/s，同步 256 KiB 新內容。上傳 4.727 秒，另一台下載至暫存區 3.148 秒，均符合至少 2 秒的下限。暫存內容與上傳逐位元組相同，原存檔不變。時間包含 API、雜湊與磁碟操作，測試略過 10 秒與 2 秒的穩定性等待。此測試檢查上限，不保證最低傳輸速度。
