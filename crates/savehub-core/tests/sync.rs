@@ -2967,6 +2967,46 @@ fn resolving_a_conflict_does_not_resume_deferred_downloads_before_confirmation()
 }
 
 #[test]
+#[ignore = "隔離 API 遊玩續租量測，包含實際的 10 秒和 2 秒穩定性等待"]
+fn play_backup_workload() {
+    let (mut one, two) = pair().expect("須設定 SAVEHUB_TEST_URL");
+    let base = one.latest();
+    let preview = one.engine.preview_play(&one.game).unwrap();
+    let active = one.engine.start_play(&one.game, &preview.token, false).unwrap();
+    assert!(active.revision.is_some());
+    let slot = one.path("a");
+    let write = |value| fs::write(&slot, vec![value; 1024 * 1024]).unwrap();
+    let writing = Arc::new(AtomicBool::new(false));
+    let change = writing.clone();
+    let path = slot.clone();
+    one.engine = one.engine.with_wait(move |delay| {
+        if change.swap(false, Ordering::SeqCst) {
+            fs::write(&path, vec![3; 1024 * 1024]).unwrap();
+        }
+        thread::sleep(delay);
+    });
+    let renew = || one.engine.renew_play(&one.game);
+    write(1);
+    measurement::measure("first play backup", renew).unwrap();
+    measurement::measure("unchanged play backup", renew).unwrap();
+    write(2);
+    writing.store(true, Ordering::SeqCst);
+    assert!(matches!(measurement::measure("game still writing", renew), Err(Error::LocalChanged)));
+    assert_eq!(one.engine.store.backups(&one.game).unwrap().len(), 1);
+    measurement::measure("next stable play backup", renew).unwrap();
+    let copies = one.engine.store.backups(&one.game).unwrap();
+    assert_eq!(copies.len(), 2);
+    for (copy, value) in copies.iter().zip([3, 1]) {
+        backup_location::verify(copy).unwrap();
+        assert!(fs::read(copy.targets[0].dir.join("a")).unwrap() == vec![value; 1024 * 1024]);
+    }
+    assert!(fs::read(slot).unwrap() == vec![3; 1024 * 1024]);
+    assert!(one.engine.playing(&one.game).unwrap().is_some());
+    assert_eq!(two.latest(), base);
+    assert_eq!(one.engine.store.game(&one.game).unwrap().base_id, Some(base));
+}
+
+#[test]
 fn play_backup_retention_does_not_fetch_or_rely_on_the_nas() {
     let Some((one, _two)) = pair() else { return };
     one.engine.store.set_options(&one.game, true, 1).unwrap();
