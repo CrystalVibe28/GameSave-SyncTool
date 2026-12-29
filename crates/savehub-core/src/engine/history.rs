@@ -21,6 +21,7 @@ struct Marker {
 pub(super) struct Expected {
     marker: Marker,
     config: i64,
+    reviewed: bool,
 }
 
 impl VersionedGame {
@@ -146,14 +147,17 @@ impl Engine {
 
     pub(super) fn expected(&self, game: &Game) -> Result<Expected> {
         let recorded = self.store.setting(&format!("history:{}", game.id))?.ok_or(Error::HistoryChanged)?;
-        Ok(Expected { marker: serde_json::from_str(&recorded)?, config: game.config_version })
+        Ok(Expected { marker: serde_json::from_str(&recorded)?, config: game.config_version, reviewed: false })
     }
 
     // 比對、等待、備份與傳輸都可能耗時。送出請求或替換前再次檢查原本看到的版本。
     pub(super) fn recheck(&self, id: &str, expected: &Expected, completing: bool) -> Result<Game> {
         let view = self.versioned_game(id)?;
         let current = view.marker();
-        if current != expected.marker && !current.follows(&expected.marker) {
+        // 穩定性等待或傳輸期間，另一個清單請求可能已看見回退。連回原伺服器也不能自動解除。
+        if (!expected.reviewed && self.history_blocked(id)?)
+            || (current != expected.marker && !current.follows(&expected.marker))
+        {
             self.store.preserve_requests(id, false)?;
             return Err(Error::HistoryChanged);
         }
@@ -273,7 +277,7 @@ impl Engine {
                 return Err(Error::LocalChanged);
             }
             let marker = view.marker();
-            let expected = Expected { marker: view.marker(), config: view.game.config_version };
+            let expected = Expected { marker: view.marker(), config: view.game.config_version, reviewed: true };
             if use_remote {
                 let latest = marker
                     .latest

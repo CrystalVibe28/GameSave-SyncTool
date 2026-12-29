@@ -3231,3 +3231,31 @@ fn polling_remembers_the_highest_revision_without_advancing_the_base() {
         assert_eq!(proxy.posts("/snapshots"), posts);
     }
 }
+
+#[test]
+fn polling_alarm_during_stability_wait_stops_the_in_flight_write() {
+    for upload in [true, false] {
+        let Some((mut one, two)) = pair() else { return };
+        let store = Store::open(&one.dir.path().join("client.db")).unwrap();
+        let key = format!("review-history:{}", one.game);
+        let base = one.latest();
+        // 模擬輪詢從另一個請求看到 NAS 回退。寫入前重查時連回原伺服器。
+        one.engine = one.engine.with_wait(move |_| store.set_setting(&key, "true").unwrap());
+        if upload {
+            one.write("a", "mine");
+            let status = one.engine.sync(&one.game).unwrap();
+            assert_eq!(two.latest(), base);
+            assert_eq!(status, Status::HistoryChanged);
+            assert_eq!(one.read("a"), "mine");
+        } else {
+            two.write("a", "theirs");
+            assert_eq!(two.sync(), Status::Synced);
+            let id = two.latest();
+            let seen = one.engine.preview(&one.game, &Source::Snapshot { id: id.clone() }).unwrap();
+            let result = one.engine.choose(&one.game, &["save".into()], true, &id, &seen.token);
+            assert_eq!(one.read("a"), "1");
+            assert!(result.is_err() || result.unwrap() == Status::HistoryChanged);
+        }
+        assert_eq!(one.engine.store.game(&one.game).unwrap().base_id, Some(base));
+    }
+}
