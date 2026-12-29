@@ -50,6 +50,10 @@ pub enum Status {
     Conflict {
         conflict_id: String,
     },
+    /// 暫存已驗證。必須由使用者關閉遊戲並確認後再呼叫 choose。
+    Staged {
+        keys: Vec<String>,
+    },
     Choose {
         keys: Vec<String>,
     },
@@ -147,6 +151,16 @@ struct Bound {
     target: Target,
     base: Option<Vec<FileEntry>>,
     linked: bool,
+}
+
+fn download_changes(bound: &[Bound], keys: &[String], remote: &Files, local: &Files) -> Vec<Change> {
+    bound.iter().filter(|b| keys.contains(&b.target.key)).filter_map(|b| {
+        Some(Change {
+            target: b.target.clone(),
+            local: local[&b.target.key].clone(),
+            remote: covered(&b.target, remote)?,
+        })
+    }).collect()
 }
 
 pub struct Engine {
@@ -970,7 +984,7 @@ impl Engine {
         }
 
         // 遠端版本較新但本裝置的目標都沒變：依據的內容相同，可以推進 base
-        if !matches!(action, Plan::Choose(_))
+        if !matches!(action, Plan::Choose(_) | Plan::Download(_))
             && let Some(id) = latest
             && row.base_id.as_deref() != Some(id)
             && advances(&bound, &remote, &HashSet::new())
@@ -990,8 +1004,9 @@ impl Engine {
                 Ok(None)
             }
             Plan::Download(keys) => {
-                self.take(game_id, &bound, &keys, &remote, latest, Some(&local))?;
-                Ok(None)
+                let changes = download_changes(&bound, &keys, &remote, &local);
+                restore::stage(&changes, &mut |_, entry, to| self.api.download(entry, to))?;
+                Ok(Some(Status::Staged { keys }))
             }
             Plan::Upload | Plan::Conflict | Plan::ConfirmEmpty(_) => {
                 let remote_changed = states.iter().any(|s| {
@@ -1094,17 +1109,8 @@ impl Engine {
         match local {
             None => self.store.finish(game_id, &bases, base_id, None)?,
             Some(local) => {
-                let changes = chosen
-                    .iter()
-                    .filter_map(|b| {
-                        Some(Change {
-                            target: b.target.clone(),
-                            local: local[&b.target.key].clone(),
-                            remote: covered(&b.target, remote)?,
-                        })
-                    })
-                    .collect();
-                self.apply(game_id, changes, "download", &mut |_, e, to| self.api.download(e, to))?;
+                let changes = download_changes(bound, keys, remote, local);
+                self.apply(game_id, changes, "download", latest, &mut |_, e, to| self.api.download(e, to))?;
                 self.store.finish(game_id, &bases, base_id, None)?;
                 self.prune(game_id)?;
             }
@@ -1121,6 +1127,7 @@ impl Engine {
         game_id: &str,
         changes: Vec<Change>,
         reason: &str,
+        expected_latest: Option<&str>,
         fetch: &mut dyn FnMut(&Target, &FileEntry, &Path) -> Result<()>,
     ) -> Result<()> {
         let total = changes
@@ -1137,8 +1144,14 @@ impl Engine {
             fetch(target, entry, to)
         })?;
         // 下載可能很久，期間封存就不再覆寫本機。Server 封存時仍允許下載，只有這裡擋得住
-        if reason == "download" && self.api.game(game_id)?.is_archived() {
-            return Err(archived_error());
+        if let Some(latest) = expected_latest {
+            let game = self.api.game(game_id)?;
+            if game.is_archived() {
+                return Err(archived_error());
+            }
+            if game.latest.as_ref().map(|s| s.id.as_str()) != Some(latest) {
+                return Err(Error::Invalid("遠端版本已變更，請重新比對".into()));
+            }
         }
         for c in &changes {
             if !same(&scan(&c.target, &mut HashCache::new())?, &c.local) {
@@ -1611,7 +1624,7 @@ impl Engine {
                 .iter()
                 .map(|c| (c.target.key.clone(), c.remote.clone()))
                 .collect();
-            self.apply(game_id, changes, "restore", &mut |target, entry, to| match &backup {
+            self.apply(game_id, changes, "restore", None, &mut |target, entry, to| match &backup {
                 None => self.api.download(entry, to),
                 Some(backup) => {
                     let saved = backup
@@ -1719,7 +1732,7 @@ impl Engine {
                 return Ok(());
             }
             local.insert(change.target.key.clone(), change.remote.clone());
-            self.apply(game_id, vec![change], "restore", &mut |_, entry, to| {
+            self.apply(game_id, vec![change], "restore", None, &mut |_, entry, to| {
                 self.api.download(entry, to)
             })?;
             self.hold(game_id, &bound, &local)

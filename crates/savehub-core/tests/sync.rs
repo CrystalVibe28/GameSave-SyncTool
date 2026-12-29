@@ -115,8 +115,19 @@ impl Device {
         self.dir.path().join("save").to_str().unwrap().into()
     }
 
+    // 舊有跨端案例預期兩端套用完成，測試裝置在收到暫存狀態後明確檢視並確認。
+    // 測試無人操作、背景或重啟的情境直接呼叫 engine.sync，不經此方法。
     fn sync(&self) -> Status {
-        self.engine.sync(&self.game).unwrap()
+        self.confirm_download(self.engine.sync(&self.game).unwrap())
+    }
+
+    fn confirm_download(&self, mut status: Status) -> Status {
+        while let Status::Staged { keys } = status {
+            let id = self.latest();
+            let preview = self.engine.preview(&self.game, &Source::Snapshot { id: id.clone() }).unwrap();
+            status = self.engine.choose(&self.game, &keys, true, &id, &preview.token).unwrap();
+        }
+        status
     }
 
     fn choose_after_filter_change(&self, use_remote: bool) {
@@ -392,6 +403,27 @@ fn crash_after_swap(store: &Store, game: &str, save: &Path, new: &[(&str, &str)]
         .begin_apply(game, Some(&backup), &restore::journal(&staged, "crash"))
         .unwrap();
     restore::swap(&staged).unwrap();
+}
+
+#[test]
+fn downloads_wait_for_confirmation_and_recheck_after_preview() {
+    let Some((one, two)) = pair() else { return };
+    let before = two.latest();
+    one.write("a", "new-version");
+    assert_eq!(one.sync(), Status::Synced);
+    let id = one.latest();
+    for _ in 0..2 {
+        let status = two.engine.sync(&two.game).unwrap();
+        assert_eq!(serde_json::to_value(status).unwrap(), json!({"state":"staged", "keys":["save"]}));
+        assert_eq!(two.read("a"), "1");
+        assert_eq!(two.engine.store.game(&two.game).unwrap().base_id.as_ref(), Some(&before));
+        assert_eq!(fs::read(two.path(".savehub/staging/target-save").join(hash_bytes(b"new-version"))).unwrap(), b"new-version");
+    }
+    let preview = two.engine.preview(&two.game, &Source::Snapshot { id: id.clone() }).unwrap();
+    two.write("a", "played");
+    assert!(matches!(two.engine.choose(&two.game, &["save".into()], true, &id, &preview.token), Err(Error::LocalChanged)));
+    assert_eq!(two.read("a"), "played");
+    assert!(matches!(two.engine.sync(&two.game).unwrap(), Status::Conflict { .. }));
 }
 
 /// 兩台已同步的裝置，檔案 `a` 的內容為 1。
