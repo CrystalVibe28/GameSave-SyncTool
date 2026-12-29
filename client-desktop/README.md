@@ -24,6 +24,17 @@ cd src-tauri && cargo test && cargo clippy --all-targets
 
 Linux 可以執行同一套 UI 供開發測試，但登入狀態只存在記憶體，重新啟動後需再登入。
 
+### 遊戲庫互動測試
+
+在 `client-desktop` 目錄執行以下命令。若 Chrome 的執行檔名稱不是 `google-chrome`，請以 `CHROME_BIN` 指定其位置。
+
+```bash
+npm run build
+node --test src/*.test.mjs tests/library.browser.mjs
+```
+
+互動測試使用獨立 Chrome 暫存設定檔與本機回環介面，載入剛建置的前端。測試資料模擬 Tauri 指令和事件，涵蓋選版、核對備份、遊玩保護、復原提示、通知導引和延遲回應。不需要登入，也不會讀取遊戲目錄。Windows 系統通知與 WebView2 行為仍須在實機驗收。
+
 ## 本機資料
 
 - `%LOCALAPPDATA%\io.savehub.desktop\client.db`：綁定、base、hash cache 與備份記錄。

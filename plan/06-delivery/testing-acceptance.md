@@ -202,13 +202,14 @@
 | 03–04 | 在隔離 PostgreSQL 執行 Go 競態測試，另演練備份回復、換發世代和寬限期。Rust 工作區接上隔離 API，356 項測試通過（另有 1 項預設略過的合成量測已獨立執行），含 CLI 及離線分岔、固定、接管、重啟與拒絕跨世代重送。 | Winlator／mtool 暫停程序、裝置斷網及多機交替遊玩。 |
 | 05–06 | Rust 測試涵蓋換檔中斷、保留遊戲原有的 `.recover`、綁定遺失。Android 單元測試共 260 項通過，含 Robolectric 驗證中斷後新寫入、離線 ZIP、重複匯入、撤銷後認領、舊裝置復原與損毀封鎖。 | 實機 SAF 提供者、強制停止、取消與裝置儲存空間不足。 |
 | 07 | 共用核心測試涵蓋遷移、重建、巢狀路徑、連結、舊副本清理前重新驗證、磁碟離線與唯一副本保護。新版增加存檔槽或填入原本的空目標，都不能作為清掉舊版的依據。NSIS 掛鉤做過獨立語法編譯。 | Windows 實際安裝、升級、解除安裝、外接磁碟中斷及還原。 |
-| 08–10 | 桌面前端 `node --test src/*.test.mjs` 通過 16 項，`npm run build` 成功。桌面 Rust 以 `cargo check --all-targets --target x86_64-pc-windows-gnu` 交叉檢查通過。Android 通知分流測試通過，`:app:compileDebugAndroidTestKotlin` 和 `:app:assembleDebug` 成功。 | Windows 通知點擊、權限拒絕、安裝簽章與 Android 實機均未驗收。未執行 GitHub Actions。 |
+| 08–10 | 桌面前端 `npm run build` 成功，`node --test src/*.test.mjs tests/library.browser.mjs` 通過 16 項原有測試與 10 項 Chrome 互動測試。桌面 Rust 以 `cargo check --all-targets --target x86_64-pc-windows-gnu` 交叉檢查通過。Android 通知分流測試通過，`:app:compileDebugAndroidTestKotlin` 和 `:app:assembleDebug` 成功。 | Windows 通知點擊、權限拒絕、安裝簽章與 Android 實機均未驗收。未執行 GitHub Actions。 |
 
 追加回歸測試涵蓋以下情境。
 
 - Windows、Linux 和 Android 在遊戲清單看到 NAS 歷史異常後，即使當時遊戲已封存、後來又連回原伺服器，也會保留警告及結果不明的請求。Rust 另測清單晚於本機同步回應時不誤報。
 - 缺檔補傳在每一段送出前及回報完成前核對世代、版本與封存狀態。Android 使用模擬伺服器與 SAF 測試提供者，Rust 使用隔離 API。一般快照上傳仍在建立及完成前核對。
 - Windows 和 Android 的本機備份核對各自驗證單次清單讀取、相符、不同、損毀、暫停、遊玩保護與未重送原請求。Windows 另測錯誤索引與無效目標，Android 另測空目標備份、拒絕小數及最新版異動後清除過期標記。
+- [桌面互動測試](../../client-desktop/tests/library.browser.mjs)在 Linux 使用無頭 Chrome 159 與模擬 Tauri 指令。測試會在預覽尚未回來及確認框已開啟時切換遊戲，驗證舊操作失效。另驗證取消、稍後決定、關閉遊戲確認、釘選、備份位置、核對失敗及通知導引。通知測試從前端收到 `open-game` 事件開始，未驗證作業系統是否送達。
 
 Linux 監看排除事件的回歸測試與修正同時提交。另以修正前的 `inotify.rs` 隔離重現排除檔案仍喚醒監看的問題，再以工作分支驗證通過。
 
