@@ -25,7 +25,8 @@ data class VersionList(
   val versions: List<Version>,
   val filter: HistoryFilter = HistoryFilter.COMPLETED,
   // 有值代表無法連線而顯示快取，內容是該時間讀到的，只供瀏覽。
-  val cachedAt: Long? = null
+  val cachedAt: Long? = null,
+  val backupRows: List<Backup> = emptyList()
 )
 
 data class NoteEdit(val version: Version, val draft: String = version.note)
@@ -656,14 +657,19 @@ class SaveHubModel(application: Application) : AndroidViewModel(application) {
     check(state.versions?.source == Source.BACKUP && backup in state.versions.versions)
     check(current.dao.pinBackup(backup.id, pinned) == 1) { "找不到本機備份" }
     cached(id).copy(
-      versions = VersionList(Source.BACKUP, localBackups(id)),
+      versions = VersionList(Source.BACKUP, localBackups(id), backupRows = current.dao.allBackups()),
       message = if (pinned) "已釘選，此備份不會自動清理。" else "已取消釘選，此備份會重新計入保留份數。"
     )
   }
 
-  fun setBackupLimit(limit: Int) = action("更新備份保留份數") {
-    current.setBackupLimit(limit)
-    it.copy(backupLimit = current.backupLimit, message = "每款遊戲會保留最近 $limit 份未釘選的備份，下次還原時生效。")
+  fun setBackupLimit(limit: Int, shown: List<Backup>, pins: Set<String>) = action("更新備份保留份數") {
+    val id = checkNotNull(it.game).id
+    check(it.versions?.source == Source.BACKUP)
+    current.confirmBackupLimit(limit, shown, pins)
+    cached(id).copy(
+      versions = VersionList(Source.BACKUP, localBackups(id), backupRows = current.dao.allBackups()),
+      message = "每款遊戲會保留最近 $limit 份未釘選的備份。無法證明另有完整副本的備份也會保留。"
+    )
   }
 
   fun versions(source: Source, filter: HistoryFilter = HistoryFilter.COMPLETED) = action("讀取版本清單") {
@@ -685,7 +691,8 @@ class SaveHubModel(application: Application) : AndroidViewModel(application) {
       Source.LATEST -> error("請直接選擇下載最新版")
     }
     val activeFilter = if (source == Source.HISTORY) filter else HistoryFilter.COMPLETED
-    cached(id).copy(versions = VersionList(source, items, activeFilter))
+    cached(id).copy(versions = VersionList(source, items, activeFilter,
+      backupRows = if (source == Source.BACKUP) current.dao.allBackups() else emptyList()))
   }
 
   fun pin(version: Version, pinned: Boolean) = action(if (pinned) "釘選版本" else "取消釘選") { state ->

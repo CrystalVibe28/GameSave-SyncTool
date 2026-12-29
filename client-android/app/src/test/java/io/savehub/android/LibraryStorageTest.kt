@@ -425,6 +425,24 @@ class LibraryStorageTest {
   }
 
   @Test
+  fun reducingBackupLimitRequiresTheCurrentPreviewAndPinsBeforeChangingRetention() {
+    withLibrary { library ->
+      val backups = (1..3).map { Backup("b$it", "g", 100L - it, 1, "digest") }
+      library.dao.saveBackups(backups)
+      val shown = backups.drop(1)
+      library.dao.pinBackup("b2", true)
+      assertThrows(IllegalStateException::class.java) {
+        library.confirmBackupLimit(1, shown, setOf("b3"))
+      }
+      assertEquals(DEFAULT_BACKUP_LIMIT, library.backupLimit)
+      assertFalse(library.dao.allBackups().last().pinned)
+      library.confirmBackupLimit(1, shown.takeLast(1), setOf("b3"))
+      assertEquals(1, library.backupLimit)
+      assertEquals(listOf(false, true, true), library.dao.allBackups().map { it.pinned })
+    }
+  }
+
+  @Test
   fun backupLimitIsValidatedAndRemembered() {
     withLibrary {
       assertEquals(DEFAULT_BACKUP_LIMIT, it.backupLimit)

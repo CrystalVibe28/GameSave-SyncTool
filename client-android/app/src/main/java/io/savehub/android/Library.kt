@@ -455,7 +455,20 @@ class Library(context: Context, val account: Account, private val api: Api) {
     check(settings.edit().putString("root", uri).commit()) { "無法保存遊戲庫位置" }
   }
 
-  // 只記下設定。調低後到下次還原前備份完成才會清理，不會立即刪除既有備份。
+  fun confirmBackupLimit(limit: Int, shown: List<Backup>, pins: Set<String>) {
+    require(limit in BACKUP_LIMITS)
+    if (limit < backupLimit) {
+      db.runInTransaction {
+        check(dao.pending() == null) { "請先完成中斷復原" }
+        checkRetentionPreview(dao.allBackups(), limit, shown, pins)
+        for (id in pins) check(dao.pinBackup(id, true) == 1) { "找不到要釘選的備份" }
+      }
+    }
+    // 先完成釘選。設定寫入失敗時仍保有舊份數和釘選。
+    setBackupLimit(limit)
+  }
+
+  // 只記下設定，下次建立備份才會清理，不會立即刪除既有備份。
   fun setBackupLimit(limit: Int) {
     require(limit in BACKUP_LIMITS) { "保留份數必須為 ${BACKUP_LIMITS.first} 到 ${BACKUP_LIMITS.last}" }
     check(settings.edit().putInt("backupLimit", limit).commit()) { "無法保存備份保留份數" }

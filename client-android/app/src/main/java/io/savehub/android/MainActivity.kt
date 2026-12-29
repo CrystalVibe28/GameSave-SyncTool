@@ -1110,7 +1110,7 @@ private fun Versions(model: SaveHubModel, list: VersionList, game: Game) {
             color = MaterialTheme.colorScheme.error
           )
         }
-        if (local) BackupLimit(model.screen.backupLimit, model::setBackupLimit)
+        if (local) BackupLimit(model.screen.backupLimit, model.screen.games, list.backupRows, model::setBackupLimit)
       }
     }
     if (list.versions.isEmpty()) {
@@ -1194,14 +1194,48 @@ private fun Versions(model: SaveHubModel, list: VersionList, game: Game) {
 }
 
 @Composable
-private fun BackupLimit(limit: Int, save: (Int) -> Unit) {
+private fun BackupLimit(
+  limit: Int, games: List<Game>, rows: List<Backup>, save: (Int, List<Backup>, Set<String>) -> Unit
+) {
   var text by rememberSaveable(limit) { mutableStateOf(limit.toString()) }
   val value = text.toIntOrNull()?.takeIf { it in BACKUP_LIMITS }
   Field("保留份數（${BACKUP_LIMITS.first}–${BACKUP_LIMITS.last}，適用所有遊戲）", text, KeyboardType.Number) {
     text = it.filter(Char::isDigit).take(2)
   }
-  if (value != null && value < limit) Hint("下次還原後，只會清理超出份數、未釘選且已有另一份完整本機副本的舊備份。")
-  OutlinedButton(onClick = { save(checkNotNull(value)) }, enabled = value != null && value != limit) { Text("儲存保留份數") }
+  var confirming by remember(value, rows) { mutableStateOf(false) }
+  OutlinedButton(onClick = {
+    if (value != null && value < limit) confirming = true else save(checkNotNull(value), emptyList(), emptySet())
+  }, enabled = value != null && value != limit) { Text("儲存保留份數") }
+  if (confirming && value != null) {
+    val candidates = remember(rows, value) { retentionCandidates(rows, value) }
+    val names = remember(games) { games.associate { it.id to it.name } }
+    var pins by remember(candidates) { mutableStateOf(emptySet<String>()) }
+    AlertDialog(
+      onDismissRequest = { confirming = false },
+      title = { Text("所有遊戲都調低為 $value 份？") },
+      text = {
+        Column(verticalArrangement = spacing) {
+          Hint("超額備份共 ${candidates.size} 份。勾選要釘選的備份，釘選不占份數。")
+          LazyColumn(Modifier.heightIn(max = 260.dp)) {
+            items(candidates, key = { it.id }) { row ->
+              Row(verticalAlignment = Alignment.CenterVertically) {
+                Checkbox(checked = row.id in pins, onCheckedChange = { checked ->
+                  pins = if (checked) pins + row.id else pins - row.id
+                })
+                Text("${names[row.gameId] ?: row.gameId} · ${row.files} 個檔案\n${localTime(Instant.ofEpochMilli(row.created).toString())}")
+              }
+            }
+          }
+          Hint("現在不會刪除備份。日後只清理能驗證另有完整本機副本的未釘選備份。")
+        }
+      },
+      confirmButton = { TextButton(onClick = {
+        confirming = false
+        save(value, candidates, pins)
+      }) { Text("套用釘選並調低份數") } },
+      dismissButton = { TextButton(onClick = { confirming = false }) { Text("取消") } }
+    )
+  }
 }
 
 @Composable
