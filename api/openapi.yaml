@@ -31,6 +31,17 @@ info:
     `GET /api/v1/events` 另以 WebSocket 提示有資料變更，讓 client 提早重讀。它只是加速，client 必須保留輪詢：
     連線可能被拒絕或中斷，部分變更（例如 blob 遺失狀態）也不會提示。
 
+    ## 伺服器回退
+
+    NAS 從備份還原後，最新版可能比 client 已確認的進度還舊，這不是其他裝置的更新，不可自動下載覆寫。
+    Client 應把 `Game.serverGeneration`、`latestRevision` 與 `latest.id` 和同步基準一起保存，每次比對前先檢查。
+    符合以下任一情況就保留本機、停止該遊戲的自動套用與發布，並讓使用者比較後選擇：
+
+    - `serverGeneration` 改變，或先前有值而現在缺少。
+    - 世代相同但 `latestRevision` 變小，或版號相同而 `latest.id` 不同。
+
+    首次取得這兩個欄位時，client 以當時的比對結果建立紀錄。較舊的 server 從未提供時，沿用既有的同步與衝突流程。
+
     ## 重試
 
     網路錯誤、429 與 5xx 可重試，有 `Retry-After` 時依其等待；其餘 4xx 不可原樣重試。
@@ -2542,6 +2553,19 @@ components:
           oneOf:
             - $ref: "#/components/schemas/SnapshotSummary"
             - type: "null"
+        serverGeneration:
+          type: string
+          format: uuid
+          description: |
+            伺服器資料的世代，所有遊戲相同；管理員還原備份後會換發，一般重啟與升級不變。只比較是否相同。
+            較舊的 server 不提供此欄位，處理方式見「伺服器回退」
+        latestRevision:
+          type: integer
+          format: int64
+          minimum: 0
+          description: |
+            此遊戲最新版的版號，尚無版本時為 0。完成上傳、發布與解決衝突時保留本機都會使它加一；重送、內容未變與產生衝突則不變。
+            與同一回應的 `latest` 一致，只能在相同 `serverGeneration` 內比較。較舊的 server 不提供此欄位
         openConflictCount:
           type: integer
           minimum: 0

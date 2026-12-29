@@ -42,6 +42,7 @@ dc() { docker compose -f deploy/compose.yaml "$@"; }
 | （無） | 啟動服務 |
 | `migrate` | 只套用 migration |
 | `verify [--checksum]` | 比對資料庫與磁碟上的 blob；`--checksum` 會重算 SHA-256 |
+| `finish-restore` | 還原備份後、重新開放前執行：換發世代並重新起算寬限期，見[還原](#還原) |
 | `user create <名稱>` | 建立帳號並印出隨機密碼 |
 | `user reset-password <名稱>` | 重設密碼並登出該使用者的所有裝置 |
 | `user quota <名稱>` | 查詢配額與已計入的用量 |
@@ -99,7 +100,7 @@ migration 不需要手動執行，API 啟動時會先套用再開始服務。需
   兩邊的檔名應完全一致。
 
 - **能不能只換回舊 image，只看這份清單。** 資料庫有舊版不認識的檔名時，舊版會以「資料庫由較新的版本建立，不支援降版」拒絕啟動，只能連同升級前的備份一起還原。
-- `0010`、`0012`、`0014`、`0016` 分別加入版本管理、遊戲規則清單、儲存配額與即時通知。升級過程套用了其中任何一個，就不能直接換回沒有它的 image。
+- `0010`、`0012`、`0014`、`0016`、`0017`、`0018` 分別加入版本管理、遊戲規則清單、儲存配額、即時通知、遊玩租約與伺服器世代。升級過程套用了其中任何一個，就不能直接換回沒有它的 image。
 - 升級也會補入新版的內建遊戲規則，但只新增缺少的規則，不覆寫 NAS 上已有的。要採用新版內容見[離線更新清單](#離線更新遊戲規則清單)。
 
 PostgreSQL 大版本**不能**只改 `POSTGRES_IMAGE`，必須照[PostgreSQL 大版本升級](../plan/05-production/deployment.md#postgresql-大版本升級pg-18-起)搬移資料。
@@ -139,9 +140,29 @@ sudo deploy/backup.sh "/volume1/savehub-backups/$(date +%Y%m%d-%H%M%S)"
   ```bash
   dc run --rm savehub-api savehub-api migrate
   dc run --rm savehub-api savehub-api verify --checksum
+  dc run --rm savehub-api savehub-api finish-restore
   ```
 
-  要看到 `0 個有問題` 且結束代碼為 0，才執行 `dc up -d` 開放使用者連線。
+  `verify` 要顯示 `0 個有問題`，`finish-restore` 要印出新的世代識別碼，且結束代碼都為 0，才執行 `dc up -d`。
+
+#### 還原後防止舊版覆蓋新進度
+
+備份比裝置上的進度舊時，用戶端可能把舊的最新版當成更新下載。因此每次把資料庫退回較早的時間點，包含[回退版本](../plan/05-production/deployment.md#回退版本)時還原升級前備份，都要依序進行：
+
+1. **先停用用戶端**。請使用者關閉自動同步，再停止 API 與對外連線。只停 API 不夠，裝置會在恢復後立刻同步。
+2. 還原資料庫與 blob，依序執行上面三個指令。API 一啟動就會清理過期項目，所以 `finish-restore` 必須在 `dc up -d` **之前**完成。
+3. `finish-restore` 做兩件事，不更動任何版本內容：
+   - 換發世代識別碼。支援的用戶端發現世代改變，會保留本機進度並停止自動覆寫，等使用者比較後選擇。
+   - 重新起算已刪除遊戲、寬限期內版本與無引用 blob 的寬限期，保留完整的 `PURGE_GRACE_DAYS` 可以救回。
+4. 啟動後，請使用者先在遊戲庫救回需要的已刪除遊戲，或釘選寬限期內的版本，再逐台恢復同步。
+5. 備份之後的密碼變更與裝置撤銷也會退回。請重新撤銷遺失的裝置，必要時執行 `user reset-password`，它會登出該使用者的所有裝置。
+
+注意：
+
+- 較舊的用戶端不認得世代，仍可能自動下載舊版。恢復同步前先更新，或先在本機另外複製一份存檔。
+- 忘記執行就已開放時，先停止 API 再補做。已經被清除的項目與已經覆寫的本機檔案不會因此復原。
+- 重複執行是安全的，但會再換一次世代，用戶端需要重新確認。平常重啟、升級與 PostgreSQL 大版本搬移不需要執行。
+- 還原到沒有 `finish-restore` 的舊版 image 時無法換發，只能靠暫停用戶端並逐台核對。
 
 備份中斷而留下 `.backup.lock` 或 `.staging.*` 時，**先不要刪**，照[救援步驟](../plan/05-production/deployment.md#斷電強制終止後的救援步驟看到-backuplock-或-staging-時)處理。
 

@@ -602,7 +602,7 @@ func makeLatest(ctx context.Context, tx pgx.Tx, gameID, id string, latest *strin
 		WHERE id = $1`, id, gameID, latest, own); err != nil {
 		return err
 	}
-	_, err = tx.Exec(ctx, `UPDATE games SET latest_snapshot_id = $2, updated_at = now() WHERE id = $1`, gameID, id)
+	_, err = tx.Exec(ctx, `UPDATE games SET latest_snapshot_id = $2, latest_revision = latest_revision + 1, updated_at = now() WHERE id = $1`, gameID, id)
 	return err
 }
 

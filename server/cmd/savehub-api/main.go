@@ -28,6 +28,7 @@ const usage = `用法：
   savehub-api user clear-quota <名稱>          解除使用者儲存配額（恢復無限制）
   savehub-api migrate                          只套用 migration
   savehub-api verify [--checksum]              比對資料庫與磁碟上的 blob
+  savehub-api finish-restore                   還原備份後、重新開放前執行：換發世代並重新起算寬限期
   savehub-api catalog list|show|approve|reject|import|export
                                                遊戲規則清單本機審核與匯入匯出（詳見 docs/game-catalog-server.md）`
 
@@ -61,7 +62,7 @@ func run(ctx context.Context, args []string) error {
 		}
 		args = flags.Args()
 	}
-	if !isUser && !isQuota && !isCatalog && (len(args) > 0 || (cmd != "serve" && cmd != "migrate" && cmd != "verify")) {
+	if !isUser && !isQuota && !isCatalog && (len(args) > 0 || (cmd != "serve" && cmd != "migrate" && cmd != "verify" && cmd != "finish-restore")) {
 		return errors.New(usage)
 	}
 	if isQuota {
@@ -104,6 +105,13 @@ func run(ctx context.Context, args []string) error {
 	}
 	if isCatalog {
 		return srv.RunCatalogAdmin(ctx, args, os.Stdin, os.Stdout)
+	}
+	if cmd == "finish-restore" {
+		generation, err := srv.FinishRestore(ctx)
+		if err == nil {
+			fmt.Printf("已換發世代識別碼：%s\n寬限期已重新起算\n", generation)
+		}
+		return err
 	}
 	if err := server.AttachStorage(ctx, db, blobs); err != nil {
 		return err
