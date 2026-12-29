@@ -1,7 +1,7 @@
 import { listen } from "@tauri-apps/api/event";
 import { api, backupMatchLabel, backgroundLimit, filterGames, setupTargets, localSummary, retentionCandidates, checkRetentionPreview, overdue, type LibraryFilter, reverseDiffs, type AppState, type Backup, type Conflict, type DeletedGame, type Device, type Diffs, type Game, type HistoryStatus, type Kind, type Source, type Status, type Storage, type Summary, type Target } from "./api";
 import { ask, askVersion, edit, h, size, time } from "./dom";
-import { renderBackupLocation } from "./backups";
+import { backupLocationHint, renderBackupLocation } from "./backups";
 import { createCatalogController } from "./catalog";
 import { renderUpdater } from "./updater";
 
@@ -355,7 +355,7 @@ async function restore(g: Game, source: Source, when: string) {
   const preview = await api.preview(g.id, source);
   const answer = await ask(
     `還原 ${when} 的存檔？`,
-    [h("p", {}, "只會改變這台電腦。目前的存檔會先備份。"), diffView(preview.targets)],
+    [h("p", {}, "只會改變這台電腦。目前的存檔會先備份。"), await backupLocationHint(), diffView(preview.targets)],
     [{ value: "yes", label: "還原到這台電腦", primary: true, swaps: true }],
   );
   if (answer) await api.restore(g.id, source, preview.token);
@@ -411,6 +411,7 @@ async function restoreFile(g: Game, snapshot: Summary, when: string) {
     `只還原「${label}」？`,
     [
       h("p", {}, changed ? "只會改變這台電腦上的這個檔案，目前的存檔會先備份。之後的存檔會等你決定才上傳。" : "這台電腦上的檔案已經相同，不需要還原。"),
+      changed && await backupLocationHint(),
       changed && diffView(preview.targets),
     ],
     changed ? [{ value: "yes", label: "還原這個檔案", primary: true, swaps: true }] : [],
@@ -442,7 +443,7 @@ async function compareHistory(g: Game) {
     h("p", {}, "保留本機並重新上傳會影響所有裝置。未確認的舊請求會另行保留。"),
     h("h3", {}, "上傳本機版對伺服器的影響"),
     diffView(reverseDiffs(plan.targets), removedRemotely),
-    ...(plan.latestId ? [h("h3", {}, "套用伺服器版對本機的影響"), diffView(plan.targets)]
+    ...(plan.latestId ? [h("h3", {}, "套用伺服器版對本機的影響"), await backupLocationHint(), diffView(plan.targets)]
       : [h("p", {}, "伺服器目前沒有最新版。本機進度仍保留。")]),
   ], [
     { value: "local", label: "保留本機並重新上傳" },
@@ -509,7 +510,7 @@ async function backToLatest(g: Game, keys?: string[]) {
   const chosen = keys ?? Object.keys(preview.targets);
   const answer = await ask(
     "改用伺服器上的最新版？",
-    [h("p", {}, "這台電腦目前的存檔會先備份。"), diffView(pickKeys(preview.targets, chosen))],
+    [h("p", {}, "這台電腦目前的存檔會先備份。"), await backupLocationHint(), diffView(pickKeys(preview.targets, chosen))],
     [{ value: "yes", label: "改用最新版", primary: true, swaps: true }],
   );
   if (answer) await api.choose(g.id, chosen, true, g.latest.id, preview.token);
@@ -624,6 +625,7 @@ async function chooseSide(g: Game, keys?: string[], staged = false) {
         slot(g.latest, `${g.latest.deviceName}（整款遊戲）`, true),
       ),
       h("p", {}, `改用伺服器版本時，這台電腦的「${keys.join("」「")}」會有以下變動，並先備份：`),
+      await backupLocationHint(),
       diffView(targets),
       h("p", {}, "使用這台電腦的存檔時會上傳為最新版。其他裝置下次比對時會看到以下變動。"),
       diffView(reverseDiffs(targets), removedRemotely),
@@ -704,6 +706,7 @@ async function showConflicts(g: Game, conflictId?: string) {
       h("p", {}, `${local.deviceName} 的版本涵蓋目標「${Object.keys(conflict.targets).join("」「")}」。選它時，伺服器最新版會有以下變動：`),
       diffView(conflict.targets, removedRemotely),
       h("p", {}, `選伺服器最新版時，${local.deviceName} 會有以下變動，替換前會先備份：`),
+      isLocalConflict && await backupLocationHint(),
       diffView(reverseDiffs(conflict.targets)),
       h("p", {}, `選「${local.deviceName} 的版本」時，目前的伺服器最新版仍會保留在「版本歷史」中。`),
       h(

@@ -1,13 +1,13 @@
 // npm run build && node --test tests/library.browser.mjs
 // 透過本機 Chrome 操作正式前端。Tauri 指令使用記憶體內的測試資料，不存取遊戲或帳號。
 import assert from "node:assert/strict";
-import { execFile } from "node:child_process";
+import { spawn } from "node:child_process";
 import { mkdtemp, readFile, rm } from "node:fs/promises";
 import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
-import { promisify } from "node:util";
+import { once } from "node:events";
 
 const html = await readFile(new URL("../dist/index.html", import.meta.url), "utf8");
 const script = html.match(/src="(\/assets\/[^"]+\.js)"/)[1];
@@ -45,9 +45,9 @@ async function run(scenario, script) {
     await next();
     await scenario({ check, next, find, filter, games, calls, commands,
       refresh: async () => { listeners.changed({}); await next(); } });
-    document.body.textContent = "PASS";
+    await fetch("/result", { method: "POST", body: "PASS" });
   } catch (e) {
-    document.body.textContent = "FAIL " + e.message;
+    await fetch("/result", { method: "POST", body: e.message });
   }
 }
 
@@ -55,20 +55,35 @@ function browser(name, scenario) {
   test(name, async t => {
     const profile = await mkdtemp(join(tmpdir(), "savehub-ui-"));
     t.after(() => rm(profile, { recursive: true, force: true, maxRetries: 3 }));
+    const result = Promise.withResolvers();
     const server = createServer((req, res) => {
+      if (req.url === "/result" && req.method === "POST") {
+        let message = "";
+        req.on("data", bytes => { message += bytes; });
+        req.on("end", () => { res.end(); result.resolve(message); });
+        return;
+      }
       if (req.url === script) return res.writeHead(200, { "Content-Type": "text/javascript" }).end(bundle);
       if (req.url !== "/") return res.writeHead(404).end();
       res.writeHead(200, { "Content-Type": "text/html; charset=utf-8" })
         .end(`<!doctype html><body><script type="module">await (${run})(${scenario}, "${script}")</script></body>`);
     });
     await new Promise(resolve => server.listen(0, "127.0.0.1", resolve));
-    t.after(() => server.close());
-    const { stdout } = await promisify(execFile)(process.env.CHROME_BIN || "google-chrome", [
+    t.after(() => { server.close(); server.closeAllConnections(); });
+    const chrome = spawn(process.env.CHROME_BIN || "google-chrome", [
       "--headless", "--no-first-run", "--disable-background-networking", "--disable-sync",
-      "--user-data-dir=" + profile, "--virtual-time-budget=5000", "--dump-dom",
-      "http://127.0.0.1:" + server.address().port,
-    ], { timeout: 30000 });
-    assert.match(stdout, /<body>PASS<\/body>/, stdout.match(/FAIL [^<]+/)?.[0] || "前端互動測試未完成");
+      "--user-data-dir=" + profile, "http://127.0.0.1:" + server.address().port,
+    ], { stdio: "ignore" });
+    const exited = once(chrome, "exit");
+    const timeout = setTimeout(() => result.reject(Error("前端互動逾時")), 30000);
+    try {
+      const message = await Promise.race([result.promise, exited.then(() => "Chrome 提早結束")]);
+      assert.equal(message, "PASS");
+    } finally {
+      clearTimeout(timeout);
+      chrome.kill();
+      await exited;
+    }
   });
 }
 
@@ -146,4 +161,43 @@ browser("備份份數改變時重新載入，核對失敗及最新版改變時�
   finish({ first: true });
   await next();
   check(labels().every(label => label === "尚未核對") && labels().length === 3, "舊回應覆蓋新版清單");
+});
+
+browser("套用前顯示實際備份位置，取消、暫停、同意換檔送出不同指令", async ({
+  games, commands, calls, refresh, find, next, check,
+}) => {
+  const game = games[0];
+  const file = { path: "slot.sav", size: 8, modifiedAt: "2026-01-01T00:00:00Z" };
+  game.latest = { id: "v2", deviceName: "手機", totalBytes: 8, fileCount: 1 };
+  game.status = { state: "staged", keys: ["save"] };
+  commands.backup_location = () => ({ path: "D:\\SafeCopy", error: null });
+  commands.preview = () => ({ token: "local:remote", targets: { save: { added: [], changed: [file], removed: [] } } });
+  commands.preview_current = () => ({ token: "local", targets: { save: { added: [file], changed: [], removed: [] } } });
+  await refresh();
+  const operations = () => calls.filter(c => ["choose", "sync", "set_deferred"].includes(c.cmd));
+  async function open() {
+    find("比較並套用…").click();
+    await next();
+    const dialog = document.querySelector("dialog");
+    check(dialog?.textContent.includes("D:\\SafeCopy"), "選版前未告知備份位置");
+    check(dialog.textContent.includes("save/slot.sav"), "缺少差異");
+    check(find("使用伺服器的存檔").disabled, "未關閉遊戲就能換檔");
+    return dialog;
+  }
+  async function submit(dialog, label) {
+    const closed = new Promise(resolve => dialog.addEventListener("close", resolve, { once: true }));
+    find(label, dialog).click();
+    await closed;
+    await next();
+  }
+  await submit(await open(), "取消");
+  check(!operations().length, "取消不應改變排程或存檔");
+  await submit(await open(), "保留兩份，稍後決定");
+  check(operations().length === 1 && operations()[0].cmd === "set_deferred" && operations()[0].args.deferred, "暫停誤送換檔" + JSON.stringify(operations()));
+  const dialog = await open();
+  dialog.querySelector("input").click();
+  await submit(dialog, "使用伺服器的存檔");
+  const op = operations()[1];
+  check(operations().length === 2 && op.cmd === "choose" && op.args.useRemote && op.args.token === "local:remote"
+    && op.args.snapshotId === "v2" && op.args.gameId === game.id, "確認未綁定原本的預覽和版本");
 });

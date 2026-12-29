@@ -12,6 +12,19 @@ interface BackupLocation {
   leftovers: number;
 }
 
+/** 顯示目前設定的位置。是否需要備份和磁碟能否使用仍由核心在換檔時重新判斷。 */
+export async function backupLocationHint() {
+  try {
+    const { path, error } = await invoke<BackupLocation>("backup_location");
+    return h("p", { class: "hint path" },
+      "本機備份位置　", path ?? "各存檔位置的 .savehub 資料夾",
+      error && h("span", { class: "error" }, "　", error),
+    );
+  } catch {
+    return h("p", { class: "error" }, "無法讀取本機備份位置。需要備份時，若無法建立備份就會停止換檔。");
+  }
+}
+
 type Button = (label: string, action: () => Promise<unknown>) => HTMLElement;
 
 /** 設定頁的本機備份位置。`button` 執行期間停用按鈕，並顯示失敗原因。 */
