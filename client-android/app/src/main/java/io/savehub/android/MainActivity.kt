@@ -170,13 +170,14 @@ private fun SaveHub(model: SaveHubModel) {
   }
   state.busy?.let { label ->
     val transfer by model.transfer.collectAsState()
+    val ongoing by model.ongoingTransfer.collectAsState()
     AlertDialog(
       onDismissRequest = {},
       confirmButton = { transfer?.let { TextButton(onClick = it::cancel) { Text("取消傳輸") } } },
       text = {
         Column(verticalArrangement = Arrangement.spacedBy(16.dp)) {
           Text(label)
-          transfer?.let { TransferProgress(it, waiting = it.label != label) }
+          ongoing?.let { TransferProgress(it, waiting = it !== transfer) }
             ?: LinearProgressIndicator(Modifier.fillMaxWidth())
         }
       }
@@ -223,6 +224,7 @@ private fun TransferProgress(transfer: Transfer, waiting: Boolean) {
   }
   LinearProgressIndicator(progress = { progress.done.toFloat() / progress.total }, modifier = Modifier.fillMaxWidth())
   Hint("${Formatter.formatFileSize(context, progress.done)} / ${Formatter.formatFileSize(context, progress.total)}")
+  if (waiting) return
   Hint(if (transfer.resumable) "取消後會保留已傳輸的部分。已開始寫入本機時會先完成，避免存檔不完整。"
     else "進度為估計值。取消後會清除未完成的匯出檔，不影響遊戲存檔。")
 }

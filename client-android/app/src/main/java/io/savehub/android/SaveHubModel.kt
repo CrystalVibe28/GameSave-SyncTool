@@ -11,6 +11,7 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.job
@@ -82,7 +83,9 @@ class SaveHubModel(application: Application) : AndroidViewModel(application) {
   private val failures = ConcurrentHashMap<String, String>()
   private val current get() = checkNotNull(library)
 
-  val transfer = api.transfer.asStateFlow()
+  private val screenTransfer = MutableStateFlow<Transfer?>(null)
+  val transfer = screenTransfer.asStateFlow()
+  val ongoingTransfer = api.transfer.asStateFlow()
   val offlineBackups = OfflineBackupController(this)
   var screen by mutableStateOf(Screen())
     private set
@@ -149,8 +152,8 @@ class SaveHubModel(application: Application) : AndroidViewModel(application) {
             val result = when {
               job != null && !recovery -> recoveryScreen(job)
               transfer -> api.track(Transfer(label, resumable = resumable) {
-                if (it.progress.value.total > LARGE_TRANSFER) TransferWorker.start(getApplication())
-              }) { work(before) }
+                if (it.progress.value.total > LARGE_TRANSFER) TransferWorker.start(getApplication(), it)
+              }, screenTransfer) { work(before) }
               else -> work(before)
             }
             val game = result.game

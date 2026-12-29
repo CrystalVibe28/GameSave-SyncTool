@@ -44,6 +44,8 @@ import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
 import androidx.lifecycle.viewModelScope
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
 import java.io.File
 import java.io.IOException
@@ -61,6 +63,8 @@ data class OfflineState(
 
 // 使用 ViewModel 的 scope，旋轉畫面時不會丟失進行中的匯出或匯入結果。
 class OfflineBackupController(private val model: SaveHubModel) {
+  private val screenTransfer = MutableStateFlow<Transfer?>(null)
+  val transfer = screenTransfer.asStateFlow()
   var state by mutableStateOf(OfflineState())
     private set
 
@@ -73,9 +77,9 @@ class OfflineBackupController(private val model: SaveHubModel) {
       val next = try {
         model.catalogSession { api, library, context ->
           val transfer = Transfer(label, resumable = false) {
-            if (it.progress.value.total > LARGE_TRANSFER) TransferWorker.start(context)
+            if (it.progress.value.total > LARGE_TRANSFER) TransferWorker.start(context, it)
           }
-          api.track(transfer) { work(api, library, context, transfer) }
+          api.track(transfer, screenTransfer) { work(api, library, context, transfer) }
         }
       } catch (e: CancellationException) {
         throw e
@@ -288,9 +292,7 @@ private fun sizeText(bytes: Long) = Formatter.formatFileSize(LocalContext.curren
 
 @Composable
 private fun Progress(model: SaveHubModel, label: String) {
-  val transfer by model.transfer.collectAsState()
-  // 等待同步鎖時，進行中的可能是其他操作的傳輸，不可由這裡取消。
-  val current = transfer?.takeIf { it.label == label }
+  val current = model.offlineBackups.transfer.collectAsState().value
   AlertDialog(
     onDismissRequest = {},
     confirmButton = { current?.let { TextButton(onClick = it::cancel) { Text("取消") } } },

@@ -14,6 +14,7 @@ import androidx.work.ForegroundInfo
 import androidx.work.OneTimeWorkRequestBuilder
 import androidx.work.WorkManager
 import androidx.work.WorkerParameters
+import androidx.work.workDataOf
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.delay
 
@@ -21,6 +22,9 @@ import kotlinx.coroutines.delay
 const val LARGE_TRANSFER = 32L * 1024 * 1024
 
 internal const val SHOW_ATTENTION = "io.savehub.android.SHOW_ATTENTION"
+
+// PendingIntent 的身分比對不包含 extras。使用每次傳輸獨有的 action，舊通知不會指向新作業。
+private val Transfer.cancelAction get() = "io.savehub.android.CANCEL_TRANSFER.$id"
 
 class SyncNotices(private val context: Context) {
   private companion object {
@@ -52,7 +56,8 @@ class SyncNotices(private val context: Context) {
   private fun progress(transfer: Transfer): Notification {
     val (done, total) = transfer.progress.value
     val cancel = PendingIntent.getBroadcast(
-      context, 0, Intent(context, CancelTransferReceiver::class.java), PendingIntent.FLAG_IMMUTABLE
+      context, 0, Intent(context, CancelTransferReceiver::class.java).setAction(transfer.cancelAction),
+      PendingIntent.FLAG_IMMUTABLE
     )
     return builder(PROGRESS_CHANNEL).setContentTitle(transfer.label).setOngoing(true).setOnlyAlertOnce(true)
       .setProgress(100, if (total > 0) (done * 100 / total).toInt() else 0, total == 0L)
@@ -85,7 +90,8 @@ class SyncNotices(private val context: Context) {
 // 不可改用 WorkManager 的取消 intent：那會連同週期排程一起取消。
 class CancelTransferReceiver : BroadcastReceiver() {
   override fun onReceive(context: Context, intent: Intent) {
-    SyncRuntime.api(context).transfer.value?.cancel()
+    val current = SyncRuntime.api(context).transfer.value ?: return
+    if (intent.action == current.cancelAction) current.cancel()
   }
 }
 
@@ -96,15 +102,19 @@ class CancelTransferReceiver : BroadcastReceiver() {
  */
 class TransferWorker(context: Context, params: WorkerParameters) : CoroutineWorker(context, params) {
   companion object {
-    fun start(context: Context) {
-      WorkManager.getInstance(context)
-        .enqueueUniqueWork("transfer", ExistingWorkPolicy.REPLACE, OneTimeWorkRequestBuilder<TransferWorker>().build())
+    private const val TRANSFER_ID = "transferId"
+
+    fun start(context: Context, transfer: Transfer) {
+      val request = OneTimeWorkRequestBuilder<TransferWorker>()
+        .setInputData(workDataOf(TRANSFER_ID to transfer.id)).build()
+      WorkManager.getInstance(context).enqueueUniqueWork("transfer", ExistingWorkPolicy.REPLACE, request)
     }
   }
 
   override suspend fun doWork(): Result {
     val api = SyncRuntime.api(applicationContext)
     val transfer = api.transfer.value ?: return Result.success()
+    if (inputData.getString(TRANSFER_ID) != transfer.id) return Result.success()
     val notices = SyncNotices(applicationContext)
     try {
       setForeground(notices.foreground(transfer))

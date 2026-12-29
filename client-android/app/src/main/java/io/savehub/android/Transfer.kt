@@ -3,6 +3,7 @@ package io.savehub.android
 import android.content.Context
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.sync.Mutex
+import java.util.UUID
 
 // WorkManager 與畫面在同一個程序執行。所有同步都要持有同一把鎖並共用 Api，才不會同時換發同一枚 refresh token。
 object SyncRuntime {
@@ -31,6 +32,7 @@ class Transfer(
 ) {
   data class Progress(val done: Long = 0, val total: Long = 0)
 
+  internal val id = UUID.randomUUID().toString()
   private val rate = BackgroundRate(backgroundKiB)
   internal fun blockSize(size: Int) = rate.blockSize(size)
   internal fun consume(bytes: Int) = rate.consume(bytes, ::check)
@@ -60,12 +62,14 @@ class Transfer(
   }
 }
 
-// 呼叫者必須持有 SyncRuntime.operations。
-inline fun <T> Api.track(transfer: Transfer, work: () -> T): T {
+// 呼叫者必須持有 SyncRuntime.operations。畫面只能取消自己在取得鎖後開始的作業。
+inline fun <T> Api.track(transfer: Transfer, owner: MutableStateFlow<Transfer?>? = null, work: () -> T): T {
   this.transfer.value = transfer
+  owner?.value = transfer
   try {
     return work()
   } finally {
+    owner?.value = null
     this.transfer.value = null
   }
 }
