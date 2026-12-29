@@ -2360,3 +2360,37 @@ fn password_change_and_device_removal_log_out_the_other_device() {
     assert!(matches!(two.engine.api.games(), Err(Error::LoggedOut)));
     assert_eq!(one.engine.api.storage().unwrap()["status"], "ok");
 }
+
+#[test]
+fn restart_with_an_active_local_session_blocks_upload_and_restore() {
+    let Some(user) = user() else { return };
+    let (mut one, _two) = pair_of(&user, &user);
+    let id = one.latest();
+    one.engine.store.set_setting(&format!("play:{}", one.game), &json!({
+        "sessionId": Uuid::new_v4().to_string(), "baseId": id, "sourceId": id,
+        "revision": null, "startedAt": Timestamp::now()
+    }).to_string()).unwrap();
+    one.write("a", "playing");
+    one.restart(&user);
+    let status = one.engine.sync(&one.game).unwrap();
+    assert_eq!(one.versions(), 1);
+    assert_eq!(serde_json::to_value(status).unwrap()["state"], "playing");
+    let source = Source::Snapshot { id };
+    let preview = one.engine.preview(&one.game, &source).unwrap();
+    assert!(one.engine.restore(&one.game, &source, &preview.token).is_err());
+    assert_eq!(one.read("a"), "playing");
+}
+
+#[test]
+fn restoring_outdated_base_always_holds_with_auto_sync_disabled() {
+    let Some((one, two)) = pair() else { return };
+    let source = Source::Snapshot { id: two.latest() };
+    two.engine.store.set_options(&two.game, false, 5).unwrap();
+    one.write("a", "new");
+    assert_eq!(one.sync(), Status::Synced);
+    two.write("a", "played");
+    let preview = two.engine.preview(&two.game, &source).unwrap();
+    assert_eq!(two.engine.restore(&two.game, &source, &preview.token).unwrap(), Status::Held);
+    assert_eq!(two.engine.sync(&two.game).unwrap(), Status::Held);
+    assert_eq!(two.read("a"), "1");
+}
