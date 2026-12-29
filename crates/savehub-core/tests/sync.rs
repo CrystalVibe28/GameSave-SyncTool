@@ -2449,3 +2449,35 @@ fn offline_play_does_not_advance_the_base() {
     assert_eq!(one.engine.store.game(&one.game).unwrap().base_id, Some(base));
     assert!(matches!(one.engine.end_play(&one.game).unwrap(), Status::Conflict { .. }));
 }
+
+#[test]
+fn server_rollback_does_not_publish_or_accept_the_old_timeline() {
+    let Some((one, two)) = pair() else { return };
+    let id = one.latest();
+    let history = json!({"generation": Uuid::new_v4().to_string(), "revision": 50, "latest": id});
+    let key = format!("history:{}", one.game);
+    one.engine.store.set_setting(&key, &history.to_string()).unwrap();
+    one.write("a", "mine");
+    for _ in 0..2 {
+        let status = one.engine.sync(&one.game).unwrap();
+        assert_eq!(one.versions(), 1);
+        assert_eq!(serde_json::to_value(status).unwrap()["state"], "historyChanged");
+        assert_eq!(one.engine.store.setting(&key).unwrap().as_deref(), Some(history.to_string().as_str()));
+        assert_eq!(one.read("a"), "mine");
+        assert_eq!(two.read("a"), "1");
+    }
+}
+
+#[test]
+fn fixed_local_progress_is_backed_up_instead_of_uploaded() {
+    let Some((one, two)) = pair() else { return };
+    one.engine.store.set_setting(&format!("fixed:{}", one.game), "true").unwrap();
+    one.write("a", "offline");
+    let status = one.engine.sync(&one.game).unwrap();
+    assert_eq!(one.versions(), 1);
+    assert_eq!(status, Status::Held);
+    assert_eq!(one.read("a"), "offline");
+    assert_eq!(two.read("a"), "1");
+    let backups = one.engine.store.backups(&one.game).unwrap();
+    assert_eq!(fs::read_to_string(backups[0].targets[0].dir.join("a")).unwrap(), "offline");
+}
