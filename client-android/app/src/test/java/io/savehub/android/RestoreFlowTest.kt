@@ -258,6 +258,22 @@ class RestoreFlowTest {
   }
 
   @Test
+  fun recoveryChecksFilesOutsideTheInterruptedWrite() = background {
+    downloaded("2222")
+    restore.apply(restore.preview(game(), Source.LATEST))
+    val backup = library.dao.backups("g").single()
+    library.dao.forgetBackup(backup.id)
+    val job = RestoreJob(gameId = "g", backupId = backup.id, root = root.toString(), digest = backup.digest, started = 1)
+    library.dao.begin(job)
+    tree.write(KEEP, "mine".toByteArray())
+    Backups(library, documents, "g").recover(job, keepUnknown = true)
+    assertEquals("1111", save())
+    assertEquals("mine", tree.read(KEEP).toString(Charsets.UTF_8))
+    assertTrue(library.needsRecoveryChoice("g"))
+    assertTrue(library.dao.backups("g").any { it.id == backup.id })
+  }
+
+  @Test
   fun stagingDoesNotRemoveUntrackedBackups() = background {
     val unknown = File(directory, "backups/untracked/slot")
     unknown.parentFile!!.mkdirs()

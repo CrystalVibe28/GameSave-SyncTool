@@ -252,9 +252,14 @@ class Backups(private val library: Library, private val documents: Documents, pr
       }
       check(dao.progress(job.backupId, index, 0) == 1)
     }
-    if (keepUnknown) {
-      val backup = Backup(job.backupId, gameId, Instant.parse(data.getString("completedAt")).toEpochMilli(),
-        data.getInt("fileCount"), job.digest)
+    val backup = Backup(job.backupId, gameId, Instant.parse(data.getString("completedAt")).toEpochMilli(),
+      data.getInt("fileCount"), job.digest)
+    // 遊戲可能在換檔中斷後改寫另一個檔案，甚至新增不在 changes 內的檔案。
+    // 必須在結束 journal 前比對完整目標。撤銷後沒有原綁定時也不能假設內容完整。
+    if (!matchesOriginal(backup)) {
+      check(library.settings.edit().putBoolean("mixed:$gameId", true).commit()) { "無法保存復原狀態" }
+    }
+    if (keepUnknown || library.needsRecoveryChoice(gameId)) {
       library.finishRestore(gameId, null, backup)
       cleanup()
     } else {
@@ -263,6 +268,19 @@ class Backups(private val library: Library, private val documents: Documents, pr
       stage.deleteRecursively()
     }
     return preserved
+  }
+
+  private fun matchesOriginal(backup: Backup): Boolean = try {
+    val original = OfflineBackups(library).read(backup)
+    val targets = dao.targets(gameId).filter { original.targets[it.key] == it.id }
+    val actual = Scanner(documents).scan(targets, dao.bindings())
+    val entries = actual.flatMap { part ->
+      part.entries.map { Triple(part.target.key, it.path, Blob(it.hash, it.size)) }
+    }
+    actual.size == original.targets.size && entries.size == original.files.size &&
+      entries.toSet() == original.files.map { Triple(it.targetKey, it.path, it.blob) }.toSet()
+  } catch (_: Exception) {
+    false
   }
 
   // SAF 截斷後若中斷，檔案可能只是新內容或復原資料的前綴。

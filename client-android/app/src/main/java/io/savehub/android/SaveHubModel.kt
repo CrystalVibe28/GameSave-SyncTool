@@ -824,8 +824,11 @@ class SaveHubModel(application: Application) : AndroidViewModel(application) {
     val job = checkNotNull(current.dao.pending())
     val original = Documents(resolver, Uri.parse(job.root))
     val preserved = Backups(current, original, job.gameId).recover(job, keepUnknown = true)
-    val message = if (preserved == 0) "已復原中斷前的存檔" else
-      "已保留 $preserved 個無法辨識的變更。請在上傳前檢查存檔，必要時還原本機備份。"
+    val message = when {
+      preserved > 0 -> "已保留 $preserved 個無法辨識的變更。請先檢查存檔，再比對並選版。"
+      current.needsRecoveryChoice(job.gameId) -> "無法確認所有檔案都已回到中斷前的進度。已保留本機備份，請檢查存檔並重新選版。"
+      else -> "已復原中斷前的存檔"
+    }
     cached(job.gameId).copy(message = message)
   }
 
