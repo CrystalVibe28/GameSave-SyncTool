@@ -228,6 +228,13 @@ Linux 監看排除事件的回歸測試與修正同時提交。另以修正前�
 
 Android 本輪 28 組單元測試共 269 項通過，無略過。已執行 `:app:compileDebugAndroidTestKotlin` 和 `:app:assembleDebug`，並核對 APK 已產生。環境沒有 Android 裝置，未執行裝置測試。Windows 的目錄連結、安裝、通知以及跨端交替遊玩仍待實機驗收。
 
+#### 遊玩續期、備份提示與同步進度補測
+
+- Rust 工作區以隔離 API 和 PostgreSQL 18 執行 `cargo test --locked --workspace`，379 項通過，包含 CLI 單元 83 項、CLI 行為 21 項、核心單元 154 項、跨裝置同步 109 項和版本匯出 12 項。三項預設略過的負載量測均另行執行，詳見下方紀錄。
+- 共用核心測試確認未遊玩的遊戲長時間持有同步鎖時，續租可以略過。Linux 另測備份時間計入續期間隔、極長輪詢與靜止等待不溢位、監看失效後仍按期限排程，以及內容改寫後恢復檔案大小和修改時間。
+- Windows 在 Linux 上以 `cargo check --locked --all-targets --target x86_64-pc-windows-gnu` 通過交叉編譯檢查。桌面排程模組獨立執行 24 項測試，包含持續刪除排除目錄內檔案、備份失敗提醒、離線重試與寫入中退避。前端建置、16 項單元測試和 13 項模擬 Tauri 的 Chrome 互動測試通過。尚未在 Windows 實機驗證通知、換檔與安裝。
+- Android 手動核對伺服器最新版時，清單缺少必要修改時間或格式錯誤會回報無法核對。時間不同但檔案內容一致仍判為相符。這一輪 Android 單元測試 270 項通過。
+
 #### 09 背景傳輸實測
 
 設定隔離 API 的 `SAVEHUB_TEST_URL` 後執行 `cargo test -p savehub-core --test sync background_limit_paces -- --nocapture`。兩台測試裝置各設 128 KiB/s，同步 256 KiB 新內容。上傳 4.727 秒，另一台下載至暫存區 3.148 秒，均符合至少 2 秒的下限。暫存內容與上傳逐位元組相同，原存檔不變。時間包含 API、雜湊與磁碟操作，測試略過 10 秒與 2 秒的穩定性等待。此測試檢查上限，不保證最低傳輸速度。
