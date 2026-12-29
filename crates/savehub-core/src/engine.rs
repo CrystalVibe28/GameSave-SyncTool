@@ -2097,7 +2097,7 @@ impl Engine {
         action()
     }
 
-    fn check_path(&self, target_id: &str, kind: Kind, path: &str) -> Result<()> {
+    fn check_path(&self, game_id: &str, target_id: &str, kind: Kind, path: &str) -> Result<()> {
         let bad = |why: &str| Err(Error::Invalid(format!("無法使用 {path}：{why}")));
         let new = PathBuf::from(path);
         if backup_location::overlaps(&self.store, &new)? {
@@ -2120,6 +2120,16 @@ impl Engine {
             if row.target_id == target_id || !(new.starts_with(&old) || old.starts_with(&new)) {
                 continue;
             }
+            // 另一款遊戲可能正在開始遊玩或建立復原紀錄。已持有本款遊戲鎖，不可互等。
+            let other_lock = self.game_lock(&other);
+            let _guard = if other == game_id {
+                None
+            } else {
+                let Ok(guard) = other_lock.try_lock() else {
+                    return bad("另一款遊戲正在使用這個存檔位置");
+                };
+                Some(guard)
+            };
             if !self.abandoned(&other, &row.target_id)? {
                 return bad("與另一個同步目標重疊");
             }
@@ -2129,15 +2139,16 @@ impl Engine {
     }
 
     /// 遊戲或目標已從 server 刪除，本機留下的綁定不可再占用位置。
-    /// 替換到一半的存檔除外，它的 journal 還需要這個位置才能回復。
+    /// 本機遊玩、換檔中斷或仍在等待復原選擇時，都需要保留原位置。
     fn abandoned(&self, game_id: &str, target_id: &str) -> Result<bool> {
-        let gone = match self.api.targets(game_id) {
-            Ok(targets) => targets.iter().all(|t| t.id != target_id),
-            Err(e) if e.code() == "game_not_found" => true,
-            Err(e) => return Err(e),
-        };
-        let journal = self.store.game(game_id)?.journal;
-        Ok(gone && journal.is_none_or(|j| j.targets.is_empty()))
+        if self.playing(game_id)?.is_some() || self.store.game(game_id)?.journal.is_some() {
+            return Ok(false);
+        }
+        match self.api.targets(game_id) {
+            Ok(targets) => Ok(targets.iter().all(|t| t.id != target_id)),
+            Err(e) if e.code() == "game_not_found" => Ok(true),
+            Err(e) => Err(e),
+        }
     }
 
     pub fn bind(&self, game_id: &str, target: &SyncTarget, path: &str) -> Result<()> {
@@ -2145,7 +2156,7 @@ impl Engine {
     }
 
     fn bind_locked(&self, game_id: &str, target: &SyncTarget, path: &str) -> Result<()> {
-        self.check_path(&target.id, target.kind, path)?;
+        self.check_path(game_id, &target.id, target.kind, path)?;
         // 先更新 server；中斷時兩邊路徑不同，會要求重新選擇而不會誤同步
         self.api.bind(&target.id, path, None)?;
         let config = SyncTarget {
@@ -2158,7 +2169,7 @@ impl Engine {
 
     pub fn add_target(&self, game_id: &str, key: &str, kind: Kind, path: &str) -> Result<()> {
         self.configure(game_id, || {
-            self.check_path("", kind, path)?;
+            self.check_path(game_id, "", kind, path)?;
             let target = self.api.create_target(game_id, key, kind)?;
             self.bind_locked(game_id, &target, path)
         })

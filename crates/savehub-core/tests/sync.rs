@@ -3100,3 +3100,34 @@ fn polling_a_slow_list_does_not_flag_a_revision_advanced_while_waiting() {
 fn polling_a_different_generation_is_still_unsafe_if_revision_advanced_while_waiting() {
     poll_while_revision_advances(true, Status::HistoryChanged);
 }
+
+#[test]
+fn protected_path_survives_remote_deletion_while_playing() {
+    let Some((one, two)) = pair() else { return };
+    let preview = one.engine.preview_play(&one.game).unwrap();
+    one.engine.start_play(&one.game, &preview.token, false).unwrap();
+    two.engine.api.delete_game(&two.game).unwrap();
+    let other = one.engine.api.create_game("other").unwrap().id;
+    one.write("a", "unsaved");
+    assert!(one.engine.add_target(&other, "save", Kind::Directory, &one.save_dir()).is_err());
+    assert_eq!(one.engine.store.paths(&one.game).unwrap().len(), 1);
+    one.engine.renew_play(&one.game).unwrap();
+    assert_eq!(one.engine.store.backups(&one.game).unwrap().len(), 1);
+    assert_eq!(one.read("a"), "unsaved");
+}
+
+#[test]
+fn protected_path_survives_remote_deletion_while_waiting_for_recovery_choice() {
+    let Some((one, two)) = pair() else { return };
+    let journal = restore::Journal {
+        targets: vec![],
+        backup_id: "original".into(),
+        paused: Some("original".into()),
+    };
+    one.engine.store.set_journal(&one.game, Some(&journal)).unwrap();
+    two.engine.api.delete_game(&two.game).unwrap();
+    let other = one.engine.api.create_game("other").unwrap().id;
+    assert!(one.engine.add_target(&other, "save", Kind::Directory, &one.save_dir()).is_err());
+    assert_eq!(one.engine.store.paths(&one.game).unwrap().len(), 1);
+    assert!(one.engine.store.game(&one.game).unwrap().journal.is_some());
+}
