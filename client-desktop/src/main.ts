@@ -118,8 +118,19 @@ function loginView() {
 function statusText(g: Game): string {
   if (g.status?.state === "recoveryRequired") return "換檔中斷，等待復原";
   if (showsArchived(g)) return "已封存";
-  if (g.deferred && g.status?.state !== "playing") return "稍後選版，已暫停同步";
   const s = g.status;
+  if (s?.state !== "playing" && s?.state !== "interrupted" && s?.state !== "syncing") {
+    if (g.fixed) return "已固定本機進度";
+    if (g.deferred) return "稍後選版，已暫停同步";
+  }
+  // 輪詢可能比下一次同步先得知遠端變更，手動模式也可能保留上次的成功結果。
+  if (!s || s.state === "synced") {
+    if (g.boundTargets === 0) return "尚未設定位置";
+    if (g.openConflictCount > 0) return "需要選擇版本";
+    if (g.hasMissingBlobs) return "遠端缺檔待補";
+    if (g.held) return "保留本機還原版本";
+    if (s && g.baseId !== (g.latest?.id ?? null)) return "版本已變動，等待比對";
+  }
   switch (s?.state) {
     case undefined:
       return state.offline ? "離線" : g.autoSync ? "等待同步" : "自動同步已關閉";
@@ -164,6 +175,9 @@ function statusPanel(g: Game, s: Status | null): (Node | string)[] {
     h("div", { class: "actions" }, ...actions),
   ];
   const syncNow = button("立即同步", () => api.sync(g.id));
+  const reconnect = g.autoSync
+    ? "恢復連線後會自動重新比對，套用前仍需確認。"
+    : "這款遊戲使用手動同步，恢復連線後請按「立即同步」。";
   if (s?.state === "recoveryRequired") {
     return line("上次換檔中斷", "已暫停同步。請先關閉遊戲，再復原中斷前的存檔。", button("檢查復原", async () => {
       const answer = await ask(
@@ -227,13 +241,15 @@ function statusPanel(g: Game, s: Status | null): (Node | string)[] {
     case "offline":
       return line(
         "連不上伺服器",
-        s.pending ? "這台電腦有新的存檔，恢復連線後會自動上傳。" : "恢復連線後會自動繼續同步。",
+        (s.pending ? "這台電腦有尚未上傳的變更。" : "") + reconnect,
         syncNow,
       );
     case "held":
       return line(
         "目前是還原的舊版本",
-        "這份存檔只在這台電腦，繼續遊玩並存檔後會自動上傳。若還原後改過存檔位置或檔案規則，只新增檔案時不會自動上傳，請按「上傳為最新版」。",
+        "這台電腦保留了還原後的進度。繼續遊玩並存檔後，" +
+          (g.autoSync ? "會依原基準重新比對。" : "請手動同步，依原基準重新比對。") +
+          "若兩邊都有新進度，會保留兩份讓你選擇。",
         button("改回最新版", () => backToLatest(g)),
         button("上傳為最新版", () => api.uploadHeld(g.id), { class: "primary" }),
       );
@@ -279,10 +295,12 @@ function statusPanel(g: Game, s: Status | null): (Node | string)[] {
       return line("同步失敗", s.message, button("再試一次", () => api.sync(g.id), { class: "primary" }));
     default: {
       if (state.offline) {
-        return line("連不上伺服器", "目前無法與伺服器確認同步狀態，畫面保留的是最後一次已知結果。恢復連線後會自動繼續。", syncNow);
+        return line("連不上伺服器", "畫面保留的是最後一次已知結果。" + reconnect, syncNow);
       }
-      const saved = g.latest?.latestFileModifiedAt;
-      return line(statusText(g), saved ? `最新存檔：${time(saved)}，來自 ${g.latest!.deviceName}` : "還沒有上傳過存檔。", syncNow);
+      const summary = g.latest;
+      return line(statusText(g), summary
+        ? `伺服器最新版來自 ${summary.deviceName}，共 ${summary.fileCount} 個檔案，${size(summary.totalBytes)}。`
+        : "伺服器目前沒有最新版。", syncNow);
     }
   }
 }

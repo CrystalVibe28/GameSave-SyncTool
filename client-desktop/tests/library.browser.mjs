@@ -201,3 +201,41 @@ browser("套用前顯示實際備份位置，取消、暫停、同意換檔送�
   check(operations().length === 2 && op.cmd === "choose" && op.args.useRemote && op.args.token === "local:remote"
     && op.args.snapshotId === "v2" && op.args.gameId === game.id, "確認未綁定原本的預覽和版本");
 });
+
+browser("舊同步狀態不能蓋過新版、衝突、缺檔、未設定位置或固定保護", async ({ games, check, refresh }) => {
+  const game = games[0];
+  const status = () => document.querySelector("nav li button[aria-current] span").textContent;
+  game.baseId = "old";
+  game.latest = { id: "new", deviceName: "手機", fileCount: 1, totalBytes: 8 };
+  await refresh();
+  check(status().includes("比對"), "基準落後仍顯示已同步");
+  game.baseId = "new";
+  game.openConflictCount = 1;
+  await refresh();
+  check(status().includes("選擇版本"), "有未解決衝突仍顯示已同步");
+  game.openConflictCount = 0;
+  game.hasMissingBlobs = true;
+  await refresh();
+  check(status().includes("缺檔"), "伺服器缺檔仍顯示已同步");
+  game.hasMissingBlobs = false;
+  game.boundTargets = 0;
+  await refresh();
+  check(status().includes("尚未設定"), "沒有綁定仍顯示已同步");
+  game.boundTargets = 1;
+  game.fixed = true;
+  game.status = { state: "held" };
+  await refresh();
+  check(status().includes("固定"), "固定版本誤標為一般還原");
+});
+
+browser("手動模式離線時不承諾自動上傳", async ({ games, check, refresh }) => {
+  const game = games[0];
+  game.autoSync = false;
+  for (const pending of [true, false]) {
+    game.status = { state: "offline", pending };
+    await refresh();
+    const message = document.querySelector("main .status").textContent;
+    check(!message.includes("自動上傳") && !message.includes("自動繼續"), "手動模式誤稱自動重試");
+    check(message.includes("手動"), "沒有說明重新連線後的操作");
+  }
+});
