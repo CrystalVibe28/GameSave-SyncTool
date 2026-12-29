@@ -141,10 +141,9 @@ open class Upload(private val library: Library, private val api: Api, private va
     if (history != null && game.latestId != null) first += scan.targets.map { it.target.key }.filter { it in remote }
     val allSame = changed == 0 && removed.isEmpty()
     if (settleConfig && history == null && !held && (!configChanged || allSame)) library.confirmConfig(game.id, game.configVersion)
-    // 遠端缺少本機現有檔案（例如先前排除、現已重新納入同步規則的檔案）時，不強制僅下載，保留上傳選擇。
-    val downloadWillRemove = remoteChanges.any { it in remoteRemoved }
+    // 只有遠端移除且基準清楚時仍走下載預覽，須列出刪檔並取得換檔確認。
     val downloadOnly = first.any { it in emptied } ||
-      (first.isEmpty() && remoteChanges.isNotEmpty() && !localChanges && !downloadWillRemove && !configChanged)
+      (first.isEmpty() && remoteChanges.isNotEmpty() && !localChanges && !configChanged)
     return Review(scan.copy(game = game), removed.sorted(), changed, emptied, latest?.let(::versionOf),
       base, unlinked, first, remoteChanges, downloadOnly, remoteRemoved, excluded, changedPaths.sorted(),
       configChanged, remoteNames, history, held)

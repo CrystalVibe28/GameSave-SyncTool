@@ -1228,6 +1228,10 @@ fn shared_offline_replay() {
         assert_eq!(row.base_id, Some(base));
         assert!(row.pending.is_some());
         if let Some(text) = case["remote"].as_str() {
+            if lost == "/complete" {
+                assert_eq!(two.sync(), Status::Synced);
+                assert_eq!(two.read("a"), case["local"].as_str().unwrap());
+            }
             two.write("a", text);
             assert_eq!(two.sync(), Status::Synced);
         }

@@ -374,7 +374,13 @@ class UploadFlowTest {
       if (direction == "download") {
         val plan = planRestore(review.scan, Source.LATEST, server.snapshot(checkNotNull(server.latest)), review)
         assertEquals(name, 1, plan.changes.size)
-        if (review.first.isEmpty()) assertEquals(name, contents("local").keys.single(), plan.changes.single().location.path)
+        if (name == "remote-deletion") {
+          assertEquals(listOf("save/b"), review.downloadRemoved)
+          assertNull(plan.changes.single().new)
+          assertEquals(AutoStep.STAGE, autoStep(review))
+        } else if (review.first.isEmpty()) {
+          assertEquals(name, contents("local").keys.single(), plan.changes.single().location.path)
+        }
       }
     }
   }
@@ -384,6 +390,7 @@ class UploadFlowTest {
     for (case in sharedCases("replay")) {
       val lost = case.getString("lost")
       server = FakeServer(app)
+      protection().edit().remove("history:g").remove("review-history:g").commit()
       target("save")
       server.publish("s1", "save" to files("a" to "1"))
       local = mapOf("save" to files("a" to case.getString("local")))
@@ -403,7 +410,7 @@ class UploadFlowTest {
         assertEquals(case.getString("expect"), if (review.willConflict) "conflict" else "upload")
         if (review.willConflict) {
           assertThrows(ApiError::class.java) { library.send(review) }
-          assertBase("s1")
+          assertBase(if (lost == "/complete") "new-1" else "s1")
           assertEquals("s2", server.latest)
           assertEquals(1, server.conflicted.size)
         } else {

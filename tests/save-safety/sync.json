@@ -3,6 +3,7 @@
     {"name":"unchanged", "base":{"a":"1111"}, "local":{"a":"1111"}, "remote":{"a":"1111"}, "expect":"synced"},
     {"name":"local", "base":{"a":"1111"}, "local":{"a":"2222"}, "remote":{"a":"1111"}, "expect":"upload"},
     {"name":"remote", "base":{"a":"1111"}, "local":{"a":"1111"}, "remote":{"a":"2222"}, "expect":"download"},
+    {"name":"remote-deletion", "base":{"a":"1111","b":"2222"}, "local":{"a":"1111","b":"2222"}, "remote":{"a":"1111"}, "expect":"download"},
     {"name":"diverged", "base":{"a":"1111"}, "local":{"a":"2222"}, "remote":{"a":"3333"}, "expect":"conflict"},
     {"name":"converged", "base":{"a":"1111"}, "local":{"a":"2222"}, "remote":{"a":"2222"}, "expect":"adopt"},
     {"name":"empty", "base":{"a":"1111"}, "local":{}, "remote":{"a":"1111"}, "expect":"confirmEmpty"},
@@ -21,6 +22,7 @@
   ],
   "replay": [
     {"lost":"/snapshots", "local":"2222", "remote":"3333", "after":"4444", "expect":"conflict"},
-    {"lost":"/complete", "local":"2222", "after":"4444", "expect":"upload"}
+    {"lost":"/complete", "local":"2222", "after":"4444", "expect":"upload"},
+    {"lost":"/complete", "local":"2222", "remote":"3333", "after":"4444", "expect":"conflict"}
   ]
 }
