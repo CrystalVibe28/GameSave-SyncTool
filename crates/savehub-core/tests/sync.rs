@@ -2744,3 +2744,22 @@ fn deferred_choice_requires_fresh_comparison_and_keeps_remote_changes_staged() {
     assert_eq!(one.read("a"), "remote");
     assert_eq!(one.engine.store.setting(&key).unwrap().as_deref(), Some("false"));
 }
+
+#[test]
+fn library_activity_counts_manual_play_only_and_keeps_last_success_after_restart() {
+    let Some(user) = user() else { return };
+    let (mut one, two) = pair_of(&user, &user);
+    let time = |d: &Device, key: &str| d.engine.store.setting(&format!("{key}:{}", d.game)).unwrap();
+    let compared = time(&one, "last-compared");
+    assert!(compared.is_some());
+    let plan = one.engine.preview_play(&one.game).unwrap();
+    assert_eq!(time(&one, "last-played"), None);
+    let session = one.engine.start_play(&one.game, &plan.token, false).unwrap();
+    one.restart(&user);
+    assert!(matches!(one.engine.sync(&one.game).unwrap(), Status::Playing { .. }));
+    assert_eq!(time(&one, "last-compared"), compared);
+    assert_eq!(time(&one, "last-played"), Some(session.started_at.to_string()));
+    assert_eq!(time(&two, "last-played"), None);
+    one.engine.end_play(&one.game).unwrap();
+    assert_eq!(time(&one, "last-played"), Some(session.started_at.to_string()));
+}

@@ -204,6 +204,8 @@ impl Engine {
                 _ => {}
             }
         }
+        // 只有使用者真的開始遊玩才計入最近遊玩。紀錄失敗不得解除已持久化的保護。
+        let _ = self.store.set_setting(&format!("last-played:{id}"), &active.started_at.to_string());
         self.set_status(
             id,
             Status::Playing {

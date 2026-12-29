@@ -590,6 +590,10 @@ impl Engine {
             },
             e => Status::Error { message: e.to_string() },
         });
+        if matches!(status, Status::Synced | Status::Staged { .. } | Status::Choose { .. } | Status::ConfirmEmpty { .. }) {
+            // 備份與暫停都不算成功比對。顯示時間的寫入失敗不改變已完成的同步結果。
+            let _ = self.store.set_setting(&format!("last-compared:{game_id}"), &Timestamp::now().to_string());
+        }
         self.set_status(game_id, status.clone());
         Ok(status)
     }
