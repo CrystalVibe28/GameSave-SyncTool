@@ -11,11 +11,12 @@ use serde_json::{Value, json};
 use uuid::Uuid;
 
 use crate::api::{Api, Game, Snapshot, Summary, SyncTarget, normalize_server};
+use crate::backup_location;
 use crate::backup_restore::{self as restore, Change};
 use crate::hashing::hash_bytes;
 use crate::manifest::{Diff, FileEntry, Files, align_dirs, diff, fold, same, token};
 use crate::scanner::{HashCache, Kind, Rules, Target, scan};
-use crate::store::{Backup, BackupTarget, PathRow, Pending, Store};
+use crate::store::{Backup, PathRow, Pending, Store};
 use crate::sync_planner::{Plan, State, plan};
 use crate::versioning::ExportManifest;
 use crate::{Error, Result};
@@ -1212,7 +1213,8 @@ impl Engine {
             })
             .sum();
         let mut done = 0;
-        let staged = restore::stage(&changes, &mut |target, entry, to| {
+        let backup_root = backup_location::required(&self.store, &changes)?;
+        let staged = restore::stage_into(&changes, backup_root.as_deref(), &mut |target, entry, to| {
             self.set_status(game_id, Status::Syncing { done, total });
             done += 1;
             fetch(target, entry, to)
@@ -1235,31 +1237,15 @@ impl Engine {
         if changes.iter().all(|c| same(&c.local, &c.remote)) {
             return Ok(());
         }
-        let id = Uuid::new_v4().to_string();
-        let targets: Vec<_> = changes
-            .iter()
-            .map(|c| BackupTarget {
-                key: c.target.key.clone(),
-                kind: c.target.kind,
-                dir: restore::backup_dir(&c.target, &id),
-                entries: c.local.clone(),
-            })
-            .collect();
-        let backup = Backup {
-            id,
-            created_at: Timestamp::now(),
-            reason: reason.into(),
-            pinned: false,
-            targets,
+        let backup = match backup_location::create(&self.store, game_id, reason, &changes) {
+            Ok(backup) => backup,
+            Err(e) => {
+                self.store.clear_cache(game_id)?;
+                return Err(e);
+            }
         };
-        if let Err(e) = restore::backup(&changes, &backup.id) {
-            let _ = remove_backup_files(&backup);
-            // 可能是大小與時間都沒變但內容變了，沿用快取會一直失敗
-            self.store.clear_cache(game_id)?;
-            return Err(e);
-        }
         let has_files = changes.iter().any(|c| !c.local.is_empty());
-        let mut journal = restore::journal(&staged, &backup.id);
+        let mut journal = restore::journal_into(&staged, &backup);
         // 這次若也失敗，回復後仍是使用者還沒處理的內容
         journal.track_progress();
         journal.paused = self.store.game(game_id)?.journal.and_then(|j| j.paused);
@@ -1274,23 +1260,16 @@ impl Engine {
                 .iter()
                 .all(|c| scan(&c.target, &mut HashCache::new()).is_ok_and(|now| same(&now, &c.local)))
             {
-                self.delete_backup(&backup)?;
+                backup_location::delete(&self.store, &backup)?;
             }
             return Err(e);
         }
         Ok(())
     }
 
-    fn delete_backup(&self, backup: &Backup) -> Result<()> {
-        remove_backup_files(backup)?;
-        self.store.delete_backup(&backup.id)
-    }
-
-    /// 只保留最近幾份未釘選的備份。刪不掉的留到下次，不影響同步。
     fn prune(&self, game_id: &str) -> Result<()> {
-        let keep = self.store.game(game_id)?.backup_keep as usize;
-        for backup in self.store.backups(game_id)?.iter().filter(|b| !b.pinned).skip(keep) {
-            let _ = self.delete_backup(backup);
+        for backup in backup_location::expired(&self.store, &self.api, game_id)? {
+            let _ = backup_location::delete(&self.store, &backup);
         }
         Ok(())
     }
@@ -1932,6 +1911,9 @@ impl Engine {
     fn check_path(&self, target_id: &str, kind: Kind, path: &str) -> Result<()> {
         let bad = |why: &str| Err(Error::Invalid(format!("無法使用 {path}：{why}")));
         let new = PathBuf::from(path);
+        if backup_location::overlaps(&self.store, &new)? {
+            return bad("存檔位置不可與本機備份目錄重疊");
+        }
         if !new.is_absolute() || new.parent().is_none() {
             return bad("請選擇磁碟中的資料夾或檔案");
         }
@@ -2086,20 +2068,6 @@ fn missing_message(in_progress: bool) -> String {
     } else {
         "伺服器最新版仍有這台裝置無法補齊的遺失檔案（可能在未綁定或已從遊戲移除的目標、已排除的路徑，或本機內容不同）。已補上本機持有且與遠端相同 hash 的部分；請在持有完整檔案且已綁定路徑的裝置同步，或從備份還原。不會自動反覆重試。".into()
     }
-}
-
-fn remove_backup_files(backup: &Backup) -> Result<()> {
-    for target in &backup.targets {
-        // dir 是 backups/<備份 ID>/target-<key>
-        let Some(dir) = target.dir.parent().filter(|d| d.ends_with(&backup.id)) else {
-            continue;
-        };
-        match fs::remove_dir_all(dir) {
-            Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(Error::io(dir)(e)),
-            _ => {}
-        }
-    }
-    Ok(())
 }
 
 #[cfg(test)]

@@ -2498,3 +2498,26 @@ fn changed_generation_keeps_the_original_request_without_replaying_it() {
     assert_eq!(one.pending(), Some(request));
     assert_eq!(proxy.posts("/snapshots"), before);
 }
+
+#[test]
+fn external_backups_are_used_for_downloads_and_block_on_disconnect() {
+    use savehub_core::backup_location;
+    let Some((one, two)) = pair() else { return };
+    let disk = tempfile::tempdir().unwrap();
+    let root = backup_location::folder_for(disk.path());
+    backup_location::set_root(&two.engine.store, &root).unwrap();
+    one.write("a", "two");
+    assert_eq!(one.sync(), Status::Synced);
+    assert_eq!(two.sync(), Status::Synced);
+    let backup = two.engine.store.backups(&two.game).unwrap().remove(0);
+    assert!(backup.targets[0].dir.starts_with(&root));
+    backup_location::verify(&backup).unwrap();
+    fs::rename(&root, disk.path().join("unplugged")).unwrap();
+    one.write("a", "three");
+    assert_eq!(one.sync(), Status::Synced);
+    let id = one.latest();
+    let preview = two.engine.preview(&two.game, &Source::Snapshot { id: id.clone() }).unwrap();
+    assert!(two.engine.choose(&two.game, &["save".into()], true, &id, &preview.token).is_err());
+    assert_eq!(two.read("a"), "two");
+    assert!(!root.exists());
+}

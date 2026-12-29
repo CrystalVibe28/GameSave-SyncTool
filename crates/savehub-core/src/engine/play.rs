@@ -265,6 +265,7 @@ impl Engine {
             return Ok(());
         }
         if let Some(latest) = self.store.backups(id)?.first()
+            && backup_location::verify(latest).is_ok()
             && latest.targets.len() == local.len()
             && latest
                 .targets
@@ -282,26 +283,12 @@ impl Engine {
                 remote: vec![],
             })
             .collect();
-        let backup_id = Uuid::new_v4().to_string();
-        let backup = Backup {
-            id: backup_id.clone(),
-            reason: "play".into(),
-            created_at: Timestamp::now(),
-            pinned: false,
-            targets: changes
-                .iter()
-                .map(|c| BackupTarget {
-                    key: c.target.key.clone(),
-                    kind: c.target.kind,
-                    dir: restore::backup_dir(&c.target, &backup_id),
-                    entries: c.local.clone(),
-                })
-                .collect(),
-        };
-        restore::backup(&changes, &backup_id)?;
+        let backup = backup_location::create(&self.store, id, "play", &changes)?;
         if self.scan_all(&bound)? != local {
+            let _ = backup_location::discard(&backup);
             return Err(Error::LocalChanged);
         }
-        self.store.save_play_backup(id, &backup)
+        self.store.save_play_backup(id, &backup)?;
+        self.prune(id)
     }
 }
