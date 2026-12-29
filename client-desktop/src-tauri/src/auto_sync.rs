@@ -330,6 +330,23 @@ fn apply_manual_syncs(
     }
 }
 
+/// 遊玩續期與暫停同步時的本機備份可能直接回傳錯誤，沒有新的同步狀態。
+pub(crate) fn notify_reminders(
+    engine: &Engine,
+    id: &str,
+    status: Option<&Status>,
+    mut notify: impl FnMut(&'static str),
+) {
+    if engine.take_backup_reminder(id).unwrap_or(false) {
+        notify("backup");
+    }
+    if let Some(status) = status
+        && let Ok(Some(reason)) = engine.reminder(id, status)
+    {
+        notify(reason);
+    }
+}
+
 pub fn run(
     engine: Arc<Engine>,
     remote: Arc<Mutex<Remote>>,
@@ -522,11 +539,7 @@ pub fn run(
             // 先清除，同步期間的新變動才會再觸發一次
             dirty.remove(&game.id);
             let result = engine.sync_background(&game.id);
-            if let Ok(status) = &result
-                && let Ok(Some(reason)) = engine.reminder(&game.id, status)
-            {
-                notify_attention(&game, reason);
-            }
+            notify_reminders(&engine, &game.id, result.as_ref().ok(), |reason| notify_attention(&game, reason));
             let outcome = classify(&result);
             let at = Instant::now();
             if !outcome.failed && !outcome.quota_paused {
@@ -798,6 +811,43 @@ fn filtered_owner<'a>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn backup_failures_notify_once_without_hiding_other_reminders() {
+        use savehub_core::{api::{Api, TokenStore}, store::Store};
+
+        struct Offline;
+        impl TokenStore for Offline {
+            fn load(&self) -> Option<String> { None }
+            fn save(&self, _: Option<&str>) -> Result<(), String> { Ok(()) }
+        }
+
+        let dir = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+        std::fs::create_dir(&dir).unwrap();
+        let store = Store::open(&dir.join("state.db")).unwrap();
+        let target = r#"{"id":"t","key":"save","kind":"directory","includePatterns":[],"excludePatterns":[]}"#;
+        let save = dir.join("unavailable");
+        store.set_path("g", "t", save.to_str().unwrap(), target).unwrap();
+        let engine = Engine::new(store, Api::new("http://127.0.0.1:1".into(), Box::new(Offline)), Box::new(|| {}));
+        engine.set_deferred("g", true).unwrap();
+        let mut sent = Vec::new();
+        for _ in 0..2 {
+            let result = engine.sync_background("g");
+            assert!(result.is_err());
+            notify_reminders(&engine, "g", result.as_ref().ok(), |r| sent.push(r));
+        }
+        std::fs::create_dir(&save).unwrap();
+        let recovered = engine.sync_background("g").unwrap();
+        notify_reminders(&engine, "g", Some(&recovered), |r| sent.push(r));
+        std::fs::remove_dir(&save).unwrap();
+        engine.store.set_setting("play:g", r#"{"sessionId":"session","startedAt":"2026-01-01T00:00:00Z"}"#).unwrap();
+        assert!(engine.renew_play("g").is_err());
+        notify_reminders(&engine, "g", None, |r| sent.push(r));
+        notify_reminders(&engine, "g", Some(&Status::RecoveryRequired), |r| sent.push(r));
+        drop(engine);
+        std::fs::remove_dir_all(dir).unwrap();
+        assert_eq!(sent, ["backup", "backup", "recovery"]);
+    }
 
     #[test]
     fn deletions_under_excluded_directories_do_not_delay_a_real_save() {
