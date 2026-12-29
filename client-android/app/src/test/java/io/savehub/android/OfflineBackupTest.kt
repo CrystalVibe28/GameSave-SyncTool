@@ -310,6 +310,26 @@ class OfflineBackupTest {
   }
 
   @Test
+  fun rejectsEvenOneByteOverTheCompressionRatioLimit() {
+    // 這兩份測試內容在相同壓縮設定下都是 22 個位元組。
+    fun packed(size: Int): ByteArray {
+      val bytes = pack(entries(export(mapOf("zero.sav" to "0".repeat(size)))), level = 9)
+      ZipInputStream(ByteArrayInputStream(bytes)).use { input ->
+        while (true) {
+          val entry = input.nextEntry ?: error("缺少測試存檔")
+          input.readBytes()
+          if (entry.name != "manifest.json") {
+            assertEquals(22L, entry.compressedSize)
+            return bytes
+          }
+        }
+      }
+    }
+    assertRejected(packed(4401), "壓縮比")
+    import(packed(4400)) { _, offline, staged -> assertEquals(1, offline.import(staged)) }
+  }
+
+  @Test
   fun highlyCompressibleSavesStayImportable() {
     val bytes = export(mapOf("zero.sav" to "0".repeat(1_000_000)))
     import(bytes) { _, offline, staged -> assertEquals(1, offline.import(staged)) }

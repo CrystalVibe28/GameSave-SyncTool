@@ -363,7 +363,10 @@ class OfflineBackups(
     val names = zipNames(file, limits)
     try {
       ZipFile(file).use { zip ->
-        fun checkRatio(entry: ZipEntry) = require(entry.size / limits.maxRatio <= maxOf(entry.compressedSize, 1L)) {
+        // 計算最少所需的壓縮位元組數，避免整除捨去餘數或乘法溢位。
+        fun withinRatio(size: Long, compressed: Long): Boolean =
+          size >= 0 && compressed >= 0 && (size == 0L || (size - 1) / limits.maxRatio < compressed)
+        fun checkRatio(entry: ZipEntry) = require(withinRatio(entry.size, entry.compressedSize)) {
           "「${entry.name}」的壓縮比超過 ${limits.maxRatio} 倍，已停止匯入"
         }
         val entry = requireNotNull(zip.getEntry(MANIFEST)) { "ZIP 缺少 manifest.json，不是 SaveHub 離線備份" }
@@ -378,7 +381,7 @@ class OfflineBackups(
           require(data.size == item.blob.size) { "「$name」的大小與清單不符" }
           checkRatio(data)
         }
-        require(backups.sumOf { it.bytes } / limits.maxRatio <= file.length()) { "ZIP 整體壓縮比異常，已停止匯入" }
+        require(withinRatio(backups.sumOf { it.bytes }, file.length())) { "ZIP 整體壓縮比異常，已停止匯入" }
         return backups
       }
     } catch (e: IOException) {
