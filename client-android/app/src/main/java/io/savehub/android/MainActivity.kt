@@ -941,8 +941,7 @@ private fun DeferChoice(model: SaveHubModel) {
 private fun ChooseDirection(model: SaveHubModel, review: Review, chooseLocal: () -> Unit) {
   val latest = review.latest
   val keys = review.downloadKeys
-  val local = remember(review) { review.scan.targets.filter { it.target.key in keys }.flatMap { it.entries } }
-  val saved = remember(review) { local.maxByOrNull { Instant.parse(it.modifiedAt) }?.modifiedAt }
+  val local = remember(review) { review.scan.choiceSummary(keys) }
   AlertDialog(
     onDismissRequest = model::back,
     title = { Text(when {
@@ -954,8 +953,11 @@ private fun ChooseDirection(model: SaveHubModel, review: Review, chooseLocal: ()
       Column(Modifier.verticalScroll(rememberScrollState()), verticalArrangement = spacing) {
         Heading(review.scan.game.name)
         Text("比對目標　${keys.joinToString("、")}")
-        Heading("本機選定目標 · ${local.size} 個檔案")
-        Hint("存檔時間　${saved?.let(::localTime) ?: "無存檔"}")
+        Heading("這台裝置選定的目標 · ${local.count} 個檔案 · ${Formatter.formatFileSize(LocalContext.current, local.bytes)}")
+        Hint("存檔時間　${local.savedAt?.let(::localTime) ?: "無存檔"}")
+        if (!review.downloadOnly && local.count > 0) {
+          Hint("本機可能含尚未上傳的進度。採用遠端前會先建立本機備份。")
+        }
         if (latest != null) {
           VersionSummary("伺服器最新版（整款遊戲）", latest, false, highlight = true)
         } else {
@@ -1384,7 +1386,8 @@ private fun VersionSummary(title: String, version: Version, fromHere: Boolean, h
   ) {
     Column(Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(5.dp)) {
       Heading(title)
-      Text("${version.device}${if (fromHere) "（本機）" else ""} · ${version.count} 個檔案")
+      val size = Formatter.formatFileSize(LocalContext.current, version.totalBytes)
+      Text("${version.device}${if (fromHere) "（本機）" else ""} · ${version.count} 個檔案 · $size")
       Text("存檔時間　${version.savedAt?.let(::localTime) ?: "無存檔"}", style = MaterialTheme.typography.bodyMedium)
       Text("上傳時間　${localTime(version.time)}", style = MaterialTheme.typography.bodyMedium)
     }

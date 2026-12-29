@@ -62,3 +62,11 @@ internal fun Screen.filteredGames(filter: String, background: BackgroundState, n
     "需要處理" -> games.filter { issue(it, background, now) != null }
     else -> games.sortedBy { it.isArchived }
   }
+
+internal data class ChoiceSummary(val count: Int, val bytes: Long, val savedAt: String?)
+
+internal fun Scan.choiceSummary(keys: Set<String>): ChoiceSummary {
+  val entries = targets.filter { it.target.key in keys }.flatMap { it.entries }
+  return ChoiceSummary(entries.size, entries.sumOf { it.size },
+    entries.maxByOrNull { java.time.Instant.parse(it.modifiedAt) }?.modifiedAt)
+}
