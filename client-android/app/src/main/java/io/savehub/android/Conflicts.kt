@@ -60,7 +60,7 @@ class Conflicts(private val library: Library, private val api: Api) {
   }
 
   fun resolve(conflict: Conflict, choice: Resolution): String {
-    library.requireWritable(conflict.gameId)
+    library.requireWritable(conflict.gameId, choosing = true)
     check(library.checkHistory(conflict.gameId, api.json("GET", "/games/${conflict.gameId}"), api)) {
       "請先重新比對 NAS 版本歷史"
     }
@@ -81,6 +81,8 @@ class Conflicts(private val library: Library, private val api: Api) {
       library.dao.saveUpload(state.settled(if (adopted) resultId else state.base))
       // 不確認的話，之後每次修改都會再被當成設定變更而產生假衝突。
       if (adopted) library.confirmSubmission(conflict.gameId, conflict.submitted.id)
+      // 選遠端時，取消後續的下載預覽仍要保留兩邊，實際套用後才解除。
+      if (choice == Resolution.SUBMITTED && library.deferred(conflict.gameId)) library.setDeferred(conflict.gameId, false)
     }
     return resultId
   }

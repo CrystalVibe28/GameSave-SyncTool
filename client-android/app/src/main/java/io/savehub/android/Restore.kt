@@ -167,6 +167,7 @@ class Restore(
   }
 
   fun apply(plan: RestorePlan): String {
+    library.requireWritable(plan.scan.game.id, choosing = plan.source == Source.LATEST)
     val backups = stage(plan, applying = true)
     checkRestoreSpace(plan, backups.stage.usableSpace, applying = true) { it.size }
     val latest = plan.version.id.takeIf { plan.advanceBase }

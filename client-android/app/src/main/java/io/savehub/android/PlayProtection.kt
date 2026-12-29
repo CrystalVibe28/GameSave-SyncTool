@@ -18,14 +18,28 @@ data class PlayPreview(
 internal fun Library.playing(id: String) = settings.getString("play:$id", null)?.let(::JSONObject)
 internal fun Library.fixed(id: String) = settings.getBoolean("fixed:$id", false)
 
+internal fun Library.deferred(id: String) = settings.getBoolean("deferred:$id", false)
+
+// 「稍後決定」只暫停傳輸，不改變基準、待確認請求或其他保護。
+internal fun Library.setDeferred(id: String, deferred: Boolean) {
+  check(settings.edit().putBoolean("deferred:$id", deferred).commit()) { "無法保存稍後選版狀態" }
+}
+
 internal fun Library.requireStopped(id: String) {
   check(playing(id) == null) { "遊玩保護中，請先關閉遊戲並結束遊玩" }
 }
 
-internal fun Library.requireWritable(id: String) {
+// choosing 代表使用者已重新比對並選定版本，只能略過「稍後決定」的暫停。
+internal fun Library.requireWritable(id: String, choosing: Boolean = false) {
   requireEarlierRecoveryDone(id)
   requireStopped(id)
   check(!fixed(id)) { "使用本機固定版本中，請先解除固定並重新比對" }
+  if (!deferred(id)) return
+  check(choosing) { "已保留兩份並暫停同步，請先重新比對選版或恢復同步" }
+  // 選版會結束上傳紀錄，不能在原請求結果不明時代為捨棄。歷史無法確認時，原請求已另行封存。
+  check(historyWarning(id) != null || dao.upload(id)?.awaitingConfirm() != true) {
+    "請先恢復同步，以確認先前的上傳結果"
+  }
 }
 
 // 遊玩階段與帳號、裝置隔離。系統停止 app 或暫停續期時，本機保護仍保留。
@@ -111,17 +125,19 @@ internal class PlayProtection(private val library: Library, private val api: Api
   fun renew(game: Game) {
     val session = library.playing(game.id)
     if (session != null) update(game.id, session, "renew")
-    if (session != null || library.fixed(game.id)) backup(game)
+    if (session != null || library.fixed(game.id) || library.deferred(game.id)) backup(game)
   }
 
-  private fun backup(game: Game) {
+  // 沒有任何存檔時不建立空備份，回傳 false。
+  fun backup(game: Game): Boolean {
     check(dao.pending() == null) { "請先處理中斷復原" }
     val targets = awaitStableSave(upload.scan(game).targets, api.transfer.value) { upload.scan(game).targets }
-    if (targets.all { it.entries.isEmpty() }) return
+    if (targets.all { it.entries.isEmpty() }) return false
     val scan = Scan(game, targets)
     Backups(library, documents, game.id).saveProgress(scan) {
       check(upload.scan(game) == scan) { "備份期間存檔已變更，請稍後重試" }
     }
+    return true
   }
 
   fun end(game: Game) {

@@ -153,7 +153,7 @@ class Backups(private val library: Library, private val documents: Documents, pr
 
   // checkCancel 只在備份期間呼叫。verify 通過後開始換檔，不再中斷。
   fun apply(plan: RestorePlan, latest: String?, checkCancel: () -> Unit = {}, verify: () -> Unit) {
-    library.requireWritable(gameId)
+    library.requireWritable(gameId, choosing = plan.source == Source.LATEST)
     if (plan.changes.isEmpty()) {
       verify()
       library.finishRestore(gameId, latest, null)

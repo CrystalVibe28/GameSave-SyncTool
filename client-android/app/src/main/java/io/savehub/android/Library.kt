@@ -260,7 +260,10 @@ class Library(context: Context, val account: Account, private val api: Api) {
       }
       if (latest != null) dao.saveUpload((dao.upload(gameId) ?: UploadState(gameId)).settled(latest))
     }
-    if (latest != null) dao.games().find { it.id == gameId }?.let { confirmConfig(gameId, it.configVersion) }
+    if (latest != null) {
+      dao.games().find { it.id == gameId }?.let { confirmConfig(gameId, it.configVersion) }
+      if (deferred(gameId)) setDeferred(gameId, false)
+    }
   }
 
   private fun pendingCreateFile(gameId: String) = File(gameDirectory(gameId), "pending-create.json")
@@ -290,7 +293,7 @@ class Library(context: Context, val account: Account, private val api: Api) {
   // 封存期間不重送也不報錯，讓詳細頁、下載與還原照常；待確認的結果留到解封後。
   // 請求可能以舊設定建立，而快取的遊戲已是新設定，因此重送成功只更新基準，不確認設定版本。
   fun reconcilePendingUpload(gameId: String) {
-    if (playing(gameId) != null || fixed(gameId)) return
+    if (playing(gameId) != null || fixed(gameId) || deferred(gameId)) return
     if (dao.games().any { it.id == gameId && it.isArchived }) return
     val state = dao.upload(gameId) ?: return
     if (state.pendingCreateDigest == null && state.pendingSnapshot == null) return
@@ -566,6 +569,9 @@ class Library(context: Context, val account: Account, private val api: Api) {
     }
     // 重送的舊請求會標記目前綁定為已連結，必須在改綁前完成。
     reconcilePendingUpload(target.gameId)
+    check(!deferred(target.gameId) || dao.upload(target.gameId)?.awaitingConfirm() != true) {
+      "請先恢復同步，以確認先前的上傳結果"
+    }
     val body = JSONObject().put("localPathHint", binding.hint)
     if (binding !in bindings) body.put("linked", false)
     api.json("PUT", "/sync-targets/${target.id}/binding", body)

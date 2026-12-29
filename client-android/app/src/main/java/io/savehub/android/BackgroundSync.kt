@@ -301,7 +301,7 @@ class BackgroundSyncWorker(context: Context, params: WorkerParameters) : Corouti
 
   private fun syncGame(library: Library, documents: Documents, gameId: String) {
     if (library.earlierDevices.hasRecovery(gameId)) throw NeedsUser(Attention.OLD_RECOVERY)
-    if (library.playing(gameId) != null || library.fixed(gameId)) throw NeedsUser(Attention.PROTECTED)
+    if (library.playing(gameId) != null || library.fixed(gameId) || library.deferred(gameId)) throw NeedsUser(Attention.PROTECTED)
     // 必須先於任何會寫入伺服器的步驟；比對會重送待確認的上傳，因此待確認時也要在這裡停下。
     requireActive(gameId)
     val game = library.refreshGame(gameId)
