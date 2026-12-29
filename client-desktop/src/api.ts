@@ -23,6 +23,7 @@ export interface Summary {
 export type Status =
   /** `awaitingStart` 表示套用過清單規則，要由使用者明確開始首次同步。 */
   | { state: "noTargets" | "awaitingStart" | "synced" | "held" }
+  | { state: "recoveryRequired" }
   | { state: "historyChanged" }
   | { state: "playing"; localOnly: boolean }
   | { state: "syncing"; done: number; total: number }
@@ -186,6 +187,7 @@ export const api = {
   /** `confirmEmpty` 是畫面上 `confirmEmpty` 狀態的 token。 */
   sync: (gameId: string, confirmEmpty?: string) => invoke<Status>("sync", { gameId, confirmEmpty }),
   repair: (gameId: string) => invoke<Status>("repair", { gameId }),
+  recoverConfirmed: (gameId: string) => invoke<Status>("recover_confirmed", { gameId }),
   keepInterrupted: (gameId: string, token: string) => invoke<Status>("keep_interrupted", { gameId, token }),
   uploadHeld: (gameId: string) => invoke<Status>("upload_held", { gameId }),
   setOptions: (gameId: string, autoSync: boolean, backupKeep: number) =>

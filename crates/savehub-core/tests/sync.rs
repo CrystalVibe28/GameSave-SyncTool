@@ -843,7 +843,7 @@ fn one_file_restore_does_not_resume_interrupted_sync() {
     let paused = Status::Interrupted {
         backup_id: Some("crash".into()),
     };
-    assert_eq!(two.sync(), paused);
+    assert_eq!(two.engine.recover_confirmed(&two.game).unwrap(), paused);
     let source = pick(&one.latest(), "save", "a");
     assert!(two.engine.preview_file(&two.game, &source).is_err());
     assert!(two.engine.restore_file(&two.game, &source, "").is_err());
@@ -1846,11 +1846,12 @@ fn crash_during_swap_is_rolled_back_before_sync() {
     restore::swap(&staged).unwrap();
     assert_eq!(one.read("a"), "half");
     for _ in 0..2 {
-        let _ = one.engine.sync(&one.game);
+        assert_eq!(one.engine.status(&one.game), Some(Status::RecoveryRequired));
+        assert_eq!(one.engine.sync(&one.game).unwrap(), Status::RecoveryRequired);
         assert_eq!(one.read("a"), "half", "未確認關閉遊戲，不得自動復原");
         assert!(one.engine.store.game(&one.game).unwrap().journal.is_some());
     }
-    assert_eq!((one.sync(), one.versions()), (Status::Synced, 2));
+    assert_eq!((one.engine.recover_confirmed(&one.game).unwrap(), one.versions()), (Status::Synced, 2));
     assert_eq!((one.read("a").as_str(), one.read("b").as_str()), ("1", "keep"));
     two.sync();
     assert_eq!(two.read("a"), "1");
@@ -1865,7 +1866,7 @@ fn recovery_requires_original_binding_before_touching_files() {
     fs::write(save.join("a"), "original").unwrap();
     engine.store.set_path("game", "moved", "another", "{}").unwrap();
     crash_after_swap(&engine.store, "game", &save, &[("a", "new")]);
-    let _ = engine.sync("game");
+    assert!(engine.recover_confirmed("game").is_err());
     assert_eq!(fs::read_to_string(save.join("a")).unwrap(), "new");
     assert!(engine.store.game("game").unwrap().journal.is_some());
 }
@@ -1889,7 +1890,8 @@ fn changes_during_an_interrupted_swap_pause_sync() {
             .unwrap();
         crash_after_swap(&engine.store, "game", &save, &[("a", "new"), ("c", "new"), ("same", "same")]);
         let Some(changed) = changed else {
-            assert!(matches!(engine.sync("game").unwrap(), Status::Offline { .. }));
+            assert_eq!(offline(dir.path()).status("game"), Some(Status::RecoveryRequired));
+            assert!(matches!(engine.recover_confirmed("game").unwrap(), Status::Offline { .. }));
             assert_eq!(fs::read_to_string(save.join("a")).unwrap(), "a");
             assert!(save.join("b").exists() && !save.join("c").exists());
             continue;
@@ -1898,7 +1900,7 @@ fn changes_during_an_interrupted_swap_pause_sync() {
         let paused = Status::Interrupted {
             backup_id: Some("crash".into()),
         };
-        assert_eq!(engine.sync("game").unwrap(), paused, "{changed}");
+        assert_eq!(engine.recover_confirmed("game").unwrap(), paused, "{changed}");
         assert_eq!(fs::read_to_string(save.join(changed)).unwrap(), "played");
         // 重新啟動、檔案再變動都不會解除，也不再更動檔案
         fs::remove_file(save.join("b")).unwrap();
@@ -1920,7 +1922,7 @@ fn interrupted_content_is_uploaded_only_after_the_user_decides() {
         let paused = Status::Interrupted {
             backup_id: Some("crash".into()),
         };
-        assert_eq!((two.sync(), one.versions()), (paused.clone(), 2));
+        assert_eq!((two.engine.recover_confirmed(&two.game).unwrap(), one.versions()), (paused.clone(), 2));
         let source = Source::Backup { id: "crash".into() };
         let token = two.engine.preview(&two.game, &source).unwrap().token;
         let latest = two.latest();
@@ -1970,7 +1972,7 @@ fn old_journal_without_any_other_version_can_be_resolved() {
     old["targets"][0].as_object_mut().unwrap().remove("before");
     let old = serde_json::from_value(old).unwrap();
     store.set_journal(&one.game, Some(&old)).unwrap();
-    assert_eq!(one.sync(), Status::Interrupted { backup_id: None });
+    assert_eq!(one.engine.recover_confirmed(&one.game).unwrap(), Status::Interrupted { backup_id: None });
     assert!(one.engine.api.game(&one.game).unwrap().latest.is_none());
     let preview = one.engine.preview_current(&one.game).unwrap();
     assert_eq!(preview.targets["save"].added[0].path, "a");

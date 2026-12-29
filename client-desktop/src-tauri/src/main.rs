@@ -418,6 +418,11 @@ async fn repair(app: State<'_, App>, game_id: String) -> Reply<Status> {
 }
 
 #[tauri::command]
+async fn recover_confirmed(app: State<'_, App>, game_id: String) -> Reply<Status> {
+    sync_blocking(&app, game_id.clone(), move |e| e.recover_confirmed(&game_id)).await
+}
+
+#[tauri::command]
 async fn keep_interrupted(app: State<'_, App>, game_id: String, token: String) -> Reply<Status> {
     let id = game_id.clone();
     sync_blocking(&app, game_id, move |e| e.keep_interrupted(&id, &token)).await
@@ -826,6 +831,7 @@ fn main() {
             start_play,
             end_play,
             repair,
+            recover_confirmed,
             keep_interrupted,
             upload_held,
             set_options,

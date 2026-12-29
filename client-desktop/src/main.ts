@@ -108,6 +108,7 @@ function loginView() {
 // ── 狀態 ──────────────────────────────────────
 
 function statusText(g: Game): string {
+  if (g.status?.state === "recoveryRequired") return "換檔中斷，等待復原";
   if (showsArchived(g)) return "已封存";
   const s = g.status;
   switch (s?.state) {
@@ -154,6 +155,16 @@ function statusPanel(g: Game, s: Status | null): (Node | string)[] {
     h("div", { class: "actions" }, ...actions),
   ];
   const syncNow = button("立即同步", () => api.sync(g.id));
+  if (s?.state === "recoveryRequired") {
+    return line("上次換檔中斷", "已暫停同步。請先關閉遊戲，再復原中斷前的存檔。", button("檢查復原", async () => {
+      const answer = await ask(
+        "復原中斷前的存檔並同步？",
+        [h("p", {}, "若發現中斷後的新進度，會保留檔案並暫停，等你選擇版本。")],
+        [{ value: "recover", label: "復原並同步", primary: true, swaps: true }],
+      );
+      if (answer === "recover") await api.recoverConfirmed(g.id);
+    }));
+  }
   if (s?.state === "historyChanged") {
     return line("無法確認 NAS 版本歷史", "伺服器可能已還原備份或尚未支援版號。已停止自動寫入並保留原請求。",
       button("比較並選版", () => compareHistory(g)));

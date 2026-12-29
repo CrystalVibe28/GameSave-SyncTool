@@ -47,6 +47,7 @@ pub enum Status {
     /// 只新增檔案不算改變，因為無法與規則放寬後才納入的既有檔案區分。
     Held,
     HistoryChanged,
+    RecoveryRequired,
     #[serde(rename_all = "camelCase")]
     Playing { local_only: bool },
     /// 替換存檔中斷，回復後仍有中斷期間的變更，內容可能新舊混合。使用者選擇前不同步。
@@ -450,6 +451,9 @@ impl Engine {
         if matches!(status, Some(Status::Syncing { .. })) {
             return status;
         }
+        if self.needs_recovery(game_id).unwrap_or(false) {
+            return Some(Status::RecoveryRequired);
+        }
         if let Ok(Some(session)) = self.playing(game_id) {
             return Some(Status::Playing {
                 local_only: session.revision.is_none() || matches!(status, Some(Status::Playing { local_only: true })),
@@ -534,6 +538,9 @@ impl Engine {
         let _running = self.running();
         let game_lock = self.game_lock(game_id);
         let _guard = lock(&game_lock);
+        if self.needs_recovery(game_id)? {
+            return Ok(Status::RecoveryRequired);
+        }
         if let Some(session) = self.playing(game_id)? {
             return Ok(Status::Playing { local_only: session.revision.is_none() });
         }
@@ -545,7 +552,7 @@ impl Engine {
         apply_repair_force(&mut lock(&self.repair_misses), game_id, force_repair);
         let before = self.status(game_id);
         self.set_status(game_id, Status::Syncing { done: 0, total: 0 });
-        let ready = self.recover(game_id).and_then(|()| self.finish_pending(game_id));
+        let ready = self.finish_pending(game_id);
         let result = match ready {
             Err(e) => Err(e),
             Ok(()) => {
@@ -581,6 +588,7 @@ impl Engine {
             Status::Offline { .. } if !ran => {
                 Err(Error::Network("上次上傳的結果還沒確認，這項操作沒有執行".into()))
             }
+            Status::RecoveryRequired if !ran => Err(Error::Invalid("請先關閉遊戲並確認復原".into())),
             Status::HistoryChanged if !ran => Err(Error::HistoryChanged),
             Status::Held if !ran => Err(Error::Invalid("請先解除固定本機版本".into())),
             Status::Playing { .. } if !ran => Err(Error::Invalid("遊玩保護中，請先關閉遊戲並結束遊玩".into())),
@@ -636,7 +644,7 @@ impl Engine {
             let game_lock = self.game_lock(game_id);
             let _guard = lock(&game_lock);
             self.require_stopped(game_id)?;
-            self.recover(game_id)?;
+            self.require_recovered(game_id)?;
             self.finish_pending(game_id)?;
             self.api.archive_game(game_id)?;
             lock(&self.repair_misses).remove(game_id);
@@ -666,6 +674,32 @@ impl Engine {
         Status::Archived {
             pending: self.has_local_changes(game_id).unwrap_or(false),
         }
+    }
+
+    fn needs_recovery(&self, id: &str) -> Result<bool> {
+        Ok(self.store.game(id)?.journal.is_some_and(|j| !j.targets.is_empty()))
+    }
+
+    fn require_recovered(&self, id: &str) -> Result<()> {
+        if self.needs_recovery(id)? {
+            return Err(Error::Invalid("請先關閉遊戲並確認復原".into()));
+        }
+        Ok(())
+    }
+
+    /// 使用者確認已關閉遊戲，復原後再同步。遇到額外寫入仍保持暫停。
+    pub fn recover_confirmed(&self, game_id: &str) -> Result<Status> {
+        {
+            let _running = self.running();
+            let game_lock = self.game_lock(game_id);
+            let _guard = lock(&game_lock);
+            self.require_stopped(game_id)?;
+            if !self.needs_recovery(game_id)? {
+                return Err(Error::Invalid("復原狀態已變更，請重新檢查".into()));
+            }
+            self.recover(game_id)?;
+        }
+        self.sync(game_id)
     }
 
     /// 上次替換存檔中斷時先回復，否則半新半舊的內容會被當成本機變更上傳。
@@ -717,8 +751,8 @@ impl Engine {
 
     /// 登入並記住帳號。換成另一個帳號時清除先前的綁定，備份檔案保留。
     pub fn login(&self, server: &str, username: &str, password: &str, device_name: &str) -> Result<()> {
-        // 換帳號時會回復中斷的替換
-        let _running = self.running();
+        // 帳號切換與換檔互斥，不可丟失原帳號的復原紀錄。
+        let _exclusive = self.gate.write().unwrap_or_else(|e| e.into_inner());
         let installation = match self.store.setting("installation_id")? {
             Some(id) => id,
             None => {
@@ -732,15 +766,15 @@ impl Engine {
         if self.store.setting("account")?.is_some_and(|old| old != account) {
             for (game_id, _) in self.store.all_paths()? {
                 self.require_stopped(&game_id)?;
+                if self.store.game(&game_id)?.journal.is_some() {
+                    return Err(Error::Invalid("切換帳號前請先處理中斷的復原".into()));
+                }
             }
         }
         let device = self
             .api
             .login(&server, username, password, &installation, device_name)?;
         if self.store.setting("account")?.is_some_and(|old| old != account) {
-            for (game_id, _) in self.store.all_paths()? {
-                self.recover(&game_id)?;
-            }
             self.store.forget_games()?;
         }
         for (key, value) in [
@@ -979,7 +1013,7 @@ impl Engine {
     /// 執行一個動作。回傳 None 表示需要重新判斷。
     fn step(&self, game_id: &str, confirm_empty: Option<&str>, force_repair: bool) -> Result<Option<Status>> {
         // 上一輪可能替換到一半才失敗，不可拿途中的內容來判斷
-        self.recover(game_id)?;
+        if self.needs_recovery(game_id)? { return Ok(Some(Status::RecoveryRequired)); }
         if let Some(status) = self.interrupted(game_id)? {
             return Ok(Some(status));
         }
@@ -1894,7 +1928,7 @@ impl Engine {
         let game_lock = self.game_lock(game_id);
         let _guard = lock(&game_lock);
         self.require_stopped(game_id)?;
-        self.recover(game_id)?;
+        self.require_recovered(game_id)?;
         self.finish_pending(game_id)?;
         let row = self.store.game(game_id)?;
         if row.pending.is_some() {
