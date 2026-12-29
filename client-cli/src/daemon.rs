@@ -3,7 +3,6 @@
 //! 每個連線傳送一行 JSON 要求並收到一行 JSON 回應。socket 只提供狀態、要求同步與停止，
 //! 不傳送憑證，也不提供會選擇版本的操作；衝突等選擇仍由 `savehub` 在 daemon 停止後處理。
 
-use std::collections::HashSet;
 use std::fs;
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::os::fd::AsRawFd;
@@ -14,12 +13,10 @@ use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant};
 
-use savehub_core::Error as CoreError;
-use savehub_core::api::Game;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
-use crate::app::{AppContext, resolve_game_from_list};
+use crate::app::{AppContext, bound_games, resolve_game_from_list};
 use crate::cli::{CliError, DaemonCommand, GlobalOptions};
 use crate::inotify::Inotify;
 use crate::paths::{DataPaths, InstanceLock, ensure_private_dir};
@@ -91,6 +88,7 @@ pub fn run(global: GlobalOptions, mut config: WatchConfig) -> Result<(), CliErro
 
     let mut sink = TerminalSink { json: ctx.global.json };
     let realtime = watch::start_realtime(ctx.engine.clone(), control.clone(), config.once);
+    let renewal = watch::start_play_renewal(ctx.engine.clone(), watch::PLAY_RENEWAL);
     let result = watch::run_with_sink(
         &ctx,
         config,
@@ -98,6 +96,7 @@ pub fn run(global: GlobalOptions, mut config: WatchConfig) -> Result<(), CliErro
         &control,
         inotify.is_some().then_some(&watch_dir as watch::WatchDir),
     );
+    watch::stop_play_renewal(renewal);
     watch::stop_realtime(realtime);
     watch::finish(&mut sink, result, control.stopping())
 }
@@ -231,18 +230,6 @@ fn respond(line: &str, ctx: &AppContext, control: &WatchControl) -> Result<Value
     }
 }
 
-/// 最近一次取得的遊戲清單中，已在這台裝置綁定路徑的遊戲。
-fn bound_games(ctx: &AppContext) -> Result<Vec<Game>, CliError> {
-    let store = &ctx.engine.store;
-    let mut games: Vec<Game> = match store.setting("games")? {
-        Some(text) => serde_json::from_str(&text).map_err(CoreError::from)?,
-        None => Vec::new(),
-    };
-    let bound: HashSet<String> = store.all_paths()?.into_iter().map(|(id, _)| id).collect();
-    games.retain(|g| bound.contains(&g.id));
-    Ok(games)
-}
-
 fn status(ctx: &AppContext, control: &WatchControl) -> Result<Value, CliError> {
     let (online, realtime) = control.health();
     let games = bound_games(ctx)?
@@ -253,6 +240,7 @@ fn status(ctx: &AppContext, control: &WatchControl) -> Result<Value, CliError> {
                 "name": g.name,
                 "autoSync": ctx.engine.store.game(&g.id)?.auto_sync,
                 "archived": g.is_archived(),
+                "fixed": ctx.engine.fixed(&g.id)?,
                 "status": ctx.engine.status(&g.id),
             }))
         })
@@ -358,6 +346,8 @@ fn print_status(result: &Value) {
             game["id"].as_str().unwrap_or_default(),
             if game["archived"] == true {
                 "已封存，暫停同步".into()
+            } else if game["fixed"] == true && game["status"]["state"] == "held" {
+                "已固定本機版本，只備份不上下傳".into()
             } else {
                 describe(&game["status"])
             },
@@ -375,8 +365,12 @@ fn describe(status: &Value) -> String {
         Some("synced") => ui::ok_badge("已同步"),
         Some("syncing") => "同步中".into(),
         Some("noTargets") => "尚未綁定本機路徑".into(),
+        Some("recoveryRequired") => choose("上次換檔中斷，需關閉遊戲後確認復原"),
         Some("historyChanged") => choose("請先核對 NAS 版本歷史"),
-        Some("playing") => choose("遊玩保護中，已暫停同步"),
+        Some("playing") => format!(
+            "遊玩保護中，已暫停同步{}；關閉遊戲後先 `savehub daemon stop`，再執行 `savehub play end <遊戲>`",
+            if status["localOnly"] == true { "（伺服器尚未確認占用）" } else { "" }
+        ),
         Some("awaitingStart") => choose("等待確認後才開始首次同步"),
         Some("offline") if status["pending"] == true => "離線，有變更等待上傳".into(),
         Some("offline") => "離線".into(),

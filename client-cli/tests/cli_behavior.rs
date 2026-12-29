@@ -96,6 +96,7 @@ fn covers_all_planned_cli_commands_and_help_topics() {
             confirm_empty_token: None,
             interrupted: Some(InterruptedAction::KeepCurrent),
             start_token: None,
+            history_token: None,
         }
     );
 
@@ -875,4 +876,55 @@ fn changed_nas_history_needs_a_compared_choice() {
     assert_eq!(code, 0, "{out}");
     assert_ne!(one.latest(game), before);
     assert_eq!(one.read("a").as_deref(), Some("mine"));
+}
+
+/// 將 `a` 換成 `half` 後中斷，留下還沒復原的紀錄。
+fn crash_during_swap(cli: &Cli, game: &str) {
+    use savehub_core::{backup_restore as restore, scanner};
+    let store = savehub_core::store::Store::open(&cli.path("data").join("client.db")).unwrap();
+    let target = scanner::Target {
+        id: String::new(),
+        key: "save".into(),
+        kind: Kind::Directory,
+        path: cli.path("save"),
+        rules: scanner::Rules::new(&[], &[]).unwrap(),
+    };
+    let local = scanner::scan(&target, &mut scanner::HashCache::new()).unwrap();
+    let mut remote = local.clone();
+    let a = remote.iter_mut().find(|e| e.path == "a").unwrap();
+    (a.hash, a.size) = (savehub_core::hashing::hash_bytes(b"half"), 4);
+    let change = [restore::Change { target, local, remote }];
+    let staged = restore::stage(&change, &mut |_, _, to| {
+        fs::write(to, "half").unwrap();
+        Ok(())
+    })
+    .unwrap();
+    restore::backup(&change, "crash").unwrap();
+    store.begin_apply(game, None, &restore::journal(&staged, "crash")).unwrap();
+    restore::swap(&staged).unwrap();
+}
+
+#[test]
+fn interrupted_swap_is_recovered_only_after_the_game_is_confirmed_closed() {
+    let Some((one, _two, game)) = two_devices() else { return };
+    let game = game.as_str();
+    let before = one.latest(game);
+    crash_during_swap(&one, game);
+    for args in [
+        &["sync", game, "--yes"][..],
+        &["pull", game, "--yes"],
+        &["sync", "--yes"],
+        &["sync", game, "--game-closed"],
+        &["sync", game, "--interrupted", "keep", "--yes"],
+    ] {
+        let (code, out) = one.json(args);
+        assert_eq!((code, &out["results"][0]["status"]["state"]), (ACTION, &"recoveryRequired".into()), "{args:?} {out}");
+        assert_eq!(one.read("a").as_deref(), Some("half"), "{args:?} 未確認關閉遊戲不得復原");
+    }
+    assert_eq!(one.input(&["watch", game, "--once", "--yes"], "").0, ACTION);
+    assert_eq!(one.json(&["play", "start", game, "--yes"]).0, exit_code::GENERAL as i32);
+    assert_eq!(one.read("a").as_deref(), Some("half"));
+    let (code, out) = one.json(&["sync", game, "--yes", "--game-closed"]);
+    assert_eq!((code, one.read("a").as_deref()), (0, Some("1")), "{out}");
+    assert_eq!(one.latest(game), before);
 }

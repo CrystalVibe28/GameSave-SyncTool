@@ -86,7 +86,7 @@ impl From<CoreError> for CliError {
             CoreError::LoggedOut => CliError::auth("尚未登入或登入狀態已失效，請先執行 `savehub login`"),
             CoreError::Network(msg) => CliError::offline(format!("無法連線到伺服器：{msg}")),
             // 預覽後內容又變了，沒有寫入任何東西
-            CoreError::LocalChanged => CliError::action_required(CoreError::LocalChanged.to_string()),
+            err @ (CoreError::LocalChanged | CoreError::HistoryChanged) => CliError::action_required(err.to_string()),
             CoreError::Api { ref code, .. } if code == "game_archived" => CliError::action_required(
                 "遊戲已封存（唯讀），沒有做任何變更；要修改請先執行 `savehub game unarchive <遊戲>`（game_archived）",
             ),
@@ -179,7 +179,10 @@ pub enum Command {
         confirm_empty_token: Option<String>,
         interrupted: Option<InterruptedAction>,
         start_token: Option<String>,
+        /// 使用者比對過的 NAS 版本歷史，須與 `choose` 一起使用。
+        history_token: Option<String>,
     },
+    Play(PlayCommand),
     Upload {
         game: Option<String>,
         all: bool,
@@ -244,6 +247,12 @@ pub enum Command {
         output: Option<String>,
         confirm: bool,
     },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum PlayCommand {
+    Start { game: String, take_over: bool },
+    End { game: String },
 }
 
 /// `savehub daemon` 子命令，同時是控制 socket 的要求格式。
@@ -318,6 +327,8 @@ pub enum GameCommand {
     List { deleted: bool },
     Rename { game: String, name: String },
     Archive { game: String },
+    /// 固定或解除固定這台裝置的本機版本。
+    Fix { game: String, fixed: bool },
     Unarchive { game: String },
     Delete { game: String },
     Restore { game_id: String },
@@ -496,6 +507,7 @@ where
         "game" | "games" => Command::Game(parse_game(sub)?),
         "target" | "targets" => Command::Target(parse_target(sub)?),
         "sync" => parse_sync(sub)?,
+        "play" => Command::Play(parse_play(sub)?),
         "upload" => parse_upload(sub)?,
         "pull" => parse_pull(sub)?,
         "history" => parse_history(sub)?,
@@ -786,15 +798,15 @@ fn parse_game(args: &[String]) -> Result<GameCommand, CliError> {
             }
             Ok(GameCommand::Rename { game, name })
         }
-        "archive" | "unarchive" => {
+        "archive" | "unarchive" | "fix" | "unfix" => {
             if rest.len() != 1 || rest[0].starts_with('-') {
                 return Err(CliError::usage(format!("用法：savehub game {first} <遊戲 ID 或名稱>")));
             }
             let game = rest[0].clone();
-            Ok(if first == "archive" {
-                GameCommand::Archive { game }
-            } else {
-                GameCommand::Unarchive { game }
+            Ok(match first.as_str() {
+                "archive" => GameCommand::Archive { game },
+                "unarchive" => GameCommand::Unarchive { game },
+                _ => GameCommand::Fix { game, fixed: first == "fix" },
             })
         }
         "delete" | "rm" => {
@@ -914,7 +926,7 @@ fn parse_game(args: &[String]) -> Result<GameCommand, CliError> {
             })
         }
         other => Err(CliError::usage(format!(
-            "未知的 game 子命令「{other}」。可用：add、list、archive、unarchive、delete、restore、options、retention"
+            "未知的 game 子命令「{other}」。可用：add、list、archive、unarchive、fix、unfix、delete、restore、options、retention"
         ))),
     }
 }
@@ -1111,6 +1123,26 @@ fn parse_target(args: &[String]) -> Result<TargetCommand, CliError> {
     }
 }
 
+fn parse_play(args: &[String]) -> Result<PlayCommand, CliError> {
+    let args: Vec<&str> = args.iter().map(String::as_str).collect();
+    match args[..] {
+        ["start", game] if !game.starts_with('-') => Ok(PlayCommand::Start {
+            game: game.into(),
+            take_over: false,
+        }),
+        ["start", game, "--take-over"] | ["start", "--take-over", game] if !game.starts_with('-') => {
+            Ok(PlayCommand::Start {
+                game: game.into(),
+                take_over: true,
+            })
+        }
+        ["end", game] if !game.starts_with('-') => Ok(PlayCommand::End { game: game.into() }),
+        _ => Err(CliError::usage(
+            "用法：savehub play start <遊戲> [--take-over]，或 savehub play end <遊戲>",
+        )),
+    }
+}
+
 fn parse_sync(args: &[String]) -> Result<Command, CliError> {
     let mut game = None;
     let mut all = false;
@@ -1119,6 +1151,7 @@ fn parse_sync(args: &[String]) -> Result<Command, CliError> {
     let mut confirm_empty_token = None;
     let mut interrupted = None;
     let mut start_token = None;
+    let mut history_token = None;
     let mut i = 0;
     while i < args.len() {
         let (flag, inline) = split_flag(&args[i]);
@@ -1153,6 +1186,13 @@ fn parse_sync(args: &[String]) -> Result<Command, CliError> {
                     return Err(CliError::usage("--start-token 不可為空"));
                 }
                 start_token = Some(raw.to_string());
+            }
+            "--history-token" => {
+                let raw = take_val(args, &mut i, "--history-token", inline)?.trim();
+                if raw.is_empty() {
+                    return Err(CliError::usage("--history-token 不可為空"));
+                }
+                history_token = Some(raw.to_string());
             }
             "--interrupted" => {
                 let raw = take_val(args, &mut i, "--interrupted", inline)?;
@@ -1195,6 +1235,17 @@ fn parse_sync(args: &[String]) -> Result<Command, CliError> {
             "不可同時使用 --start-token 與 --interrupted；請先處理中斷復原後再開始首次同步",
         ));
     }
+    if history_token.is_some()
+        && (game.is_none()
+            || choose.is_none()
+            || start_token.is_some()
+            || confirm_empty_token.is_some()
+            || interrupted.is_some())
+    {
+        return Err(CliError::usage(
+            "--history-token 綁定單一遊戲的 NAS 版本比對，必須指定一款遊戲與 --choose local|remote，不可搭配其他確認選項",
+        ));
+    }
     if interrupted.is_some() && game.is_none() {
         return Err(CliError::usage(
             "--interrupted 處理中斷復原時，必須明確指定一款遊戲",
@@ -1208,6 +1259,7 @@ fn parse_sync(args: &[String]) -> Result<Command, CliError> {
         confirm_empty_token,
         interrupted,
         start_token,
+        history_token,
     })
 }
 
@@ -2261,6 +2313,8 @@ pub fn help_text(topic: Option<&str>) -> &'static str {
         | Some("game rename")
         | Some("game archive")
         | Some("game unarchive")
+        | Some("game fix")
+        | Some("game unfix")
         | Some("game delete")
         | Some("game restore")
         | Some("game options")
@@ -2272,6 +2326,7 @@ pub fn help_text(topic: Option<&str>) -> &'static str {
         | Some("target unbind")
         | Some("target rules")
         | Some("target remove") => HELP_TARGET,
+        Some("play") => HELP_PLAY,
         Some("sync") => HELP_SYNC,
         Some("upload") => HELP_UPLOAD,
         Some("pull") => HELP_PULL,
@@ -2328,8 +2383,8 @@ SaveHub Linux CLI — 個人自架遊戲存檔同步管理工具
   storage               檢視伺服器儲存空間狀態
 
 遊戲與同步目標：
-  game add|list|rename|archive|unarchive|delete|restore|options|retention
-                        管理遊戲、本機備份與自動同步選項、伺服器保留策略
+  game add|list|rename|archive|unarchive|fix|unfix|delete|restore|options|retention
+                        管理遊戲、固定本機版本、本機備份與自動同步選項、伺服器保留策略
   target add|list|bind|unbind|rules|remove
                         管理遊戲的檔案與目錄同步目標、本機綁定與過濾規則
   catalog status|search|detect|suggest|apply|submit|submissions|submission
@@ -2338,6 +2393,7 @@ SaveHub Linux CLI — 個人自架遊戲存檔同步管理工具
 同步、歷史與還原：
   upload [<遊戲>]       執行三方同步上傳本機變更（--from-held 可上傳還原後的存檔）
   pull [<遊戲>]         執行三方同步拉取遠端更新（--use-remote 可改回伺服器最新版）
+  play start|end <遊戲> 開始或結束遊玩保護（期間只備份本機，不上傳也不替換存檔）
   sync [<遊戲>]         雙向三方同步，並處理待套用的新版、版本選擇或衝突
   history <遊戲>        檢視伺服器 snapshot 版本歷史
   backup list|pin       管理本機還原前自動備份
@@ -2421,6 +2477,8 @@ const HELP_GAME: &str = "\
   savehub game rename <遊戲> <新名稱>
   savehub game archive <遊戲> [--yes]
   savehub game unarchive <遊戲>
+  savehub game fix <遊戲>
+  savehub game unfix <遊戲>
   savehub game delete <遊戲> [--yes]
   savehub game restore <已刪除遊戲 ID>
   savehub game options <遊戲> [--auto-sync true|false] [--backup-keep 1..100]
@@ -2433,7 +2491,26 @@ const HELP_GAME: &str = "\
   `game rename` 只更新伺服器上的遊戲名稱，不改本機綁定、不同步，也不啟動首次同步。封存中的遊戲不能改名。
   封存後遊戲變成唯讀，並停止自動清理版本：所有裝置都不能上傳、發布、釘選、加備註或刪除，
   這台裝置也不會自動下載；歷史、匯出與還原到本機照常。解封後才恢復同步，CLI 不會自動解封。
-  解封時會接著重新比對並同步；已用 game options 關閉自動同步的遊戲只解封，需自行執行 savehub sync。";
+  解封時會接著重新比對並同步；已用 game options 關閉自動同步的遊戲只解封，需自行執行 savehub sync。
+  `game fix` 固定這台裝置的本機版本：不上傳也不下載，繼續遊玩時由 sync、watch 或 savehubd 備份本機進度。
+  `game unfix` 解除固定並列出與伺服器最新版的差異，不會直接套用任一邊；之後以
+  `savehub upload <遊戲> --from-held` 上傳本機，或 `savehub pull <遊戲> --use-remote` 改用伺服器版本。";
+
+const HELP_PLAY: &str = "\
+用法：
+  savehub play start <遊戲> [--take-over] [--yes]
+  savehub play end <遊戲> [--game-closed]
+
+說明：
+  start 先比對本機與伺服器，確認後才開始遊玩保護。遊玩期間只備份本機進度，
+  不上傳、不下載，也不替換存檔，直到執行 end。離線時仍可開始，但無法確認其他裝置的進度。
+  - 其他裝置正在遊玩時須加上 --take-over（或互動確認）；`--yes` 不能代替。
+    接管只解除占用，兩台裝置的進度可能分岔，之後會保留兩份供選擇。
+  - watch 或 savehubd 執行時，每 5 分鐘備份本機進度並向伺服器續期。沒有續期時，
+    其他裝置約 15 分鐘後會看到已無人占用；這台裝置的保護不受影響。
+  - 忘記結束時保護會一直保留，重新開機也一樣。
+  end 須先完全關閉遊戲（互動確認，或加上 --game-closed；`--yes` 不能代替）。
+  會先備份本機，再依開始遊玩時的基準比對並同步；兩邊都有新進度時保留雙版本。";
 
 const HELP_TARGET: &str = "\
 用法：
@@ -2477,7 +2554,7 @@ const HELP_SYNC: &str = "\
 用法：
   savehub sync [<遊戲> | --all] [--choose local|remote] [--recover-remote]
                [--confirm-empty-token <TOKEN>] [--start-token <TOKEN>]
-               [--interrupted keep|restore] [--yes] [--game-closed]
+               [--history-token <TOKEN>] [--interrupted keep|restore] [--yes] [--game-closed]
 
 說明：
   以共用核心執行安全三方比對同步；省略遊戲時同步所有本機已綁定的遊戲。
@@ -2493,7 +2570,9 @@ const HELP_SYNC: &str = "\
     改回中斷前備份／伺服器最新版，或以 `--interrupted keep` 確認沿用目前存檔繼續同步。
   - 套用清單規則後遊戲停在等待首次同步：先列出 `Engine::first_sync` 預覽與 token。
     非互動模式須另一次執行並傳入 `--start-token <TOKEN>`；預覽已改變時拒絕開始。
-    `--yes` 不會代替這次同意。";
+    `--yes` 不會代替這次同意。
+  - 無法確認 NAS 版本歷史（例如 NAS 還原過備份）：停止自動寫入，列出兩個方向的變動與 token。
+    比對後以 `--choose local|remote --history-token <TOKEN>` 選版；沒有 token 的 --choose 不會執行。";
 
 const HELP_UPLOAD: &str = "\
 用法：

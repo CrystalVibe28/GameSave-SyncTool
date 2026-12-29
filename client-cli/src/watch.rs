@@ -3,7 +3,7 @@
 //! 兩者共用的不變量：
 //! 1. 單實例：都透過 `AppContext` 持有 `InstanceLock`（`savehub.lock`），避免同時換發 refresh token。
 //! 2. 只有監看迴圈會同步；控制 socket、inotify 與 WebSocket 提示只透過 `WatchControl` 喚醒它。
-//! 3. 遇到 `Conflict`、`Choose`、`ConfirmEmpty`、`Interrupted`、`Held` 時一律暫停該遊戲自動同步並僅發出
+//! 3. 遇到 `Conflict`、`Choose`、`ConfirmEmpty`、`Interrupted`、`RecoveryRequired`、`Held`、`Playing`、`HistoryChanged` 時一律暫停該遊戲自動同步並僅發出
 //!    單次提示，由使用者透過 CLI 明確確認後才繼續。
 //!    配額超額（`quota_exceeded`）同樣不自動重試，直到本機檔案或遠端標記改變，或使用者手動同步。
 //!    已封存的遊戲不上傳也不下載；具名同步同樣停寫。
@@ -12,6 +12,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
+use std::sync::mpsc::{RecvTimeoutError, Sender, TryRecvError, channel};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant, SystemTime};
@@ -33,6 +34,8 @@ use crate::ui;
 const FULL_SCAN_INTERVAL: Duration = Duration::from_secs(600);
 /// inotify 完整生效時的備援掃描間隔；網路磁碟與 mmap 寫入不會產生 inotify 事件，因此仍須定期掃描。
 pub(crate) const IDLE_SCAN: Duration = Duration::from_secs(30);
+/// 遊玩租約有效 15 分鐘。
+pub(crate) const PLAY_RENEWAL: Duration = Duration::from_secs(300);
 const SLEEP_SLICE: Duration = Duration::from_millis(200);
 /// `last_alerts` 中代表「已提示過封存」的值，輪詢得知與同步途中得知時共用。
 const ARCHIVED: &str = "archived";
@@ -314,11 +317,19 @@ impl WatchEventSink for TerminalSink {
                         println!("[{game_name}] 離線，稍後重試。");
                     }
                 }
-                Status::HistoryChanged => println!("[{game_name}] 需要核對 NAS 版本，已暫停自動寫入。"),
-                Status::Playing { .. } => println!("[{game_name}] 遊玩保護中，已暫停同步。"),
+                Status::RecoveryRequired => println!(
+                    "[{game_name}] {}。請完全關閉遊戲，再執行 `savehub sync {game_id}` 確認復原。",
+                    ui::warn_badge("上次更新存檔中斷，尚未復原，已暫停自動同步")
+                ),
+                Status::HistoryChanged => println!(
+                    "[{game_name}] 無法確認 NAS 版本歷史，已暫停自動寫入。請執行 `savehub sync {game_id}` 比對並重新選版。"
+                ),
+                Status::Playing { .. } => println!(
+                    "[{game_name}] 遊玩保護中，已暫停同步。關閉遊戲後請執行 `savehub play end {game_id}`。"
+                ),
                 Status::Held => {
                     println!(
-                        "[{game_name}] 目前為本機還原保留狀態（Held），已暫停自動同步；上傳請執行 `savehub upload {game_id} --from-held`。"
+                        "[{game_name}] 目前保留本機版本（Held），已暫停自動同步。上傳請執行 `savehub upload {game_id} --from-held`；固定中的遊戲請先執行 `savehub game unfix {game_id}`。"
                     );
                 }
                 Status::Interrupted { backup_id } => {
@@ -536,6 +547,7 @@ fn alert_signature(status: &Status) -> Option<String> {
         Status::Interrupted { backup_id } => {
             Some(format!("interrupted:{}", backup_id.as_deref().unwrap_or("")))
         }
+        Status::RecoveryRequired => Some("recoveryRequired".into()),
         Status::HistoryChanged => Some("historyChanged".into()),
         Status::Playing { .. } => Some("playing".into()),
         Status::Held => Some("held".into()),
@@ -576,6 +588,9 @@ fn once_error_for_status(game_name: &str, status: &Status) -> Option<CliError> {
             "遊戲「{game_name}」處於中斷復原暫停狀態（backupId：{}）",
             backup_id.as_deref().unwrap_or("none")
         ))),
+        Status::RecoveryRequired => Some(CliError::action_required(format!(
+            "遊戲「{game_name}」上次換檔中斷，需關閉遊戲後確認復原"
+        ))),
         Status::HistoryChanged => Some(CliError::action_required("請先核對 NAS 版本歷史")),
         Status::Playing { .. } => Some(CliError::action_required("遊玩保護中，已暫停同步")),
         Status::Held => Some(CliError::action_required(format!(
@@ -608,9 +623,12 @@ pub fn run(ctx: &AppContext, config: WatchConfig) -> Result<(), CliError> {
     let mut sink = TerminalSink { json: ctx.global.json };
     let control = Arc::new(WatchControl::default());
     let realtime = start_realtime(ctx.engine.clone(), control.clone(), config.once);
-    let result = ctx
-        .require_logged_in()
-        .and_then(|()| run_with_sink(ctx, config, &mut sink, &control, None));
+    let result = ctx.require_logged_in().and_then(|()| {
+        let renewal = (!config.once).then(|| start_play_renewal(ctx.engine.clone(), PLAY_RENEWAL));
+        let result = run_with_sink(ctx, config, &mut sink, &control, None);
+        renewal.into_iter().for_each(stop_play_renewal);
+        result
+    });
     stop_realtime(realtime);
     finish(&mut sink, result, control.stopping())
 }
@@ -651,12 +669,47 @@ pub(crate) fn start_realtime(
             match receiver.recv_timeout(Duration::from_millis(200)) {
                 Ok(EventNotice::Reload(_)) => control.request_poll(),
                 Ok(EventNotice::StateChanged(state)) => control.set_ws_state(state),
-                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
-                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
+                Err(RecvTimeoutError::Timeout) => {}
+                Err(RecvTimeoutError::Disconnected) => break,
             }
         }
     });
     Some((subscriber, handle))
+}
+
+/// 為這台裝置上所有尚未結束的遊玩階段備份並續期，不受監看範圍與自動同步開關影響。
+/// 使用獨立執行緒，其他遊戲的大量傳輸才不會讓租約逾時。
+pub(crate) fn start_play_renewal(engine: Arc<Engine>, every: Duration) -> (Sender<()>, JoinHandle<()>) {
+    let (stop, stopped) = channel();
+    let handle = thread::spawn(move || {
+        loop {
+            let ids: HashSet<String> = match engine.store.all_paths() {
+                Ok(paths) => paths.into_iter().map(|(id, _)| id).collect(),
+                Err(e) => {
+                    eprintln!("無法讀取遊玩狀態，稍後重試：{e}");
+                    HashSet::new()
+                }
+            };
+            for id in ids {
+                if stopped.try_recv() == Err(TryRecvError::Disconnected) {
+                    return;
+                }
+                if let Err(e) = engine.renew_play(&id) {
+                    eprintln!("遊玩備份未完成，仍保護本機存檔：{e}");
+                }
+            }
+            if stopped.recv_timeout(every) != Err(RecvTimeoutError::Timeout) {
+                return;
+            }
+        }
+    });
+    (stop, handle)
+}
+
+/// 等進行中的備份結束，避免留下不完整的備份。
+pub(crate) fn stop_play_renewal((stop, handle): (Sender<()>, JoinHandle<()>)) {
+    drop(stop);
+    let _ = handle.join();
 }
 
 pub(crate) fn stop_realtime(realtime: Option<(EventSubscriber, JoinHandle<()>)>) {
@@ -1502,6 +1555,45 @@ mod tests {
             long,
             "自訂的較長間隔不可因連線而縮短"
         );
+    }
+
+    #[test]
+    fn play_renewal_keeps_backing_up_progress_until_stopped() {
+        assert_eq!(PLAY_RENEWAL, Duration::from_secs(300));
+        let dir = tempfile::tempdir().unwrap();
+        let save = dir.path().join("save");
+        fs::create_dir(&save).unwrap();
+        fs::write(save.join("a"), "1").unwrap();
+        let global = crate::cli::GlobalOptions {
+            data_dir: Some(dir.path().join("data")),
+            ..Default::default()
+        };
+        let ctx = AppContext::open(global, Some(crate::credentials::TokenBackend::File)).unwrap();
+        let store = &ctx.engine.store;
+        let target = serde_json::json!({
+            "id": "t1", "key": "save", "kind": "directory", "includePatterns": [], "excludePatterns": []
+        });
+        store.set_path("g1", "t1", save.to_str().unwrap(), &target.to_string()).unwrap();
+        // 關閉自動同步也要保護
+        store.set_options("g1", false, 5).unwrap();
+        let session = serde_json::json!({
+            "sessionId": "s1", "baseId": null, "sourceId": null, "revision": null, "startedAt": "2026-01-01T00:00:00Z"
+        });
+        store.set_setting("play:g1", &session.to_string()).unwrap();
+
+        let renewal = start_play_renewal(ctx.engine.clone(), Duration::from_millis(50));
+        let wait_for = |count: usize| {
+            let start = Instant::now();
+            while store.backups("g1").unwrap().len() < count {
+                assert!(start.elapsed() < Duration::from_secs(60), "沒有第 {count} 份備份");
+                thread::sleep(Duration::from_millis(50));
+            }
+        };
+        wait_for(1);
+        fs::write(save.join("a"), "22").unwrap();
+        wait_for(2);
+        stop_play_renewal(renewal);
+        assert!(ctx.engine.playing("g1").unwrap().is_some(), "續期不可解除保護");
     }
 
     #[test]

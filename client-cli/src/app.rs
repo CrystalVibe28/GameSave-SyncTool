@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 use savehub_core::Error as CoreError;
 use savehub_core::api::{Api, Conflict, Game, Retention, Snapshot, Summary, SyncTarget, normalize_server};
 use savehub_core::engine::{ConflictView, Engine, FileSource, Preview, Source, Status};
-use savehub_core::manifest::Files;
+use savehub_core::manifest::{Diff, Files};
 use savehub_core::scanner::Kind;
 use savehub_core::store::Store;
 use serde::{Deserialize, Serialize};
@@ -15,7 +15,7 @@ use serde_json::json;
 
 use crate::cli::{
     BackupCommand, ChooseSide, CliError, Command, ConflictChoice, ConflictCommand, DeviceCommand, GameCommand,
-    GlobalOptions, InterruptedAction, Invocation, RestoreSource, TargetCommand, help_text,
+    GlobalOptions, InterruptedAction, Invocation, PlayCommand, RestoreSource, TargetCommand, exit_code, help_text,
 };
 use crate::credentials::{
     LinuxTokenStore, TokenBackend, TokenStorePreference, read_password_interactive, read_password_stdin,
@@ -156,6 +156,7 @@ enum SyncIntent {
         confirm_empty_token: Option<String>,
         interrupted: Option<InterruptedAction>,
         start_token: Option<String>,
+        history_token: Option<String>,
     },
     Upload {
         from_held: bool,
@@ -231,6 +232,7 @@ pub fn execute(inv: Invocation) -> Result<(), CliError> {
             confirm_empty_token,
             interrupted,
             start_token,
+            history_token,
         } => {
             let ctx = AppContext::open(inv.global, None)?;
             cmd_sync_many(
@@ -243,8 +245,13 @@ pub fn execute(inv: Invocation) -> Result<(), CliError> {
                     confirm_empty_token,
                     interrupted,
                     start_token,
+                    history_token,
                 },
             )
+        }
+        Command::Play(sub) => {
+            let ctx = AppContext::open(inv.global, None)?;
+            cmd_play(&ctx, sub)
         }
         Command::Catalog(sub) => {
             let ctx = AppContext::open(inv.global, None)?;
@@ -525,6 +532,8 @@ fn cmd_status(ctx: &AppContext, game_query: Option<&str>) -> Result<(), CliError
                     "backupKeep": row.backup_keep,
                     "baseSnapshotId": row.base_id,
                     "held": row.held.is_some(),
+                    "fixed": ctx.engine.fixed(&g.id)?,
+                    "playing": ctx.engine.playing(&g.id)?,
                     "conflictId": row.conflict_id,
                     "pendingUpload": row.pending.is_some(),
                     "interruptedBackupId": interrupted_backup,
@@ -586,7 +595,12 @@ fn cmd_status(ctx: &AppContext, game_query: Option<&str>) -> Result<(), CliError
                 if g.has_missing_blobs {
                     flags.push(ui::warn_badge("遠端缺檔待補"));
                 }
-                if row.held.is_some() {
+                if ctx.engine.playing(&g.id)?.is_some() {
+                    flags.push("遊玩保護中".into());
+                }
+                if ctx.engine.fixed(&g.id)? {
+                    flags.push("已固定本機版本".into());
+                } else if row.held.is_some() {
                     flags.push("本機還原保留(Held)".into());
                 }
                 if row.pending.is_some() {
@@ -884,8 +898,51 @@ fn cmd_game(ctx: &AppContext, sub: GameCommand) -> Result<(), CliError> {
             }
             err.map_or(Ok(()), Err)
         }
+        GameCommand::Fix { game, fixed } => {
+            let resolved = resolve_local_game(ctx, &game)?;
+            let changed = ctx.engine.fixed(&resolved.id)? != fixed;
+            ctx.engine.set_fixed(&resolved.id, fixed)?;
+            let compared = if changed && !fixed { Some(compare_latest(ctx, &resolved)) } else { None };
+            if ctx.global.json {
+                let (preview, error) = match compared {
+                    Some(Ok(preview)) => (preview, None),
+                    Some(Err(e)) => (None, Some(e.message)),
+                    None => (None, None),
+                };
+                return ui::print_json(&json!({
+                    "gameId": resolved.id,
+                    "name": resolved.name,
+                    "fixed": fixed,
+                    "changed": changed,
+                    "preview": preview,
+                    "previewError": error,
+                }));
+            }
+            if fixed {
+                println!(
+                    "已固定遊戲「{}」的本機版本，暫停自動上下傳。解除請執行 `savehub game unfix {}`。",
+                    resolved.name, resolved.id
+                );
+                return Ok(());
+            }
+            println!("遊戲「{}」沒有固定本機版本。這台電腦與伺服器的存檔都沒有變更。", resolved.name);
+            match compared {
+                Some(Ok(Some(preview))) => print_both_sides(&preview.targets, None),
+                Some(Ok(None)) => println!("  伺服器目前沒有版本可比較。"),
+                Some(Err(e)) => println!("  暫時無法與伺服器比較：{}", e.message),
+                None => return Ok(()),
+            }
+            println!(
+                "確認後選擇：\n - 上傳本機：savehub upload {} --from-held\n - 改用伺服器版本：savehub pull {} --use-remote",
+                resolved.id, resolved.id
+            );
+            Ok(())
+        }
         GameCommand::Delete { game } => {
             let resolved = resolve_game(ctx, &game)?;
+            if ctx.engine.playing(&resolved.id)?.is_some() {
+                return Err(playing_error(&resolved));
+            }
             let prompt = format!(
                 "確認刪除遊戲「{}」({})？（軟刪除，寬限期內可用 game restore 救回；各裝置本機存檔保留）",
                 resolved.name, resolved.id
@@ -1235,6 +1292,215 @@ impl SyncOutcome {
     }
 }
 
+/// 開始或結束遊玩保護。離線時以快取的遊戲清單解析名稱。
+fn cmd_play(ctx: &AppContext, sub: PlayCommand) -> Result<(), CliError> {
+    ctx.require_logged_in()?;
+    let cancelled = |game: &Game| {
+        if ctx.global.json {
+            return ui::print_json(&json!({ "gameId": game.id, "name": game.name, "cancelled": true }));
+        }
+        println!("已取消，沒有改變遊玩狀態。");
+        Ok(())
+    };
+    match sub {
+        PlayCommand::Start { game, take_over } => {
+            let game = resolve_local_game(ctx, &game)?;
+            let plan = ctx.engine.preview_play(&game.id).map_err(|e| game_error(&game, e))?;
+            if let Some(other) = &plan.occupant
+                && !take_over
+            {
+                let text = format!(
+                    "「{}」正在遊玩這款遊戲（占用至 {}）。接管只解除占用，兩台裝置的進度可能分岔。",
+                    ui::single_line(&other.device_name),
+                    other.expires_at
+                );
+                if !ui::is_stdin_tty() {
+                    return Err(CliError::action_required(format!(
+                        "{text}\n確認要接管時，請加上 --take-over 重試（--yes 不能代替）。"
+                    )));
+                }
+                if !ui::confirm(&format!("{text}\n確認接管？"), false)? {
+                    return cancelled(&game);
+                }
+            }
+            let compared = if plan.offline {
+                "目前離線，尚未確認其他裝置的進度。"
+            } else if plan.differs {
+                "本機和伺服器的進度不同。若要使用伺服器版本，請先取消並執行 `savehub sync`。"
+            } else {
+                "本機進度與伺服器相同。"
+            };
+            let prompt = format!(
+                "{compared}\n確認以這台電腦的進度開始遊玩「{}」？（到 `savehub play end` 為止，暫停上傳、下載與替換存檔）",
+                game.name
+            );
+            if !ui::confirm(&prompt, ctx.global.yes)? {
+                return cancelled(&game);
+            }
+            let session = ctx
+                .engine
+                .start_play(&game.id, &plan.token, plan.occupant.is_some())
+                .map_err(|e| game_error(&game, e))?;
+            let local_only = session.revision.is_none();
+            if ctx.global.json {
+                return ui::print_json(&json!({
+                    "gameId": game.id,
+                    "name": game.name,
+                    "playing": session,
+                    "localOnly": local_only,
+                    "preview": plan,
+                }));
+            }
+            println!("[{}] {}。{compared}", game.name, ui::ok_badge("遊玩保護中"));
+            if local_only {
+                println!("目前只有本機保護，伺服器尚未確認占用，其他裝置可能同時遊玩。");
+            }
+            println!(
+                "watch 或 savehubd 執行時會每 5 分鐘備份並續期。關閉遊戲後請執行 `savehub play end {}`。",
+                game.id
+            );
+            Ok(())
+        }
+        PlayCommand::End { game } => {
+            let game = resolve_local_game(ctx, &game)?;
+            if !ctx.global.game_closed {
+                if !ui::is_stdin_tty() {
+                    return Err(CliError::action_required(
+                        "結束遊玩前請先完全關閉遊戲，再加上 --game-closed 重試（--yes 不能代替）。",
+                    ));
+                }
+                let prompt = "我已完全關閉遊戲，確認結束遊玩？（先備份本機，再與伺服器比對並同步）";
+                if !ui::confirm(prompt, false)? {
+                    return cancelled(&game);
+                }
+            }
+            let status = ctx.engine.end_play(&game.id)?;
+            let outcome = finish_followup_status(ctx, &game, status, "已結束遊玩")?;
+            if ctx.global.json {
+                ui::print_json(&json!({
+                    "gameId": game.id,
+                    "name": game.name,
+                    "ended": true,
+                    "status": outcome.status,
+                    "error": outcome.err.as_ref().map(|e| &e.message),
+                    "exitCode": outcome.err.as_ref().map_or(0, |e| e.code),
+                }))?;
+                return outcome.err.map_or(Ok(()), |e| Err(e.with_json_emitted()));
+            }
+            outcome.err.map_or(Ok(()), Err)
+        }
+    }
+}
+
+fn playing_error(game: &Game) -> CliError {
+    CliError::action_required(format!(
+        "遊戲「{}」正在遊玩保護中，這項操作沒有執行。請先完全關閉遊戲，再執行 `savehub play end {}`。",
+        game.name, game.id
+    ))
+}
+
+fn recovery_error(game: &Game) -> CliError {
+    CliError::action_required(format!(
+        "遊戲「{}」上次換檔中斷，尚未復原，已暫停同步。\n\
+         請完全關閉遊戲，再執行 `savehub sync {} --game-closed --yes` 復原（--yes 不能單獨代替）。",
+        game.name, game.id
+    ))
+}
+
+fn history_error(game: &Game) -> CliError {
+    CliError::action_required(format!(
+        "無法確認遊戲「{}」的 NAS 版本歷史（NAS 可能還原過備份），已停止自動寫入並保留本機。\n\
+         請執行 `savehub sync {}` 比對兩邊並重新選版。",
+        game.name, game.id
+    ))
+}
+
+/// 本機改成伺服器最新版時的變動；伺服器沒有版本時為 None。
+fn compare_latest(ctx: &AppContext, game: &Game) -> Result<Option<Preview>, CliError> {
+    let Some(latest) = ctx.engine.api.game(&game.id)?.latest else {
+        return Ok(None);
+    };
+    Ok(Some(ctx.engine.preview(&game.id, &Source::Snapshot { id: latest.id })?))
+}
+
+fn print_both_sides(targets: &BTreeMap<String, Diff>, keys: Option<&[String]>) {
+    println!("  若改用伺服器版本，這台電腦會先備份，並有以下變動：");
+    ui::print_diff_keys(targets, keys, false);
+    println!("  若保留這台電腦的存檔並上傳，伺服器最新版會有以下變動（其他裝置之後也會跟進）：");
+    ui::print_diff_keys(targets, keys, true);
+}
+
+/// NAS 回退、換發世代或版本關係不明時，列出兩邊差異後才選版。
+/// `seen` 是使用者先前看到的比對；只有 `--choose` 而沒有它時，不代表已比對過這次的變動。
+fn handle_history(
+    ctx: &AppContext,
+    game: &Game,
+    choose: Option<ChooseSide>,
+    seen: Option<&str>,
+) -> Result<SyncOutcome, CliError> {
+    let history = ctx.engine.preview_history(&game.id).map_err(|e| game_error(game, e))?;
+    if !ctx.global.json {
+        println!(
+            "[{}] {}",
+            game.name,
+            ui::warn_badge("無法確認 NAS 版本歷史（NAS 可能還原過備份），已停止自動寫入")
+        );
+        println!("  伺服器目前最新版：{}", history.latest_id.as_deref().unwrap_or("無"));
+        print_both_sides(&history.targets, None);
+    }
+    let has_remote = history.latest_id.is_some();
+    let preview = Preview {
+        token: history.token,
+        targets: history.targets,
+    };
+    let stop = |message: String, preview| {
+        let mut outcome = SyncOutcome::with_err(Status::HistoryChanged, CliError::action_required(message));
+        outcome.preview = Some(preview);
+        Ok(outcome)
+    };
+    let retry = |side: &str| format!("savehub sync {} --choose {side} --history-token {}", game.id, preview.token);
+    let side = match (choose, seen) {
+        (Some(side), Some(seen)) if seen == preview.token => Some(side),
+        (_, Some(_)) => {
+            return stop("比對之後本機或伺服器又有變動，沒有寫入任何一邊，請重新確認差異".into(), preview);
+        }
+        _ if ctx.global.json => None,
+        _ => {
+            let mut options = vec![("local", "保留這台電腦的存檔並重新上傳")];
+            if has_remote {
+                options.push(("remote", "使用伺服器的存檔（須先關閉遊戲，會先備份這台電腦的存檔）"));
+            }
+            match ui::prompt_choice("比對後請選擇（取消則暫時不同步）：", &options)?.as_deref() {
+                Some("local") => Some(ChooseSide::Local),
+                Some("remote") => Some(ChooseSide::Remote),
+                _ => None,
+            }
+        }
+    };
+    let Some(side) = side else {
+        let mut message = format!(
+            "遊戲「{}」需要重新選版，選擇前兩邊都不會變更。比對後請執行：\n - 保留本機並重新上傳：{}",
+            game.name,
+            retry("local")
+        );
+        if has_remote {
+            message += &format!("\n - 使用伺服器版本：完全關閉遊戲後，{} --game-closed", retry("remote"));
+        }
+        return stop(message, preview);
+    };
+    let use_remote = side == ChooseSide::Remote;
+    if use_remote && !confirm_swap(ctx, "確認先備份本機存檔，並改用伺服器版本？")? {
+        return stop("已取消，這台電腦與伺服器的存檔都沒有變更".into(), preview);
+    }
+    let next = ctx.engine.choose_history(&game.id, &preview.token, use_remote)?;
+    let note = if use_remote {
+        "已備份本機並改用伺服器版本"
+    } else {
+        "已保留本機並重新上傳"
+    };
+    finish_followup_status(ctx, game, next, note)
+}
+
 fn cmd_sync_many(
     ctx: &AppContext,
     game_query: Option<&str>,
@@ -1243,7 +1509,7 @@ fn cmd_sync_many(
 ) -> Result<(), CliError> {
     ctx.require_logged_in()?;
     let games = if let Some(query) = game_query {
-        vec![resolve_game(ctx, query)?]
+        vec![resolve_local_game(ctx, query)?]
     } else {
         let all_remote = ctx.engine.api.games()?;
         if all {
@@ -1389,6 +1655,14 @@ fn sync_single_game(
     if game.is_archived() {
         return Err(archived_error(game));
     }
+    if let SyncIntent::Sync {
+        choose,
+        history_token: Some(seen),
+        ..
+    } = intent
+    {
+        return handle_history(ctx, game, *choose, Some(seen));
+    }
     let explicit_empty_token = match intent {
         SyncIntent::Sync { confirm_empty_token, .. } | SyncIntent::Upload { confirm_empty_token, .. } => {
             confirm_empty_token.as_deref()
@@ -1415,6 +1689,7 @@ fn sync_single_game(
     } else if let Some(seen) = explicit_empty_token {
         (ctx.engine.sync_confirm_empty(&game.id, seen)?, true)
     } else if matches!(intent, SyncIntent::Upload { from_held: true, .. })
+        && !ctx.engine.fixed(&game.id)?
         && ctx.engine.store.game(&game.id)?.held.is_some()
     {
         if ctx.engine.store.game(&game.id)?.awaiting_start {
@@ -1478,13 +1753,15 @@ fn handle_sync_status(
                 format!("遊戲「{}」目前離線，無法連線至伺服器。", game.name)
             }),
         )),
-        Status::HistoryChanged => Ok(SyncOutcome::with_err(
-            Status::HistoryChanged,
-            CliError::action_required("無法確認 NAS 版本歷史，已停止自動寫入。請先比對並重新選版。"),
-        )),
-        active @ Status::Playing { .. } => Ok(SyncOutcome::with_err(
-            active,
-            CliError::action_required("遊玩保護中，請先關閉遊戲並結束遊玩"),
+        Status::RecoveryRequired => Ok(SyncOutcome::with_err(Status::RecoveryRequired, recovery_error(game))),
+        Status::HistoryChanged => handle_history(ctx, game, None, None),
+        active @ Status::Playing { .. } => Ok(SyncOutcome::with_err(active, playing_error(game))),
+        Status::Held if ctx.engine.fixed(&game.id)? => Ok(SyncOutcome::with_err(
+            Status::Held,
+            CliError::action_required(format!(
+                "遊戲「{}」已固定本機版本，只備份本機進度，不上傳也不下載。解除固定並比較差異：savehub game unfix {}",
+                game.name, game.id
+            )),
         )),
         Status::Held => {
             if matches!(intent, SyncIntent::Pull { use_remote: true, .. }) {
@@ -1882,17 +2159,12 @@ fn finish_followup_status(
             }
             Ok(SyncOutcome::ok(Status::Synced, Some(note.into())))
         }
-        Status::HistoryChanged => Ok(SyncOutcome::with_err(
-            Status::HistoryChanged,
-            CliError::action_required("無法確認 NAS 版本歷史，已停止自動寫入。請先比對並重新選版。"),
-        )),
-        active @ Status::Playing { .. } => Ok(SyncOutcome::with_err(
-            active,
-            CliError::action_required("遊玩保護中，請先關閉遊戲並結束遊玩"),
-        )),
+        Status::RecoveryRequired => Ok(SyncOutcome::with_err(Status::RecoveryRequired, recovery_error(game))),
+        Status::HistoryChanged => Ok(SyncOutcome::with_err(Status::HistoryChanged, history_error(game))),
+        active @ Status::Playing { .. } => Ok(SyncOutcome::with_err(active, playing_error(game))),
         Status::Held => {
             if !ctx.global.json {
-                println!("[{}] {note}（目前狀態：Held，僅還原到本機）", game.name);
+                println!("[{}] {note}（目前狀態：Held，暫停自動上下傳）", game.name);
             }
             Ok(SyncOutcome::ok(Status::Held, Some(note.into())))
         }
@@ -1912,8 +2184,8 @@ fn finish_followup_status(
             Ok(SyncOutcome::with_err(
                 Status::Interrupted { backup_id },
                 CliError::action_required(format!(
-                    "遊戲「{}」仍處於中斷復原暫停狀態（backupId: {bid}）",
-                    game.name
+                    "遊戲「{}」仍處於中斷復原暫停狀態（backupId: {bid}），請執行 `savehub sync {}` 檢視差異與選擇",
+                    game.name, game.id
                 )),
             ))
         }
@@ -2034,10 +2306,7 @@ fn handle_choose(
             latest.device_name,
             ui::format_time(latest.latest_file_modified_at.as_ref())
         );
-        println!("  若改用伺服器版本，這台電腦會先備份，並有以下變動：");
-        ui::print_diff_keys(&preview.targets, Some(&keys), false);
-        println!("  若保留這台電腦的存檔並上傳，伺服器最新版會有以下變動（其他裝置之後也會跟進）：");
-        ui::print_diff_keys(&preview.targets, Some(&keys), true);
+        print_both_sides(&preview.targets, Some(&keys));
     }
 
     let stop = |message: String, preview| {
@@ -2334,6 +2603,7 @@ fn cmd_backup(ctx: &AppContext, sub: BackupCommand) -> Result<(), CliError> {
                 let reason = match b.reason.as_str() {
                     "download" => "下載新版前",
                     "restore" => "還原前",
+                    "play" => "本機進度",
                     other => other,
                 };
                 let pin = if b.pinned { " [已釘選]" } else { "" };
@@ -2637,7 +2907,9 @@ fn mutation_applied_err(err: &CoreError) -> Option<bool> {
         {
             Some(false)
         }
-        CoreError::LoggedOut | CoreError::Invalid(_) | CoreError::LocalChanged => Some(false),
+        CoreError::LoggedOut | CoreError::Invalid(_) | CoreError::LocalChanged | CoreError::HistoryChanged => {
+            Some(false)
+        },
         _ => None,
     }
 }
@@ -3174,7 +3446,32 @@ fn game_error(game: &Game, e: CoreError) -> CliError {
 
 pub fn resolve_game(ctx: &AppContext, query: &str) -> Result<Game, CliError> {
     let games = ctx.engine.api.games()?;
+    ctx.engine
+        .store
+        .set_setting("games", &serde_json::to_string(&games).map_err(CoreError::from)?)?;
     resolve_game_from_list(&games, query)
+}
+
+/// 離線也能執行的操作：連不上伺服器時改由已綁定路徑的快取清單解析。
+fn resolve_local_game(ctx: &AppContext, query: &str) -> Result<Game, CliError> {
+    match resolve_game(ctx, query) {
+        Err(e) if e.code == exit_code::OFFLINE => {
+            resolve_game_from_list(&bound_games(ctx)?, query).map_err(|_| e)
+        }
+        result => result,
+    }
+}
+
+/// 最近一次取得的遊戲清單中，已在這台裝置綁定路徑的遊戲。
+pub(crate) fn bound_games(ctx: &AppContext) -> Result<Vec<Game>, CliError> {
+    let store = &ctx.engine.store;
+    let mut games: Vec<Game> = match store.setting("games")? {
+        Some(text) => serde_json::from_str(&text).map_err(CoreError::from)?,
+        None => Vec::new(),
+    };
+    let bound: HashSet<String> = store.all_paths()?.into_iter().map(|(id, _)| id).collect();
+    games.retain(|g| bound.contains(&g.id));
+    Ok(games)
 }
 
 pub fn resolve_game_from_list(games: &[Game], query: &str) -> Result<Game, CliError> {
@@ -3431,6 +3728,7 @@ mod tests {
             confirm_empty_token: None,
             interrupted: None,
             start_token: None,
+            history_token: None,
         };
         let outcome = handle_sync_status(&ctx, &game, archived(), &intent, false, true).unwrap();
         let err = outcome.err.unwrap();
