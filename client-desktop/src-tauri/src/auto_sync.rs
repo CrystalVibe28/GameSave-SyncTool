@@ -334,7 +334,7 @@ pub fn run(
     engine: Arc<Engine>,
     remote: Arc<Mutex<Remote>>,
     changed: impl Fn(),
-    conflicted: impl Fn(&Game),
+    notify_attention: impl Fn(&Game, &str),
     sender: Sender<Message>,
     messages: Receiver<Message>,
 ) {
@@ -343,8 +343,6 @@ pub fn run(
     let mut watched: Vec<(String, PathBuf, Kind)> = engine.watch_paths().unwrap_or_default();
     let mut dirty: HashMap<String, Dirty> = HashMap::new();
     let mut last: HashMap<String, Last> = HashMap::new();
-    // 同一個衝突只通知一次，未解決前每次完整掃描都會再遇到它
-    let mut notified: HashSet<String> = HashSet::new();
     let mut next_poll = Instant::now();
     // 監看的重掛與重建不隨輪詢放寬，外接碟接回後仍能在一分鐘內恢復
     let mut next_watch = Instant::now();
@@ -522,10 +520,10 @@ pub fn run(
             // 先清除，同步期間的新變動才會再觸發一次
             dirty.remove(&game.id);
             let result = engine.sync(&game.id);
-            if let Ok(Status::Conflict { conflict_id }) = &result
-                && notified.insert(conflict_id.clone())
+            if let Ok(status) = &result
+                && let Ok(Some(reason)) = engine.reminder(&game.id, status)
             {
-                conflicted(&game);
+                notify_attention(&game, reason);
             }
             let outcome = classify(&result);
             let at = Instant::now();

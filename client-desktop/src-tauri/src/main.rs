@@ -757,24 +757,40 @@ fn setup(app: &mut tauri::App) -> Result<(), Box<dyn StdError>> {
         }
     })?;
     let handle = app.handle().clone();
-    app.notification().on_action(move |_| show(&handle))?;
+    app.notification().on_action(move |action| {
+        show(&handle);
+        if let Some(id) = action.notification().and_then(|n| n.extra().get("gameId")).and_then(Value::as_str) {
+            let _ = handle.emit("open-game", id);
+        }
+    })?;
     let handle = app.handle().clone();
-    let notify_conflict = move |game: &Game| {
+    let notify_attention = move |game: &Game, reason: &str| {
         // 使用者正在看視窗時，畫面已經會提示
         let window = handle.get_webview_window("main");
         if window.is_some_and(|w| w.is_focused().unwrap_or(false)) {
             return;
         }
+        let text = match reason {
+            "recovery" => "換檔中斷，請先關閉遊戲並檢查復原。",
+            "history" => "無法確認伺服器版本歷史，請比對兩邊的進度。",
+            "conflict" => "兩台裝置都有新的存檔，請選擇要繼續使用的版本。",
+            "choice" => "存檔有差異，請比對並選擇要保留的版本。",
+            "staged" => "新版只下載到暫存區，請關閉遊戲後確認套用。",
+            "missing" => "伺服器缺少存檔內容，請檢查是否能補傳。",
+            "overdue" => "已超過 24 小時未成功比對，請確認網路與登入狀態。",
+            _ => "同步失敗，請開啟 SaveHub 查看原因。",
+        };
         let _ = handle
             .notification()
             .builder()
-            .title(format!("「{}」需要選擇版本", game.name))
-            .body("兩台裝置都有新的存檔。開啟 SaveHub 選擇要繼續使用的版本，在那之前會暫停同步。")
+            .extra("gameId", game.id.clone())
+            .title(format!("「{}」需要處理", game.name))
+            .body(text)
             .show();
     };
     std::thread::Builder::new()
         .name("auto-sync".into())
-        .spawn(move || auto_sync::run(engine, remote, notify_ui, notify_conflict, wake, messages))?;
+        .spawn(move || auto_sync::run(engine, remote, notify_ui, notify_attention, wake, messages))?;
 
     let open = MenuItem::with_id(app, "open", "開啟 SaveHub", true, None::<&str>)?;
     let quit = MenuItem::with_id(app, "quit", "結束並停止同步", true, None::<&str>)?;

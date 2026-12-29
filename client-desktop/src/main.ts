@@ -1488,5 +1488,15 @@ function refresh(): Promise<void> {
   return refreshing;
 }
 
+void listen<string>("open-game", async ({ payload }) => {
+  await refresh();
+  if (!state.loggedIn || !state.games.some(g => g.id === payload)) return;
+  selected = payload;
+  settings = false;
+  catalogOpen = false;
+  libraryFilter = "all";
+  shown = "";
+  render();
+});
 void listen("changed", () => void refresh());
 void refresh();
