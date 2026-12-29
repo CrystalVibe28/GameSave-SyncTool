@@ -169,6 +169,18 @@ impl Store {
         Ok(())
     }
 
+    /// 續期和自動同步可同時檢查通知。只讓第一個讀到待提醒狀態的執行緒送出。
+    pub(crate) fn take_backup_reminder(&self, id: &str) -> Result<bool> {
+        let key = format!("progress-backup:{id}");
+        if self.setting(&key)?.as_deref() != Some("pending") {
+            return Ok(false);
+        }
+        Ok(self.db().execute(
+            "UPDATE settings SET value = 'shown' WHERE key = ? AND value = 'pending'",
+            [key],
+        )? == 1)
+    }
+
     pub fn game(&self, id: &str) -> Result<GameRow> {
         let db = self.db();
         db.execute("INSERT OR IGNORE INTO games (id) VALUES (?)", [id])?;

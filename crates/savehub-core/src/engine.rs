@@ -2474,6 +2474,46 @@ mod tests {
     }
 
     #[test]
+    fn backup_failures_survive_restart_without_replacing_play_or_conflict() {
+        let dir = tempfile::tempdir().unwrap();
+        let save = dir.path().join("unavailable");
+        let engine = offline_engine(dir.path());
+        let target = json!({"id":"t", "key":"save", "kind":"directory", "includePatterns":[], "excludePatterns":[]});
+        engine.store.set_path("g", "t", save.to_str().unwrap(), &target.to_string()).unwrap();
+        let conflict = Status::Conflict { conflict_id: "original".into() };
+        assert_eq!(engine.reminder("g", &conflict).unwrap(), Some("conflict"));
+        engine.set_deferred("g", true).unwrap();
+        assert!(engine.sync_background("g").is_err());
+        assert_eq!(engine.status("g"), Some(Status::Held));
+        assert!(engine.progress_backup_failed("g").unwrap());
+        drop(engine);
+
+        let engine = offline_engine(dir.path());
+        assert!(!engine.take_backup_reminder("other").unwrap());
+        std::thread::scope(|scope| {
+            let background = scope.spawn(|| engine.take_backup_reminder("g").unwrap());
+            let renewal = engine.take_backup_reminder("g").unwrap();
+            assert_ne!(background.join().unwrap(), renewal, "兩個排程只能提醒一次");
+        });
+        assert!(engine.sync_background("g").is_err());
+        assert!(!engine.take_backup_reminder("g").unwrap());
+        engine.store.set_setting("play:g", &json!({
+            "sessionId":"s1", "startedAt":"2026-01-01T00:00:00Z"
+        }).to_string()).unwrap();
+        assert!(engine.renew_play("g").is_err());
+        assert!(!engine.take_backup_reminder("g").unwrap());
+        std::fs::create_dir(&save).unwrap();
+        engine.renew_play("g").unwrap();
+        assert!(!engine.progress_backup_failed("g").unwrap());
+        std::fs::remove_dir(&save).unwrap();
+        assert!(engine.renew_play("g").is_err());
+        assert!(engine.take_backup_reminder("g").unwrap());
+        assert!(engine.progress_backup_failed("g").unwrap());
+        assert_eq!(engine.status("g"), Some(Status::Playing { local_only: true }));
+        assert_eq!(engine.reminder("g", &conflict).unwrap(), None);
+    }
+
+    #[test]
     fn reminders_survive_restart_and_rearm_after_success() {
         let dir = tempfile::tempdir().unwrap();
         let engine = offline_engine(dir.path());
