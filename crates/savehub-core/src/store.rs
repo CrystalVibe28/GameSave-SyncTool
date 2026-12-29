@@ -442,6 +442,15 @@ impl Store {
         Ok(())
     }
 
+    pub(crate) fn save_play_backup(&self, game_id: &str, backup: &Backup) -> Result<()> {
+        self.db().execute(
+            "INSERT INTO backups (id, game_id, created_at, reason, targets) VALUES (?, ?, ?, ?, ?)",
+            params![backup.id, game_id, backup.created_at.to_string(), backup.reason,
+                serde_json::to_string(&backup.targets)?],
+        )?;
+        Ok(())
+    }
+
     pub fn backups(&self, game_id: &str) -> Result<Vec<Backup>> {
         let db = self.db();
         let mut query = db.prepare(

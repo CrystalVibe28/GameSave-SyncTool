@@ -1,0 +1,307 @@
+//! 遊玩保護屬於本機。伺服器租約只協調裝置，不能解鎖本機存檔。
+use super::*;
+use ureq::http::Method;
+
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PlaySession {
+    pub session_id: String,
+    pub base_id: Option<String>,
+    pub source_id: Option<String>,
+    pub revision: Option<i64>,
+    pub started_at: Timestamp,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Occupant {
+    pub session_id: String,
+    pub device_name: String,
+    pub expires_at: Timestamp,
+}
+
+#[derive(Deserialize)]
+struct Lease {
+    revision: i64,
+    session: Option<Occupant>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PlayPreview {
+    pub token: String,
+    pub offline: bool,
+    pub occupant: Option<Occupant>,
+    pub latest_id: Option<String>,
+    pub base_id: Option<String>,
+    pub source_id: Option<String>,
+    pub differs: bool,
+    pub revision: Option<i64>,
+}
+
+impl Engine {
+    pub fn playing(&self, game_id: &str) -> Result<Option<PlaySession>> {
+        let raw = self.store.setting(&format!("play:{game_id}"))?;
+        Ok(serde_json::from_str(raw.as_deref().unwrap_or("null"))?)
+    }
+
+    fn save_play(&self, game_id: &str, session: Option<&PlaySession>) -> Result<()> {
+        self.store
+            .set_setting(&format!("play:{game_id}"), &serde_json::to_string(&session)?)
+    }
+
+    pub(super) fn require_stopped(&self, game_id: &str) -> Result<()> {
+        if self.playing(game_id)?.is_some() {
+            return Err(Error::Invalid("遊玩保護中，請先關閉遊戲並結束遊玩".into()));
+        }
+        Ok(())
+    }
+
+    fn local_bindings(&self, game_id: &str) -> Result<Vec<Bound>> {
+        self.store
+            .paths(game_id)?
+            .into_iter()
+            .map(|r| {
+                Ok(Bound {
+                    target: local_target(&r, &serde_json::from_str(&r.target)?)?,
+                    base: r.base,
+                    linked: true,
+                })
+            })
+            .collect()
+    }
+
+    fn lease(&self, id: &str, body: Option<Value>) -> Result<Lease> {
+        let method = if body.is_some() { Method::PUT } else { Method::GET };
+        self.api.call(method, &format!("/games/{id}/play-session"), body)
+    }
+
+    pub fn preview_play(&self, id: &str) -> Result<PlayPreview> {
+        let _gate = self.running();
+        let game = self.game_lock(id);
+        let _guard = lock(&game);
+        self.play_preview(id)
+    }
+
+    fn play_preview(&self, id: &str) -> Result<PlayPreview> {
+        self.require_stopped(id)?;
+        let row = self.store.game(id)?;
+        if row.journal.is_some()
+            || row.conflict_id.is_some()
+            || row.pending.is_some()
+            || row.publishing.is_some()
+            || row.awaiting_start
+        {
+            return Err(Error::Invalid(
+                "請先處理待復原、衝突、首次同步或結果未確認的操作".into(),
+            ));
+        }
+        let bound = self.local_bindings(id)?;
+        if bound.is_empty() {
+            return Err(Error::Invalid("請先設定本機存檔位置".into()));
+        }
+        let local = self.scan_all(&bound)?;
+        let at_base = bound.iter().all(|b| {
+            b.base
+                .as_deref()
+                .is_some_and(|old| same(&b.target.covered(old), &local[&b.target.key]))
+        });
+        let source_id = if at_base { row.base_id.clone() } else { None };
+        let online = (|| -> Result<_> {
+            let game = self.api.game(id)?;
+            if game.is_archived() {
+                return Err(archived_error());
+            }
+            if self.has_device_open_conflict(&game)? {
+                return Err(Error::Invalid("請先處理版本衝突".into()));
+            }
+            let latest = game.latest.map(|s| s.id);
+            let remote = match &latest {
+                None => Files::new(),
+                Some(latest) => owned(id, self.api.snapshot(latest)?)?.files(),
+            };
+            let differs = bound
+                .iter()
+                .any(|b| !same(&local[&b.target.key], &covered(&b.target, &remote).unwrap_or_default()));
+            let lease = match self.lease(id, None) {
+                Ok(state) => Some(state),
+                Err(Error::Api { status: 404, code, .. }) if code == "not_found" => None,
+                Err(e) => return Err(e),
+            };
+            Ok((latest, differs, lease, game.config_version))
+        })();
+        let (latest_id, differs, lease, version, offline) = match online {
+            Ok((latest, differs, lease, version)) => (latest, differs, lease, Some(version), false),
+            Err(Error::Network(_)) => (None, true, None, None, true),
+            Err(e) => return Err(e),
+        };
+        let revision = lease.as_ref().map(|s| s.revision);
+        let occupant = lease.and_then(|s| s.session);
+        let paths: Vec<_> = bound.iter().map(|b| (&b.target.id, &b.target.path)).collect();
+        let seen = json!([
+            id,
+            paths,
+            row.base_id,
+            token(&local),
+            latest_id,
+            version,
+            offline,
+            revision,
+            occupant.as_ref().map(|o| &o.session_id)
+        ]);
+        Ok(PlayPreview {
+            token: hash_bytes(seen.to_string().as_bytes()),
+            offline,
+            occupant,
+            latest_id,
+            source_id,
+            base_id: row.base_id,
+            differs,
+            revision,
+        })
+    }
+
+    pub fn start_play(&self, id: &str, seen: &str, take_over: bool) -> Result<PlaySession> {
+        let _gate = self.running();
+        let game = self.game_lock(id);
+        let _guard = lock(&game);
+        let plan = self.play_preview(id)?;
+        if plan.token != seen {
+            return Err(Error::LocalChanged);
+        }
+        if plan.occupant.is_some() && !take_over {
+            return Err(Error::Invalid("其他裝置正在遊玩，請先確認是否接管".into()));
+        }
+        let mut active = PlaySession {
+            session_id: Uuid::new_v4().to_string(),
+            source_id: plan.source_id,
+            base_id: plan.base_id,
+            revision: None,
+            started_at: Timestamp::now(),
+        };
+        // 發出請求前先落盤。回應遺失或程序中斷時一律維持保護。
+        self.save_play(id, Some(&active))?;
+        if let Some(rev) = plan.revision {
+            let mut body = json!({"action":"start","sessionId":active.session_id,
+                "expectedRevision": rev, "expectedLatestSnapshotId":plan.latest_id});
+            if let Some(other) = plan.occupant {
+                body["expectedSessionId"] = json!(other.session_id);
+            }
+            match self.lease(id, Some(body)) {
+                Ok(state)
+                    if state
+                        .session
+                        .as_ref()
+                        .is_some_and(|s| s.session_id == active.session_id) =>
+                {
+                    active.revision = Some(state.revision);
+                    self.save_play(id, Some(&active))?;
+                }
+                Err(e) if rejected(&e) || paused(&e) => {
+                    self.save_play(id, None)?;
+                    return Err(e);
+                }
+                _ => {}
+            }
+        }
+        self.set_status(
+            id,
+            Status::Playing {
+                local_only: active.revision.is_none(),
+            },
+        );
+        Ok(active)
+    }
+
+    pub fn renew_play(&self, id: &str) -> Result<()> {
+        let _gate = self.running();
+        let game = self.game_lock(id);
+        let _guard = lock(&game);
+        let Some(mut session) = self.playing(id)? else {
+            return Ok(());
+        };
+        if let Some(rev) = session.revision {
+            let request = json!({"action":"renew", "sessionId":session.session_id, "expectedRevision":rev});
+            let result = self.lease(id, Some(request));
+            if result.is_err() {
+                if result.as_ref().is_err_and(|e| e.code() == "play_session_changed") {
+                    session.revision = None;
+                    self.save_play(id, Some(&session))?;
+                }
+                self.set_status(id, Status::Playing { local_only: true });
+            } else {
+                self.set_status(id, Status::Playing { local_only: false });
+            }
+        }
+        self.backup_progress(id)
+    }
+
+    pub fn end_play(&self, id: &str) -> Result<Status> {
+        {
+            let _gate = self.running();
+            let game = self.game_lock(id);
+            let _guard = lock(&game);
+            let session = self.playing(id)?.ok_or_else(|| Error::Invalid("尚未開始遊玩".into()))?;
+            if self.store.game(id)?.base_id != session.base_id {
+                return Err(Error::Invalid("遊玩基準已變更，保留本機並暫停同步".into()));
+            }
+            self.backup_progress(id)?;
+            if let Some(rev) = session.revision {
+                let _ = self.lease(
+                    id,
+                    Some(json!({"action":"end", "sessionId": session.session_id,
+                    "expectedRevision":rev})),
+                );
+            }
+            self.save_play(id, None)?;
+        }
+        self.sync(id)
+    }
+
+    pub(super) fn backup_progress(&self, id: &str) -> Result<()> {
+        let bound = self.local_bindings(id)?;
+        let local = self.scan_all(&bound)?;
+        if local.values().all(Vec::is_empty) {
+            return Ok(());
+        }
+        if let Some(latest) = self.store.backups(id)?.first()
+            && latest.targets.len() == local.len()
+            && latest
+                .targets
+                .iter()
+                .all(|t| local.get(&t.key).is_some_and(|now| same(now, &t.entries)))
+        {
+            return Ok(());
+        }
+        self.verify_stable(&bound, &local)?;
+        let changes: Vec<_> = bound
+            .iter()
+            .map(|b| Change {
+                target: b.target.clone(),
+                local: local[&b.target.key].clone(),
+                remote: vec![],
+            })
+            .collect();
+        let backup_id = Uuid::new_v4().to_string();
+        let backup = Backup {
+            id: backup_id.clone(),
+            reason: "play".into(),
+            created_at: Timestamp::now(),
+            pinned: false,
+            targets: changes
+                .iter()
+                .map(|c| BackupTarget {
+                    key: c.target.key.clone(),
+                    kind: c.target.kind,
+                    dir: restore::backup_dir(&c.target, &backup_id),
+                    entries: c.local.clone(),
+                })
+                .collect(),
+        };
+        restore::backup(&changes, &backup_id)?;
+        if self.scan_all(&bound)? != local {
+            return Err(Error::LocalChanged);
+        }
+        self.store.save_play_backup(id, &backup)
+    }
+}

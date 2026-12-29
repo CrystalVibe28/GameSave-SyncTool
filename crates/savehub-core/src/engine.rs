@@ -20,6 +20,9 @@ use crate::sync_planner::{Plan, State, plan};
 use crate::versioning::ExportManifest;
 use crate::{Error, Result};
 
+mod play;
+pub use play::{PlayPreview, PlaySession};
+
 #[derive(Clone, Debug, PartialEq, Serialize)]
 #[serde(tag = "state", rename_all = "camelCase")]
 pub enum Status {
@@ -40,6 +43,8 @@ pub enum Status {
     /// 目前是只還原到本機的內容。檔案改變後才上傳；還原後同步設定改變過時，
     /// 只新增檔案不算改變，因為無法與規則放寬後才納入的既有檔案區分。
     Held,
+    #[serde(rename_all = "camelCase")]
+    Playing { local_only: bool },
     /// 替換存檔中斷，回復後仍有中斷期間的變更，內容可能新舊混合。使用者選擇前不同步。
     /// `backup_id` 是替換前的備份；當時沒有檔案時為 None。
     #[serde(rename_all = "camelCase")]
@@ -222,6 +227,7 @@ impl<'a> ApplySession<'a> {
 impl LockedGame<'_> {
     /// 檢查既有遊戲目前是否可以套用清單規則。先驗證本機狀態，避免明顯不可套用時仍發出網路請求。
     pub(crate) fn check_existing_for_apply(&self) -> Result<()> {
+        self.engine.require_stopped(self.game_id)?;
         let row = self.engine.store.game(self.game_id)?;
         if row.conflict_id.is_some() {
             return Err(Error::Invalid("既有遊戲有未解決衝突，請先處理後再套用規則".into()));
@@ -440,6 +446,11 @@ impl Engine {
         if matches!(status, Some(Status::Syncing { .. })) {
             return status;
         }
+        if let Ok(Some(session)) = self.playing(game_id) {
+            return Some(Status::Playing {
+                local_only: session.revision.is_none() || matches!(status, Some(Status::Playing { local_only: true })),
+            });
+        }
         // 替換中斷存在本機資料庫，重新啟動後或自動同步關閉時也不能被等待開始蓋掉
         if let Ok(Some(interrupted)) = self.interrupted(game_id) {
             return Some(interrupted);
@@ -518,6 +529,9 @@ impl Engine {
         let _running = self.running();
         let game_lock = self.game_lock(game_id);
         let _guard = lock(&game_lock);
+        if let Some(session) = self.playing(game_id)? {
+            return Ok(Status::Playing { local_only: session.revision.is_none() });
+        }
         // 手動 force 必須在同一把遊戲鎖之後才生效，避免背景同步搶先重填快取。
         apply_repair_force(&mut lock(&self.repair_misses), game_id, force_repair);
         let before = self.status(game_id);
@@ -557,6 +571,7 @@ impl Engine {
             Status::Offline { .. } if !ran => {
                 Err(Error::Network("上次上傳的結果還沒確認，這項操作沒有執行".into()))
             }
+            Status::Playing { .. } if !ran => Err(Error::Invalid("遊玩保護中，請先關閉遊戲並結束遊玩".into())),
             Status::Error { message } if !ran => Err(Error::Invalid(message)),
             status => Ok(status),
         }
@@ -608,6 +623,7 @@ impl Engine {
             let _running = self.running();
             let game_lock = self.game_lock(game_id);
             let _guard = lock(&game_lock);
+            self.require_stopped(game_id)?;
             self.recover(game_id)?;
             self.finish_pending(game_id)?;
             self.api.archive_game(game_id)?;
@@ -700,10 +716,15 @@ impl Engine {
             }
         };
         let server = normalize_server(server)?;
+        let account = format!("{username}@{server}");
+        if self.store.setting("account")?.is_some_and(|old| old != account) {
+            for (game_id, _) in self.store.all_paths()? {
+                self.require_stopped(&game_id)?;
+            }
+        }
         let device = self
             .api
             .login(&server, username, password, &installation, device_name)?;
-        let account = format!("{username}@{server}");
         if self.store.setting("account")?.is_some_and(|old| old != account) {
             for (game_id, _) in self.store.all_paths()? {
                 self.recover(&game_id)?;
@@ -1880,6 +1901,7 @@ impl Engine {
         let _running = self.running();
         let game_lock = self.game_lock(game_id);
         let _guard = lock(&game_lock);
+        self.require_stopped(game_id)?;
         self.recover(game_id)?;
         self.finish_pending(game_id)?;
         let row = self.store.game(game_id)?;

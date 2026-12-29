@@ -578,7 +578,7 @@ fn conflict_keeps_both_and_either_side_can_win() {
             .engine
             .resolve(&two.game, &conflict_id, keep_local, &view.latest.id)
             .unwrap();
-        assert_eq!(status, Status::Synced);
+        assert_eq!(two.confirm_download(status), Status::Synced);
         assert_eq!(one.sync(), Status::Synced);
         let winner = if keep_local { "from two" } else { "from one" };
         assert_eq!((one.read("a").as_str(), two.read("a").as_str()), (winner, winner));
@@ -680,7 +680,7 @@ fn history_restore_stays_local_until_changed() {
 
     // 發布歷史版本，兩台都跟進
     let latest = one.latest();
-    assert_eq!(one.engine.publish(&one.game, &first, &latest).unwrap(), Status::Synced);
+    assert_eq!(one.confirm_download(one.engine.publish(&one.game, &first, &latest).unwrap()), Status::Synced);
     two.sync();
     assert_eq!((one.read("a").as_str(), two.read("a").as_str()), ("1", "1"));
 }
@@ -922,7 +922,7 @@ fn local_change_conflicts_with_files_added_to_an_empty_target() {
     };
     let latest = two.latest();
     let status = two.engine.resolve(&two.game, &conflict_id, false, &latest).unwrap();
-    assert_eq!(status, Status::Synced);
+    assert_eq!(two.confirm_download(status), Status::Synced);
     assert_eq!(two.read("a"), "3");
     assert_eq!(fs::read_to_string(two.dir.path().join("extra/new")).unwrap(), "remote");
 }
@@ -1032,7 +1032,7 @@ fn excluded_files_in_a_conflict_are_not_taken_as_local_deletions() {
     one.exclude(&[]);
     let latest = two.latest();
     let status = two.engine.resolve(&two.game, &conflict_id, true, &latest).unwrap();
-    assert_eq!(status, Status::Synced);
+    assert_eq!(two.confirm_download(status), Status::Synced);
     assert_eq!((two.read("a").as_str(), two.read("log.txt").as_str()), ("3", "one"));
     assert_eq!(two.remote_paths(), ["a", "log.txt"]);
 }
@@ -1427,7 +1427,7 @@ fn retried_publish_keeps_the_latest_seen_the_first_time() {
     let refused = two.engine.publish(&two.game, &first, &newest).unwrap_err();
     assert_eq!((refused.code(), two.latest()), ("latest_changed", newest.clone()));
     assert_eq!(publishing(&two), None);
-    assert_eq!(two.engine.publish(&two.game, &first, &newest).unwrap(), Status::Synced);
+    assert_eq!(two.confirm_download(two.engine.publish(&two.game, &first, &newest).unwrap()), Status::Synced);
     assert_eq!((two.versions(), two.read("a").as_str()), (5, "1"));
 }
 
@@ -1616,7 +1616,7 @@ fn publish_refused_while_archived_keeps_an_earlier_unanswered_one() {
     assert_eq!(kept, Some((first.clone(), latest)));
 
     two.engine.set_archived(&two.game, false).unwrap();
-    assert_eq!(one.engine.publish(&one.game, &first, &published).unwrap(), Status::Synced);
+    assert_eq!(one.confirm_download(one.engine.publish(&one.game, &first, &published).unwrap()), Status::Synced);
     assert_eq!((one.latest(), one.read("a").as_str()), (published, "1"));
 }
 
@@ -1935,8 +1935,12 @@ fn interrupted_content_is_uploaded_only_after_the_user_decides() {
             assert!(matches!(status, Status::Conflict { .. }));
             assert_eq!(two.read("a"), "played on");
         } else {
-            // 改回中斷前的內容等於 base，接著就能正常下載
-            assert_eq!(two.engine.restore(&two.game, &source, &token).unwrap(), Status::Synced);
+            // 刻意還原舊基準也須保留。改回最新版是另一次明確的選擇。
+            assert_eq!(two.engine.restore(&two.game, &source, &token).unwrap(), Status::Held);
+            assert_eq!(two.read("a"), "1");
+            let id = two.latest();
+            let preview = two.engine.preview(&two.game, &Source::Snapshot { id: id.clone() }).unwrap();
+            assert_eq!(two.engine.choose(&two.game, &["save".into()], true, &id, &preview.token).unwrap(), Status::Synced);
             assert_eq!((two.read("a").as_str(), two.read("b").as_str()), ("2", "2"));
             assert_eq!(one.versions(), 2);
         }
@@ -2393,4 +2397,55 @@ fn restoring_outdated_base_always_holds_with_auto_sync_disabled() {
     assert_eq!(two.engine.restore(&two.game, &source, &preview.token).unwrap(), Status::Held);
     assert_eq!(two.engine.sync(&two.game).unwrap(), Status::Held);
     assert_eq!(two.read("a"), "1");
+}
+
+#[test]
+fn play_session_survives_restart_and_allows_other_devices_to_publish() {
+    let Some(user) = user() else { return };
+    let (mut one, two) = pair_of(&user, &user);
+    let base = one.latest();
+    let preview = one.engine.preview_play(&one.game).unwrap();
+    let playing = one.engine.start_play(&one.game, &preview.token, false).unwrap();
+    assert_eq!(playing.base_id.as_ref(), Some(&base));
+    assert!(playing.revision.is_some());
+    one.write("a", "playing");
+    one.restart(&user);
+    assert!(one.engine.playing(&one.game).unwrap().is_some());
+    assert!(matches!(one.engine.sync(&one.game).unwrap(), Status::Playing { .. }));
+    let source = Source::Snapshot { id: base.clone() };
+    let seen = one.engine.preview(&one.game, &source).unwrap();
+    assert!(one.engine.restore(&one.game, &source, &seen.token).is_err());
+    assert_eq!(one.versions(), 1);
+    let other = two.engine.preview_play(&two.game).unwrap();
+    assert!(other.occupant.is_some());
+    assert!(two.engine.start_play(&two.game, &other.token, false).is_err());
+    two.engine.start_play(&two.game, &other.token, true).unwrap();
+    two.write("a", "elsewhere");
+    assert_eq!(two.engine.end_play(&two.game).unwrap(), Status::Synced);
+    assert_eq!(one.versions(), 2);
+    one.engine.renew_play(&one.game).unwrap();
+    assert!(one.engine.playing(&one.game).unwrap().is_some());
+    assert_eq!(one.engine.store.game(&one.game).unwrap().base_id.as_ref(), Some(&base));
+    assert_eq!(one.read("a"), "playing");
+    assert!(matches!(one.engine.end_play(&one.game).unwrap(), Status::Conflict { .. }));
+    assert_eq!(two.read("a"), "elsewhere");
+    assert_eq!(one.read("a"), "playing");
+}
+
+#[test]
+fn offline_play_does_not_advance_the_base() {
+    let Some(user) = user() else { return };
+    let (mut one, two) = pair_of(&user, &user);
+    let base = one.latest();
+    one.engine = offline(one.dir.path());
+    let before = one.engine.preview_play(&one.game).unwrap();
+    assert!(before.offline);
+    one.engine.start_play(&one.game, &before.token, false).unwrap();
+    one.write("a", "mine");
+    two.write("a", "theirs");
+    assert_eq!(two.sync(), Status::Synced);
+    one.restart(&user);
+    assert!(matches!(one.engine.sync(&one.game).unwrap(), Status::Playing { .. }));
+    assert_eq!(one.engine.store.game(&one.game).unwrap().base_id, Some(base));
+    assert!(matches!(one.engine.end_play(&one.game).unwrap(), Status::Conflict { .. }));
 }
