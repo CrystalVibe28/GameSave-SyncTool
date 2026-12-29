@@ -57,10 +57,27 @@ class RestoreFlowTest {
   private lateinit var library: Library
   private lateinit var documents: Documents
 
+  private var missing = false
+  private var archived = false
+  private var puts = 0
+  private var onOffset: () -> Unit = {}
+  private var onPut: () -> Unit = {}
   private val api = object : Api(SessionStore(app)) {
+    override fun offset(hash: String, expectedSize: Long?): Long {
+      onOffset()
+      return 0L
+    }
+
+    override fun putBlob(hash: String, chunk: ByteArray, start: Long, size: Long): Boolean {
+      puts++
+      onPut()
+      return start + chunk.size == size
+    }
+
     override fun json(method: String, path: String, body: JSONObject?): JSONObject = when (path) {
       "/games/g/play-session" -> lease(body)
       "/games/g" -> JSONObject().put("id", "g").put("name", "Fake RPG").put("configVersion", 1)
+        .put("hasMissingBlobs", missing).put("archivedAt", if (archived) CREATED else JSONObject.NULL)
         .put("serverGeneration", generation).put("latestRevision", 2)
         .put("openConflictCount", 0).put("latest", snapshot())
       "/snapshots/v1" -> snapshot().put("id", "v1")
@@ -296,6 +313,44 @@ class RestoreFlowTest {
     downloaded("2222")
     restore.prefetch(restore.preview(game(), Source.LATEST, stageOnly = true))
     assertEquals("mine", unknown.readText())
+  }
+
+  @Test
+  fun missingRepairStopsIfGenerationChangesBeforeFirstPut() = background {
+    val request = game()
+    remote = mapOf("slot1.sav" to "1111")
+    missing = true
+    onOffset = { generation = "33333333-3333-4333-8333-333333333333" }
+    assertThrows(IllegalStateException::class.java) { MissingRepair(library, api, documents).repair(request) }
+    assertEquals(0, puts)
+    assertTrue(library.historyWarning("g") != null)
+  }
+
+  @Test
+  fun missingRepairCannotReportSuccessOnAnotherGeneration() = background {
+    val request = game()
+    remote = mapOf("slot1.sav" to "1111")
+    missing = true
+    onPut = {
+      missing = false
+      generation = "33333333-3333-4333-8333-333333333333"
+    }
+    assertThrows(IllegalStateException::class.java) { MissingRepair(library, api, documents).repair(request) }
+    assertEquals(1, puts)
+    assertTrue(library.historyWarning("g") != null)
+  }
+
+  @Test
+  fun missingRepairStopsIfArchivedBetweenChunks() = background {
+    val request = game()
+    val text = "x".repeat(1024 * 1024 + 1)
+    tree.write(SAVE, text.toByteArray())
+    remote = mapOf("slot1.sav" to text)
+    missing = true
+    onPut = { archived = true }
+    val error = assertThrows(ApiError::class.java) { MissingRepair(library, api, documents).repair(request) }
+    assertEquals("game_archived", error.code)
+    assertEquals(1, puts)
   }
 
   @Test

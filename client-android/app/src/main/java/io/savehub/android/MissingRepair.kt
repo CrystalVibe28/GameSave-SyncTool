@@ -50,16 +50,27 @@ class MissingRepair(private val library: Library, private val api: Api, private 
       }
     }
 
+    // 按 hash 上傳時伺服器看不到遊戲 ID。每段送出前和回報結果前都必須重查。
+    val expected = library.settings.getString("history:${game.id}", null)
+    fun recheck(): Game {
+      val data = api.json("GET", "/games/${game.id}")
+      val trusted = library.checkHistory(game.id, data, api)
+      val current = parseGame(data)
+      current.requireActive()
+      check(trusted && library.settings.getString("history:${game.id}", null) == expected &&
+        current.latestId == freshGame.latestId && current.configVersion == freshGame.configVersion) {
+        "NAS 或版本設定已變更，請重新比對"
+      }
+      return current
+    }
+
     api.transfer.value?.begin(candidates.values.sumOf { it.size })
     var inProgress = false
     for (entry in candidates.values) {
       try {
         val offset = api.offset(entry.hash, entry.size) ?: continue
-        val current = library.refreshGame(game.id)
-        current.requireActive()
-        check(current.latestId == freshGame.latestId) { "版本已變更，請重新操作" }
         withStableUpload(library.gameDirectory(game.id), entry, api.transfer.value, documents::open) { copy ->
-          transfer(entry, BY_HASH_CHUNK, copy, offset)
+          transfer(entry, BY_HASH_CHUNK, copy, offset) { recheck() }
         }
       } catch (e: ApiError) {
         when (e.code) {
@@ -74,7 +85,7 @@ class MissingRepair(private val library: Library, private val api: Api, private 
       }
     }
 
-    val fresh = library.refreshGame(game.id)
+    val fresh = recheck()
     return when {
       !fresh.hasMissingBlobs ->
         "已按檔案內容補傳缺少的 blob，伺服器最新版已恢復完整。未建立新版本或改變同步基準，本機檔案未變更。"
@@ -85,7 +96,7 @@ class MissingRepair(private val library: Library, private val api: Api, private 
     }
   }
 
-  private fun transfer(entry: Entry, limit: Long, copy: java.io.File, start: Long) {
+  private fun transfer(entry: Entry, limit: Long, copy: java.io.File, start: Long, beforePut: () -> Unit) {
     var offset = start
     check(offset == 0L || offset in 1 until entry.size) { "伺服器續傳位置異常" }
     DataInputStream(copy.inputStream()).use { stream ->
@@ -100,6 +111,7 @@ class MissingRepair(private val library: Library, private val api: Api, private 
       do {
         val chunk = ByteArray(minOf(limit, entry.size - offset).toInt())
         stream.readFully(chunk)
+        beforePut()
         if (api.putBlob(entry.hash, chunk, offset, entry.size)) return
         offset += chunk.size
       } while (offset < entry.size)

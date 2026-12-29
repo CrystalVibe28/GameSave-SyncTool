@@ -110,7 +110,7 @@ open class Api(private val store: SessionStore) {
     reply.checked()
   }
 
-  fun offset(hash: String, expectedSize: Long? = null): Long? {
+  open fun offset(hash: String, expectedSize: Long? = null): Long? {
     val response = request("HEAD", "/blobs/$hash")
     val offset = if (response.status == 404) response.offset ?: 0L else {
       response.checked()
@@ -123,7 +123,7 @@ open class Api(private val store: SessionStore) {
     return offset
   }
 
-  fun putBlob(hash: String, chunk: ByteArray, start: Long, size: Long): Boolean {
+  open fun putBlob(hash: String, chunk: ByteArray, start: Long, size: Long): Boolean {
     transfer.value?.check()
     val end = start + chunk.size
     val range = if (start == 0L && end == size) null else "bytes $start-${end - 1}/$size"
