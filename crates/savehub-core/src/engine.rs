@@ -1729,7 +1729,7 @@ impl Engine {
             && self
                 .api
                 .game(game_id)
-                .is_ok_and(|g| !g.is_archived() || g.latest.map(|s| s.id) == row.base_id);
+                .is_ok_and(|g| g.latest.map(|s| s.id) == row.base_id);
         self.store
             .finish_restore(game_id, (!(settled && at_base)).then_some(local))?;
         self.prune(game_id)
