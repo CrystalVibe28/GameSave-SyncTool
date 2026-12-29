@@ -752,7 +752,12 @@ fn cmd_options(ctx: &AppContext, background_kib: Option<u32>) -> Result<(), CliE
     if let Some(limit) = background_kib {
         store.set_setting("background_kib", &limit.to_string())?;
     }
-    let limit: u32 = store.setting("background_kib")?.and_then(|v| v.parse().ok()).unwrap_or(0);
+    let limit: u32 = match store.setting("background_kib")?.as_deref() {
+        None | Some("") => 0,
+        Some(saved) => saved.parse().map_err(|_| {
+            CliError::general("已儲存的背景限速無效，請以 `savehub options --background-kib <KiB/s>` 重新設定")
+        })?,
+    };
     if ctx.global.json {
         return ui::print_json(&json!({ "backgroundKib": limit }));
     }
@@ -3742,6 +3747,16 @@ mod tests {
         assert_eq!(run(&["--background-kib", "512"]).as_deref(), Some("512"));
         assert_eq!(run(&[]).as_deref(), Some("512"));
         assert_eq!(run(&["--background-kib", "0"]).as_deref(), Some("0"));
+    }
+
+    #[test]
+    fn invalid_background_limit_is_not_shown_as_unlimited() {
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = offline_context(dir.path());
+        ctx.engine.store.set_setting("background_kib", "invalid").unwrap();
+        assert!(cmd_options(&ctx, None).unwrap_err().message.contains("--background-kib"));
+        cmd_options(&ctx, Some(0)).unwrap();
+        cmd_options(&ctx, None).unwrap();
     }
 
     #[test]
