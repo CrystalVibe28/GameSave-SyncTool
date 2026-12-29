@@ -27,6 +27,8 @@ export type Status =
   | { state: "syncing"; done: number; total: number }
   | { state: "offline"; pending: boolean }
   | { state: "conflict"; conflictId: string }
+  /** 伺服器新版已下載到暫存區並驗證，確認遊戲關閉後才以 `choose` 套用。 */
+  | { state: "staged"; keys: string[] }
   | { state: "choose"; keys: string[] }
   | { state: "confirmEmpty"; keys: string[]; token: string }
   | { state: "interrupted"; backupId: string | null }
@@ -102,6 +104,13 @@ export interface FileEntry {
 }
 
 export type Diffs = Record<string, { added: FileEntry[]; changed: FileEntry[]; removed: FileEntry[] }>;
+
+/** 相反方向的變動：改以這台電腦為準時，伺服器會有的變動。 */
+export const reverseDiffs = (targets: Diffs): Diffs =>
+  Object.fromEntries(
+    Object.entries(targets).map(([key, d]) => [key, { added: d.removed, changed: d.changed, removed: d.added }]),
+  );
+
 export type Source = { type: "snapshot" | "backup"; id: string };
 /** 版本中的一個檔案；`path` 必須是該版本清單中的原字串，單一檔案的目標為 `.`。 */
 export type FileSource = { snapshotId: string; targetKey: string; path: string };

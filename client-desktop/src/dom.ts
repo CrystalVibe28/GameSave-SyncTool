@@ -48,13 +48,25 @@ export function size(bytes: number): string {
   return `${i && bytes < 10 ? bytes.toFixed(1) : Math.round(bytes)} ${units[i]}`;
 }
 
-/** 顯示對話框，回傳按下的按鈕；按 Esc 為空字串。 */
-export function ask(title: string, body: Child[], actions: { value: string; label: string; primary?: boolean }[]) {
-  const buttons = actions.map((a) =>
-    h("button", { value: a.value, class: a.primary && "primary" }, a.label),
-  );
+/** 顯示對話框，回傳按下的按鈕；按 Esc 為空字串。`swaps` 的按鈕會替換存檔，確認遊戲已關閉前不能按。 */
+export function ask(
+  title: string,
+  body: Child[],
+  actions: { value: string; label: string; primary?: boolean; swaps?: boolean }[],
+) {
+  const closed = h("input", { type: "checkbox" });
+  const buttons = actions.map((a) => {
+    const el = h("button", { value: a.value, class: a.primary && "primary", disabled: a.swaps }, a.label);
+    if (a.swaps) closed.addEventListener("change", () => (el.disabled = !closed.checked));
+    return el;
+  });
+  const swaps = actions.filter((a) => a.swaps).map((a) => a.label);
   const cancel = h("button", { value: "", autofocus: true }, "取消");
-  return open(title, [...body, h("form", { method: "dialog", class: "actions" }, cancel, ...buttons)]);
+  return open(title, [
+    ...body,
+    swaps.length > 0 && h("label", { class: "check" }, closed, `我已完全關閉這款遊戲，可以替換存檔（勾選後才能按「${swaps.join("」「")}」）`),
+    h("form", { method: "dialog", class: "actions" }, cancel, ...buttons),
+  ]);
 }
 
 /** 顯示含表單的對話框；`submit` 失敗時留在原畫面並顯示錯誤。 */

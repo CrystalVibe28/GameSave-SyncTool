@@ -1,5 +1,5 @@
 import { listen } from "@tauri-apps/api/event";
-import { api, type AppState, type Backup, type Conflict, type DeletedGame, type Device, type Diffs, type Game, type HistoryStatus, type Kind, type Source, type Status, type Storage, type Summary, type Target } from "./api";
+import { api, reverseDiffs, type AppState, type Backup, type Conflict, type DeletedGame, type Device, type Diffs, type Game, type HistoryStatus, type Kind, type Source, type Status, type Storage, type Summary, type Target } from "./api";
 import { ask, edit, h, size, time } from "./dom";
 import { createCatalogController } from "./catalog";
 import { renderUpdater } from "./updater";
@@ -129,6 +129,8 @@ function statusText(g: Game): string {
       return "使用還原的版本";
     case "conflict":
       return "需要選擇版本";
+    case "staged":
+      return "有新版待套用";
     case "choose":
       return "需要選擇存檔";
     case "confirmEmpty":
@@ -203,10 +205,16 @@ function statusPanel(g: Game, s: Status | null): (Node | string)[] {
         "兩份都已保存在伺服器。選擇要繼續使用的版本之前，這款遊戲會暫停同步。",
         button("比較並選擇", () => showConflicts(g, s.conflictId), { class: "primary" }),
       );
+    case "staged":
+      return line(
+        "伺服器有新版，等你確認套用",
+        "新版已下載到暫存區並通過驗證，這台電腦的存檔還沒有改變。請先完全關閉遊戲，再比較並套用。",
+        button("比較並套用…", () => chooseSide(g, s.keys, true), { class: "primary" }),
+      );
     case "choose":
       return line(
         "這台電腦與伺服器的存檔不同",
-        "選擇要以哪一份為準，才會開始同步。",
+        "無法判斷該以哪一份為準，可能是第一次連結、存檔位置或檔案規則改變過，或缺少上次同步的紀錄。選擇之前不會上傳或替換任何一邊。",
         button("比較並選擇", () => chooseSide(g, s.keys), { class: "primary" }),
       );
     case "confirmEmpty":
@@ -243,7 +251,15 @@ function statusPanel(g: Game, s: Status | null): (Node | string)[] {
 
 // ── 比較與還原 ────────────────────────────────
 
-function diffView(targets: Diffs): Node {
+const removedHere =
+  "「移除」是這台電腦（或比較基準）有、但目標版本沒有的檔案；若曾調整排除規則，其中可能有過去被排除、並非真正刪除的檔案，請點上方按鈕展開完整移除清單確認。符合目前排除規則的本機檔案不會被移除，還原前的本機存檔也會先備份。";
+const removedRemotely =
+  "「移除」是伺服器最新版有、但要上傳的版本沒有的檔案。其他裝置套用後也會移除它們；目前的伺服器版本仍會留在歷史中。";
+
+const pickKeys = (targets: Diffs, keys: string[]): Diffs =>
+  Object.fromEntries(Object.entries(targets).filter(([key]) => keys.includes(key)));
+
+function diffView(targets: Diffs, removedHint = removedHere): Node {
   const labels = { added: "新增", changed: "改變", removed: "移除" } as const;
   const grouped = { added: [] as string[], changed: [] as string[], removed: [] as string[] };
   for (const [key, diff] of Object.entries(targets)) {
@@ -292,11 +308,7 @@ function diffView(targets: Diffs): Node {
     h("p", { class: "quiet" }, `變動統計：新增 ${grouped.added.length}、改變 ${grouped.changed.length}、移除 ${grouped.removed.length}`),
     list,
     grouped.removed.length > 0 &&
-      h(
-        "p",
-        { class: "hint" },
-        "「移除」是這台電腦（或比較基準）有、但目標版本沒有的檔案；若曾調整排除規則，其中可能有過去被排除、並非真正刪除的檔案，請點上方按鈕展開完整移除清單確認。符合目前排除規則的本機檔案不會被移除，還原前的本機存檔也會先備份。",
-      ),
+      h("p", { class: "hint" }, removedHint),
   ];
   return h("div", { class: "diff-block" }, ...children);
 }
@@ -306,7 +318,7 @@ async function restore(g: Game, source: Source, when: string) {
   const answer = await ask(
     `還原 ${when} 的存檔？`,
     [h("p", {}, "只會改變這台電腦。目前的存檔會先備份。"), diffView(preview.targets)],
-    [{ value: "yes", label: "還原到這台電腦", primary: true }],
+    [{ value: "yes", label: "還原到這台電腦", primary: true, swaps: true }],
   );
   if (answer) await api.restore(g.id, source, preview.token);
 }
@@ -363,7 +375,7 @@ async function restoreFile(g: Game, snapshot: Summary, when: string) {
       h("p", {}, changed ? "只會改變這台電腦上的這個檔案，目前的存檔會先備份。之後的存檔會等你決定才上傳。" : "這台電腦上的檔案已經相同，不需要還原。"),
       changed && diffView(preview.targets),
     ],
-    changed ? [{ value: "yes", label: "還原這個檔案", primary: true }] : [],
+    changed ? [{ value: "yes", label: "還原這個檔案", primary: true, swaps: true }] : [],
   );
   if (answer) await api.restoreFile(g.id, source, preview.token);
 }
@@ -422,7 +434,7 @@ async function archiveGame(g: Game) {
 async function publish(g: Game, snapshot: Summary) {
   const answer = await ask(
     `把 ${time(snapshot.latestFileModifiedAt)} 的存檔發布為最新版？`,
-    [h("p", {}, "所有裝置都會換成這個版本。目前的最新版仍會留在歷史中。")],
+    [h("p", {}, "所有裝置都會收到這個版本。目前的最新版仍會留在歷史中。")],
     [{ value: "yes", label: "發布為最新版", primary: true }],
   );
   if (!answer || !g.latest) return;
@@ -438,12 +450,13 @@ async function publish(g: Game, snapshot: Summary) {
 async function backToLatest(g: Game, keys?: string[]) {
   if (!g.latest) return;
   const preview = await api.preview(g.id, { type: "snapshot", id: g.latest.id });
+  const chosen = keys ?? Object.keys(preview.targets);
   const answer = await ask(
     "改用伺服器上的最新版？",
-    [h("p", {}, "這台電腦目前的存檔會先備份。"), diffView(preview.targets)],
-    [{ value: "yes", label: "改用最新版", primary: true }],
+    [h("p", {}, "這台電腦目前的存檔會先備份。"), diffView(pickKeys(preview.targets, chosen))],
+    [{ value: "yes", label: "改用最新版", primary: true, swaps: true }],
   );
-  if (answer) await api.choose(g.id, keys ?? Object.keys(preview.targets), true, g.latest.id, preview.token);
+  if (answer) await api.choose(g.id, chosen, true, g.latest.id, preview.token);
 }
 
 async function confirmEmpty(g: Game, keys: string[], token: string) {
@@ -488,7 +501,7 @@ async function startFirstSync(g: Game) {
   const actions = {
     none: preview.held ? "目前保留本機還原版本，解除等待後不會立即傳輸" : "已經相同或都沒有檔案，不會傳輸",
     upload: "上傳這台電腦的存檔",
-    download: "下載伺服器的存檔到這台電腦，現有檔案會先備份",
+    download: "下載伺服器的存檔到暫存區，等你關閉遊戲並確認後才套用，現有檔案會先備份",
     choose: "兩邊的存檔不同，開始後會先請你選擇，選擇前不傳輸也不覆蓋任何一邊",
     confirmEmpty: "這台電腦沒有符合規則的檔案但伺服器有存檔，開始後會先請你確認是否清空，確認前不會覆蓋",
     conflict: "兩邊都有新進度，開始後會先上傳這台電腦的存檔建立衝突版本，再由你比較選擇（不覆蓋伺服器最新版）",
@@ -530,20 +543,23 @@ async function startFirstSync(g: Game) {
   if (answer) await api.startFirstSync(g.id, preview.token);
 }
 
-async function chooseSide(g: Game, keys: string[]) {
+/** `staged` 表示伺服器新版已下載到暫存區，只差使用者確認套用。 */
+async function chooseSide(g: Game, keys: string[], staged = false) {
   if (!g.latest) return;
   const preview = await api.preview(g.id, { type: "snapshot", id: g.latest.id });
-  const targets = Object.fromEntries(keys.map((key) => [key, preview.targets[key]]));
+  const targets = pickKeys(preview.targets, keys);
   const answer = await ask(
-    "要以哪一份存檔為準？",
+    staged ? "要套用伺服器的新版嗎？" : "要以哪一份存檔為準？",
     [
       slot(g.latest, g.latest.deviceName, true),
       h("p", {}, `改用伺服器版本時，這台電腦的「${keys.join("」「")}」會有以下變動，並先備份：`),
       diffView(targets),
+      h("p", {}, "使用這台電腦的存檔時會上傳為最新版，伺服器會有以下變動："),
+      diffView(reverseDiffs(targets), removedRemotely),
     ],
     [
       { value: "local", label: "使用這台電腦的存檔" },
-      { value: "remote", label: "使用伺服器的存檔" },
+      { value: "remote", label: "使用伺服器的存檔", primary: staged, swaps: true },
     ],
   );
   if (answer) await api.choose(g.id, keys, answer === "remote", g.latest.id, preview.token);
@@ -613,8 +629,10 @@ async function showConflicts(g: Game, conflictId?: string) {
         slot(local, local.deviceId === state.deviceId ? `${local.deviceName}（這台電腦）` : local.deviceName, false),
         slot(latest, latest.deviceName, true),
       ),
-      h("p", {}, `${local.deviceName} 的版本涵蓋目標「${Object.keys(conflict.targets).join("」「")}」，與目前伺服器最新版相比：`),
-      diffView(conflict.targets),
+      h("p", {}, `${local.deviceName} 的版本涵蓋目標「${Object.keys(conflict.targets).join("」「")}」。選它時，伺服器最新版會有以下變動：`),
+      diffView(conflict.targets, removedRemotely),
+      h("p", {}, `選伺服器最新版時，${local.deviceName} 會有以下變動，替換前會先備份：`),
+      diffView(reverseDiffs(conflict.targets)),
       h("p", {}, `選「${local.deviceName} 的版本」時，目前的伺服器最新版仍會保留在「版本歷史」中。`),
       h(
         "p",
@@ -624,10 +642,13 @@ async function showConflicts(g: Game, conflictId?: string) {
     ],
     [
       { value: "local", label: localLabel },
-      { value: "latest", label: "使用伺服器最新版" },
+      { value: "latest", label: "使用伺服器最新版", swaps: true },
     ],
   );
-  if (answer) await api.resolve(g.id, conflict.id, answer === "local", latest.id);
+  if (!answer) return;
+  const status = await api.resolve(g.id, conflict.id, answer === "local", latest.id);
+  // 衝突已解決，新版還在暫存區；接著列出這台電腦實際的變動供確認套用
+  if (answer === "latest" && status.state === "staged") await chooseSide({ ...g, latest }, status.keys, true);
 }
 
 // ── 同步位置 ──────────────────────────────────
