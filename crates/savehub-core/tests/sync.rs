@@ -587,6 +587,49 @@ fn changes_and_deletions_reach_the_other_device() {
 }
 
 #[test]
+fn progress_distinguishes_upload_staging_and_confirmed_swap() {
+    let Some(user) = user() else { return };
+    let (one, two) = pair_of(&user, &user);
+    let events = Arc::new(Mutex::new(Vec::new()));
+    let engine = Arc::new_cyclic(|weak: &std::sync::Weak<Engine>| {
+        let weak = weak.clone();
+        let id = one.game.clone();
+        let events = events.clone();
+        let changed = move || {
+            if let Some(status @ Status::Syncing { .. }) = weak.upgrade().unwrap().status(&id) {
+                events.lock().unwrap().push(serde_json::to_value(status).unwrap());
+            }
+        };
+        Engine::new(Store::open(&one.dir.path().join("client.db")).unwrap(),
+            Api::new(String::new(), Box::<Memory>::default()), Box::new(changed)).with_wait(|_| {})
+    });
+    engine.login(&user.0, &user.1, PASSWORD, "one").unwrap();
+    let seen = |phase, total| events.lock().unwrap().iter().any(|event| {
+        event["phase"] == json!(phase) && event["total"] == json!(total)
+    });
+    let id = &one.game;
+    one.write("a", "local");
+    assert_eq!(engine.sync(id).unwrap(), Status::Synced);
+    assert!(seen("upload", 1));
+    assert_eq!(two.sync(), Status::Synced);
+    two.write("a", "remote");
+    two.write("b", "remote");
+    assert_eq!(two.sync(), Status::Synced);
+    events.lock().unwrap().clear();
+    assert!(matches!(engine.sync_background(id).unwrap(), Status::Staged { .. }));
+    assert!(seen("download", 1), "同目標的相同內容只下載一次");
+    assert!(!seen("applying", 0));
+    assert_eq!(one.read("a"), "local");
+    events.lock().unwrap().clear();
+    let latest = two.latest();
+    let preview = engine.preview(id, &Source::Snapshot { id: latest.clone() }).unwrap();
+    engine.choose(id, &["save".into()], true, &latest, &preview.token).unwrap();
+    assert!(!seen("download", 1), "核對暫存內容不算網路下載");
+    assert!(seen("applying", 0));
+    assert_eq!(one.read("a"), "remote");
+}
+
+#[test]
 fn large_file_is_chunked_and_resumed() {
     let Some(user) = user() else { return };
     let proxy = Lossy::new(&user.0);

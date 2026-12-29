@@ -1863,7 +1863,7 @@ fn handle_sync_status(
             },
             sync_error_cli(&game.name, &message),
         )),
-        Status::Syncing { done, total } => Ok(SyncOutcome::ok(Status::Syncing { done, total }, None)),
+        status @ Status::Syncing { .. } => Ok(SyncOutcome::ok(status, None)),
         Status::Archived { pending } => Ok(SyncOutcome::with_err(
             Status::Archived { pending },
             archived_error(game),
@@ -2246,11 +2246,11 @@ fn finish_followup_status(
             Ok(SyncOutcome::ok(Status::NoTargets, Some(note.into())))
         }
         Status::AwaitingStart => Ok(awaiting_start_outcome(game)),
-        Status::Syncing { done, total } => {
+        status @ Status::Syncing { done, total, .. } => {
             if !ctx.global.json {
                 println!("[{}] {note}（同步中 {done}/{total}）", game.name);
             }
-            Ok(SyncOutcome::ok(Status::Syncing { done, total }, Some(note.into())))
+            Ok(SyncOutcome::ok(status, Some(note.into())))
         }
         Status::Staged { keys } => {
             let message = format!(

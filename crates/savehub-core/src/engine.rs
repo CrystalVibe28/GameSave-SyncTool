@@ -26,6 +26,15 @@ pub use history::HistoryPreview;
 mod play;
 pub use play::{PlayPreview, PlaySession};
 
+#[derive(Clone, Copy, Debug, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub enum SyncPhase {
+    Checking,
+    Upload,
+    Download,
+    Applying,
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize)]
 #[serde(tag = "state", rename_all = "camelCase")]
 pub enum Status {
@@ -36,6 +45,7 @@ pub enum Status {
     Synced,
     #[serde(rename_all = "camelCase")]
     Syncing {
+        phase: SyncPhase,
         done: usize,
         total: usize,
     },
@@ -631,7 +641,7 @@ impl Engine {
         // 手動 force 必須在同一把遊戲鎖之後才生效，避免背景同步搶先重填快取。
         apply_repair_force(&mut lock(&self.repair_misses), game_id, force_repair);
         let before = self.status(game_id);
-        self.set_status(game_id, Status::Syncing { done: 0, total: 0 });
+        self.set_status(game_id, Status::Syncing { phase: SyncPhase::Checking, done: 0, total: 0 });
         let ready = self.finish_pending(game_id);
         let result = match ready {
             Err(e) => Err(e),
@@ -1237,7 +1247,9 @@ impl Engine {
                 let changes = download_changes(&bound, &keys, &remote, &local);
                 self.require_separate_paths(changes.iter().map(|change| &change.target))?;
                 let backup_root = backup_location::required(&self.store, &changes)?;
-                restore::stage_into(&changes, backup_root.as_deref(), &mut |_, entry, to| self.api.download(entry, to))?;
+                self.stage_changes(game_id, &changes, backup_root.as_deref(), true, &mut |_, entry, to| {
+                    self.api.download(entry, to)
+                })?;
                 Ok(Some(Status::Staged { keys }))
             }
             Plan::Upload | Plan::Conflict | Plan::ConfirmEmpty(_) => {
@@ -1343,7 +1355,7 @@ impl Engine {
             Some((local, expected)) => {
                 self.verify_stable(bound, local)?;
                 let changes = download_changes(bound, keys, remote, local);
-                self.apply(game_id, changes, "download", Some(&expected), &mut |_, e, to| self.api.download(e, to))?;
+                self.apply(game_id, changes, "download", Some(&expected), true, &mut |_, e, to| self.api.download(e, to))?;
                 self.store.finish(game_id, &bases, base_id, None)?;
                 self.prune(game_id)?;
             }
@@ -1354,6 +1366,31 @@ impl Engine {
         Ok(())
     }
 
+    fn stage_changes(
+        &self,
+        game_id: &str,
+        changes: &[Change],
+        backup_root: Option<&Path>,
+        from_server: bool,
+        fetch: &mut dyn FnMut(&Target, &FileEntry, &Path) -> Result<()>,
+    ) -> Result<Vec<restore::Staged>> {
+        // stage_into 只為每個目標中相同的內容呼叫一次 fetch。
+        let total = changes.iter().map(|change| {
+            let d = diff(&change.local, &change.remote);
+            d.added.iter().chain(&d.changed).map(|e| &e.hash).collect::<HashSet<_>>().len()
+        }).sum();
+        let mut done = 0;
+        restore::stage_into(changes, backup_root, &mut |target, entry, to| {
+            // 已完整下載的暫存仍要驗證，與本機備份還原都不算網路傳輸。
+            let cached = entry.size > 0 && fs::metadata(to).is_ok_and(|m| m.len() == entry.size);
+            let phase = if from_server && !cached { SyncPhase::Download } else { SyncPhase::Checking };
+            self.set_status(game_id, Status::Syncing { phase, done, total });
+            fetch(target, entry, to)?;
+            done += 1;
+            Ok(())
+        })
+    }
+
     /// 暫存、確認本機未變、備份、替換。成功後呼叫端必須以 `finish` 清除 journal。
     fn apply(
         &self,
@@ -1361,23 +1398,12 @@ impl Engine {
         changes: Vec<Change>,
         reason: &str,
         expected: Option<&history::Expected>,
+        from_server: bool,
         fetch: &mut dyn FnMut(&Target, &FileEntry, &Path) -> Result<()>,
     ) -> Result<()> {
-        let total = changes
-            .iter()
-            .map(|c| {
-                let d = diff(&c.local, &c.remote);
-                d.added.len() + d.changed.len()
-            })
-            .sum();
-        let mut done = 0;
         self.require_separate_paths(changes.iter().map(|change| &change.target))?;
         let backup_root = backup_location::required(&self.store, &changes)?;
-        let staged = restore::stage_into(&changes, backup_root.as_deref(), &mut |target, entry, to| {
-            self.set_status(game_id, Status::Syncing { done, total });
-            done += 1;
-            fetch(target, entry, to)
-        })?;
+        let staged = self.stage_changes(game_id, &changes, backup_root.as_deref(), from_server, fetch)?;
         // 下載可能很久，期間封存就不再覆寫本機。Server 封存時仍允許下載，只有這裡擋得住
         if let Some(expected) = expected {
             self.recheck(game_id, expected, false)?;
@@ -1414,6 +1440,7 @@ impl Engine {
         journal.paused = self.store.game(game_id)?.journal.and_then(|j| j.paused);
         self.store
             .begin_apply(game_id, has_files.then_some(&backup), &journal)?;
+        self.set_status(game_id, Status::Syncing { phase: SyncPhase::Applying, done: 0, total: 0 });
         if let Err(e) = restore::swap_recorded(&staged, &mut journal, |next| {
             self.store.set_journal(game_id, Some(next))
         }) {
@@ -1510,6 +1537,7 @@ impl Engine {
                 self.set_status(
                     &game.id,
                     Status::Syncing {
+                        phase: SyncPhase::Upload,
                         done: total - missing.len() - 1,
                         total,
                     },
@@ -1581,7 +1609,7 @@ impl Engine {
         let check_game = || self.recheck(&game.id, &expected, false);
         let mut in_progress = false;
         for (done, (hash, (target, entry))) in sources.into_iter().enumerate() {
-            self.set_status(&game.id, Status::Syncing { done, total });
+            self.set_status(&game.id, Status::Syncing { phase: SyncPhase::Upload, done, total });
             let path = target.resolve(&entry.path);
             if let Err(e) = self.api.upload_checked(hash, &path, entry.size, REPAIR_CHUNK, || check_game().map(drop)) {
                 // 另一台裝置正在補同一個 blob 不算同步失敗；不進錯誤退避，交給最後的旗標重讀判斷
@@ -1875,7 +1903,7 @@ impl Engine {
                 .map(|c| (c.target.key.clone(), c.remote.clone()))
                 .collect();
             self.verify_stable(&bound, &local)?;
-            self.apply(game_id, changes, "restore", None, &mut |target, entry, to| match &backup {
+            self.apply(game_id, changes, "restore", None, backup.is_none(), &mut |target, entry, to| match &backup {
                 None => self.api.download(entry, to),
                 Some(backup) => {
                     let saved = backup
@@ -1984,7 +2012,7 @@ impl Engine {
             }
             self.verify_stable(&bound, &local)?;
             local.insert(change.target.key.clone(), change.remote.clone());
-            self.apply(game_id, vec![change], "restore", None, &mut |_, entry, to| {
+            self.apply(game_id, vec![change], "restore", None, true, &mut |_, entry, to| {
                 self.api.download(entry, to)
             })?;
             self.hold(game_id, &bound, &local)
