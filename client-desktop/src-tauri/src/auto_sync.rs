@@ -735,10 +735,33 @@ fn watch(
     report
 }
 
-fn watch_filters(engine: &Engine) -> HashMap<String, Rules> {
+struct WatchRules {
+    include: Rules,
+    exclude: Rules,
+}
+
+impl WatchRules {
+    fn new(include: &[String], exclude: &[String]) -> savehub_core::Result<Self> {
+        Ok(Self {
+            include: Rules::new(include, &[])?,
+            exclude: Rules::new(&[], exclude)?,
+        })
+    }
+
+    fn ignores(&self, rel: &str, path: &Path) -> bool {
+        if self.include.allows(rel) && self.exclude.allows(rel) {
+            return false;
+        }
+        // 即使事件抵達時檔案已刪除，也能確認遭排除的祖先目錄下沒有同步內容。
+        // 其餘無法辨識的路徑可能是整個目錄改名或移除，仍須補掃。
+        rel.rsplit_once('/').is_some_and(|(parent, _)| !self.exclude.allows(parent)) || path.is_file()
+    }
+}
+
+fn watch_filters(engine: &Engine) -> HashMap<String, WatchRules> {
     engine.store.all_paths().unwrap_or_default().into_iter().filter_map(|(_, row)| {
         let target: SyncTarget = serde_json::from_str(&row.target).ok()?;
-        let rules = Rules::new(&target.include_patterns, &target.exclude_patterns).ok()?;
+        let rules = WatchRules::new(&target.include_patterns, &target.exclude_patterns).ok()?;
         Some((fold_key(&row.path), rules))
     }).collect()
 }
@@ -750,7 +773,7 @@ fn owner<'a>(watched: &'a [(String, PathBuf, Kind)], path: &Path) -> Option<&'a 
 
 fn filtered_owner<'a>(
     watched: &'a [(String, PathBuf, Kind)],
-    filters: &HashMap<String, Rules>,
+    filters: &HashMap<String, WatchRules>,
     path: &Path,
 ) -> Option<&'a str> {
     let key = fold_key(path);
@@ -763,8 +786,7 @@ fn filtered_owner<'a>(
             Kind::File => (key == root_key).then_some(game_id.as_str()),
             Kind::Directory => {
                 let rel = key.strip_prefix(&root_key)?.strip_prefix('/')?;
-                // 只有確定是一般檔案才依規則略過。目錄改名、刪除或無法讀取時仍補掃。
-                if filters.get(&root_key).is_some_and(|rules| !rules.allows(rel)) && path.is_file() {
+                if filters.get(&root_key).is_some_and(|rules| rules.ignores(rel, path)) {
                     return None;
                 }
                 Some(game_id.as_str())
@@ -778,11 +800,33 @@ mod tests {
     use super::*;
 
     #[test]
+    fn deletions_under_excluded_directories_do_not_delay_a_real_save() {
+        let root = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+        let log = root.join("logs/session/temp.sav");
+        std::fs::create_dir_all(log.parent().unwrap()).unwrap();
+        std::fs::write(&log, "tmp").unwrap();
+        std::fs::remove_file(&log).unwrap();
+        let watched = [("game".to_string(), root.clone(), Kind::Directory)];
+        let rules = WatchRules::new(&["**/*.sav".to_string()], &["logs".to_string()]).unwrap();
+        let filters = HashMap::from([(fold_key(&root), rules)]);
+        let first = Instant::now();
+        let mut dirty = Dirty { first, last: first };
+        for second in 1..=DEBOUNCE.as_secs() {
+            if filtered_owner(&watched, &filters, &log).is_some() {
+                dirty.last = first + Duration::from_secs(second);
+            }
+        }
+        std::fs::remove_dir_all(root).unwrap();
+        let current = marker(&game("game", false, false));
+        assert!(due_game(Some(&dirty), None, true, &current, first + DEBOUNCE));
+    }
+
+    #[test]
     fn excluded_writes_do_not_restart_debounce_but_unknown_paths_still_rescan() {
         let root = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
         std::fs::create_dir_all(root.join("logs")).unwrap();
         let watched = [("game".to_string(), root.clone(), Kind::Directory)];
-        let rules = Rules::new(&["**/*.sav".to_string()], &["logs".to_string()]).unwrap();
+        let rules = WatchRules::new(&["**/*.sav".to_string()], &["logs".to_string()]).unwrap();
         let filters = HashMap::from([(fold_key(&root), rules)]);
         let hit = |rel: &str| filtered_owner(&watched, &filters, &root.join(rel));
         for rel in ["slot.sav", "writing.log", "logs/file.sav"] {
@@ -793,6 +837,7 @@ mod tests {
         assert_eq!(hit("logs/file.sav"), None);
         assert_eq!(hit("logs"), Some("game"));
         assert_eq!(hit("removed"), Some("game"));
+        assert_eq!(hit("profiles/removed"), Some("game"));
         std::fs::remove_dir_all(root).unwrap();
     }
 
