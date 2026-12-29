@@ -301,6 +301,7 @@ private fun Games(model: SaveHubModel, state: Screen, pickRoot: () -> Unit) {
         )
       }
     }
+    item { Panel { OfflineBackupEntry(model) } }
     item { Panel { BackgroundSyncSettings(model.background, model::setBackground) } }
     item { Panel { DiagnosticsExport(model) } }
     item {

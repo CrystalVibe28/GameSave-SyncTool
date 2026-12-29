@@ -75,6 +75,7 @@ class SaveHubModel(application: Application) : AndroidViewModel(application) {
   private val current get() = checkNotNull(library)
 
   val transfer = api.transfer.asStateFlow()
+  val offlineBackups = OfflineBackupController(this)
   var screen by mutableStateOf(Screen())
     private set
 
