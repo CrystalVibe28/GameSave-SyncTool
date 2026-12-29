@@ -111,6 +111,8 @@ pub struct GlobalOptions {
     pub data_dir: Option<PathBuf>,
     pub json: bool,
     pub yes: bool,
+    /// 使用者確認遊戲已完全關閉，可以替換它的存檔。`yes` 不能代替。
+    pub game_closed: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -413,6 +415,7 @@ where
         match arg.as_str() {
             "--json" => global.json = true,
             "-y" | "--yes" => global.yes = true,
+            "--game-closed" => global.game_closed = true,
             "--data-dir" => {
                 i += 1;
                 let value = raw
@@ -514,6 +517,20 @@ where
         }
     };
 
+    if global.game_closed
+        && matches!(
+            command,
+            Command::Watch { .. }
+                | Command::Daemon(_)
+                | Command::Sync { game: None, .. }
+                | Command::Upload { game: None, .. }
+                | Command::Pull { game: None, .. }
+        )
+    {
+        return Err(CliError::usage(
+            "--game-closed 只能確認一款明確指定的遊戲，不可用於背景監看或整批同步",
+        ));
+    }
     Ok(Invocation { global, command })
 }
 
@@ -2297,7 +2314,8 @@ SaveHub Linux CLI — 個人自架遊戲存檔同步管理工具
 全域選項：
   --data-dir <目錄>     指定本機狀態目錄（預設 $SAVEHUB_DATA_DIR、$XDG_DATA_HOME/savehub 或 ~/.local/share/savehub）
   --json                以 JSON 格式輸出結果
-  -y, --yes             確認一般提示（不自動跳過衝突、首次連結或清空保護）
+  -y, --yes             確認一般提示（不自動跳過衝突、版本選擇、清空保護或關閉遊戲的確認）
+  --game-closed         確認這款遊戲已完全關閉，可以替換這台電腦的存檔（須指定單款遊戲）
   -h, --help            顯示說明
   -V, --version         顯示版本
 
@@ -2320,7 +2338,7 @@ SaveHub Linux CLI — 個人自架遊戲存檔同步管理工具
 同步、歷史與還原：
   upload [<遊戲>]       執行三方同步上傳本機變更（--from-held 可上傳還原後的存檔）
   pull [<遊戲>]         執行三方同步拉取遠端更新（--use-remote 可改回伺服器最新版）
-  sync [<遊戲>]         雙向三方同步並處理首次連結或衝突
+  sync [<遊戲>]         雙向三方同步，並處理待套用的新版、版本選擇或衝突
   history <遊戲>        檢視伺服器 snapshot 版本歷史
   backup list|pin       管理本機還原前自動備份
   restore <遊戲> ...    還原歷史版本或本機備份（預設僅影響本機，還原前自動備份）
@@ -2459,11 +2477,15 @@ const HELP_SYNC: &str = "\
 用法：
   savehub sync [<遊戲> | --all] [--choose local|remote] [--recover-remote]
                [--confirm-empty-token <TOKEN>] [--start-token <TOKEN>]
-               [--interrupted keep|restore] [--yes]
+               [--interrupted keep|restore] [--yes] [--game-closed]
 
 說明：
   以共用核心執行安全三方比對同步；省略遊戲時同步所有本機已綁定的遊戲。
-  - 首次連結且雙方不同：顯示檔案差異並要求以 --choose local|remote（或互動確認）決定。
+  - 伺服器有新版：只下載到暫存區，列出兩個方向的變動後等待確認（退出碼 3）。關閉遊戲後以
+    `savehub pull <遊戲> --game-closed` 套用，或以 --choose local 保留本機存檔並上傳。
+  - 雙方不同且無法判斷該以哪份為準（首次連結、檔案規則變更或缺少同步基準）：
+    顯示兩個方向的變動，並要求以 --choose local|remote（或互動確認）決定。
+  - 會替換本機存檔的選擇須另加 --game-closed（或互動確認）；`--yes` 不能代替。
   - 雙方皆有變更：上傳本機版本供保留並回報衝突（退出碼 3），不覆蓋任一方。
   - 本機目標為空而遠端仍有檔案：回傳綁定當時狀態的確認 token；可用 --recover-remote 安全取回，
     或明確傳入 `--confirm-empty-token <TOKEN>`（若內容或遠端已變更，token 會自動失效）。
@@ -2481,19 +2503,20 @@ const HELP_UPLOAD: &str = "\
 說明：
   以共用核心三方同步流程上傳本機存檔變更。
   - 若遊戲處於本機還原後的保留狀態（Held），加上 --from-held 可將目前本機存檔上傳為新版本。
-  - 若為首次連結且雙方內容不同，加上 --choose local 可明確選擇以本機內容為準。
+  - 需要選擇版本，或伺服器新版等待套用時，加上 --choose local 可明確選擇以本機內容為準。
   - 清空保護需傳入 `--confirm-empty-token <TOKEN>`（禁止無條件布林確認）。
   - 中斷復原後若確認沿用目前存檔，可加上 `--keep-interrupted`。";
 
 const HELP_PULL: &str = "\
 用法：
   savehub pull [<遊戲> | --all] [--use-remote] [--choose remote]
-               [--restore-interrupted] [--yes]
+               [--restore-interrupted] [--yes] [--game-closed]
 
 說明：
   以共用核心三方同步流程拉取遠端最新存檔（寫入前自動備份本機）。
+  新版先下載到暫存區；確認遊戲已完全關閉（互動確認，或加上 --game-closed）後才會替換本機存檔。
   - 加上 --use-remote 可在還原保留狀態（Held）或空目標保護時，備份本機後改回伺服器最新版。
-  - 加上 --choose remote 可在首次連結時選擇改用伺服器版本。
+  - 加上 --choose remote 可在需要選擇版本時改用伺服器版本。
   - 加上 --restore-interrupted 可於中斷復原暫停時改回中斷前備份或伺服器最新版。";
 
 const HELP_HISTORY: &str = "\
@@ -2516,12 +2539,13 @@ const HELP_BACKUP: &str = "\
 const HELP_RESTORE: &str = "\
 用法：
   savehub restore <遊戲> (--snapshot <ID> | --backup <ID> | <Snapshot ID>)
-                  [--dry-run] [--publish] [--yes]
+                  [--dry-run] [--publish] [--yes] [--game-closed]
   savehub restore <遊戲> --snapshot <ID> --path <檔案> [--target <key>]
-                  [--dry-run] [--yes]
+                  [--dry-run] [--yes] [--game-closed]
 
 說明：
   先預覽檔案差異並確認本機內容未變，備份目前本機存檔後再套用目標版本。
+  - 須先完全關閉遊戲：非互動模式要同時加上 --game-closed 與 --yes。
   - 預設只還原到本機（不改動伺服器最新版與其他裝置）。
   - --path 只還原該版本中的一個檔案，其他檔案不變；路徑相對於同步目標，區分大小寫，
     單檔類型的目標請用 `.`。多個目標都有這個檔案時，以 --target 指定目標 key。
@@ -2569,11 +2593,12 @@ const HELP_CONFLICT: &str = "\
   savehub conflict list [<遊戲>]
   savehub conflict show <遊戲> [<衝突 ID>]
   savehub conflict resolve <遊戲> [<衝突 ID>] [--keep-local | --keep-remote]
-                           [--expected-latest <ID>] [--yes]
+                           [--expected-latest <ID>] [--yes] [--game-closed]
 
 說明：
   檢視或解決跨裝置同步衝突。系統會顯示雙方最後存檔時間、上傳時間、裝置名稱與差異，
-  並高亮標示伺服器最新版，絕不依時間戳記自動覆蓋。";
+  並高亮標示伺服器最新版，絕不依時間戳記自動覆蓋。
+  --keep-remote 會替換這台電腦的存檔，須先完全關閉遊戲並確認（或加上 --game-closed）。";
 
 const HELP_WATCH: &str = "\
 用法：
@@ -2588,7 +2613,8 @@ const HELP_WATCH: &str = "\
   --include-disabled   一併監看本機關閉 auto_sync 的遊戲
 
 說明：
-  於前景監看本機已綁定存檔路徑並定時輪詢伺服器，遇到衝突、首次連結或空目標保護時會暫停該遊戲並提示。
+  於前景監看本機已綁定存檔路徑並定時輪詢伺服器，遇到衝突、版本選擇或空目標保護時會暫停該遊戲並提示。
+  伺服器新版只下載到暫存區，不會替換存檔；關閉遊戲後請以 `savehub pull <遊戲>` 確認套用。
   按 Ctrl-C 或送出 SIGTERM 會等待目前同步動作安全結束後退出。
   需要常駐同步時請改用 savehubd，見 `savehub daemon --help`。";
 
@@ -2601,7 +2627,7 @@ const HELP_DAEMON: &str = "\
 說明：
   透過只有目前使用者可存取的本機 socket 控制執行中的 savehubd。
   sync 不指定遊戲時，同步所有開啟自動同步的遊戲；指定的遊戲即使關閉自動同步也會同步一次。
-  sync 只送出要求，結果以 status 檢視；遇到衝突、首次連結或空目標時同樣暫停，不會代為選擇。
+  sync 只送出要求，結果以 status 檢視；遇到衝突、版本選擇、空目標或待套用的新版時同樣暫停，不會代為選擇。
   stop 會等目前的同步安全結束。登入、還原、解決衝突等其他命令須在停止後執行。
   啟動請用 `systemctl --user start savehubd`。";
 

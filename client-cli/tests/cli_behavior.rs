@@ -185,6 +185,7 @@ fn app_context_initializes_private_data_dir_and_enforces_single_instance_and_tok
         data_dir: Some(data_dir.clone()),
         json: false,
         yes: true,
+        ..Default::default()
     };
 
     let ctx = AppContext::open(global.clone(), Some(TokenBackend::File)).unwrap();
@@ -372,6 +373,7 @@ fn diagnostics_preview_via_execute_is_readonly_and_private() {
             data_dir: Some(missing.clone()),
             json: true,
             yes: false,
+            ..Default::default()
         },
         command: Command::Diagnostics {
             output: None,
@@ -390,6 +392,7 @@ fn diagnostics_preview_via_execute_is_readonly_and_private() {
                 data_dir: Some(data_dir.clone()),
                 json: true,
                 yes: true,
+                ..Default::default()
             },
             Some(TokenBackend::File),
         )
@@ -414,6 +417,7 @@ fn diagnostics_preview_via_execute_is_readonly_and_private() {
             data_dir: Some(data_dir.clone()),
             json: true,
             yes: false,
+            ..Default::default()
         },
         command: Command::Diagnostics {
             output: None,
@@ -430,6 +434,7 @@ fn diagnostics_preview_via_execute_is_readonly_and_private() {
         data_dir: Some(data_dir.clone()),
         json: true,
         yes: false,
+        ..Default::default()
     })
     .unwrap();
     let value = serde_json::to_value(&prepared.report).unwrap();
@@ -454,6 +459,7 @@ fn diagnostics_preview_via_execute_is_readonly_and_private() {
             data_dir: Some(data_dir.clone()),
             json: true,
             yes: false,
+            ..Default::default()
         },
         command: Command::Diagnostics {
             output: Some(output.to_str().unwrap().into()),
@@ -470,6 +476,7 @@ fn diagnostics_preview_via_execute_is_readonly_and_private() {
             data_dir: Some(data_dir.clone()),
             json: true,
             yes: false,
+            ..Default::default()
         },
         command: Command::Diagnostics {
             output: Some(output.to_str().unwrap().into()),
@@ -487,6 +494,7 @@ fn diagnostics_preview_via_execute_is_readonly_and_private() {
             data_dir: Some(data_dir.clone()),
             json: true,
             yes: false,
+            ..Default::default()
         },
         command: Command::Diagnostics {
             output: Some(db_out.to_str().unwrap().into()),
@@ -506,6 +514,7 @@ fn diagnostics_preview_via_execute_is_readonly_and_private() {
             data_dir: Some(data_dir),
             json: true,
             yes: false,
+            ..Default::default()
         },
         command: Command::Diagnostics {
             output: Some(nested.to_str().unwrap().into()),
@@ -514,4 +523,204 @@ fn diagnostics_preview_via_execute_is_readonly_and_private() {
     })
     .is_err());
     assert!(!real.join("nested").join("diag.json").exists());
+}
+
+#[test]
+fn game_closed_flag_is_separate_from_yes_and_needs_one_named_game() {
+    let inv = parse_args(["pull", "g1", "--yes"]).unwrap();
+    assert!(inv.global.yes && !inv.global.game_closed, "--yes 不能代表遊戲已關閉");
+    for args in [
+        &["pull", "g1", "--game-closed"][..],
+        &["sync", "g1", "--choose", "remote", "--game-closed"],
+        &["restore", "g1", "--snapshot", "s1", "--game-closed"],
+        &["conflict", "resolve", "g1", "--keep-remote", "--game-closed"],
+    ] {
+        assert!(parse_args(args.iter().copied()).unwrap().global.game_closed, "{args:?}");
+    }
+    // 背景監看與整批操作無法確認每一款遊戲都已關閉
+    for args in [
+        &["watch", "g1", "--game-closed"][..],
+        &["daemon", "sync", "g1", "--game-closed"],
+        &["pull", "--game-closed"],
+        &["pull", "--all", "--game-closed"],
+        &["sync", "--all", "--game-closed"],
+        &["upload", "--game-closed"],
+    ] {
+        let err = parse_args(args.iter().copied()).unwrap_err();
+        assert_eq!(err.code, exit_code::USAGE, "{args:?}");
+    }
+    for topic in ["sync", "pull", "restore", "conflict"] {
+        assert!(help_text(Some(topic)).contains("--game-closed"), "{topic}");
+    }
+}
+
+/// 對真正的 server 執行 CLI 的裝置。
+struct Cli {
+    dir: tempfile::TempDir,
+}
+
+impl Cli {
+    fn new(url: &str, user: &str) -> Self {
+        let cli = Self {
+            dir: tempfile::tempdir().unwrap(),
+        };
+        fs::create_dir(cli.path("save")).unwrap();
+        let login = ["login", "--server", url, "--username", user, "--device-name", "cli-test"];
+        let (code, out) = cli.input(&[&login[..], &["--password-stdin", "--token-store", "file"]].concat(), E2E_PASSWORD);
+        assert_eq!(code, 0, "{out}");
+        cli
+    }
+
+    fn path(&self, rel: &str) -> PathBuf {
+        self.dir.path().join(rel)
+    }
+
+    fn write(&self, rel: &str, text: &str) {
+        fs::write(self.path("save").join(rel), text).unwrap();
+    }
+
+    fn read(&self, rel: &str) -> Option<String> {
+        fs::read_to_string(self.path("save").join(rel)).ok()
+    }
+
+    fn input(&self, args: &[&str], stdin: &str) -> (i32, String) {
+        use std::io::Write;
+        let mut child = std::process::Command::new(env!("CARGO_BIN_EXE_savehub"))
+            .arg("--data-dir")
+            .arg(self.path("data"))
+            .args(args)
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        child.stdin.take().unwrap().write_all(stdin.as_bytes()).unwrap();
+        let output = child.wait_with_output().unwrap();
+        (output.status.code().unwrap(), String::from_utf8(output.stdout).unwrap())
+    }
+
+    fn json(&self, args: &[&str]) -> (i32, serde_json::Value) {
+        let (code, out) = self.input(&[args, &["--json"]].concat(), "");
+        (code, serde_json::from_str(&out).unwrap_or_else(|e| panic!("{e}：{out}")))
+    }
+
+    fn latest(&self, game: &str) -> String {
+        let (_, games) = self.json(&["game", "list"]);
+        let games = games.as_array().unwrap();
+        games.iter().find(|g| g["id"] == game).unwrap()["latest"]["id"].as_str().unwrap().into()
+    }
+}
+
+const E2E_PASSWORD: &str = "password-for-test";
+
+/// 註冊隨機帳號並讓第一台裝置上傳 `a=1`、`old=1`；未設定 `SAVEHUB_TEST_URL` 時略過。
+fn two_devices() -> Option<(Cli, Cli, String)> {
+    use std::io::{Read, Write};
+    let Ok(url) = std::env::var("SAVEHUB_TEST_URL") else {
+        eprintln!("未設定 SAVEHUB_TEST_URL，略過");
+        return None;
+    };
+    let one_dir = tempfile::Builder::new().prefix("cli").rand_bytes(16).tempdir().unwrap();
+    let user = one_dir.path().file_name().unwrap().to_str().unwrap().to_ascii_lowercase();
+    let host = url.trim_end_matches('/').strip_prefix("http://").unwrap();
+    let body = serde_json::json!({ "username": user, "password": E2E_PASSWORD }).to_string();
+    let mut stream = std::net::TcpStream::connect(host).unwrap();
+    write!(
+        stream,
+        "POST /api/v1/auth/register HTTP/1.1\r\nHost: {host}\r\nContent-Type: application/json\r\n\
+         Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+    )
+    .unwrap();
+    let mut reply = String::new();
+    stream.read_to_string(&mut reply).unwrap();
+    assert!(reply.starts_with("HTTP/1.1 2"), "{reply}");
+
+    let one = Cli::new(&url, &user);
+    one.write("a", "1");
+    one.write("old", "1");
+    let game = one.json(&["game", "add", "Hades"]).1["id"].as_str().unwrap().to_string();
+    let save = one.path("save");
+    let add = ["target", "add", &game, "--key", "save", "--kind", "directory", "--path", save.to_str().unwrap()];
+    assert_eq!(one.json(&add).0, 0);
+    assert_eq!(one.json(&["sync", &game]).0, 0);
+    let two = Cli::new(&url, &user);
+    let save = two.path("save");
+    assert_eq!(two.json(&["target", "bind", &game, "save", "--path", save.to_str().unwrap()]).0, 0);
+    Some((one, two, game))
+}
+
+const ACTION: i32 = exit_code::ACTION_REQUIRED as i32;
+
+#[test]
+fn staged_download_is_applied_only_after_the_game_is_confirmed_closed() {
+    let Some((one, two, game)) = two_devices() else { return };
+    let game = game.as_str();
+    // 同步、監看與 --yes 都停在已暫存，不寫入存檔位置
+    for args in [
+        &["sync", game][..],
+        &["sync", game, "--yes"],
+        &["pull", game, "--yes"],
+        &["pull", "--all", "--yes"],
+        &["sync", game, "--choose", "remote", "--yes"],
+    ] {
+        let (code, out) = two.json(args);
+        assert_eq!(code, ACTION, "{args:?} {out}");
+        assert!(two.read("a").is_none(), "{args:?}");
+    }
+    let (_, out) = two.json(&["sync", game]);
+    assert_eq!(out["results"][0]["status"], serde_json::json!({ "state": "staged", "keys": ["save"] }));
+    assert_eq!(out["results"][0]["preview"]["targets"]["save"]["added"].as_array().unwrap().len(), 2);
+    assert_eq!(two.input(&["watch", game, "--once", "--yes"], "").0, ACTION);
+    assert!(two.read("a").is_none());
+
+    let (code, out) = two.json(&["pull", game, "--yes", "--game-closed"]);
+    assert_eq!((code, two.read("a").as_deref()), (0, Some("1")), "{out}");
+
+    // 兩個方向的變動都要列出，尤其是選本機時會從伺服器移除的檔案
+    fs::remove_file(one.path("save").join("old")).unwrap();
+    one.write("a", "2");
+    one.write("new", "2");
+    assert_eq!(one.json(&["sync", game]).0, 0);
+    let (code, text) = two.input(&["sync", game], "");
+    assert_eq!(code, ACTION);
+    let (apply, keep) = text.split_once("若保留這台電腦").unwrap_or_else(|| panic!("{text}"));
+    assert!(apply.contains("[移除] save/old") && apply.contains("[新增] save/new"), "{text}");
+    assert!(keep.contains("[移除] save/new") && keep.contains("[新增] save/old"), "{text}");
+    assert_eq!(two.read("a").as_deref(), Some("1"));
+
+    // 選本機不會換檔，因此不需要關閉遊戲
+    let before = two.latest(game);
+    assert_eq!(two.json(&["sync", game, "--choose", "local"]).0, 0);
+    assert_ne!(two.latest(game), before);
+    assert_eq!((two.read("a").as_deref(), two.read("new")), (Some("1"), None));
+}
+
+#[test]
+fn restore_and_conflict_resolution_need_the_game_closed() {
+    let Some((one, two, game)) = two_devices() else { return };
+    let game = game.as_str();
+    let first = one.latest(game);
+    assert_eq!(two.json(&["pull", game, "--yes", "--game-closed"]).0, 0);
+    one.write("a", "one");
+    assert_eq!(one.json(&["sync", game]).0, 0);
+    two.write("a", "two");
+    assert_eq!(two.json(&["sync", game]).0, ACTION);
+
+    let resolve = ["conflict", "resolve", game, "--keep-remote", "--yes"];
+    assert_eq!(two.json(&resolve).0, ACTION);
+    assert_eq!(two.json(&["conflict", "list", game]).1[0]["conflicts"].as_array().unwrap().len(), 1);
+    assert_eq!(two.read("a").as_deref(), Some("two"));
+    let (code, out) = two.json(&[&resolve[..], &["--game-closed"]].concat());
+    assert_eq!((code, two.read("a").as_deref()), (0, Some("one")), "{out}");
+
+    let restore = ["restore", game, "--snapshot", &first, "--yes"];
+    assert_eq!(two.json(&restore).0, ACTION);
+    assert_eq!(two.read("a").as_deref(), Some("one"));
+    assert_eq!(two.json(&[&restore[..], &["--game-closed"]].concat()).0, 0);
+    assert_eq!(two.read("a").as_deref(), Some("1"));
+    // 從還原的版本改回最新版也會換檔
+    assert_eq!(two.json(&["pull", game, "--use-remote", "--yes"]).0, ACTION);
+    assert_eq!(two.read("a").as_deref(), Some("1"));
+    assert_eq!(two.json(&["pull", game, "--use-remote", "--yes", "--game-closed"]).0, 0);
+    assert_eq!(two.read("a").as_deref(), Some("one"));
 }

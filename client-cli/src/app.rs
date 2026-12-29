@@ -1209,6 +1209,8 @@ struct SyncOutcome {
     note: Option<String>,
     err: Option<CliError>,
     first_sync: Option<savehub_core::engine::FirstSync>,
+    /// 等待選擇或套用時，改用伺服器版本後本機會有的變動；選本機時方向相反。
+    preview: Option<Preview>,
 }
 
 impl SyncOutcome {
@@ -1218,6 +1220,7 @@ impl SyncOutcome {
             note,
             err: None,
             first_sync: None,
+            preview: None,
         }
     }
 
@@ -1227,6 +1230,7 @@ impl SyncOutcome {
             note: None,
             err: Some(err),
             first_sync: None,
+            preview: None,
         }
     }
 }
@@ -1319,6 +1323,9 @@ fn cmd_sync_many(
                     });
                     if let Some(first_sync) = outcome.first_sync {
                         entry["firstSync"] = json!(first_sync);
+                    }
+                    if let Some(preview) = outcome.preview {
+                        entry["preview"] = json!(preview);
                     }
                     json_results.push(entry);
                 } else if multi && let Some(ref err) = outcome.err {
@@ -1503,10 +1510,12 @@ fn handle_sync_status(
             };
             handle_interrupted(ctx, game, backup_id, explicit_action)
         }
-        Status::Choose { keys } => {
+        Status::Staged { .. } | Status::Choose { .. } => {
             let explicit_side = match intent {
                 SyncIntent::Sync { choose, .. } => *choose,
                 SyncIntent::Upload { choose_local: true, .. } => Some(ChooseSide::Local),
+                // 拉取就是要套用已下載的新版；是否替換仍要另外確認
+                SyncIntent::Pull { .. } if matches!(status, Status::Staged { .. }) => Some(ChooseSide::Remote),
                 SyncIntent::Pull {
                     use_remote,
                     choose_remote,
@@ -1514,7 +1523,7 @@ fn handle_sync_status(
                 } if *use_remote || *choose_remote => Some(ChooseSide::Remote),
                 _ => None,
             };
-            handle_first_link_choose(ctx, game, keys, explicit_side)
+            handle_choose(ctx, game, status, explicit_side)
         }
         Status::ConfirmEmpty { keys, token } => {
             let allow_recover = matches!(
@@ -1635,7 +1644,7 @@ fn first_sync_action_label(action: savehub_core::engine::FirstSyncAction) -> &'s
     match action {
         savehub_core::engine::FirstSyncAction::None => "無需傳輸",
         savehub_core::engine::FirstSyncAction::Upload => "上傳本機",
-        savehub_core::engine::FirstSyncAction::Download => "下載遠端",
+        savehub_core::engine::FirstSyncAction::Download => "下載遠端到暫存區，確認關閉遊戲後才套用",
         savehub_core::engine::FirstSyncAction::Choose => "需選擇本機或遠端",
         savehub_core::engine::FirstSyncAction::ConfirmEmpty => "本機為空，需確認是否清空遠端",
         savehub_core::engine::FirstSyncAction::Conflict => "雙方皆有變更，將上傳本機建立衝突版本",
@@ -1755,15 +1764,13 @@ fn handle_interrupted(
         }
         Some(act) => {
             if !ctx.global.json {
-                let prompt = match act {
-                    InterruptedAction::KeepCurrent => {
-                        "確認使用目前的本機存檔繼續同步？（請先在遊戲中確認它可正常讀取）".to_string()
-                    }
-                    InterruptedAction::RestoreSafe => {
-                        format!("確認改回{when}的存檔？（會先備份目前的本機檔案）")
-                    }
-                };
-                if !ui::confirm(&prompt, ctx.global.yes)? {
+                // 改回安全版本會換檔，在下方統一確認
+                if act == InterruptedAction::KeepCurrent
+                    && !ui::confirm(
+                        "確認使用目前的本機存檔繼續同步？（請先在遊戲中確認它可正常讀取）",
+                        ctx.global.yes,
+                    )?
+                {
                     return Ok(SyncOutcome::with_err(
                         Status::Interrupted { backup_id },
                         CliError::action_required("使用者已取消中斷復原處理"),
@@ -1827,6 +1834,15 @@ fn handle_interrupted(
             ));
         }
     };
+
+    if action == InterruptedAction::RestoreSafe
+        && !confirm_swap(ctx, &format!("確認改回{when}的存檔？（會先備份目前的本機檔案）"))?
+    {
+        return Ok(SyncOutcome::with_err(
+            Status::Interrupted { backup_id },
+            CliError::action_required("使用者已取消中斷復原處理"),
+        ));
+    }
 
     let (next, note) = match action {
         InterruptedAction::KeepCurrent => (
@@ -1914,6 +1930,16 @@ fn finish_followup_status(
             }
             Ok(SyncOutcome::ok(Status::Syncing { done, total }, Some(note.into())))
         }
+        Status::Staged { keys } => {
+            let message = format!(
+                "{note}。伺服器有新版已下載到暫存區（目標：{}），尚未替換遊戲「{}」在這台電腦的存檔。\n\
+                 請完全關閉遊戲，再執行 `savehub pull {}` 檢視變動並確認套用",
+                keys.join("、"),
+                game.name,
+                game.id
+            );
+            Ok(SyncOutcome::with_err(Status::Staged { keys }, CliError::action_required(message)))
+        }
         Status::Choose { keys } => {
             let joined = keys.join("、");
             if !ctx.global.json {
@@ -1948,12 +1974,31 @@ fn sync_error_cli(game_name: &str, message: &str) -> CliError {
     }
 }
 
-fn handle_first_link_choose(
+/// 所有會替換本機存檔的操作都要先經過這裡。`--yes` 只代表同意內容，不能代表遊戲已關閉。
+fn confirm_swap(ctx: &AppContext, prompt: &str) -> Result<bool, CliError> {
+    if ctx.global.game_closed {
+        return ui::confirm(prompt, ctx.global.yes);
+    }
+    if !ui::is_stdin_tty() {
+        return Err(CliError::action_required(format!(
+            "{prompt}\n這會替換這台電腦的存檔。請先完全關閉遊戲，再加上 --game-closed 重試（--yes 不能代替）。"
+        )));
+    }
+    ui::confirm(&format!("我已完全關閉遊戲，{prompt}"), false)
+}
+
+/// 處理 `Choose`（無法判斷以哪份為準）與 `Staged`（新版已下載但尚未套用）：列出兩個方向的變動後由使用者決定。
+fn handle_choose(
     ctx: &AppContext,
     game: &Game,
-    keys: Vec<String>,
+    status: Status,
     explicit_side: Option<ChooseSide>,
 ) -> Result<SyncOutcome, CliError> {
+    let (keys, staged) = match &status {
+        Status::Staged { keys } => (keys.clone(), true),
+        Status::Choose { keys } => (keys.clone(), false),
+        _ => return finish_followup_status(ctx, game, status, "狀態已改變"),
+    };
     let refreshed = ctx.engine.api.game(&game.id)?;
     let latest = refreshed
         .latest
@@ -1961,87 +2006,91 @@ fn handle_first_link_choose(
         .ok_or_else(|| CliError::general("伺服器缺少最新 snapshot，請重試同步"))?;
     let source = Source::Snapshot { id: latest.id.clone() };
     let preview = ctx.engine.preview(&game.id, &source)?;
+    let joined = keys.join("」「");
 
     if !ctx.global.json {
-        println!(
-            "[{}] 首次連結：本機與伺服器在目標「{}」內容不同",
-            game.name,
-            keys.join("」「")
-        );
+        if staged {
+            println!(
+                "[{}] 伺服器有新版，已下載到暫存區並驗證，尚未替換這台電腦的「{joined}」",
+                game.name
+            );
+        } else {
+            println!(
+                "[{}] 這台電腦與伺服器在「{joined}」的存檔不同，無法判斷該以哪份為準\n  （可能是首次連結、存檔位置或檔案規則變更，或缺少上次同步的基準）",
+                game.name
+            );
+        }
         println!(
             "  伺服器最新版：{}（裝置：{}，最後存檔：{}）",
             latest.id,
             latest.device_name,
             ui::format_time(latest.latest_file_modified_at.as_ref())
         );
-        println!("  若改用伺服器版本，本機將先備份並有以下變動：");
-        ui::print_diff_keys(&preview.targets, Some(&keys));
+        println!("  若改用伺服器版本，這台電腦會先備份，並有以下變動：");
+        ui::print_diff_keys(&preview.targets, Some(&keys), false);
+        println!("  若保留這台電腦的存檔並上傳，伺服器最新版會有以下變動（其他裝置之後也會跟進）：");
+        ui::print_diff_keys(&preview.targets, Some(&keys), true);
     }
 
+    let stop = |message: String, preview| {
+        let mut outcome = SyncOutcome::with_err(status.clone(), CliError::action_required(message));
+        outcome.preview = Some(preview);
+        Ok(outcome)
+    };
     let side = match explicit_side {
-        Some(side) => {
-            if side == ChooseSide::Remote && ctx.global.json && !ctx.global.yes {
-                return Ok(SyncOutcome::with_err(
-                    Status::Choose { keys },
-                    CliError::action_required("JSON 非互動模式改用伺服器版本時，請明確加上 --yes"),
-                ));
-            }
-            if side == ChooseSide::Remote
-                && !ui::confirm("確認先備份本機存檔，並改用伺服器版本？", ctx.global.yes)?
-            {
-                return Ok(SyncOutcome::with_err(
-                    Status::Choose { keys },
-                    CliError::action_required("使用者已取消首次連結選擇"),
-                ));
-            }
-            side
-        }
-        None if !ctx.global.json => {
-            let picked = ui::prompt_choice(
-                "請選擇首次連結要以哪一份存檔為準：",
-                &[
-                    ("local", "使用這台電腦的存檔（遠端舊版仍留在歷史中）"),
-                    ("remote", "使用伺服器的存檔（會先備份這台電腦的存檔）"),
-                ],
-            )?;
+        Some(side) => side,
+        None => {
+            let picked = if ctx.global.json {
+                None
+            } else {
+                ui::prompt_choice(
+                    "請選擇要以哪一份存檔為準：",
+                    &[
+                        ("local", "使用這台電腦的存檔並上傳（伺服器舊版仍留在歷史中）"),
+                        ("remote", "使用伺服器的存檔（須先關閉遊戲，會先備份這台電腦的存檔）"),
+                    ],
+                )?
+            };
             match picked.as_deref() {
                 Some("local") => ChooseSide::Local,
                 Some("remote") => ChooseSide::Remote,
                 _ => {
-                    return Ok(SyncOutcome::with_err(
-                        Status::Choose { keys },
-                        CliError::action_required(format!(
-                            "遊戲「{}」需要完成首次連結選擇，請執行：\n\
-                             - 使用本機：savehub sync {} --choose local\n\
-                             - 使用遠端：savehub sync {} --choose remote",
+                    let what = if staged { "有新版等待套用" } else { "需要選擇版本" };
+                    return stop(
+                        format!(
+                            "遊戲「{}」{what}（目標：{joined}），請執行：\n\
+                             - 使用伺服器版本：完全關閉遊戲後，savehub sync {} --choose remote --game-closed\n\
+                             - 使用本機並上傳：savehub sync {} --choose local",
                             game.name, game.id, game.id
-                        )),
-                    ));
+                        ),
+                        preview,
+                    );
                 }
             }
-        }
-        None => {
-            let joined = keys.join(", ");
-            return Ok(SyncOutcome::with_err(
-                Status::Choose { keys },
-                CliError::action_required(format!(
-                    "遊戲「{}」需要首次連結選擇（目標：{joined}），請加上 --choose local 或 --choose remote",
-                    game.name
-                )),
-            ));
         }
     };
 
     let use_remote = side == ChooseSide::Remote;
-    let status = ctx
+    if use_remote {
+        if ctx.global.json && !(ctx.global.yes && ctx.global.game_closed) {
+            return stop(
+                "JSON 非互動模式改用伺服器版本時，請先完全關閉遊戲，並明確加上 --game-closed 與 --yes".into(),
+                preview,
+            );
+        }
+        if !confirm_swap(ctx, "確認先備份本機存檔，並改用伺服器版本？")? {
+            return stop("已取消，這台電腦與伺服器的存檔都沒有變更".into(), preview);
+        }
+    }
+    let next = ctx
         .engine
         .choose(&game.id, &keys, use_remote, &latest.id, &preview.token)?;
     let note = if use_remote {
-        "首次連結完成（選擇伺服器版本）"
+        "已備份本機並套用伺服器版本"
     } else {
-        "首次連結完成（選擇本機版本）"
+        "已選擇這台電腦的存檔"
     };
-    finish_followup_status(ctx, game, status, note)
+    finish_followup_status(ctx, game, next, note)
 }
 
 /// 處理本機清空遠端仍有檔案的保護狀態，全程綁定核心核發的確認 `token`（絕不使用無條件布林確認）。
@@ -2137,14 +2186,14 @@ fn back_to_latest(ctx: &AppContext, game: &Game, only_keys: Option<&[String]>) -
     }
     if !ctx.global.json {
         println!("準備改用伺服器最新版 {}（會先備份本機目前存檔）：", latest.id);
-        ui::print_diff_keys(&preview.targets, Some(&keys));
-        if !ui::confirm("確認改用伺服器最新版？", ctx.global.yes)? {
-            return Err(CliError::action_required("使用者已取消改回最新版"));
-        }
+        ui::print_diff_keys(&preview.targets, Some(&keys), false);
     } else if !ctx.global.yes {
         return Err(CliError::action_required(
             "JSON 非互動模式改用伺服器最新版時，請明確加上 --yes",
         ));
+    }
+    if !confirm_swap(ctx, "確認改用伺服器最新版？")? {
+        return Err(CliError::action_required("使用者已取消改回最新版"));
     }
 
     let status = ctx
@@ -2400,7 +2449,7 @@ fn cmd_restore(
         print_uncovered_restore_targets(&uncovered);
     }
 
-    if !ui::confirm("確認執行本機還原？", ctx.global.yes)? {
+    if !confirm_swap(ctx, "確認執行本機還原？")? {
         if ctx.global.json {
             return ui::print_json(&json!({ "gameId": game.id, "restored": false, "cancelled": true }));
         }
@@ -2998,13 +3047,17 @@ fn cmd_conflict(ctx: &AppContext, sub: ConflictCommand) -> Result<(), CliError> 
             };
 
             let keep_local = chosen == ConflictChoice::KeepLocal;
-            if !already_confirmed {
-                let desc = if keep_local {
-                    format!("保留 {} 的衝突版本並設為新的伺服器最新版", view.local.device_name)
+            // 改用伺服器版本會換掉本機存檔，即使剛才已互動選擇，仍要確認遊戲已關閉
+            if !already_confirmed || !keep_local {
+                let confirmed = if keep_local {
+                    let prompt =
+                        format!("確認保留 {} 的衝突版本並設為新的伺服器最新版？", view.local.device_name);
+                    ui::confirm(&prompt, ctx.global.yes)?
                 } else {
-                    format!("保留伺服器最新版（{}）並套用至本機", view.latest.device_name)
+                    let prompt = format!("確認保留伺服器最新版（{}）並套用至本機？", view.latest.device_name);
+                    confirm_swap(ctx, &prompt)?
                 };
-                if !ui::confirm(&format!("確認{desc}？"), ctx.global.yes)? {
+                if !confirmed {
                     if ctx.global.json {
                         return ui::print_json(&json!({
                             "gameId": resolved.id,
@@ -3043,7 +3096,13 @@ fn cmd_conflict(ctx: &AppContext, sub: ConflictCommand) -> Result<(), CliError> 
                     );
                 }
             };
-            let outcome = finish_followup_status(ctx, &resolved, status, "衝突已解決")?;
+            let outcome = if !keep_local && matches!(status, Status::Staged { .. }) {
+                // 衝突已解決；套用失敗或取消時仍要回報這個結果
+                handle_choose(ctx, &resolved, status.clone(), Some(ChooseSide::Remote))
+                    .unwrap_or_else(|err| SyncOutcome::with_err(status, err))
+            } else {
+                finish_followup_status(ctx, &resolved, status, "衝突已解決")?
+            };
             if let Some(err) = outcome.err {
                 return emit_mutation_failure(
                     ctx.global.json,
@@ -3322,8 +3381,34 @@ mod tests {
             data_dir: Some(dir.join("data")),
             json: true,
             yes: true,
+            ..Default::default()
         };
         AppContext::open(global, Some(TokenBackend::File)).unwrap()
+    }
+
+    #[test]
+    fn yes_never_confirms_that_the_game_is_closed() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut ctx = offline_context(dir.path());
+        // 在終端機執行測試時會停下來詢問，只驗證非互動環境
+        if !ui::is_stdin_tty() {
+            let err = confirm_swap(&ctx, "確認還原？").unwrap_err();
+            assert_eq!(err.code, crate::cli::exit_code::ACTION_REQUIRED);
+            assert!(err.message.contains("--game-closed"));
+        }
+        ctx.global.game_closed = true;
+        assert!(confirm_swap(&ctx, "確認還原？").unwrap());
+    }
+
+    #[test]
+    fn staged_after_an_operation_waits_for_confirmation() {
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = offline_context(dir.path());
+        let staged = Status::Staged { keys: vec!["save".into()] };
+        let outcome = finish_followup_status(&ctx, &fake_game("g1", "Hades"), staged.clone(), "已解封").unwrap();
+        let err = outcome.err.unwrap();
+        assert_eq!((outcome.status, err.code), (staged, crate::cli::exit_code::ACTION_REQUIRED));
+        assert!(err.message.contains("savehub pull g1"));
     }
 
     #[test]

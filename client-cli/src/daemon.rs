@@ -381,7 +381,8 @@ fn describe(status: &Value) -> String {
         Some("offline") => "離線".into(),
         Some("held") => "保留本機還原的內容，檔案改變後才上傳".into(),
         Some("conflict") => choose("版本衝突"),
-        Some("choose") => choose("首次連結需選擇版本"),
+        Some("staged") => choose("伺服器新版已下載到暫存區，待確認套用"),
+        Some("choose") => choose("兩邊存檔不同，需選擇版本"),
         Some("confirmEmpty") => choose("本機目標為空，需確認"),
         Some("interrupted") => choose("上次更新存檔中斷，需選擇內容"),
         Some("missingBlobs" | "error") => ui::warn_badge(status["message"].as_str().unwrap_or("同步失敗")),
@@ -473,6 +474,12 @@ mod tests {
         };
         assert_eq!(ask(own.clone(), known).unwrap()["queued"], true);
         assert_eq!(ask(own, DaemonCommand::Stop).unwrap()["stopping"], true);
+    }
+
+    #[test]
+    fn staged_status_tells_the_user_to_confirm() {
+        let text = describe(&json!({ "state": "staged", "keys": ["save"] }));
+        assert!(text.contains("待確認套用") && text.contains("daemon stop"), "{text}");
     }
 
     #[test]

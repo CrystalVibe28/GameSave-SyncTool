@@ -333,9 +333,15 @@ impl WatchEventSink for TerminalSink {
                         ui::warn_badge("偵測到同步衝突，已暫停此遊戲自動同步")
                     );
                 }
+                Status::Staged { keys } => {
+                    println!(
+                        "[{game_name}] 伺服器新版已下載到暫存區（目標：{}），尚未替換存檔。請完全關閉遊戲後執行 `savehub pull {game_id}` 確認套用。",
+                        keys.join("、")
+                    );
+                }
                 Status::Choose { keys } => {
                     println!(
-                        "[{game_name}] 首次連結需選擇版本（目標：{}），已暫停此遊戲自動同步。請執行 `savehub sync {game_id}`。",
+                        "[{game_name}] 這台電腦與伺服器的存檔不同，需選擇版本（目標：{}），已暫停此遊戲自動同步。請執行 `savehub sync {game_id}`。",
                         keys.join("、")
                     );
                 }
@@ -523,6 +529,7 @@ pub fn retry_delay(failures: usize) -> Duration {
 fn alert_signature(status: &Status) -> Option<String> {
     match status {
         Status::Conflict { conflict_id } => Some(format!("conflict:{conflict_id}")),
+        Status::Staged { keys } => Some(format!("staged:{}", keys.join(","))),
         Status::Choose { keys } => Some(format!("choose:{}", keys.join(","))),
         Status::ConfirmEmpty { keys, token } => Some(format!("confirm_empty:{}:{token}", keys.join(","))),
         Status::Interrupted { backup_id } => {
@@ -551,8 +558,12 @@ fn once_error_for_status(game_name: &str, status: &Status) -> Option<CliError> {
         Status::Conflict { conflict_id } => Some(CliError::action_required(format!(
             "遊戲「{game_name}」存在未解決衝突（{conflict_id}）"
         ))),
+        Status::Staged { keys } => Some(CliError::action_required(format!(
+            "遊戲「{game_name}」的伺服器新版已下載到暫存區，待關閉遊戲後確認套用（{}）",
+            keys.join("、")
+        ))),
         Status::Choose { keys } => Some(CliError::action_required(format!(
-            "遊戲「{game_name}」首次連結需選擇版本（{}）",
+            "遊戲「{game_name}」兩邊存檔不同，需選擇版本（{}）",
             keys.join("、")
         ))),
         Status::ConfirmEmpty { keys, token } => Some(CliError::action_required(format!(
@@ -1185,6 +1196,7 @@ mod tests {
     fn alert_signature_covers_paused_safety_states() {
         assert!(alert_signature(&Status::Synced).is_none());
         assert!(alert_signature(&Status::AwaitingStart).is_some());
+        assert!(alert_signature(&Status::Staged { keys: vec!["save".into()] }).is_some());
         assert!(alert_signature(&Status::Conflict { conflict_id: "c1".into() }).is_some());
         assert!(alert_signature(&Status::ConfirmEmpty {
             keys: vec!["save".into()],
@@ -1324,6 +1336,10 @@ mod tests {
         assert!(once_error_for_status("g", &Status::Synced).is_none());
         assert!(once_error_for_status("g", &Status::NoTargets).is_none());
         assert!(once_error_for_status("g", &Status::Archived { pending: true }).is_none());
+        assert_eq!(
+            once_error_for_status("g", &Status::Staged { keys: vec!["save".into()] }).unwrap().code,
+            crate::cli::exit_code::ACTION_REQUIRED
+        );
         assert_eq!(
             once_error_for_status("g", &Status::AwaitingStart).unwrap().code,
             exit_code::ACTION_REQUIRED
