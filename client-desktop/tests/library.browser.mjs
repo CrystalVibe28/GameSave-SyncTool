@@ -44,6 +44,7 @@ async function run(scenario, script) {
     await import(script);
     await next();
     await scenario({ check, next, find, filter, games, calls, commands,
+      openGame: async id => { await listeners["open-game"]({ payload: id }); await next(); },
       refresh: async () => { listeners.changed({}); await next(); } });
     await fetch("/result", { method: "POST", body: "PASS" });
   } catch (e) {
@@ -292,4 +293,16 @@ browser("釘選與解除後即時更新標記，下一次點擊送出相反操�
   check(hasTag() && find("取消釘選"), "已釘選但未顯示保護");
   const sent = calls.filter(c => c.cmd === "pin").map(c => c.args.pinned);
   check(sent.join() === "false,true", "重複送出同一方向的釘選");
+});
+
+browser("從通知直達待處理遊戲，過期通知不誤開別款或執行復原", async ({
+  check, games, filter, openGame, calls, find,
+}) => {
+  filter("recent");
+  await openGame(games[1].id);
+  check(document.querySelector("main h1").textContent === "遊戲乙" && find("檢查復原"), "通知未直達問題");
+  check(document.querySelector('select[aria-label="篩選遊戲"]').value === "all", "通知目標仍被篩選隱藏");
+  await openGame("已刪除");
+  check(document.querySelector("main h1").textContent === "遊戲乙", "失效通知切換到別款遊戲");
+  check(!calls.some(c => ["recover_confirmed", "sync", "choose", "set_deferred"].includes(c.cmd)), "開啟通知不應改變進度");
 });
