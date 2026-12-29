@@ -12,6 +12,14 @@ private fun JSONObject.completeMarker(): Boolean {
     if (isNull("latest")) optLong("revision", -1) == 0L else optLong("revision", -1) > 0L
 }
 
+// 封存期間也必須記住世代異常，解封後不得重送還原前的操作。
+internal fun Library.requireActiveHistory(id: String, api: Api) {
+  val fresh = api.json("GET", "/games/$id")
+  val trusted = checkHistory(id, fresh, api)
+  if (fresh.archived()) throw ApiError(409, "game_archived", "遊戲已封存，同步已暫停。請先解封再操作。")
+  check(trusted) { "請先重新比對 NAS 版本並選版" }
+}
+
 internal fun Library.checkHistory(id: String, data: JSONObject, api: Api): Boolean {
   check(data.getString("id") == id)
   val latest = data.optJSONObject("latest")?.getString("id")

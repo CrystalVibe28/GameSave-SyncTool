@@ -325,6 +325,60 @@ class LibraryStorageTest {
   }
 
   @Test
+  fun freshArchiveStopsReplayAndPublishEvenWithAnActiveCachedGame() {
+    val writes = mutableListOf<String>()
+    val server = object : Api(SessionStore(app)) {
+      override fun json(method: String, path: String, body: JSONObject?): JSONObject {
+        if (method == "GET" && path == "/games/g1") return JSONObject("""
+          {"id":"g1","name":"Fake RPG","archivedAt":"2026-01-03T00:00:00Z",
+           "serverGeneration":"55555555-5555-4555-8555-555555555555","latestRevision":1,"latest":{"id":"v1"}}
+        """)
+        writes += path
+        throw ApiError(409, "game_archived", "遊戲已封存")
+      }
+    }
+    val old = UploadState("g1", base = "v1", pendingSnapshot = "v2",
+      pendingPublishSource = "v0", pendingPublishExpected = "v1")
+    withLibrary(server) {
+      it.saveGames(listOf(game))
+      it.dao.saveUpload(old)
+      it.reconcilePendingUpload("g1")
+      val source = Version("v0", "desktop", "2026-01-01T00:00:00Z", null, 1)
+      assertEquals("game_archived", assertThrows(ApiError::class.java) { it.publish(game, source) }.code)
+      val conflict = Conflict("c1", "g1", false, false, source, source.copy(id = "v1"), listOf("save"))
+      assertEquals("game_archived", assertThrows(ApiError::class.java) {
+        Conflicts(it, server).resolve(conflict, Resolution.LATEST)
+      }.code)
+      assertEquals(emptyList<String>(), writes)
+      assertEquals(old, it.dao.upload("g1"))
+    }
+  }
+
+  @Test
+  fun freshArchiveStillRecordsAnUntrustedGenerationBeforeUnarchive() {
+    val server = object : Api(SessionStore(app)) {
+      override fun json(method: String, path: String, body: JSONObject?): JSONObject {
+        if (path == "/games/g1/sync-targets") return JSONObject("""{"syncTargets":[]}""")
+        check(method == "GET" && path == "/games/g1")
+        return JSONObject("""
+          {"id":"g1","name":"Fake RPG","archivedAt":"2026-01-03T00:00:00Z","configVersion":1,"openConflictCount":0,
+           "serverGeneration":"55555555-5555-4555-8555-555555555555","latestRevision":1,
+           "latest":{"id":"v1","deviceName":"desktop","completedAt":"2026-01-01T00:00:00Z","fileCount":1}}
+        """)
+      }
+    }
+    withLibrary(server) {
+      val original = JSONObject("""{"id":"g1","serverGeneration":"11111111-1111-4111-8111-111111111111","latestRevision":1,"latest":{"id":"v1"}}""")
+      assertTrue(it.checkHistory("g1", original, server))
+      it.dao.saveUpload(UploadState("g1", base = "v1", pendingSnapshot = "v2"))
+      assertTrue(it.refreshGame("g1").isArchived)
+      assertFalse(it.checkHistory("g1", original, server))
+      assertEquals("v2", it.dao.upload("g1")?.pendingSnapshot)
+      assertTrue(File(it.gameDirectory("g1"), "archived-requests").listFiles().orEmpty().isNotEmpty())
+    }
+  }
+
+  @Test
   fun completedUploadIsConfirmedOnlyAfterUnarchiving() {
     val server = ArchivedServer { JSONObject("""{"id":"v2","status":"completed"}""") }
     val kept = UploadState("g1", base = "v1", linkingIds = "t1", pendingSnapshot = "v2")

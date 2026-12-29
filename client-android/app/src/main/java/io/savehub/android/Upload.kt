@@ -169,10 +169,10 @@ open class Upload(private val library: Library, private val api: Api, private va
     api.transfer.value?.check()
 
     val currentGame = api.json("GET", "/games/${game.id}")
+    val verified = library.checkHistory(game.id, currentGame, api)
     check(parseGame(currentGame).let { it.latestId == game.latestId && it.configVersion == game.configVersion && !it.isArchived }) {
       "伺服器版本或設定已變更，請重新比對"
     }
-    val verified = library.checkHistory(game.id, currentGame, api)
     check(review.historyWarning == library.historyWarning(game.id)) { "NAS 版本歷史已變更，請重新比對" }
     if (!verified) check(settleConfig) { "無法確認 NAS 版本歷史，請手動比對並選版" }
     check(settleConfig || !library.held(current)) { "本機已還原，請先確認要發布的版本" }
