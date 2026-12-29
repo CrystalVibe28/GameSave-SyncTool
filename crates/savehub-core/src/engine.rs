@@ -153,6 +153,24 @@ struct Bound {
     linked: bool,
 }
 
+fn retry_busy<T>(wait: impl Fn(std::time::Duration), mut read: impl FnMut() -> Result<T>) -> Result<T> {
+    let mut delays = [15, 30, 60, 120].into_iter();
+    loop {
+        match read() {
+            Err(Error::Io { source, path }) if source.kind() == std::io::ErrorKind::WouldBlock
+                || source.kind() == std::io::ErrorKind::ResourceBusy
+                || (cfg!(windows) && matches!(source.raw_os_error(), Some(32 | 33))) =>
+            {
+                let Some(seconds) = delays.next() else {
+                    return Err(Error::Invalid(format!("「{}」持續被占用，請關閉遊戲後重試", path.display())));
+                };
+                wait(std::time::Duration::from_secs(seconds));
+            }
+            result => return result,
+        }
+    }
+}
+
 fn download_changes(bound: &[Bound], keys: &[String], remote: &Files, local: &Files) -> Vec<Change> {
     bound.iter().filter(|b| keys.contains(&b.target.key)).filter_map(|b| {
         Some(Change {
@@ -173,6 +191,7 @@ pub struct Engine {
     /// 已嘗試但無法補齊的 (latest id, local token, config version)，避免每次完整掃描都重發全部 HEAD。
     repair_misses: Mutex<HashMap<String, (String, String, i64)>>,
     changed: Box<dyn Fn() + Send + Sync>,
+    wait: Box<dyn Fn(std::time::Duration) + Send + Sync>,
 }
 
 /// 套用清單規則期間持有的執行鎖，與 `Engine::pause()` 協調，避免更新重啟中斷多目標建立。
@@ -405,7 +424,15 @@ impl Engine {
             statuses: Mutex::default(),
             repair_misses: Mutex::default(),
             changed,
+            wait: Box::new(std::thread::sleep),
         }
+    }
+
+    /// 注入排程時鐘，讓整合測試能在等待期間模擬遊戲寫入。
+    #[doc(hidden)]
+    pub fn with_wait(mut self, wait: impl Fn(std::time::Duration) + Send + Sync + 'static) -> Self {
+        self.wait = Box::new(wait);
+        self
     }
 
     pub fn status(&self, game_id: &str) -> Option<Status> {
@@ -711,10 +738,24 @@ impl Engine {
     }
 
     fn scan_all(&self, bound: &[Bound]) -> Result<Files> {
-        bound
-            .iter()
-            .map(|b| Ok((b.target.key.clone(), self.scan(&b.target)?)))
-            .collect()
+        // 快取只供離線狀態提示。決策和使用者確認不可漏掉同大小、同修改時間的改寫。
+        retry_busy(&self.wait, || {
+            bound.iter().map(|b| {
+                Ok((b.target.key.clone(), scan(&b.target, &mut HashCache::new())?))
+            }).collect()
+        })
+    }
+
+    fn verify_stable(&self, bound: &[Bound], expected: &Files) -> Result<()> {
+        // 任一目標有變動就放棄本次決策。自動同步會重新比較並從十秒開始，
+        // 使用者已確認的動作則交還介面重新預覽，不能把同意套用到新內容。
+        for seconds in [10, 2] {
+            (self.wait)(std::time::Duration::from_secs(seconds));
+            if &self.scan_all(bound)? != expected {
+                return Err(Error::LocalChanged);
+            }
+        }
+        Ok(())
     }
 
     /// 離線時以最後一次取得的目標設定判斷是否有變更待上傳。
@@ -1109,6 +1150,7 @@ impl Engine {
         match local {
             None => self.store.finish(game_id, &bases, base_id, None)?,
             Some(local) => {
+                self.verify_stable(bound, local)?;
                 let changes = download_changes(bound, keys, remote, local);
                 self.apply(game_id, changes, "download", latest, &mut |_, e, to| self.api.download(e, to))?;
                 self.store.finish(game_id, &bases, base_id, None)?;
@@ -1233,6 +1275,7 @@ impl Engine {
         remote: &Files,
         base_id: Option<String>,
     ) -> Result<()> {
+        self.verify_stable(bound, local)?;
         let mut full = local.clone();
         for b in bound {
             let theirs = remote.get(&b.target.key).into_iter().flatten();
@@ -1301,6 +1344,13 @@ impl Engine {
                 missing.len()
             )));
         }
+        match self.scan_all(bound) {
+            Ok(now) if &now == local => {}
+            changed => {
+                let _ = self.api.fail(&created.snapshot_id);
+                return Err(changed.err().unwrap_or(Error::LocalChanged));
+            }
+        }
         let pending = Pending::Complete {
             snapshot_id: created.snapshot_id.clone(),
             files: local.clone(),
@@ -1331,6 +1381,9 @@ impl Engine {
         let remote = self.api.snapshot(latest_id)?.files();
         let sources = by_hash_sources(bound, local, &remote);
         let total = sources.len();
+        if total > 0 {
+            self.verify_stable(bound, local)?;
+        }
         let mut in_progress = false;
         for (done, (hash, (target, entry))) in sources.into_iter().enumerate() {
             // blob 上傳不屬於任何遊戲，server 不會因封存而拒絕；補傳可能很久，每個檔案前都要重查
@@ -1624,6 +1677,7 @@ impl Engine {
                 .iter()
                 .map(|c| (c.target.key.clone(), c.remote.clone()))
                 .collect();
+            self.verify_stable(&bound, &local)?;
             self.apply(game_id, changes, "restore", None, &mut |target, entry, to| match &backup {
                 None => self.api.download(entry, to),
                 Some(backup) => {
@@ -1731,6 +1785,7 @@ impl Engine {
             if same(&change.local, &change.remote) {
                 return Ok(());
             }
+            self.verify_stable(&bound, &local)?;
             local.insert(change.target.key.clone(), change.remote.clone());
             self.apply(game_id, vec![change], "restore", None, &mut |_, entry, to| {
                 self.api.download(entry, to)
@@ -2038,6 +2093,16 @@ mod tests {
             base: None,
             linked: true,
         }
+    }
+
+    #[test]
+    fn busy_files_have_a_bounded_backoff() {
+        let waits = Mutex::new(Vec::new());
+        let result: Result<()> = retry_busy(|d| waits.lock().unwrap().push(d.as_secs()), || {
+            Err(Error::io("slot")(std::io::ErrorKind::WouldBlock.into()))
+        });
+        assert!(result.is_err());
+        assert_eq!(*waits.lock().unwrap(), [15, 30, 60, 120]);
     }
 
     #[test]

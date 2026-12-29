@@ -232,7 +232,7 @@ impl Device {
 fn open(dir: &Path) -> Engine {
     let store = Store::open(&dir.join("client.db")).unwrap();
     let api = Api::new(String::new(), Box::<Memory>::default());
-    Engine::new(store, api, Box::new(|| {}))
+    Engine::new(store, api, Box::new(|| {})).with_wait(|_| {})
 }
 
 /// 轉送到真正的 server，可丟掉指定請求的回應：server 已處理，client 卻沒收到。
@@ -360,7 +360,7 @@ fn offline(dir: &Path) -> Engine {
     let store = Store::open(&dir.join("client.db")).unwrap();
     let tokens = Memory(Mutex::new(Some("x".into())));
     let api = Api::new("http://127.0.0.1:9".into(), Box::new(tokens));
-    Engine::new(store, api, Box::new(|| {}))
+    Engine::new(store, api, Box::new(|| {})).with_wait(|_| {})
 }
 
 /// 模擬把 `save` 換成 `new` 之後、記錄完成之前當機。替換前的備份 ID 為 crash。
@@ -403,6 +403,45 @@ fn crash_after_swap(store: &Store, game: &str, save: &Path, new: &[(&str, &str)]
         .begin_apply(game, Some(&backup), &restore::journal(&staged, "crash"))
         .unwrap();
     restore::swap(&staged).unwrap();
+}
+
+#[test]
+fn upload_restarts_quiet_period_if_a_second_file_changes() {
+    let Some((mut one, two)) = pair() else { return };
+    one.write("a", "intermediate");
+    let second = one.path("b");
+    let elapsed = Arc::new(Mutex::new(Vec::new()));
+    let clock = elapsed.clone();
+    one.engine = one.engine.with_wait(move |delay| {
+        let mut calls = clock.lock().unwrap();
+        calls.push(delay.as_secs());
+        if calls.len() == 2 {
+            fs::write(&second, "final").unwrap();
+        }
+    });
+    assert_eq!(one.sync(), Status::Synced);
+    assert!(elapsed.lock().unwrap().starts_with(&[10, 2, 10, 2]));
+    assert_eq!(one.versions(), 2);
+    assert_eq!(two.sync(), Status::Synced);
+    assert_eq!(two.read("b"), "final");
+}
+
+#[test]
+fn confirmed_download_stops_if_game_writes_during_wait() {
+    let Some((one, mut two)) = pair() else { return };
+    one.write("a", "updated");
+    assert_eq!(one.sync(), Status::Synced);
+    let id = one.latest();
+    let seen = two.engine.preview(&two.game, &Source::Snapshot { id: id.clone() }).unwrap();
+    let file = two.path("a");
+    let writes = AtomicBool::new(false);
+    two.engine = two.engine.with_wait(move |_| {
+        if !writes.swap(true, Ordering::Relaxed) {
+            fs::write(&file, "progress").unwrap();
+        }
+    });
+    assert!(matches!(two.engine.choose(&two.game, &["save".into()], true, &id, &seen.token), Err(Error::LocalChanged)));
+    assert_eq!(two.read("a"), "progress");
 }
 
 #[test]
@@ -1689,7 +1728,7 @@ fn repairing_missing_blobs_stops_once_archived() {
     store.set_base_id("g", "s").unwrap();
     store.set_config_version("g", 1).unwrap();
     let tokens = Memory(Mutex::new(Some("x".into())));
-    let engine = Engine::new(store, Api::new(url, Box::new(tokens)), Box::new(|| {}));
+    let engine = Engine::new(store, Api::new(url, Box::new(tokens)), Box::new(|| {})).with_wait(|_| {});
     assert_eq!(engine.sync("g").unwrap(), Status::Archived { pending: false });
     assert_eq!(*uploads.lock().unwrap(), 1);
 }
