@@ -764,7 +764,17 @@ fn setup(app: &mut tauri::App) -> Result<(), Box<dyn StdError>> {
         .show_menu_on_left_click(false)
         .on_menu_event(|handle, event| match event.id.as_ref() {
             "open" => show(handle),
-            _ => handle.exit(0),
+            "quit" => {
+                let handle = handle.clone();
+                let engine = handle.state::<App>().engine.clone();
+                std::thread::spawn(move || {
+                    let paused = engine.wait_for_shutdown();
+                    // exit 會將事件排入主執行緒。直到程序結束都不可再開放新操作。
+                    handle.exit(0);
+                    std::mem::forget(paused);
+                });
+            }
+            _ => {}
         })
         .on_tray_icon_event(|tray, event| {
             if let TrayIconEvent::Click {

@@ -506,6 +506,11 @@ impl Engine {
         }
     }
 
+    /// 只供程式結束時在工作執行緒呼叫。等待已開始的操作完成，阻擋後續換檔。
+    pub fn wait_for_shutdown(&self) -> RwLockWriteGuard<'_, ()> {
+        self.gate.write().unwrap_or_else(|e| e.into_inner())
+    }
+
     /// 不可巢狀呼叫，且必須先於 `game_lock` 取得。
     fn running(&self) -> RwLockReadGuard<'_, ()> {
         self.gate.read().unwrap_or_else(|e| e.into_inner())
@@ -2207,7 +2212,14 @@ mod tests {
 
         let running = engine.running();
         assert!(engine.pause().is_none(), "操作進行中不可暫停");
-        drop(running);
+        std::thread::scope(|scope| {
+            let quit = scope.spawn(|| {
+                let _guard = engine.wait_for_shutdown();
+            });
+            std::thread::sleep(std::time::Duration::from_millis(100));
+            assert!(!quit.is_finished(), "結束程式必須等待換檔完成");
+            drop(running);
+        });
 
         engine.store.set_options("manual", false, 5).unwrap();
         let paused = engine.pause().expect("沒有操作時可以暫停");
