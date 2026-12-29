@@ -1845,6 +1845,11 @@ fn crash_during_swap_is_rolled_back_before_sync() {
         .unwrap();
     restore::swap(&staged).unwrap();
     assert_eq!(one.read("a"), "half");
+    for _ in 0..2 {
+        let _ = one.engine.sync(&one.game);
+        assert_eq!(one.read("a"), "half", "未確認關閉遊戲，不得自動復原");
+        assert!(one.engine.store.game(&one.game).unwrap().journal.is_some());
+    }
     assert_eq!((one.sync(), one.versions()), (Status::Synced, 2));
     assert_eq!((one.read("a").as_str(), one.read("b").as_str()), ("1", "keep"));
     two.sync();
