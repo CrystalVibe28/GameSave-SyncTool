@@ -1013,6 +1013,7 @@ async function confirmRetention(g: Game, keep: number) {
 function renderBackups(g: Game, backups: Backup[]) {
   backupBox.replaceChildren(
     h("h2", {}, "這台電腦的備份"),
+    h("p", { class: "hint" }, `保留最近 ${g.backupKeep} 份，以及已釘選、復原中或無法驗證另有副本的備份。`),
     backups.length
       ? h(
           "ul",
@@ -1024,6 +1025,7 @@ function renderBackups(g: Game, backups: Backup[]) {
               { class: "slot" },
               h("strong", {}, time(b.createdAt)),
               h("span", { class: "quiet" }, reasons[b.reason]),
+              h("span", { class: "tag" }, "可能含未上傳的進度"),
               b.pinned && h("span", { class: "tag" }, "已釘選"),
               h(
                 "span",

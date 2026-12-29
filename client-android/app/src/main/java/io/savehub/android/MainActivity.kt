@@ -1158,6 +1158,7 @@ private fun Versions(model: SaveHubModel, list: VersionList, game: Game) {
           Text("已釘選（不自動清理）", color = MaterialTheme.colorScheme.primary)
         }
         Heading("${version.device} · ${version.count} 個檔案")
+        if (local) Hint("本機備份可能含未上傳的進度，請比對後再還原。")
         version.savedAt?.let { Hint("存檔時間　${localTime(it)}") }
         Hint("${if (local) "備份" else "上傳"}時間　${localTime(version.time)}")
         version.purgeAt?.let { Hint("預計清理　${localTime(it)}") }
@@ -1341,7 +1342,7 @@ private fun ConfirmRestore(model: SaveHubModel, plan: RestorePlan) {
               Hint("$action　${change.location.display}")
             }
           }
-          Hint("請先關閉遊戲。套用前會自動備份${if (single) "此目標" else ""}，" +
+          Hint("請先關閉遊戲。套用前會在「本機備份」自動備份${if (single) "此目標" else ""}，" +
             "保留最近 ${model.screen.backupLimit} 份、釘選的備份及無法驗證另有副本的備份。")
           if (removed > 0) {
             Hint("若曾將原排除的檔案重新納入同步規則，而此版本未收錄該檔案，套用時會將其從本機移除，請先核對移除清單。")
