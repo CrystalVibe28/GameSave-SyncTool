@@ -110,6 +110,41 @@ browser("切換篩選及問題解除後，詳情只允許操作可見的遊戲",
   check(title() === "遊戲甲", "恢復全部遊戲後詳情未重建");
 });
 
+browser("同步方向和已完成數量隨階段更新，換檔中優先提示等候", async ({ games, refresh, check, find }) => {
+  const game = games[0];
+  const status = () => document.querySelector("main .status");
+  const phase = async (phase, done, total, expected) => {
+    game.status = { state: "syncing", phase, done, total };
+    await refresh();
+    check(document.querySelector("nav li button[aria-current] span")?.textContent === expected, "側欄未更新為" + expected);
+    check(status().querySelector("h2")?.textContent === expected, "詳情未更新為" + expected);
+    check(!find("開始遊玩") && !status().querySelector("button"), "同步中顯示可變更進度的操作");
+  };
+  await phase("checking", 0, 0, "比對中");
+  for (const [kind, label, done] of [["upload", "上傳中", 0], ["upload", "上傳中", 1], ["download", "下載中", 2]]) {
+    await phase(kind, done, 3, label + " " + done + "/3 項");
+    const meter = status().querySelector("progress");
+    check(meter?.value === done && meter.max === 3 && meter.getAttribute("aria-label")?.includes(label), "傳輸進度錯誤");
+    check(status().textContent.includes("相同內容"), "沒有說明傳輸數量的計算方式");
+  }
+  game.deferred = true;
+  await phase("applying", 3, 3, "換檔中");
+  check(status().textContent.includes("請等候") && status().textContent.includes("遊戲關閉"), "換檔時未提醒保持遊戲關閉");
+  check(!status().querySelector("progress"), "換檔中仍顯示上一階段的傳輸進度");
+});
+
+browser("舊版或未知同步階段不猜測方向，未取得總數時不顯示零分母", async ({ games, refresh, check }) => {
+  const game = games[0];
+  for (const phase of [undefined, "future"]) {
+    game.status = { state: "syncing", phase, done: 2, total: 5 };
+    await refresh();
+    check(document.querySelector("main .status h2")?.textContent === "同步中 2/5", "舊版或未知階段的進度丟失");
+  }
+  game.status = { state: "syncing", phase: "download", done: 0, total: 0 };
+  await refresh();
+  check(document.querySelector("main .status h2")?.textContent === "下載中", "未取得傳輸總數時錯誤顯示進度");
+});
+
 browser("本機備份失敗列入需要處理，保留遊玩或暫停狀態，恢復後移除提示", async ({ games, refresh, filter, check, find }) => {
   const game = games[0];
   game.autoSync = false;

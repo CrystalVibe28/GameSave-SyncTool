@@ -154,6 +154,12 @@ function statusText(g: Game): string {
     case "synced":
       return overdue(g) ? "超過 24 小時未比對" : state.offline ? "離線" : "已同步";
     case "syncing":
+      if (s.phase === "checking") return "比對中";
+      if (s.phase === "applying") return "換檔中";
+      if (s.phase === "upload" || s.phase === "download") {
+        const direction = s.phase === "upload" ? "上傳中" : "下載中";
+        return s.total ? `${direction} ${s.done}/${s.total} 項` : direction;
+      }
       return s.total ? `同步中 ${s.done}/${s.total}` : "同步中";
     case "offline":
       return s.pending ? "離線，有變更待上傳" : overdue(g) ? "離線，超過 24 小時未比對" : "離線";
@@ -191,6 +197,22 @@ function statusPanel(g: Game, s: Status | null): (Node | string)[] {
   const reconnect = g.autoSync
     ? "恢復連線後會自動重新比對，套用前仍需確認。"
     : "這款遊戲使用手動同步，恢復連線後請按「立即同步」。";
+  if (s?.state === "syncing") {
+    const title = statusText(g);
+    if (s.phase === "applying") {
+      return line(title, "正在替換這台電腦的存檔。請等候換檔完成，保持遊戲關閉，並讓 SaveHub 繼續執行。");
+    }
+    if (s.phase === "checking") return line(title, "正在檢查存檔與同步狀態，完成後會自動更新。");
+    if (s.phase === "upload" || s.phase === "download") {
+      const direction = s.phase === "upload" ? "從這台電腦上傳至伺服器" : "從伺服器下載至這台電腦";
+      return [
+        h("div", {}, h("h2", {}, title),
+          s.total > 0 && h("progress", { "aria-label": title, value: s.done, max: s.total }),
+          h("p", {}, `${direction}。進度以已傳輸的項目計算，相同內容的檔案可能合併為一項。`)),
+      ];
+    }
+    return line(title, "完成後會自動更新。");
+  }
   if (s?.state === "recoveryRequired") {
     return line("上次換檔中斷", "已暫停同步。請先關閉遊戲，再復原中斷前的存檔。", button("檢查復原", async () => {
       const answer = await askGame(g,
@@ -249,8 +271,6 @@ function statusPanel(g: Game, s: Status | null): (Node | string)[] {
         "已套用清單規則。確認存檔位置後由你開始，在那之前這款遊戲的所有位置都不會上傳或下載。",
         button("檢視並開始首次同步…", () => startFirstSync(g), { class: "primary" }),
       );
-    case "syncing":
-      return line(statusText(g), "可以繼續使用其他功能，完成後會自動更新。");
     case "offline":
       return line(
         "連不上伺服器",

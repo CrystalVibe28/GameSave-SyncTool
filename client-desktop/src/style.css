@@ -250,6 +250,12 @@ main > .status {
   grid-column: 1 / -1;
 }
 
+.status progress {
+  display: block;
+  width: 100%;
+  margin: 4px 0;
+}
+
 .targets li {
   display: grid;
   grid-template-columns: 110px minmax(0, 1fr) auto;

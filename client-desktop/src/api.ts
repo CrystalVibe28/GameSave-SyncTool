@@ -26,7 +26,7 @@ export type Status =
   | { state: "recoveryRequired" }
   | { state: "historyChanged" }
   | { state: "playing"; localOnly: boolean }
-  | { state: "syncing"; done: number; total: number }
+  | { state: "syncing"; phase?: "checking" | "upload" | "download" | "applying"; done: number; total: number }
   | { state: "offline"; pending: boolean }
   | { state: "conflict"; conflictId: string }
   /** 伺服器新版已下載到暫存區並驗證，確認遊戲關閉後才以 `choose` 套用。 */
