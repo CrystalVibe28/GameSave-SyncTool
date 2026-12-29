@@ -517,7 +517,8 @@ impl Engine {
                     self.store.set_setting(&first, &now.to_string())?;
                     return Ok(None);
                 };
-                if now.as_second() - since.parse::<Timestamp>().map_err(|_| Error::Invalid("上次比對時間無效".into()))?.as_second() < 86_400 {
+                let since = since.parse::<Timestamp>().map_err(|_| Error::Invalid("上次比對時間無效".into()))?;
+                if now.as_millisecond() - since.as_millisecond() <= 86_400_000 {
                     return Ok(None);
                 }
                 "overdue"
@@ -2385,6 +2386,7 @@ mod tests {
         engine.store.set_setting("last-compared:g", &now.to_string()).unwrap();
         let after = |seconds| Timestamp::from_second(now.as_second() + seconds).unwrap();
         assert!(engine.next_reminder("g", &offline, after(86399)).unwrap().is_none());
+        assert!(engine.next_reminder("g", &offline, after(86400)).unwrap().is_none());
         assert_eq!(engine.next_reminder("g", &offline, after(86401)).unwrap(), Some("overdue"));
         drop(engine);
         let engine = offline_engine(dir.path());

@@ -57,6 +57,7 @@ export interface Game {
   deferred: boolean;
   lastPlayed: string | null;
   lastCompared: string | null;
+  firstOffline: string | null;
   boundTargets: number;
   backupCount: number;
   baseId: string | null;
@@ -67,7 +68,8 @@ export interface Game {
 export type LibraryFilter = "all" | "recent" | "attention" | "archived";
 
 export function overdue(game: Game, now = Date.now()): boolean {
-  return game.autoSync && !!game.lastCompared && now - Date.parse(game.lastCompared) >= 86_400_000;
+  const since = game.lastCompared ?? game.firstOffline;
+  return game.autoSync && !!since && now - Date.parse(since) > 86_400_000;
 }
 
 export function filterGames(games: Game[], filter: LibraryFilter, now = Date.now()): Game[] {

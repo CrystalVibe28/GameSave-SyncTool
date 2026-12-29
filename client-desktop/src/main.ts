@@ -127,7 +127,7 @@ function statusText(g: Game): string {
     case "syncing":
       return s.total ? `同步中 ${s.done}/${s.total}` : "同步中";
     case "offline":
-      return s.pending ? "離線，有變更待上傳" : "離線";
+      return s.pending ? "離線，有變更待上傳" : overdue(g) ? "離線，超過 24 小時未比對" : "離線";
     case "historyChanged":
       return "需要核對 NAS 版本";
     case "playing":

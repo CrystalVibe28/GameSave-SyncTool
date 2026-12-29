@@ -112,6 +112,7 @@ struct GameView {
     deferred: bool,
     last_played: Option<String>,
     last_compared: Option<String>,
+    first_offline: Option<String>,
     bound_targets: u32,
     backup_count: u32,
     base_id: Option<String>,
@@ -143,6 +144,7 @@ fn state(app: State<'_, App>) -> Reply<AppView> {
         games.push(GameView {
             last_played: store.setting(&format!("last-played:{}", game.id)).map_err(|e| e.to_string())?,
             last_compared: store.setting(&format!("last-compared:{}", game.id)).map_err(|e| e.to_string())?,
+            first_offline: store.setting(&format!("first-offline:{}", game.id)).map_err(|e| e.to_string())?,
             base_id: row.base_id,
             bound_targets,
             backup_count,

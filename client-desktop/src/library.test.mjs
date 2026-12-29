@@ -24,6 +24,9 @@ test("需要處理只對自動同步啟用 24 小時未比對提醒，仍顯示�
   const games = [game, manual, overdue, ...cases];
   assert.deepEqual(library.filterGames(games, "attention", now), [overdue, ...cases]);
   assert.deepEqual(library.filterGames([overdue], "attention", now - 2), []);
+  assert.deepEqual(library.filterGames([overdue], "attention", now - 1), []);
+  const offline = { ...game, lastCompared: null, firstOffline: lastCompared, status: { state: "offline", pending: false } };
+  assert.deepEqual(library.filterGames([offline], "attention", now), [offline]);
 });
 
 test("換機時先列出尚未指定本機位置的共用目標，保留各組原順序", () => {
