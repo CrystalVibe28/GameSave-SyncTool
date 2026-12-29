@@ -60,3 +60,21 @@ test("選本機時，只存在伺服器的檔案列為移除", () => {
     save: { added: [file("local")], changed: [file("both")], removed: [file("remote")] },
   });
 });
+
+test("稍後決定只暫停這款遊戲，取消和明確選版都不觸發暫停", async () => {
+  const { askVersion } = await import("./dom.ts");
+  const body = new FakeElement("body");
+  globalThis.document = { body, createElement: (tag) => new FakeElement(tag) };
+  let pauses = 0;
+  for (const answer of ["", "remote", "defer"]) {
+    const result = askVersion("選版", [], [{ value: "remote", label: "套用", swaps: true }], async () => { pauses++; });
+    const dialog = body.children.at(-1);
+    const buttons = dialog.all("button");
+    assert.ok(buttons.find((b) => b.value === "remote").disabled);
+    assert.equal(buttons.find((b) => b.value === "defer").disabled, false);
+    dialog.returnValue = answer;
+    dialog.dispatchEvent(new Event("close"));
+    assert.equal(await result, answer === "remote" ? answer : "");
+    assert.equal(pauses, answer === "defer" ? 1 : 0);
+  }
+});

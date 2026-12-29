@@ -109,6 +109,7 @@ struct GameView {
     /// 目前是只還原到本機的內容；封存或離線時狀態不會顯示 `held`，因此另外提供。
     held: bool,
     fixed: bool,
+    deferred: bool,
     revision: u64,
 }
 
@@ -140,6 +141,7 @@ fn state(app: State<'_, App>) -> Reply<AppView> {
             backup_keep: row.backup_keep,
             held: row.held.is_some(),
             fixed: app.engine.fixed(&game.id).map_err(|e| e.to_string())?,
+            deferred: app.engine.deferred(&game.id).map_err(|e| e.to_string())?,
             revision: remote.revisions.get(&game.id).copied().unwrap_or_default(),
         });
     }
@@ -380,6 +382,11 @@ async fn preview_history(app: State<'_, App>, game_id: String) -> Reply<savehub_
 #[tauri::command]
 async fn choose_history(app: State<'_, App>, game_id: String, token: String, use_remote: bool) -> Reply<Status> {
     sync_blocking(&app, game_id.clone(), move |e| e.choose_history(&game_id, &token, use_remote)).await
+}
+
+#[tauri::command]
+async fn set_deferred(app: State<'_, App>, game_id: String, deferred: bool) -> Reply<()> {
+    blocking(&app, move |e| e.set_deferred(&game_id, deferred)).await
 }
 
 #[tauri::command]
@@ -839,6 +846,7 @@ fn main() {
             preview_history,
             choose_history,
             set_fixed,
+            set_deferred,
             preview_play,
             start_play,
             end_play,

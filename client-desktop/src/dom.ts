@@ -69,6 +69,19 @@ export function ask(
   ]);
 }
 
+/** 取消不改排程。「稍後決定」不能當作選取任何一方的回傳值。 */
+export async function askVersion(
+  title: string,
+  body: Child[],
+  actions: Parameters<typeof ask>[2],
+  defer: () => Promise<void>,
+) {
+  const answer = await ask(title, body, [...actions, { value: "defer", label: "保留兩份，稍後決定" }]);
+  if (answer !== "defer") return answer;
+  await defer();
+  return "";
+}
+
 /** 顯示含表單的對話框；`submit` 失敗時留在原畫面並顯示錯誤。 */
 export function edit(title: string, fields: Child[], label: string, submit: (data: FormData) => Promise<unknown>) {
   const error = h("p", { role: "alert", class: "error" });

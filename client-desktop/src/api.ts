@@ -54,6 +54,7 @@ export interface Game {
   /** 這台電腦目前是只還原到本機、還沒決定上傳的內容。 */
   held: boolean;
   fixed: boolean;
+  deferred: boolean;
   /** 歷史版本或同步目標收到變更提示時遞增。 */
   revision: number;
 }
@@ -207,6 +208,7 @@ export const api = {
     invoke<Preview & { latestId: string | null }>("preview_history", { gameId }),
   chooseHistory: (gameId: string, token: string, useRemote: boolean) =>
     invoke<Status>("choose_history", { gameId, token, useRemote }),
+  setDeferred: (gameId: string, deferred: boolean) => invoke<void>("set_deferred", { gameId, deferred }),
   setFixed: (gameId: string, fixed: boolean) => invoke<void>("set_fixed", { gameId, fixed }),
   previewPlay: (gameId: string) => invoke<{
     token: string; offline: boolean; differs: boolean; revision: number | null;

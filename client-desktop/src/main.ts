@@ -1,6 +1,6 @@
 import { listen } from "@tauri-apps/api/event";
 import { api, reverseDiffs, type AppState, type Backup, type Conflict, type DeletedGame, type Device, type Diffs, type Game, type HistoryStatus, type Kind, type Source, type Status, type Storage, type Summary, type Target } from "./api";
-import { ask, edit, h, size, time } from "./dom";
+import { ask, askVersion, edit, h, size, time } from "./dom";
 import { renderBackupLocation } from "./backups";
 import { createCatalogController } from "./catalog";
 import { renderUpdater } from "./updater";
@@ -112,6 +112,7 @@ function loginView() {
 function statusText(g: Game): string {
   if (g.status?.state === "recoveryRequired") return "換檔中斷，等待復原";
   if (showsArchived(g)) return "已封存";
+  if (g.deferred && g.status?.state !== "playing") return "稍後選版，已暫停同步";
   const s = g.status;
   switch (s?.state) {
     case undefined:
@@ -166,6 +167,14 @@ function statusPanel(g: Game, s: Status | null): (Node | string)[] {
       );
       if (answer === "recover") await api.recoverConfirmed(g.id);
     }));
+  }
+  if (g.deferred && !g.fixed && !showsArchived(g) && s?.state !== "playing" && s?.state !== "interrupted") {
+    const compare = s?.state === "historyChanged" ? () => compareHistory(g)
+      : g.openConflictCount || s?.state === "conflict" ? () => showConflicts(g)
+      : g.latest ? () => chooseSide(g) : null;
+    return line("已保留兩邊，等待選版", "這款遊戲已暫停同步。恢復後會依原基準重新比對，套用前仍須確認關閉遊戲。",
+      ...(compare ? [button("重新比對並選版", compare, { class: "primary" })] : []),
+      button("恢復同步", async () => { await api.setDeferred(g.id, false); await api.sync(g.id); }));
   }
   if (s?.state === "historyChanged") {
     return line("無法確認 NAS 版本歷史", "伺服器可能已還原備份或尚未支援版號。已停止自動寫入並保留原請求。",
@@ -423,7 +432,7 @@ async function exportVersion(g: Game, snapshot: Summary) {
 
 async function compareHistory(g: Game) {
   const plan = await api.previewHistory(g.id);
-  const answer = await ask("重新確認 NAS 與本機版本", [
+  const answer = await askVersion("重新確認 NAS 與本機版本", [
     h("p", {}, "保留本機並重新上傳會影響所有裝置。未確認的舊請求會另行保留。"),
     h("h3", {}, "上傳本機版對伺服器的影響"),
     diffView(reverseDiffs(plan.targets), removedRemotely),
@@ -432,8 +441,7 @@ async function compareHistory(g: Game) {
   ], [
     { value: "local", label: "保留本機並重新上傳" },
     ...(plan.latestId ? [{ value: "remote", label: "改用伺服器版", swaps: true }] : []),
-    { value: "pause", label: "暫時不同步" },
-  ]);
+  ], () => api.setDeferred(g.id, true));
   if (answer === "remote" || answer === "local") {
     const next = await api.chooseHistory(g.id, plan.token, answer === "remote");
     if (next.state === "confirmEmpty") await confirmEmpty(g, next.keys, next.token);
@@ -586,11 +594,13 @@ async function startFirstSync(g: Game) {
 }
 
 /** `staged` 表示伺服器新版已下載到暫存區，只差使用者確認套用。 */
-async function chooseSide(g: Game, keys: string[], staged = false) {
+async function chooseSide(g: Game, keys?: string[], staged = false) {
   if (!g.latest) return;
   const preview = await api.preview(g.id, { type: "snapshot", id: g.latest.id });
+  keys ??= Object.keys(preview.targets);
+  if (!keys.length) throw new Error("沒有可共同比對的存檔位置，請先檢查設定。");
   const targets = pickKeys(preview.targets, keys);
-  const answer = await ask(
+  const answer = await askVersion(
     staged ? "要套用伺服器的新版嗎？" : "要以哪一份存檔為準？",
     [
       slot(g.latest, g.latest.deviceName, true),
@@ -603,6 +613,7 @@ async function chooseSide(g: Game, keys: string[], staged = false) {
       { value: "local", label: "使用這台電腦的存檔" },
       { value: "remote", label: "使用伺服器的存檔", primary: staged, swaps: true },
     ],
+    () => api.setDeferred(g.id, true),
   );
   if (answer) await api.choose(g.id, keys, answer === "remote", g.latest.id, preview.token);
 }
@@ -657,7 +668,7 @@ async function showConflicts(g: Game, conflictId?: string) {
   const { local, latest } = conflict;
   const isLocalConflict = local.deviceId === state.deviceId || conflict.id === localConflictId;
   const localLabel = local.deviceId === state.deviceId ? "使用這台電腦的版本" : `使用 ${local.deviceName} 的版本`;
-  const answer = await ask(
+  const answer = await askVersion(
     "要繼續使用哪個版本？",
     [
       h(
@@ -686,6 +697,7 @@ async function showConflicts(g: Game, conflictId?: string) {
       { value: "local", label: localLabel },
       { value: "latest", label: "使用伺服器最新版", swaps: true },
     ],
+    () => api.setDeferred(g.id, true),
   );
   if (!answer) return;
   const status = await api.resolve(g.id, conflict.id, answer === "local", latest.id);
