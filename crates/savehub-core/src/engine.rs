@@ -496,6 +496,47 @@ impl Engine {
         Ok(self.store.game(game_id)?.awaiting_start && !self.store.paths(game_id)?.is_empty())
     }
 
+    /// 只記錄問題類別，錯誤原文和存檔路徑不交給系統通知。重啟後也只提醒一次。
+    pub fn reminder(&self, id: &str, status: &Status) -> Result<Option<&'static str>> {
+        self.next_reminder(id, status, Timestamp::now())
+    }
+
+    fn next_reminder(&self, id: &str, status: &Status, now: Timestamp) -> Result<Option<&'static str>> {
+        let kind = match status {
+            Status::RecoveryRequired | Status::Interrupted { .. } => "recovery",
+            Status::HistoryChanged => "history",
+            Status::Conflict { .. } => "conflict",
+            Status::ConfirmEmpty { .. } | Status::Choose { .. } => "choice",
+            Status::Staged { .. } => "staged",
+            Status::MissingBlobs { .. } => "missing",
+            Status::Error { .. } => "error",
+            Status::Offline { .. } => {
+                let first = format!("first-offline:{id}");
+                let since = self.store.setting(&format!("last-compared:{id}"))?.or(self.store.setting(&first)?);
+                let Some(since) = since else {
+                    self.store.set_setting(&first, &now.to_string())?;
+                    return Ok(None);
+                };
+                if now.as_second() - since.parse::<Timestamp>().map_err(|_| Error::Invalid("上次比對時間無效".into()))?.as_second() < 86_400 {
+                    return Ok(None);
+                }
+                "overdue"
+            }
+            Status::Syncing { .. } | Status::Playing { .. } | Status::Held => return Ok(None),
+            _ => "",
+        };
+        let key = format!("reminder:{id}");
+        let value = match status {
+            Status::Conflict { conflict_id } => format!("{kind}:{conflict_id}"),
+            _ => kind.to_owned(),
+        };
+        if self.store.setting(&key)?.unwrap_or_default() == value {
+            return Ok(None);
+        }
+        self.store.set_setting(&key, &value)?;
+        Ok((!kind.is_empty()).then_some(kind))
+    }
+
     pub fn clear_statuses(&self) {
         lock(&self.statuses).clear();
         // 帳號或登入狀態改變時，上一個身分對補傳結果的快取不可沿用
@@ -599,6 +640,9 @@ impl Engine {
         if matches!(status, Status::Synced | Status::Staged { .. } | Status::Choose { .. } | Status::ConfirmEmpty { .. }) {
             // 備份與暫停都不算成功比對。顯示時間的寫入失敗不改變已完成的同步結果。
             let _ = self.store.set_setting(&format!("last-compared:{game_id}"), &Timestamp::now().to_string());
+            if status == Status::Synced {
+                let _ = self.reminder(game_id, &status);
+            }
         }
         self.set_status(game_id, status.clone());
         Ok(status)
@@ -2330,6 +2374,28 @@ mod tests {
         assert!(engine.start_first_sync("game", "stale").is_err());
         assert!(engine.store.game("game").unwrap().awaiting_start, "失敗不可解除等待");
         assert_eq!(engine.status("game"), Some(Status::AwaitingStart));
+    }
+
+    #[test]
+    fn reminders_survive_restart_and_rearm_after_success() {
+        let dir = tempfile::tempdir().unwrap();
+        let engine = offline_engine(dir.path());
+        let now = Timestamp::now();
+        let offline = Status::Offline { pending: false };
+        engine.store.set_setting("last-compared:g", &now.to_string()).unwrap();
+        let after = |seconds| Timestamp::from_second(now.as_second() + seconds).unwrap();
+        assert!(engine.next_reminder("g", &offline, after(86399)).unwrap().is_none());
+        assert_eq!(engine.next_reminder("g", &offline, after(86401)).unwrap(), Some("overdue"));
+        drop(engine);
+        let engine = offline_engine(dir.path());
+        assert_eq!(engine.next_reminder("g", &offline, after(90000)).unwrap(), None);
+        assert_eq!(engine.next_reminder("g", &Status::Synced, after(90000)).unwrap(), None);
+        let conflict = Status::Conflict { conflict_id: "original".into() };
+        assert_eq!(engine.next_reminder("g", &conflict, now).unwrap(), Some("conflict"));
+        assert_eq!(engine.next_reminder("g", &conflict, now).unwrap(), None);
+        assert_eq!(engine.next_reminder("g", &Status::Synced, now).unwrap(), None);
+        assert_eq!(engine.next_reminder("g", &conflict, now).unwrap(), Some("conflict"));
+        assert_eq!(engine.next_reminder("other", &Status::RecoveryRequired, now).unwrap(), Some("recovery"));
     }
 
     #[test]

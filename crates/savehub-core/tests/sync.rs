@@ -2751,6 +2751,7 @@ fn library_activity_counts_manual_play_only_and_keeps_last_success_after_restart
     let (mut one, two) = pair_of(&user, &user);
     let time = |d: &Device, key: &str| d.engine.store.setting(&format!("{key}:{}", d.game)).unwrap();
     let compared = time(&one, "last-compared");
+    assert_eq!(one.engine.store.library_counts(&one.game).unwrap(), (1, 0));
     assert!(compared.is_some());
     let plan = one.engine.preview_play(&one.game).unwrap();
     assert_eq!(time(&one, "last-played"), None);
