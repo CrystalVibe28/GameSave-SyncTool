@@ -846,7 +846,8 @@ pub(crate) fn run_with_sink(
 
     let mut games: Vec<Game> = Vec::new();
     let mut online = false;
-    let mut next_poll = Instant::now();
+    // 設定可容納 u64 秒。超出平台時鐘範圍時沒有可表示的期限，仍可手動喚醒。
+    let mut next_poll = Some(Instant::now());
     let mut fingerprints: HashMap<String, GameFingerprint> = HashMap::new();
     let mut dirty: HashMap<String, Instant> = HashMap::new();
     let mut last: HashMap<String, LastSync> = HashMap::new();
@@ -861,16 +862,16 @@ pub(crate) fn run_with_sink(
         }
         let requests = control.take_requests();
         if requests.poll {
-            next_poll = Instant::now();
+            next_poll = Some(Instant::now());
         }
         // 先取走旗標再讀狀態，兩者之間的斷線才會留到下一輪處理
         if control.take_interval_changed() {
             let poll = effective_poll_interval(config.poll, online, control.ws_state().as_ref());
-            next_poll = next_poll.min(Instant::now() + poll);
+            next_poll = next_poll.into_iter().chain(Instant::now().checked_add(poll)).min();
         }
 
         // 1. 定期輪詢伺服器遊戲清單與版本標記
-        if Instant::now() >= next_poll {
+        if next_poll.is_some_and(|at| Instant::now() >= at) {
             let was_online = online;
             match ctx.engine.poll_games() {
                 Ok(remote_games) => {
@@ -906,8 +907,8 @@ pub(crate) fn run_with_sink(
                     }
                 }
             }
-            next_poll = Instant::now()
-                + effective_poll_interval(config.poll, online, control.ws_state().as_ref());
+            let poll = effective_poll_interval(config.poll, online, control.ws_state().as_ref());
+            next_poll = Instant::now().checked_add(poll);
         }
 
         // 2. 掃描本機已綁定目標的中繼資料指紋
@@ -1012,7 +1013,7 @@ pub(crate) fn run_with_sink(
                 Ok(Status::Archived { .. }) => {
                     alert_archived(&mut last_alerts, sink, game);
                     last.remove(&game.id);
-                    next_poll = Instant::now();
+                    next_poll = Some(Instant::now());
                 }
                 Ok(status) => {
                     if let Some(targets) = paths_by_game.get(&game.id) {
@@ -1059,7 +1060,7 @@ pub(crate) fn run_with_sink(
                         record_once_err(&mut once_err, err);
                     }
                     if !failed && matches!(status, Status::Synced) {
-                        next_poll = Instant::now();
+                        next_poll = Some(Instant::now());
                     }
                     let failures = if failed {
                         last.get(&game.id).map_or(0, |l| l.failures) + 1
@@ -1120,15 +1121,17 @@ pub(crate) fn run_with_sink(
         // 重新取得每款遊戲執行後的期限。已停用或只指定手動執行的項目不喚醒排程。
         let next_sync = scheduled.into_iter().filter_map(|id| {
             if let Some(at) = dirty.get(id) {
-                return Some(*at + config.debounce);
+                return at.checked_add(config.debounce);
             }
             let l = last.get(id)?;
             if l.quota_paused {
                 None
             } else if l.failures > 0 {
                 Some(l.at + retry_delay(l.failures))
+            } else if online {
+                l.at.checked_add(config.full_scan)
             } else {
-                online.then(|| l.at + config.full_scan)
+                None
             }
         }).min();
         let scan = if realtime { IDLE_SCAN } else { config.interval };
@@ -1137,10 +1140,9 @@ pub(crate) fn run_with_sink(
 }
 
 /// 即時監看失效時仍須遵守輪詢、靜止等待、失敗重試與完整掃描的期限。
-fn idle_wait(now: Instant, next_poll: Instant, next_sync: Option<Instant>, scan: Duration) -> Duration {
-    next_sync
-        .map_or(next_poll, |end| end.min(next_poll))
-        .saturating_duration_since(now)
+fn idle_wait(now: Instant, next_poll: Option<Instant>, next_sync: Option<Instant>, scan: Duration) -> Duration {
+    next_sync.into_iter().chain(next_poll).min()
+        .map_or(scan, |end| end.saturating_duration_since(now))
         .max(Duration::from_secs(1))
         .min(scan)
 }
@@ -1391,14 +1393,14 @@ mod tests {
     fn idle_wait_follows_nearest_deadline_within_bounds() {
         let now = Instant::now();
         let after = |s| now + Duration::from_secs(s);
-        assert_eq!(idle_wait(now, after(60), None, IDLE_SCAN), IDLE_SCAN);
-        assert_eq!(idle_wait(now, after(60), Some(after(10)), IDLE_SCAN), Duration::from_secs(10));
-        assert_eq!(idle_wait(now, after(5), Some(after(10)), IDLE_SCAN), Duration::from_secs(5));
+        assert_eq!(idle_wait(now, Some(after(60)), None, IDLE_SCAN), IDLE_SCAN);
+        assert_eq!(idle_wait(now, Some(after(60)), Some(after(10)), IDLE_SCAN), Duration::from_secs(10));
+        assert_eq!(idle_wait(now, Some(after(5)), Some(after(10)), IDLE_SCAN), Duration::from_secs(5));
         let slow = Duration::from_secs(3600);
-        assert_eq!(idle_wait(now, after(5), None, slow), Duration::from_secs(5));
-        assert_eq!(idle_wait(now, after(600), Some(now + retry_delay(1)), slow), retry_delay(1));
+        assert_eq!(idle_wait(now, Some(after(5)), None, slow), Duration::from_secs(5));
+        assert_eq!(idle_wait(now, Some(after(600)), Some(now + retry_delay(1)), slow), retry_delay(1));
         // 已到期時仍至少等待一秒，避免空轉
-        assert_eq!(idle_wait(now, now, Some(now), IDLE_SCAN), Duration::from_secs(1));
+        assert_eq!(idle_wait(now, Some(now), Some(now), IDLE_SCAN), Duration::from_secs(1));
     }
 
     #[test]
@@ -1945,6 +1947,40 @@ mod tests {
         }
         assert!(store.backups("g2").unwrap().is_empty());
         assert_eq!(fs::read(&slot).unwrap(), b"v2");
+    }
+
+    #[test]
+    fn large_watch_intervals_still_allow_manual_wakeup() {
+        struct Sink<'a>(&'a WatchControl, &'a Path, usize);
+        impl WatchEventSink for Sink<'_> {
+            fn emit(&mut self, event: &WatchEvent) {
+                match event {
+                    WatchEvent::SyncResult { .. } => {
+                        self.2 += 1;
+                        if self.2 == 1 {
+                            fs::write(self.1.join("slot.sav"), "changed").unwrap();
+                            self.0.local_changed();
+                        } else {
+                            self.0.request_stop();
+                        }
+                    }
+                    WatchEvent::LocalChangeDetected { .. } => self.0.request_sync(vec!["g1".into()]),
+                    _ => {}
+                }
+            }
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let save = dir.path().join("save");
+        fs::create_dir(&save).unwrap();
+        let ctx = unreachable_context(dir.path(), &save);
+        for poll in [60, u64::MAX] {
+            fs::write(save.join("slot.sav"), "v1").unwrap();
+            let control = WatchControl::default();
+            let mut sink = Sink(&control, &save, 0);
+            let config = WatchConfig::from_cli(vec![], 1, u64::MAX, poll, false, true);
+            run_with_sink(&ctx, config, &mut sink, &control, None).unwrap();
+            assert_eq!(sink.2, 2);
+        }
     }
 
     /// 背景限速只由背景同步讀取，因此以無效的設定值辨別每種觸發方式走哪條路徑。
