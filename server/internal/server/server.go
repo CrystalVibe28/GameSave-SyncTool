@@ -107,6 +107,8 @@ func (s *Server) routes() []route {
 		{"POST /api/v1/games/{gameId}/restore", false, s.restoreGame},
 		{"POST /api/v1/games/{gameId}/archive", false, s.archiveGame},
 		{"POST /api/v1/games/{gameId}/unarchive", false, s.unarchiveGame},
+		{"GET /api/v1/games/{gameId}/play-session", false, s.getPlaySession},
+		{"PUT /api/v1/games/{gameId}/play-session", false, s.updatePlaySession},
 		{"POST /api/v1/games/{gameId}/sync-targets", false, s.createTarget},
 		{"GET /api/v1/games/{gameId}/sync-targets", false, s.listTargets},
 		{"PUT /api/v1/sync-targets/{targetId}", false, s.updateTarget},
