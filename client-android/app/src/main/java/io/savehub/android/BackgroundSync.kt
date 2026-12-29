@@ -98,6 +98,18 @@ data class BackgroundState(
   val lastRun: Instant? = null, val retrying: Boolean = false, val attention: String = "", val enabledAt: Long = 0
 )
 
+// 同一輪退避只重試暫時失敗的遊戲。未重新比對的遊戲保留既有提醒。
+internal class BackgroundBatch(private val retryIds: Set<String>?, previous: Map<String, String>) {
+  val issues = previous.toMutableMap()
+  val failed = retryIds.orEmpty().toMutableSet()
+  fun shouldRun(id: String) = retryIds == null || id in retryIds
+  fun succeeded(id: String) {
+    failed.remove(id)
+    issues.remove(id)
+  }
+  fun transient(id: String) { failed.add(id) }
+}
+
 /** 使用者明確開啟的背景同步設定與排程。沒有保存帳號範圍就代表關閉。 */
 class BackgroundSync internal constructor(
   private val context: Context,
@@ -123,6 +135,8 @@ class BackgroundSync internal constructor(
     const val CHARGING = "charging"
     const val ENABLED_AT = "enabledAt"
     const val LAST_RUN = "lastRun"
+    const val FAILED = "failedGames"
+    const val ISSUES = "gameIssues"
     const val RETRYING = "retrying"
     const val ATTENTION = "attention"
     const val PERIOD_HOURS = 6L
@@ -147,7 +161,7 @@ class BackgroundSync internal constructor(
     val editor = prefs.edit()
     if (switched) {
       editor.putLong(ENABLED_AT, System.currentTimeMillis())
-      editor.remove(LAST_RUN).remove(RETRYING).remove(ATTENTION)
+      editor.remove(LAST_RUN).remove(RETRYING).remove(ATTENTION).remove(FAILED).remove(ISSUES)
       onClearAttention()
     }
     editor.putString(SCOPE, account.scope).putBoolean(UNMETERED, unmetered).putBoolean(CHARGING, charging).apply()
@@ -189,14 +203,25 @@ class BackgroundSync internal constructor(
     }
   }
 
+  internal fun batch(expectedScope: String, retry: Boolean): BackgroundBatch = synchronized(lock) {
+    if (prefs.getString(SCOPE, null) != expectedScope) return BackgroundBatch(null, emptyMap())
+    val issues = JSONObject(prefs.getString(ISSUES, null) ?: "{}")
+    val failed = if (retry) prefs.getStringSet(FAILED, null)?.toSet() else null
+    BackgroundBatch(failed, issues.keys().asSequence().associateWith { issues.getString(it) })
+  }
+
   // 相同的待處理事項只提醒一次，畫面上仍會持續顯示。若已登出或換帳號則不寫回狀態與通知。
-  fun finish(expectedScope: String, attention: List<String>, retrying: Boolean): Boolean = synchronized(lock) {
+  internal fun finish(
+    expectedScope: String, attention: List<String>, retrying: Boolean, batch: BackgroundBatch? = null
+  ): Boolean = synchronized(lock) {
     if (prefs.getString(SCOPE, null) != expectedScope) return false
     val previous = prefs.getString(ATTENTION, null).orEmpty().lines().toSet()
     val items = attention.distinct()
     val fresh = items.filterNot { it in previous }
     val text = items.joinToString("\n")
     prefs.edit().putLong(LAST_RUN, System.currentTimeMillis()).putBoolean(RETRYING, retrying)
+      .putStringSet(FAILED, batch?.failed?.takeIf { retrying && it.isNotEmpty() })
+      .putString(ISSUES, batch?.let { JSONObject(it.issues).toString() })
       .putString(ATTENTION, text).apply()
     if (attention.isEmpty()) onClearAttention() else if (fresh.isNotEmpty()) onAttention(fresh)
     true
@@ -248,15 +273,17 @@ class BackgroundSyncWorker(context: Context, params: WorkerParameters) : Corouti
   private fun syncOnce(transfer: Transfer): Result {
     transfer.check()
     val attention = mutableListOf<String>()
+    val activeScope = checkNotNull(scope)
+    val batch = settings.batch(activeScope, runAttemptCount > 0)
     var retry = false
     try {
       val account = api.restore()
-      val activeScope = checkNotNull(scope)
       if (account?.scope != activeScope) {
         settings.disableFor(activeScope)
         return Result.success()
       }
-      retry = syncAll(checkNotNull(account), transfer, attention)
+      syncAll(checkNotNull(account), transfer, batch, attention)
+      retry = batch.failed.isNotEmpty()
     } catch (e: TransferCancelled) {
       throw e
     } catch (e: Exception) {
@@ -267,37 +294,62 @@ class BackgroundSyncWorker(context: Context, params: WorkerParameters) : Corouti
       if (isTransient(e)) retry = true else attention += attentionText(e)
     }
     transfer.check()
-    scope?.let { settings.finish(it, attention, retry) }
+    settings.finish(activeScope, attention + batch.issues.values, retry, batch)
     return if (retry && runAttemptCount < MAX_ATTEMPTS) Result.retry() else Result.success()
   }
 
-  // 回傳是否有暫時失敗、值得重試的遊戲。
-  private fun syncAll(account: Account, transfer: Transfer, attention: MutableList<String>): Boolean {
+  private fun syncAll(
+    account: Account, transfer: Transfer, batch: BackgroundBatch, attention: MutableList<String>
+  ) {
     val library = Library(applicationContext, account, api)
-    var retry = false
     try {
       val root = Uri.parse(library.root ?: throw NeedsUser(Attention.ACCESS))
       val documents = Documents(applicationContext.contentResolver, root)
       if (library.dao.pending() != null) throw NeedsUser(Attention.RECOVERY)
       if (documents.accessState() == RootAccess.REVOKED) throw NeedsUser(Attention.ACCESS)
       library.refreshGames()
-      for (game in library.dao.games()) {
+      val games = library.dao.games()
+      val ids = games.map { it.id }.toSet()
+      batch.issues.keys.retainAll(ids)
+      batch.failed.retainAll(ids)
+      for (game in games) {
         transfer.check()
+        val id = game.id
+        if (!batch.shouldRun(id)) continue
         if (library.dao.pending() != null) throw NeedsUser(Attention.RECOVERY)
-        if (library.dao.targets(game.id).none { it.hint != null }) continue
         try {
-          syncGame(library, documents, game.id)
+          if (library.dao.targets(id).any { it.hint != null }) syncGame(library, documents, id)
+          batch.succeeded(id)
         } catch (e: TransferCancelled) {
           throw e
         } catch (e: Exception) {
           if (e is ApiError && e.status == 401) throw e
-          if (isTransient(e)) retry = true else attention += "${game.name}：${attentionText(e)}"
+          if (isTransient(e)) {
+            batch.transient(id)
+            if (runAttemptCount >= MAX_ATTEMPTS) batch.issues[id] = "${game.name}：多次同步失敗，請檢查連線"
+          } else {
+            batch.failed.remove(id)
+            batch.issues[id] = "${game.name}：${attentionText(e)}"
+          }
         }
       }
     } finally {
-      library.close()
+      try {
+        // 即使伺服器離線，仍依本機上次成功比對的紀錄提醒。
+        val state = settings.state()
+        val now = System.currentTimeMillis()
+        val bound = library.dao.bindings().filter { it.root == library.root }.map { it.targetId }.toSet()
+        for (game in library.dao.games()) {
+          if (game.isArchived || library.dao.targets(game.id).none { it.id in bound }) continue
+          val last = library.settings.getLong("last-compared:${game.id}", 0)
+          if (GameActivity(bound = 1, compared = last).overdue(state, now)) {
+            attention += "${game.name}：超過 24 小時未成功比對"
+          }
+        }
+      } finally {
+        library.close()
+      }
     }
-    return retry
   }
 
   private fun requireActive(gameId: String) {

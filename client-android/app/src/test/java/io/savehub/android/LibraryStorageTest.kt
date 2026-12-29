@@ -475,6 +475,26 @@ class LibraryStorageTest {
   }
 
   @Test
+  fun retriesSurviveWorkerRestartButNotAccountChanges() {
+    fun worker() = BackgroundSync(app, { _, _ -> }, {}, {}, {})
+    val schedule = worker()
+    schedule.enable(account, unmetered = false, charging = false)
+    val batch = schedule.batch(account.scope, false)
+    batch.transient("a")
+    batch.issues["b"] = "B：衝突"
+    schedule.finish(account.scope, batch.issues.values.toList(), true, batch)
+    val retry = worker().batch(account.scope, true)
+    assertTrue(retry.shouldRun("a"))
+    assertFalse(retry.shouldRun("b"))
+    assertEquals("B：衝突", retry.issues["b"])
+    assertTrue(worker().batch(account.scope, false).shouldRun("b"))
+    val other = account.copy(userId = "someone")
+    schedule.enable(other, false, false)
+    assertTrue(worker().batch(other.scope, true).issues.isEmpty())
+    schedule.disable()
+  }
+
+  @Test
   fun backgroundNoticesIgnoreReorderingAndOnlyRepeatAfterRecovery() {
     val notices = mutableListOf<List<String>>()
     val schedule = BackgroundSync(app, { _, _ -> }, {}, { notices += it }, {})
