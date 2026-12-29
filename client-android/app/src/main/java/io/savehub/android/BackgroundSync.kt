@@ -27,6 +27,7 @@ import java.util.concurrent.TimeUnit
 
 // 背景同步一律不代替使用者決定的情況。
 enum class Attention(val text: String) {
+  PROTECTED("遊玩或固定本機版本中，已暫停同步"),
   RECOVERY("上次還原中斷，請先復原"),
   ACCESS("無法存取遊戲庫，請重新授權原本的資料夾"),
   PENDING("先前的上傳結果待確認"),
@@ -297,6 +298,7 @@ class BackgroundSyncWorker(context: Context, params: WorkerParameters) : Corouti
   }
 
   private fun syncGame(library: Library, documents: Documents, gameId: String) {
+    if (library.playing(gameId) != null || library.fixed(gameId)) throw NeedsUser(Attention.PROTECTED)
     // 必須先於任何會寫入伺服器的步驟；比對會重送待確認的上傳，因此待確認時也要在這裡停下。
     requireActive(gameId)
     val game = library.refreshGame(gameId)

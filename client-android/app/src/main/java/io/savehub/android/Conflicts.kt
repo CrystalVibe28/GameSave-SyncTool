@@ -60,6 +60,7 @@ class Conflicts(private val library: Library, private val api: Api) {
   }
 
   fun resolve(conflict: Conflict, choice: Resolution): String {
+    library.requireWritable(conflict.gameId)
     // 衝突發生時的 remoteSnapshotId 可能已過期，只能採用畫面上看到的 latestSnapshot.id。
     val body = JSONObject().put("resolution", choice.wire).put("expectedLatestSnapshotId", conflict.latest.id)
     val result = api.json("POST", "/conflicts/${conflict.id}/resolve", body)

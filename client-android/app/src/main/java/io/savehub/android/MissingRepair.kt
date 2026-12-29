@@ -17,6 +17,7 @@ class MissingRepair(private val library: Library, private val api: Api, private 
   private val dao = library.dao
 
   fun repair(game: Game): String {
+    library.requireWritable(game.id)
     check(dao.pending() == null) { "請先復原上次中斷的操作" }
     val freshGame = library.refreshConfig(game.id).game
     // 按 hash 補傳不屬於任何遊戲，伺服器無法代為拒絕，只能由這裡停止。

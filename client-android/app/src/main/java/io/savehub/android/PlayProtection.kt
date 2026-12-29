@@ -1,0 +1,134 @@
+package io.savehub.android
+
+import org.json.JSONObject
+import java.io.IOException
+import java.time.Instant
+import java.util.UUID
+
+data class PlayPreview(
+  val scan: Scan,
+  val base: String?,
+  val revision: Long?,
+  val occupantId: String?,
+  val device: String?,
+  val offline: Boolean,
+  val differs: Boolean
+)
+
+internal fun Library.playing(id: String) = settings.getString("play:$id", null)?.let(::JSONObject)
+internal fun Library.fixed(id: String) = settings.getBoolean("fixed:$id", false)
+
+internal fun Library.requireStopped(id: String) {
+  check(playing(id) == null) { "遊玩保護中，請先關閉遊戲並結束遊玩" }
+}
+
+internal fun Library.requireWritable(id: String) {
+  requireStopped(id)
+  check(!fixed(id)) { "使用本機固定版本中，請先解除固定並重新比對" }
+}
+
+// 遊玩階段與帳號、裝置隔離。系統停止 app 或暫停續期時，本機保護仍保留。
+internal class PlayProtection(private val library: Library, private val api: Api, private val documents: Documents) {
+  private val dao = library.dao
+  private val upload = Upload(library, api, documents)
+
+  fun preview(game: Game): PlayPreview {
+    val id = game.id
+    library.requireStopped(id)
+    check(dao.pending() == null) { "請先處理中斷復原" }
+    val state = dao.upload(id)
+    check(state?.pendingCreateDigest == null && state?.pendingSnapshot == null && state?.pendingPublishSource == null) {
+      "上次同步結果尚未確認，請先重新比對"
+    }
+    check(!game.isArchived && game.conflicts == 0) { "請先解除封存或處理衝突" }
+    val local = upload.scan(game)
+    return try {
+      val review = upload.review(local, settleConfig = false)
+      check(review.scan.game.conflicts == 0) { "請先處理版本衝突" }
+      val lease = try {
+        api.json("GET", "/games/$id/play-session")
+      } catch (e: ApiError) {
+        if (e.status != 404 || e.code != "not_found") throw e
+        null
+      }
+      val other = lease?.optJSONObject("session")
+      PlayPreview(review.scan, state?.base, lease?.getLong("revision"), other?.getString("sessionId"),
+        other?.getString("deviceName"), false, review.changed > 0 || review.removed.isNotEmpty())
+    } catch (_: IOException) {
+      PlayPreview(local, state?.base, null, null, null, true, true)
+    }
+  }
+
+  private fun persist(id: String, value: JSONObject?) {
+    check(library.settings.edit().putString("play:$id", value?.toString()).commit()) { "無法保存遊玩狀態" }
+  }
+
+  fun start(plan: PlayPreview, takeOver: Boolean): Boolean {
+    val game = plan.scan.game
+    val id = game.id
+    check(plan.occupantId == null || takeOver) { "請先確認接管其他裝置的遊玩階段" }
+    val fresh = preview(game)
+    check(fresh == plan) { "本機、遠端或遊玩裝置已變更，請重新比對" }
+    val session = JSONObject().put("sessionId", UUID.randomUUID().toString())
+      .put("baseId", plan.base ?: JSONObject.NULL).put("startedAt", Instant.now().toString())
+      .put("sourceId", if (plan.differs) JSONObject.NULL else game.latestId ?: JSONObject.NULL)
+    persist(id, session)
+    if (plan.revision == null) return false
+    val body = JSONObject().put("action", "start").put("sessionId", session.getString("sessionId"))
+      .put("expectedRevision", plan.revision).put("expectedLatestSnapshotId", game.latestId ?: JSONObject.NULL)
+    plan.occupantId?.let { body.put("expectedSessionId", it) }
+    try {
+      val result = api.json("PUT", "/games/$id/play-session", body)
+      if (result.optJSONObject("session")?.optString("sessionId") != session.getString("sessionId")) return false
+      persist(id, session.put("revision", result.getLong("revision")))
+      return true
+    } catch (e: ApiError) {
+      if (e.status in 400..499 && e.status !in listOf(408, 429)) {
+        persist(id, null)
+        throw e
+      }
+    } catch (_: IOException) {
+      // 伺服器可能已受理，本機保護不可解除。
+    }
+    return false
+  }
+
+  private fun update(id: String, session: JSONObject, action: String) {
+    if (session.isNull("revision")) return
+    val body = JSONObject().put("action", action).put("sessionId", session.getString("sessionId"))
+      .put("expectedRevision", session.getLong("revision"))
+    try {
+      api.json("PUT", "/games/$id/play-session", body)
+      if (session.has("unconfirmed")) persist(id, session.apply { remove("unconfirmed") })
+    } catch (e: Exception) {
+      if (e is ApiError && e.code == "play_session_changed") session.remove("revision")
+      persist(id, session.put("unconfirmed", true))
+    }
+  }
+
+  fun renew(game: Game) {
+    val session = library.playing(game.id)
+    if (session != null) update(game.id, session, "renew")
+    if (session != null || library.fixed(game.id)) backup(game)
+  }
+
+  private fun backup(game: Game) {
+    check(dao.pending() == null) { "請先處理中斷復原" }
+    val targets = awaitStableSave(upload.scan(game).targets, api.transfer.value) { upload.scan(game).targets }
+    if (targets.all { it.entries.isEmpty() }) return
+    val scan = Scan(game, targets)
+    Backups(library, documents, game.id).saveProgress(scan) {
+      check(upload.scan(game) == scan) { "備份期間存檔已變更，請稍後重試" }
+    }
+  }
+
+  fun end(game: Game) {
+    val id = game.id
+    val session = checkNotNull(library.playing(id)) { "尚未開始遊玩" }
+    val base = if (session.isNull("baseId")) null else session.getString("baseId")
+    check(dao.upload(id)?.base == base) { "遊玩基準已變更，已保留本機存檔" }
+    backup(game)
+    update(id, session, "end")
+    persist(id, null)
+  }
+}

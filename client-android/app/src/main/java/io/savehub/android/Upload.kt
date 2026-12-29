@@ -149,6 +149,7 @@ open class Upload(private val library: Library, private val api: Api, private va
   fun submit(review: Review, settleConfig: Boolean = true) {
     check(!review.downloadOnly) { "請先下載遠端存檔" }
     val expected = review.scan
+    library.requireWritable(expected.game.id)
     val (game, unlinked) = verify(expected)
     check(game.latestId == expected.game.latestId && unlinked == review.unlinked) {
       "遠端版本或連結狀態已變更，請重新比對"

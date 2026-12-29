@@ -210,7 +210,7 @@ class Library(context: Context, val account: Account, private val api: Api) {
   private val db = Room.databaseBuilder(context, LibraryDatabase::class.java, "library-$scope.db")
     .addMigrations(*ALL_LIBRARY_MIGRATIONS).build()
   private val storage = File(context.noBackupFilesDir, scope)
-  private val settings = context.getSharedPreferences("library-$scope", Context.MODE_PRIVATE)
+  internal val settings = context.getSharedPreferences("library-$scope", Context.MODE_PRIVATE)
   val dao = db.dao()
   private val historyCache = HistoryCache(db, account)
   val root: String? get() = settings.getString("root", null)
@@ -285,6 +285,7 @@ class Library(context: Context, val account: Account, private val api: Api) {
   // 封存期間不重送也不報錯，讓詳細頁、下載與還原照常；待確認的結果留到解封後。
   // 請求可能以舊設定建立，而快取的遊戲已是新設定，因此重送成功只更新基準，不確認設定版本。
   fun reconcilePendingUpload(gameId: String) {
+    if (playing(gameId) != null || fixed(gameId)) return
     if (dao.games().any { it.id == gameId && it.isArchived }) return
     val state = dao.upload(gameId) ?: return
     try {
@@ -412,6 +413,7 @@ class Library(context: Context, val account: Account, private val api: Api) {
   // 回應遺失後再次發布同一版本時沿用原本的 expectedLatest：已生效就取得原結果，未生效且最新版已變則拒絕，
   // 不會覆寫其他裝置的新進度。回傳的版本不一定仍是最新版。發布不改變本機存檔與同步基準。
   fun publish(game: Game, source: Version): String {
+    requireWritable(game.id)
     val state = dao.upload(game.id) ?: UploadState(game.id)
     val expected = state.pendingPublishExpected?.takeIf { state.pendingPublishSource == source.id }
       ?: checkNotNull(game.latestId) { "尚無可取代的最新版" }
@@ -437,6 +439,7 @@ class Library(context: Context, val account: Account, private val api: Api) {
   }
 
   fun setRoot(uri: String) {
+    if (uri != root) dao.games().forEach { requireStopped(it.id) }
     check(settings.edit().putString("root", uri).commit()) { "無法保存遊戲庫位置" }
   }
 
@@ -538,6 +541,7 @@ class Library(context: Context, val account: Account, private val api: Api) {
   }
 
   fun bind(target: Target, binding: Binding) {
+    requireStopped(target.gameId)
     val path = binding.relativePath
     val bindings = dao.bindings()
     for (other in bindings) {
@@ -560,6 +564,7 @@ class Library(context: Context, val account: Account, private val api: Api) {
   }
 
   fun unbind(target: Target) {
+    requireStopped(target.gameId)
     api.json("DELETE", "/sync-targets/${target.id}/binding")
     db.runInTransaction {
       dao.unbind(target.id)

@@ -57,6 +57,10 @@ data class Screen(
   val pendingConfirmGameIds: Set<String> = emptySet(),
   val resumableUploadGameIds: Set<String> = emptySet(),
   val sessionExpired: Boolean = false,
+  val playing: Boolean = false,
+  val localProtectionOnly: Boolean = false,
+  val fixed: Boolean = false,
+  val playPreview: PlayPreview? = null,
   val backupLimit: Int = DEFAULT_BACKUP_LIMIT
 )
 
@@ -89,6 +93,25 @@ class SaveHubModel(application: Application) : AndroidViewModel(application) {
     viewModelScope.coroutineContext.job.invokeOnCompletion {
       snapshotExporter.cleanupAll()
       library?.close()
+    }
+    viewModelScope.launch(Dispatchers.IO) {
+      while (true) {
+        delay(300_000L)
+        operations.withLock {
+          val lib = library ?: return@withLock
+          if (lib.dao.pending() != null) return@withLock
+          for (game in lib.dao.games()) {
+            if (lib.playing(game.id) == null && !lib.fixed(game.id)) continue
+            try {
+              PlayProtection(lib, api, documents()).renew(game)
+            } catch (e: CancellationException) {
+              throw e
+            } catch (_: Exception) {
+              failures[game.id] = "play_backup"
+            }
+          }
+        }
+      }
     }
     action("開啟遊戲庫") {
       snapshotExporter.cleanupAll()
@@ -293,9 +316,11 @@ class SaveHubModel(application: Application) : AndroidViewModel(application) {
   private fun cached(id: String? = null): Screen {
     val games = current.dao.games()
     val selected = games.find { it.id == id }
+    val session = id?.let { current.playing(it) }
     return Screen(
       account = current.account, root = current.root, rootAccess = rootAccess(current.root),
-      games = games, game = selected,
+      games = games, game = selected, playing = session != null, fixed = id?.let(current::fixed) == true,
+      localProtectionOnly = session != null && (session.isNull("revision") || session.optBoolean("unconfirmed")),
       targets = selected?.let { current.dao.targets(it.id) }.orEmpty(),
       bindings = current.dao.bindings(), backupLimit = current.backupLimit
     )
@@ -459,6 +484,39 @@ class SaveHubModel(application: Application) : AndroidViewModel(application) {
 
   fun cancelBrowser() {
     if (screen.busy == null) screen = screen.copy(folder = null, message = null)
+  }
+
+  fun previewPlay() = action("確認本機與其他裝置的遊玩狀態") { state ->
+    val plan = PlayProtection(current, api, documents()).preview(checkNotNull(state.game))
+    cached(plan.scan.game.id).copy(playPreview = plan)
+  }
+
+  fun cancelPlay() { screen = screen.copy(playPreview = null) }
+
+  fun startPlay(plan: PlayPreview) = action("開始遊玩") {
+    val leased = PlayProtection(current, api, documents()).start(plan, plan.occupantId != null)
+    cached(plan.scan.game.id).copy(message = if (leased) "遊玩保護已啟用" else "已保護本機，但目前無法確認伺服器占用")
+  }
+
+  fun endPlay() = action("備份本機進度並重新比對") { state ->
+    val game = checkNotNull(state.game)
+    PlayProtection(current, api, documents()).end(game)
+    if (current.fixed(game.id)) return@action cached(game.id).copy(message = "已結束遊玩，仍固定使用本機版本")
+    try {
+      val review = uploader().review(uploader().scan(game))
+      cached(game.id).copy(scan = review.scan, review = review)
+    } catch (_: IOException) {
+      cached(game.id).copy(message = "已保存本機進度。目前離線，請在連線後比對。")
+    } catch (e: Exception) {
+      cached(game.id).copy(message = "已結束遊玩。" + explain(e))
+    }
+  }
+
+  fun fixLocal(fixed: Boolean) = action("更新本機版本保護") {
+    val game = checkNotNull(it.game)
+    current.requireStopped(game.id)
+    check(current.settings.edit().putBoolean("fixed:${game.id}", fixed).commit())
+    cached(game.id).copy(message = if (fixed) "已固定本機進度並暫停同步" else "請重新掃描並比對後，再選擇同步方向")
   }
 
   private fun uploader() = Upload(current, api, documents())

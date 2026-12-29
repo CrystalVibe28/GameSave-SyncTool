@@ -121,8 +121,41 @@ class Backups(private val library: Library, private val documents: Documents, pr
     return backup
   }
 
+  fun saveProgress(scan: Scan, verify: () -> Unit) {
+    val fingerprint = scan.targets.flatMap { part ->
+      part.entries.map { listOf(part.target.id, it.path, it.hash, it.size.toString()).joinToString("\u0000") }
+    }.sorted().joinToString("\n").sha256()
+    val key = "progress:$gameId"
+    val previous = library.settings.getString(key, null)
+    if (previous != null && previous.startsWith("$fingerprint:")) {
+      val last = dao.backups(gameId).find { it.id == previous.substringAfter(':') }
+      if (last != null && runCatching {
+          manifest(last)
+          scan.targets.all { part -> part.entries.all { e ->
+            Blob(e.hash, e.size).matches(File(File(copies, last.id), e.hash))
+          } }
+        }.getOrDefault(false)) return
+    }
+    val dir = File(copies, UUID.randomUUID().toString())
+    val bytes = scan.targets.flatMap { it.entries }.distinctBy { it.hash }.sumOf { it.size }
+    check((copies.isDirectory || copies.mkdirs()) && bytes >= 0 && copies.usableSpace > bytes) {
+      "本機空間不足，請先匯出或整理備份"
+    }
+    val version = Version(dir.name, "遊玩備份", Instant.now().toString(), null, 0)
+    val plan = RestorePlan(scan, Source.BACKUP, version, scan.targets, emptyList(), false)
+    val backup = try {
+      save(plan, dir) {}.also { verify() }
+    } catch (e: Exception) {
+      dir.deleteRecursively()
+      throw e
+    }
+    dao.saveBackup(backup)
+    library.settings.edit().putString(key, "$fingerprint:${backup.id}").apply()
+  }
+
   // checkCancel 只在備份期間呼叫。verify 通過後開始換檔，不再中斷。
   fun apply(plan: RestorePlan, latest: String?, checkCancel: () -> Unit = {}, verify: () -> Unit) {
+    library.requireWritable(gameId)
     if (plan.changes.isEmpty()) {
       verify()
       library.finishRestore(gameId, latest, null)

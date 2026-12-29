@@ -224,6 +224,37 @@ class UploadFlowTest {
       JSONObject(it.readText()).getJSONArray(group).objects()
     }
 
+  private fun protection() = app.getSharedPreferences("library-${account.scope}", Context.MODE_PRIVATE)
+
+  @Test
+  fun activePlayPreventsManualAndBackgroundUploadEvenAfterRestart() {
+    target("save")
+    local = mapOf("save" to files("a" to "mine"))
+    server.publish("s1", "save" to files("a" to "old"))
+    withLibrary { it.start("s1", 1) }
+    val session = JSONObject().put("sessionId", "local").put("baseId", "s1").put("startedAt", TIME)
+    protection().edit().putString("play:g", session.toString()).commit()
+    withLibrary { library ->
+      for (manual in listOf(false, true)) {
+        assertThrows(IllegalStateException::class.java) { library.send(library.compare(manual), manual) }
+        assertEquals("s1", library.dao.upload("g")?.base)
+        assertTrue(server.creates.isEmpty())
+      }
+    }
+  }
+
+  @Test
+  fun fixedLocalGameDoesNotPublishAfterNewProgress() = withLibrary { library ->
+    target("save")
+    local = mapOf("save" to files("a" to "new"))
+    server.publish("s1", "save" to files("a" to "old"))
+    library.start("s1", 1)
+    protection().edit().putBoolean("fixed:g", true).commit()
+    assertThrows(IllegalStateException::class.java) { library.send(library.compare(false), false) }
+    assertTrue(server.creates.isEmpty())
+    assertEquals("s1", library.dao.upload("g")?.base)
+  }
+
   @Test
   fun rehashesAfterQuietPeriodBeforeCreatingVersion() = withLibrary { library ->
     target("save")

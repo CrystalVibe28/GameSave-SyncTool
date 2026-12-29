@@ -388,12 +388,54 @@ private fun GameDetail(model: SaveHubModel, state: Screen, game: Game, pickRoot:
   var editingTarget by remember { mutableStateOf<Target?>(null) }
   var archiving by remember(game.id) { mutableStateOf(false) }
   // 封存期間只停用會改動伺服器的操作。下載、還原與指定位置照常。
-  val writable = !game.isArchived
+  val writable = !game.isArchived && !state.playing && !state.fixed
+  var ending by remember(game.id) { mutableStateOf(false) }
+  state.playPreview?.let { preview ->
+    AlertDialog(
+      onDismissRequest = model::cancelPlay,
+      title = { Text("從本機進度開始遊玩？") },
+      text = {
+        Column(verticalArrangement = spacing) {
+          Text(when {
+            preview.offline -> "目前離線，無法確認其他裝置的進度。"
+            preview.differs -> "本機與伺服器的存檔不同。若要改用遠端進度，請先取消並同步。"
+            else -> "兩邊的存檔相同。"
+          })
+          if (preview.revision == null) Text("目前只能保護本機，其他裝置仍可同時遊玩。")
+          preview.device?.let { Text("「$it」正在遊玩。接管只解除占用，兩台的進度可能分岔。") }
+          Text("開始後會暫停同步。請在遊戲中存檔並完全關閉遊戲後，手動結束遊玩。")
+        }
+      },
+      confirmButton = {
+        Button(onClick = { model.startPlay(preview) }, enabled = state.busy == null) {
+          Text(if (preview.occupantId == null) "開始遊玩" else "確認接管並開始遊玩")
+        }
+      },
+      dismissButton = { TextButton(onClick = model::cancelPlay) { Text("取消") } }
+    )
+  }
+  if (ending) AlertDialog(
+    onDismissRequest = { ending = false },
+    title = { Text("已完全關閉遊戲？") },
+    text = { Text("請確認 Winlator 等模擬器中的遊戲已關閉，接著會備份並重新比對。") },
+    confirmButton = { Button(onClick = { ending = false; model.endPlay() }) { Text("已關閉，結束遊玩") } },
+    dismissButton = { TextButton(onClick = { ending = false }) { Text("繼續保護") } }
+  )
   LazyColumn(contentPadding = insets, verticalArrangement = spacing) {
     item {
       Panel {
-        Heading("手動同步")
+        Heading(if (state.playing) "遊玩保護中" else if (state.fixed) "已固定本機版本" else "手動同步")
         Latest(game)
+        if (state.playing) {
+          Hint(if (state.localProtectionOnly) "目前僅保護本機，無法確認其他裝置的占用狀態。"
+            else "已暫停上傳與換檔。請在遊戲完全關閉後結束遊玩。")
+          Button(onClick = { ending = true }) { Text("結束遊玩並比對") }
+        } else if (!game.isArchived && state.targets.any { it.hint != null }) {
+          Button(onClick = model::previewPlay) { Text("開始遊玩") }
+          OutlinedButton(onClick = { model.fixLocal(!state.fixed) }) {
+            Text(if (state.fixed) "解除固定並重新比對" else "固定本機版本，暫停同步")
+          }
+        }
         game.archivedAt?.let {
           Text("已封存 · ${localTime(it)}", color = MaterialTheme.colorScheme.primary, fontWeight = FontWeight.Bold)
           Hint("所有裝置都已停止同步，伺服器不會清理歷史版本。仍可手動下載、還原到本機，或查看與匯出歷史版本。")
