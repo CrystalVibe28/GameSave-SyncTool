@@ -201,6 +201,18 @@ export interface Backup {
   pinned: boolean;
 }
 
+// 清單由新到舊。只有存檔核心才能在清理時驗證另一份副本是否真的可還原。
+export function retentionCandidates(backups: Backup[], keep: number): Backup[] {
+  return backups.filter(backup => !backup.pinned).slice(keep);
+}
+
+export function checkRetentionPreview(backups: Backup[], keep: number, shown: Backup[]) {
+  const current = retentionCandidates(backups, keep);
+  if (current.length !== shown.length || current.some((row, index) => row.id !== shown[index].id)) {
+    throw new Error("本機備份已變更，請重新確認保留清單。");
+  }
+}
+
 export interface Retention {
   maxSnapshots: number;
   keepDailyDays: number;

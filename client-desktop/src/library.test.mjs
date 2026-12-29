@@ -48,3 +48,12 @@ test("選版摘要僅計入選定位置，拒絕兩次預覽之間變動的本�
   assert.throws(() => library.localSummary(snapshot, "changed", ["save"]), /重新比對/);
   assert.throws(() => library.localSummary(snapshot, "shown", ["gone"]), /重新比對/);
 });
+
+test("調低份數預覽不計釘選，確認前名單改變就停止", () => {
+  const backups = [{ id: "a" }, { id: "b", pinned: true }, { id: "c" }, { id: "d" }];
+  const shown = library.retentionCandidates(backups, 1);
+  assert.deepEqual(shown, [backups[2], backups[3]]);
+  assert.deepEqual(library.retentionCandidates(backups, 3), []);
+  assert.throws(() => library.checkRetentionPreview([...backups, { id: "e" }], 1, shown), /重新/);
+  assert.doesNotThrow(() => library.checkRetentionPreview(backups, 1, shown));
+});

@@ -1,5 +1,5 @@
 import { listen } from "@tauri-apps/api/event";
-import { api, filterGames, setupTargets, localSummary, overdue, type LibraryFilter, reverseDiffs, type AppState, type Backup, type Conflict, type DeletedGame, type Device, type Diffs, type Game, type HistoryStatus, type Kind, type Source, type Status, type Storage, type Summary, type Target } from "./api";
+import { api, filterGames, setupTargets, localSummary, retentionCandidates, checkRetentionPreview, overdue, type LibraryFilter, reverseDiffs, type AppState, type Backup, type Conflict, type DeletedGame, type Device, type Diffs, type Game, type HistoryStatus, type Kind, type Source, type Status, type Storage, type Summary, type Target } from "./api";
 import { ask, askVersion, edit, h, size, time } from "./dom";
 import { renderBackupLocation } from "./backups";
 import { createCatalogController } from "./catalog";
@@ -989,8 +989,28 @@ async function renderHistory(g: Game) {
   return [h("h2", {}, "版本歷史"), tabs, desc, note, exportBox, content, more];
 }
 
+const reasons = { download: "下載新版前", restore: "還原前", play: "遊玩進度" };
+
+async function confirmRetention(g: Game, keep: number) {
+  const shown = retentionCandidates(await api.backups(g.id), keep);
+  if (!shown.length) return true;
+  const pins = shown.map(() => h("input", { type: "checkbox" }));
+  const answer = await ask(`將「${g.name}」的本機備份調低為 ${keep} 份？`, [
+    h("p", {}, "以下備份會超出保留份數。勾選要釘選的備份，釘選不占份數。"),
+    h("ul", { class: "slots" }, ...shown.map((backup, i) =>
+      h("li", {}, h("label", { class: "check" }, pins[i], `釘選 ${time(backup.createdAt)} · ${reasons[backup.reason]}`)))),
+    h("p", { class: "hint" }, "現在不會刪除備份。後續清理時，無法證明另有完整副本或仍需復原的備份都會保留。"),
+  ], [{ value: "save", label: "套用釘選並調低份數" }]);
+  if (answer !== "save") return false;
+  checkRetentionPreview(await api.backups(g.id), keep, shown);
+  for (const [index, backup] of shown.entries()) {
+    if (pins[index].checked) await api.pin({ type: "backup", id: backup.id }, true);
+  }
+  detailShown = "";
+  return true;
+}
+
 function renderBackups(g: Game, backups: Backup[]) {
-  const reasons = { download: "下載新版前", restore: "還原前", play: "遊玩進度" };
   backupBox.replaceChildren(
     h("h2", {}, "這台電腦的備份"),
     backups.length
@@ -1032,6 +1052,7 @@ async function renderOptions(g: Game) {
     h("label", {}, label, h("input", { type: "number", name, value, min, max, required: true }));
   const nameDone = h("span", { role: "status" });
   let currentName = g.name;
+  let currentKeep = g.backupKeep;
   const nameInput = h("input", { name: "name", value: g.name, maxlength: 128, required: true, disabled: archived });
   const nameForm = h(
     "form",
@@ -1081,7 +1102,10 @@ async function renderOptions(g: Game) {
     done.textContent = "";
     alertBox.textContent = "";
     try {
-      await api.setOptions(g.id, data.has("auto"), Number(data.get("backups")));
+      const keep = Number(data.get("backups"));
+      if (keep < currentKeep && !(await confirmRetention(g, keep))) return;
+      await api.setOptions(g.id, data.has("auto"), keep);
+      currentKeep = keep;
       if (retention) {
         await api.setRetention(g.id, { maxSnapshots: Number(data.get("max")), keepDailyDays: Number(data.get("days")) });
         detailRevision++;
