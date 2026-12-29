@@ -145,7 +145,7 @@ export interface Conflict {
 export interface Backup {
   id: string;
   createdAt: string;
-  reason: "download" | "restore";
+  reason: "download" | "restore" | "play";
   pinned: boolean;
 }
 

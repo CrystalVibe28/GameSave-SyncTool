@@ -1,6 +1,7 @@
 import { listen } from "@tauri-apps/api/event";
 import { api, reverseDiffs, type AppState, type Backup, type Conflict, type DeletedGame, type Device, type Diffs, type Game, type HistoryStatus, type Kind, type Source, type Status, type Storage, type Summary, type Target } from "./api";
 import { ask, edit, h, size, time } from "./dom";
+import { renderBackupLocation } from "./backups";
 import { createCatalogController } from "./catalog";
 import { renderUpdater } from "./updater";
 
@@ -24,6 +25,7 @@ const deviceBox = h("section");
 const storageBox = h("section");
 const deletedBox = h("section");
 const appBox = h("section");
+const backupLocationBox = h("section");
 const updaterBox = h("section");
 const alertBox = h("p", { role: "alert", class: "error" });
 /** 匯出可能很久，期間版本清單會重建，因此結果另外保留。 */
@@ -958,7 +960,7 @@ async function renderHistory(g: Game) {
 }
 
 function renderBackups(g: Game, backups: Backup[]) {
-  const reasons = { download: "下載新版前", restore: "還原前" };
+  const reasons = { download: "下載新版前", restore: "還原前", play: "遊玩進度" };
   backupBox.replaceChildren(
     h("h2", {}, "這台電腦的備份"),
     backups.length
@@ -1037,6 +1039,7 @@ async function renderOptions(g: Game) {
     { class: "options" },
     h("label", { class: "check" }, h("input", { type: "checkbox", name: "auto", checked: g.autoSync }), "自動同步這款遊戲"),
     number("這台電腦保留的備份份數", "backups", g.backupKeep, 1, 100),
+    h("p", { class: "hint" }, "超過份數時刪除較舊的備份。已釘選，或還不能確認伺服器或其他備份有相同內容的，會一直保留。"),
     retention && number("伺服器保留的版本數", "max", retention.maxSnapshots, 1, 1000),
     retention && number("另外保留最近幾天的每日版本", "days", retention.keepDailyDays, 0, 365),
     retention && h("p", { class: "hint" }, "調低保留版數後，超出的舊版本會立即移入「寬限期版本」，預設 7 天內可釘選救回。"),
@@ -1232,6 +1235,7 @@ async function renderSettings() {
   };
   await Promise.all([
     load(appBox, "這台電腦與帳號", api.autostart, renderApp),
+    renderBackupLocation(backupLocationBox, button),
     renderUpdater(updaterBox, (message) => {
       alertBox.textContent = message;
     }),
@@ -1367,7 +1371,7 @@ function render() {
     detailShown = "";
     if (!deviceBox.isConnected) {
       alertBox.textContent = "";
-      const boxes = [appBox, updaterBox, deviceBox, storageBox, deletedBox];
+      const boxes = [appBox, backupLocationBox, updaterBox, deviceBox, storageBox, deletedBox];
       for (const box of boxes) box.replaceChildren();
       main.replaceChildren(h("h1", {}, "SaveHub 設定"), alertBox, ...boxes);
       void renderSettings();

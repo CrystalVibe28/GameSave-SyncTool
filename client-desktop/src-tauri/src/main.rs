@@ -1,6 +1,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod auto_sync;
+mod backups;
 mod catalog_ui;
 mod diagnostics;
 mod secrets;
@@ -710,6 +711,7 @@ fn setup(app: &mut tauri::App) -> Result<(), Box<dyn StdError>> {
         let _ = handle.emit("changed", ());
     };
     let engine = Arc::new(Engine::new(store, api, Box::new(notify_ui.clone())));
+    backups::init(app.handle(), engine.clone())?;
     let remote = Arc::new(Mutex::new(Remote::default()));
     let (wake, messages) = channel();
     app.manage(App {
@@ -865,6 +867,10 @@ fn main() {
             restore_file,
             conflicts,
             resolve,
+            backups::backup_location,
+            backups::set_backup_location,
+            backups::collect_backups,
+            backups::clear_old_backups,
             catalog_ui::catalog_sync,
             catalog_ui::catalog_search,
             catalog_ui::catalog_detect,
