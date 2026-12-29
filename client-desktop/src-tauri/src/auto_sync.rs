@@ -278,12 +278,15 @@ fn run_due(
         && now >= l.next_retry
         && engine.progress_backup_failed(id).unwrap_or(false)
     {
-        match engine.retry_progress_backup(id) {
+        let result = engine.retry_progress_backup(id);
+        let writing = matches!(result, Err(Error::LocalChanged));
+        match result {
             Ok(true) => l.failures = 0,
             Ok(false) => {} // 取得鎖時保護狀態已改變，不改成執行同步
+            Err(_) if writing => {} // 沿用短等待，但不標成 dirty，以免啟動一般同步
             Err(_) => l.failures += 1,
         }
-        l.next_retry = now.max(Instant::now()) + retry_delay(l.failures, false);
+        l.next_retry = now.max(Instant::now()) + retry_delay(l.failures, writing);
     }
     None
 }
@@ -911,6 +914,29 @@ mod tests {
         assert_eq!(last["g"].next_retry, deadline, "離線時不重試一般傳輸");
         drop(engine);
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn writing_during_offline_retry_keeps_the_warning_and_short_delay() {
+        let (engine, dir, save) = offline_backup_fixture();
+        let game = game("g", false, false);
+        let mut dirty = HashMap::new();
+        let mut last = HashMap::new();
+        let failed = engine.sync_background("g");
+        record_outcome(&mut last, &mut dirty, "g", marker(&game), &classify(&failed), Instant::now());
+        std::fs::create_dir(&save).unwrap();
+        let slot = save.join("slot");
+        std::fs::write(&slot, "v1").unwrap();
+        let engine = engine.with_wait(move |_| std::fs::write(&slot, "v2").unwrap());
+        let due = last["g"].next_retry;
+        assert!(run_due(&engine, &game, &mut dirty, &mut last, false, due).is_none());
+        assert!(engine.progress_backup_failed("g").unwrap());
+        assert!(engine.store.backups("g").unwrap().is_empty());
+        drop(engine);
+        std::fs::remove_dir_all(dir).unwrap();
+        assert!(dirty.is_empty(), "備份重試不應排入一般同步");
+        assert_eq!(last["g"].failures, 1, "寫入中不升級退避");
+        assert_eq!(last["g"].next_retry, due + DEBOUNCE);
     }
 
     #[test]
