@@ -474,6 +474,9 @@ pub fn relocate(store: &Store, game_id: &str, backup_id: &str) -> Result<()> {
 
 /// 使用者明確確認後，刪除搬移時保留的舊副本。備份目前使用的副本驗證失敗時拒絕。
 pub fn clear_leftover(store: &Store, dir: &Path) -> Result<()> {
+    if store.has_journal()? {
+        return invalid("請先完成中斷的存檔復原，再清除舊備份");
+    }
     let left = store.backup_leftovers()?.into_iter().find(|(d, _)| d == dir);
     let Some((_, id)) = left else {
         return invalid(format!("{} 不是搬移後留下的舊備份", dir.display()));
@@ -481,9 +484,6 @@ pub fn clear_leftover(store: &Store, dir: &Path) -> Result<()> {
     for game_id in store.backup_games()? {
         // 記錄已淘汰的備份不在這裡；淘汰前就已證明另有副本
         if let Some(backup) = store.backups(&game_id)?.into_iter().find(|b| b.id == id) {
-            if store.game(&game_id)?.journal.is_some() {
-                return invalid("這款遊戲有中斷的存檔更新還沒處理，舊備份會先保留");
-            }
             if folders(&backup.targets).contains(dir) {
                 return invalid(format!("{} 是目前使用的備份", dir.display()));
             }
@@ -810,6 +810,23 @@ mod tests {
         assert!(!old_dir.exists());
         assert!(c.store.backup_leftovers().unwrap().is_empty());
         assert_eq!(text(&moved), "1");
+    }
+
+    #[test]
+    fn clearing_old_backups_waits_for_all_recoveries() {
+        let c = case();
+        let old = c.backup();
+        let dir = old.targets[0].dir.parent().unwrap();
+        c.use_root("backups");
+        relocate(&c.store, "g", &old.id).unwrap();
+        let journal = Journal { targets: vec![], backup_id: "in-progress".into(), paused: None };
+        c.store.game("other").unwrap();
+        c.store.set_journal("other", Some(&journal)).unwrap();
+        assert!(clear_leftover(&c.store, dir).is_err());
+        assert!(dir.exists());
+        c.store.set_journal("other", None).unwrap();
+        clear_leftover(&c.store, dir).unwrap();
+        assert!(!dir.exists());
     }
 
     #[test]

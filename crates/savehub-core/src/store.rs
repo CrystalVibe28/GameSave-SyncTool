@@ -279,6 +279,10 @@ impl Store {
         self.set_game(id, "publishing", value)
     }
 
+    pub(crate) fn has_journal(&self) -> Result<bool> {
+        Ok(self.db().query_row("SELECT EXISTS(SELECT 1 FROM games WHERE journal IS NOT NULL)", [], |row| row.get(0))?)
+    }
+
     /// 回復完成後更新 journal；只有需要使用者處理時才留下。
     pub fn set_journal(&self, id: &str, journal: Option<&Journal>) -> Result<()> {
         let mut db = self.db();
