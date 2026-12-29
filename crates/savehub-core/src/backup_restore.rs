@@ -141,6 +141,59 @@ fn ensure_apply_space(changes: &[Change], backup_root: Option<&Path>) -> Result<
     }))
 }
 
+// 續傳快取在遊戲磁碟，不能假設同名路徑由本程式獨占。
+fn check_staging_file(path: &Path) -> Result<()> {
+    let file = read_guard(path)?;
+    let meta = file.metadata().map_err(Error::io(path))?;
+    #[cfg(unix)]
+    let unique = std::os::unix::fs::MetadataExt::nlink(&meta) == 1;
+    #[cfg(windows)]
+    let unique = {
+        use std::os::windows::io::AsRawHandle;
+        use windows_sys::Win32::Storage::FileSystem::{BY_HANDLE_FILE_INFORMATION, GetFileInformationByHandle};
+        let mut info = std::mem::MaybeUninit::<BY_HANDLE_FILE_INFORMATION>::uninit();
+        // SAFETY: file 在呼叫期間保持開啟，API 成功才讀取資訊。
+        unsafe {
+            GetFileInformationByHandle(file.as_raw_handle(), info.as_mut_ptr()) != 0
+                && info.assume_init().nNumberOfLinks == 1
+        }
+    };
+    #[cfg(not(any(unix, windows)))]
+    let unique = false;
+    if !meta.is_file() || !unique {
+        return Err(Error::Invalid("暫存檔可能與其他檔案共用內容，已停止寫入".into()));
+    }
+    Ok(())
+}
+
+fn stage_file(
+    work: &Path, cache: &Path, entry: &FileEntry, fetch: impl FnOnce(&Path) -> Result<()>,
+) -> Result<()> {
+    refuse_symlinks(cache.parent().unwrap(), cache)?;
+    let temp = tempfile::NamedTempFile::new_in(work).map_err(Error::io(work))?.into_temp_path();
+    if cache.try_exists().map_err(Error::io(cache))? {
+        check_staging_file(cache)?;
+        fs::rename(cache, &temp).map_err(Error::io(cache))?;
+        check_staging_file(&temp)?;
+    }
+    // 所有寫入使用本次操作的隨機檔名。中斷時保留可續傳的進度。
+    let result = fetch(&temp);
+    if temp.try_exists().map_err(Error::io(&temp))? {
+        if result.is_ok() {
+            check_staging_file(&temp)?;
+            if hash_file(&temp)? != entry.hash || fs::metadata(&temp).map_err(Error::io(&temp))?.len() != entry.size {
+                return Err(Error::Invalid(format!("「{}」的內容與清單不符，已中止", entry.path)));
+            }
+            let file = File::options().write(true).open(&temp).map_err(Error::io(&temp))?;
+            set_modified(&file, entry.modified_at).and_then(|()| file.sync_all()).map_err(Error::io(&temp))?;
+        }
+        temp.persist_noclobber(cache).map_err(|e| Error::io(cache)(e.error))?;
+    } else if result.is_ok() {
+        return Err(Error::LocalChanged);
+    }
+    result
+}
+
 /// 把所有要寫入的檔案準備到同一磁碟的暫存區，不改動存檔。
 /// `fetch` 可保留未完成的檔案供下次續傳；完成後一律重新驗證 hash。
 pub fn stage(
@@ -165,35 +218,30 @@ pub fn stage_into(
         let d = diff(&change.local, &change.remote);
         let mut old: HashMap<_, _> = change.local.iter().map(|e| (fold(&e.path), e.clone())).collect();
         let dir = staging_dir(&change.target);
+        let mut workspace = None;
         let mut staged: HashMap<String, PathBuf> = HashMap::new();
         let mut write = Vec::new();
         for entry in d.added.into_iter().chain(d.changed) {
             refuse_symlinks(&change.target.path, &change.target.resolve(&entry.path))?;
             refuse_symlinks(&change.target.app_dir(), &dir)?;
             fs::create_dir_all(&dir).map_err(Error::io(&dir))?;
+            let work = match &workspace {
+                Some(existing) => existing,
+                None => workspace.insert(tempfile::tempdir_in(&dir).map_err(Error::io(&dir))?),
+            };
             let path = match staged.get(&entry.hash) {
                 None => {
                     let path = dir.join(&entry.hash);
-                    refuse_symlinks(&dir, &path)?;
-                    fetch(&change.target, &entry, &path)?;
-                    if hash_file(&path)? != entry.hash {
-                        fs::remove_file(&path).map_err(Error::io(&path))?;
-                        return Err(Error::Invalid(format!("「{}」的內容與 hash 不符，已中止", entry.path)));
-                    }
+                    stage_file(work.path(), &path, &entry, |to| fetch(&change.target, &entry, to))?;
                     staged.insert(entry.hash.clone(), path.clone());
                     path
                 }
                 Some(first) => {
                     let path = dir.join(format!("{}-{}", entry.hash, write.len()));
-                    refuse_symlinks(&dir, &path)?;
-                    copy_verified(first, &path, &entry)?;
+                    stage_file(work.path(), &path, &entry, |to| copy_verified(first, to, &entry))?;
                     path
                 }
             };
-            let file = File::options().write(true).open(&path).map_err(Error::io(&path))?;
-            set_modified(&file, entry.modified_at)
-                .and_then(|()| file.sync_all())
-                .map_err(Error::io(&path))?;
             write.push((entry.clone(), old.remove(&fold(&entry.path)), path));
         }
         out.push(Staged {
@@ -389,6 +437,7 @@ fn swap_inner(staged: &[Staged], mut record: impl FnMut(usize, usize) -> Result<
         for (entry, old, from) in &s.write {
             let path = s.target.resolve(&entry.path);
             refuse_symlinks(&s.target.app_dir(), from)?;
+            check_staging_file(from)?;
             let _source = verified(from, entry, false)?;
             refuse_symlinks(&s.target.path, &path)?;
             let old = old.as_ref().filter(|o| o.path == entry.path);
@@ -485,7 +534,8 @@ pub fn recover(journal: &Journal) -> Result<()> {
                 refuse_symlinks(root, &work)?;
                 fs::create_dir_all(&work).map_err(Error::io(&work))?;
                 ensure(&work, old.size)?;
-                let mut temp = tempfile::NamedTempFile::new_in(&work).map_err(Error::io(&work))?;
+                let operation = tempfile::tempdir_in(&work).map_err(Error::io(&work))?;
+                let mut temp = tempfile::NamedTempFile::new_in(operation.path()).map_err(Error::io(&work))?;
                 copy_to(&backup_file(&target.backup, &old.path), temp.as_file_mut(), &work, old)?;
                 refuse_symlinks(&target.root, &file.path)?;
                 if let Some(parent) = file.path.parent() {
@@ -788,6 +838,20 @@ mod tests {
         fs::write(&s[0].write[0].2, "4444").unwrap();
         assert!(swap(&s).is_err());
         assert!(same(&now(&c), &c.change.local));
+    }
+
+    #[test]
+    fn staging_never_truncates_an_unowned_hardlink_to_a_save() {
+        let c = case(&[("slot", "1111")], &[("slot", "2222")]);
+        let dir = staging_dir(&c.change.target);
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join(&c.change.remote[0].hash);
+        fs::hard_link(c.change.target.path.join("slot"), &path).unwrap();
+        let _ = stage(std::slice::from_ref(&c.change), &mut |_, e, to| {
+            copy_verified(&c.source.join(&e.path), to, e)
+        });
+        assert!(same(&now(&c), &c.change.local));
+        assert_eq!(fs::read(path).unwrap(), b"1111");
     }
 
     #[test]
