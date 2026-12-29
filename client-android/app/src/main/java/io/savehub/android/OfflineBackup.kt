@@ -115,12 +115,54 @@ class OfflineBackups(
 
   internal fun directory(gameId: String, id: String) = File(File(library.gameDirectory(gameId), "backups"), id)
 
-  internal fun read(row: Backup, gameName: String = ""): OfflineBackup {
+  private fun checkedManifest(row: Backup, gameName: String): JSONObject {
     val file = File(directory(row.gameId, row.id), MANIFEST)
     val text = if (file.isFile) file.readText() else ""
     if (text.sha256() != row.digest) throw DamagedBackup("「$gameName」的本機備份清單已損毀")
     val data = JSONObject(text)
     check(data.getString("id") == row.id && data.getString("gameId") == row.gameId) { "本機備份清單與紀錄不符" }
+    return data
+  }
+
+  // 核對只讀取清單和本機備份，不重送上傳、不變動同步基準，也不用於清理。
+  fun compareLatest(gameId: String, api: Api): Map<String, Boolean?> {
+    library.requireStopped(gameId)
+    val latest = api.json("GET", "/games/$gameId/latest")
+    val remote = comparisonFiles(gameId, latest)
+    val bytes = remote.values.fold(0L) { sum, files ->
+      files.values.fold(sum) { total, blob -> Math.addExact(total, blob.size) }
+    }
+    require(bytes == latest.getLong("totalBytes")) { "伺服器最新版清單的容量不符" }
+    return dao.backups(gameId).associate { row ->
+      val match = try {
+        val data = checkedManifest(row, "")
+        val local = comparisonFiles(gameId, data)
+        val ids = data.getJSONObject("targetIds")
+        check(local.keys.all { ids.getString(it).isNotBlank() } && row.files == data.getInt("fileCount"))
+        val dir = directory(gameId, row.id)
+        val intact = local.values.flatMap { it.values }.toSet().all { it.matches(File(dir, it.hash)) }
+        if (intact) local == remote else null
+      } catch (_: Exception) {
+        // 一份損毀不應掩蓋其他備份的結果。
+        null
+      }
+      row.id to match
+    }
+  }
+
+  private fun comparisonFiles(gameId: String, data: JSONObject): Map<String, Map<String, Blob>> {
+    val groups = data.manifestFor(gameId)
+    require(data.getString("id").isNotBlank() && data.isNull("purgeAt") &&
+      groups.isNotEmpty() && groups.size == data.getJSONArray("targetKeys").length()) { "版本清單不完整" }
+    return groups.mapValues { (key, entries) ->
+      require(TARGET_KEY.matches(key)) { "同步目標代號無效" }
+      require(entries.none { it.getString("path").substringBefore('/').equals(".savehub", true) }) { "含有保留路徑" }
+      manifestFiles(key, entries.none { it.getString("path") == "." }, entries)
+    }
+  }
+
+  internal fun read(row: Backup, gameName: String = ""): OfflineBackup {
+    val data = checkedManifest(row, gameName)
     val ids = data.getJSONObject("targetIds")
     val keys = data.getJSONArray("targetKeys")
     return OfflineBackup(

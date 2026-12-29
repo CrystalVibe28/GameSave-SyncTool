@@ -379,6 +379,49 @@ class LibraryStorageTest {
   }
 
   @Test
+  fun comparingBackupsUsesOneLatestReadAndLeavesUploadsAndBackupsAlone() {
+    val calls = mutableListOf<String>()
+    val latest = JSONObject("""
+      {"id":"v1","gameId":"g1","status":"completed","fileCount":1,"totalBytes":1,
+       "targetKeys":["config","save"],"manifest":{"entries":[
+         {"targetKey":"save","path":"a","size":1,"hash":"${"1".sha256()}","modifiedAt":"2026-02-20T00:00:00Z"}
+       ]}}
+    """)
+    val server = object : Api(SessionStore(app)) {
+      override fun json(method: String, path: String, body: JSONObject?): JSONObject {
+        calls += "$method $path"
+        return latest
+      }
+    }
+    withLibrary(server) { library ->
+      library.saveGames(listOf(game))
+      library.setDeferred("g1", true)
+      val old = UploadState("g1", base = "v0", pendingSnapshot = "v2")
+      library.dao.saveUpload(old)
+      val backups = OfflineBackups(library)
+      val same = seedBackup(library, mapOf("a" to "1"))
+      val different = seedBackup(library, mapOf("a" to "2"))
+      val broken = seedBackup(library, mapOf("a" to "1"))
+      File(backups.directory("g1", broken.id), "1".sha256()).writeText("x")
+      val before = library.dao.backups("g1")
+      val result = backups.compareLatest("g1", server)
+      assertEquals(mapOf(same.id to true, different.id to false, broken.id to null), result)
+      assertEquals(listOf("GET /games/g1/latest"), calls)
+      latest.getJSONArray("targetKeys").remove(0)
+      assertEquals(false, backups.compareLatest("g1", server)[same.id])
+      latest.put("totalBytes", 0)
+      assertThrows(IllegalArgumentException::class.java) { backups.compareLatest("g1", server) }
+      assertEquals(old, library.dao.upload("g1"))
+      assertEquals(before, library.dao.backups("g1"))
+      assertTrue(library.deferred("g1"))
+      assertNull(library.historyWarning("g1"))
+      library.settings.edit().putString("play:g1", "{}").commit()
+      assertThrows(IllegalStateException::class.java) { backups.compareLatest("g1", server) }
+      assertEquals(List(3) { "GET /games/g1/latest" }, calls)
+    }
+  }
+
+  @Test
   fun completedUploadIsConfirmedOnlyAfterUnarchiving() {
     val server = ArchivedServer { JSONObject("""{"id":"v2","status":"completed"}""") }
     val kept = UploadState("g1", base = "v1", linkingIds = "t1", pendingSnapshot = "v2")

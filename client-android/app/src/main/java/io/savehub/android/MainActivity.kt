@@ -1124,6 +1124,10 @@ private fun Versions(model: SaveHubModel, list: VersionList, game: Game) {
           else -> "寬限期內的淘汰或衝突落選版本，釘選即可救回至「已完成」分頁。"
         }
         Hint(subtitle)
+        if (local && list.versions.isNotEmpty() && !model.screen.playing) {
+          OutlinedButton(onClick = model::compareBackups) { Text("核對伺服器最新版") }
+          Hint("只核對當下的最新版清單。相符不代表伺服器檔案可還原，核對結果不會用來清理備份。")
+        }
         list.cachedAt?.let {
           Text(
             "目前顯示離線快取，讀取時間 ${localTime(Instant.ofEpochMilli(it).toString())}，可能不是最新狀態。連線後按「重新整理」才能還原、匯出、編輯備註、釘選或發布。",
@@ -1158,7 +1162,11 @@ private fun Versions(model: SaveHubModel, list: VersionList, game: Game) {
           Text("已釘選（不自動清理）", color = MaterialTheme.colorScheme.primary)
         }
         Heading("${version.device} · ${version.count} 個檔案")
-        if (local) Hint("本機備份可能含未上傳的進度，請比對後再還原。")
+        if (local) Hint(when (list.backupComparison?.get(version.id)) {
+          true -> "與最新版相符"
+          false -> "與最新版不同，可能含未上傳進度"
+          null -> if (list.backupComparison == null) "尚未核對" else "無法核對"
+        })
         version.savedAt?.let { Hint("存檔時間　${localTime(it)}") }
         Hint("${if (local) "備份" else "上傳"}時間　${localTime(version.time)}")
         version.purgeAt?.let { Hint("預計清理　${localTime(it)}") }

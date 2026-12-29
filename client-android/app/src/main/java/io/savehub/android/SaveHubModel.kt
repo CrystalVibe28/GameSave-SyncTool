@@ -26,7 +26,8 @@ data class VersionList(
   val filter: HistoryFilter = HistoryFilter.COMPLETED,
   // 有值代表無法連線而顯示快取，內容是該時間讀到的，只供瀏覽。
   val cachedAt: Long? = null,
-  val backupRows: List<Backup> = emptyList()
+  val backupRows: List<Backup> = emptyList(),
+  val backupComparison: Map<String, Boolean?>? = null
 )
 
 data class NoteEdit(val version: Version, val draft: String = version.note)
@@ -658,6 +659,18 @@ class SaveHubModel(application: Application) : AndroidViewModel(application) {
 
   private fun localBackups(gameId: String) = current.dao.backups(gameId).map {
     Version(it.id, "本機備份", Instant.ofEpochMilli(it.created).toString(), null, it.files, pinned = it.pinned)
+  }
+
+  fun compareBackups() {
+    val list = screen.versions ?: return
+    if (screen.busy != null || list.source != Source.BACKUP) return
+    // 先清除前一次結果，失聯或清單不完整時不沿用舊的「相符」標記。
+    screen = screen.copy(versions = list.copy(backupComparison = emptyMap()))
+    action("核對伺服器最新版") { state ->
+      val id = checkNotNull(state.game).id
+      val results = OfflineBackups(current).compareLatest(id, api)
+      state.copy(versions = list.copy(backupComparison = results))
+    }
   }
 
   fun pinBackup(backup: Version, pinned: Boolean) = action(if (pinned) "釘選備份" else "取消釘選") { state ->

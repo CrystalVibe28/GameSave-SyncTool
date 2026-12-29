@@ -52,14 +52,19 @@ data class RestorePlan(
   val historyWarning: String? = null
 )
 
-internal fun remoteFiles(target: Target, items: List<JSONObject>): Map<String, Blob> {
+internal fun remoteFiles(target: Target, items: List<JSONObject>) =
+  manifestFiles(target.key, target.directory, items, TargetRules(target))
+
+// 還原時套用目前的規則。核對備份時須保留完整清單，包括後來才排除的檔案。
+internal fun manifestFiles(
+  key: String, isDirectory: Boolean, items: List<JSONObject>, rules: TargetRules? = null
+): Map<String, Blob> {
   val files = mutableMapOf<String, Blob>()
-  val rules = TargetRules(target)
   val names = mutableMapOf<String, Pair<String, Boolean>>()
   for (item in items) {
     val path = item.getString("path")
-    if (!target.directory) {
-      require(path == "." && items.size == 1) { "單檔目標「${target.key}」的清單無效" }
+    if (!isDirectory) {
+      require(path == "." && items.size == 1) { "單檔目標「$key」的清單無效" }
     } else {
       require(path.codePointCount(0, path.length) in 1..1024) { "無效的存檔路徑" }
       val parts = path.split('/')
@@ -73,7 +78,7 @@ internal fun remoteFiles(target: Target, items: List<JSONObject>): Map<String, B
         require(previous == null || (directory && previous.first == prefix && previous.second)) {
           "版本內有重複、僅大小寫不同或類型衝突的路徑「$prefix」"
         }
-        if (!rules.allows(prefix, directory)) allowed = false
+        if (rules?.allows(prefix, directory) == false) allowed = false
       }
       if (!allowed) continue
     }
