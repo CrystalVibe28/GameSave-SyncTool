@@ -975,8 +975,10 @@ pub(crate) fn run_with_sink(
             let before_sync = fingerprints.get(&game.id).cloned();
             let sync_result = if forced {
                 ctx.engine.sync_repair(&game.id)
-            } else {
+            } else if config.once {
                 ctx.engine.sync(&game.id)
+            } else {
+                ctx.engine.sync_background(&game.id)
             };
             match sync_result {
                 // 輪詢之後才被封存：不算檢查過，立即重新輪詢，之後由上方的封存處理接手
@@ -1728,6 +1730,66 @@ mod tests {
         assert!(control.health().1, "所有目錄都應由 inotify 涵蓋");
     }
 
+    /// 已登入但連不到伺服器，並綁定一款遊戲。
+    fn unreachable_context(dir: &Path, save: &Path) -> AppContext {
+        let open = || {
+            let global = crate::cli::GlobalOptions {
+                data_dir: Some(dir.join("data")),
+                ..Default::default()
+            };
+            AppContext::open(global, Some(crate::credentials::TokenBackend::File)).unwrap()
+        };
+        // 伺服器無法連線時仍以快取的遊戲清單排程
+        open().engine.store.set_setting("server", "http://127.0.0.1:1").unwrap();
+        let ctx = open();
+        crate::credentials::save_token_file(&ctx.paths.token_file_path, Some("test")).unwrap();
+        let games = serde_json::json!([{
+            "id": "g1", "name": "G", "configVersion": 1, "latest": null, "openConflictCount": 0, "deletedAt": null
+        }]);
+        ctx.engine.store.set_setting("games", &games.to_string()).unwrap();
+        let target = serde_json::json!({
+            "id": "t1", "key": "save", "kind": "directory",
+            "includePatterns": ["**/*"], "excludePatterns": ["*.LOG", "logs"]
+        });
+        ctx.engine.store.set_path("g1", "t1", save.to_str().unwrap(), &target.to_string()).unwrap();
+        ctx
+    }
+
+    /// 背景限速只由背景同步讀取，因此以無效的設定值辨別每種觸發方式走哪條路徑。
+    #[test]
+    fn only_automatic_sync_uses_the_background_limit() {
+        struct Sink<'a>(&'a WatchControl, Vec<bool>);
+        impl WatchEventSink for Sink<'_> {
+            fn emit(&mut self, event: &WatchEvent) {
+                match event {
+                    WatchEvent::SyncError { message, .. } => self.1.push(message.contains("背景限速")),
+                    WatchEvent::SyncResult { .. } => self.1.push(false),
+                    _ => return,
+                }
+                self.0.request_stop();
+            }
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let save = dir.path().join("save");
+        fs::create_dir(&save).unwrap();
+        fs::write(save.join("slot.sav"), "v1").unwrap();
+        let ctx = unreachable_context(dir.path(), &save);
+        ctx.engine.store.set_setting("background_kib", "invalid").unwrap();
+        let limited = |once: bool, request: Option<Vec<String>>| {
+            let control = WatchControl::default();
+            if let Some(games) = request {
+                control.request_sync(games);
+            }
+            let mut sink = Sink(&control, Vec::new());
+            let _ = run_with_sink(&ctx, WatchConfig::from_cli(Vec::new(), 1, 1, 60, once, true), &mut sink, &control, None);
+            sink.1
+        };
+        assert_eq!(limited(false, None), [true], "自動同步須套用限速");
+        assert_eq!(limited(true, None), [false], "--once 是手動操作");
+        assert_eq!(limited(false, Some(vec!["g1".into()])), [false], "daemon sync 指定遊戲");
+        assert_eq!(limited(false, Some(Vec::new())), [false], "daemon sync 全部遊戲");
+    }
+
     fn sync_while_excluded_files_change(control: &WatchControl, watcher: Option<&dyn DirWatcher>) {
         struct Sink<'a> {
             control: &'a WatchControl,
@@ -1753,26 +1815,7 @@ mod tests {
             fs::create_dir_all(save.join(sub)).unwrap();
         }
         fs::write(save.join("slot.sav"), "v1").unwrap();
-        let open = || {
-            let global = crate::cli::GlobalOptions {
-                data_dir: Some(dir.path().join("data")),
-                ..Default::default()
-            };
-            AppContext::open(global, Some(crate::credentials::TokenBackend::File)).unwrap()
-        };
-        // 伺服器無法連線時仍以快取的遊戲清單排程
-        open().engine.store.set_setting("server", "http://127.0.0.1:1").unwrap();
-        let ctx = open();
-        crate::credentials::save_token_file(&ctx.paths.token_file_path, Some("test")).unwrap();
-        let games = serde_json::json!([{
-            "id": "g1", "name": "G", "configVersion": 1, "latest": null, "openConflictCount": 0, "deletedAt": null
-        }]);
-        ctx.engine.store.set_setting("games", &games.to_string()).unwrap();
-        let target = serde_json::json!({
-            "id": "t1", "key": "save", "kind": "directory",
-            "includePatterns": ["**/*"], "excludePatterns": ["*.LOG", "logs"]
-        });
-        ctx.engine.store.set_path("g1", "t1", save.to_str().unwrap(), &target.to_string()).unwrap();
+        let ctx = unreachable_context(dir.path(), &save);
 
         let config = WatchConfig {
             interval: Duration::from_millis(100),
