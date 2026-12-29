@@ -169,6 +169,14 @@ class OfflineBackups(
       for (entry in entries) {
         entry.exactCount("size")
         require(entry.get("path") is String && entry.get("targetKey") is String && entry.get("hash") is String)
+        // 修改時間是清單必填欄位，核對內容時不比較時間。
+        val modifiedAt = entry.opt("modifiedAt")
+        require(modifiedAt is String) { "版本清單缺少修改時間" }
+        try {
+          instantOf(modifiedAt)
+        } catch (e: DateTimeException) {
+          throw IllegalArgumentException("版本清單中的修改時間無效", e)
+        }
       }
       require(entries.none { it.getString("path").substringBefore('/').equals(".savehub", true) }) { "含有保留路徑" }
       manifestFiles(key, entries.none { it.getString("path") == "." }, entries)

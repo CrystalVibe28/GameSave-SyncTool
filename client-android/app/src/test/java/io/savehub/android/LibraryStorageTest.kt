@@ -580,12 +580,42 @@ class LibraryStorageTest {
   }
 
   @Test
+  fun comparingBackupsRequiresValidModificationTimesButComparesContentOnly() {
+    val latest = JSONObject("""
+      {"id":"v1","gameId":"g1","status":"completed","fileCount":1,"totalBytes":1,
+       "targetKeys":["save","config"],"manifest":{"entries":[
+         {"targetKey":"save","path":"a","size":1,"hash":"${"1".sha256()}"}
+       ]}}
+    """)
+    val server = object : Api(SessionStore(app)) {
+      override fun json(method: String, path: String, body: JSONObject?) = latest
+    }
+    withLibrary(server) { library ->
+      val backup = seedBackup(library, mapOf("a" to "1"))
+      val backups = OfflineBackups(library)
+      val entry = latest.getJSONObject("manifest").getJSONArray("entries").getJSONObject(0)
+      assertThrows(IllegalArgumentException::class.java) { backups.compareLatest("g1", server) }
+      entry.put("modifiedAt", "not-a-date")
+      assertThrows(IllegalArgumentException::class.java) { backups.compareLatest("g1", server) }
+      entry.put("modifiedAt", "2026-02-20T08:00:00+08:00")
+      // 清單摘要相符但缺少時間時，只有這份備份無法核對。
+      val broken = seedBackup(library, mapOf("a" to "1"), register = false)
+      val manifest = File(backups.directory("g1", broken.id), "manifest.json")
+      val data = JSONObject(manifest.readText())
+      data.getJSONObject("manifest").getJSONArray("entries").getJSONObject(0).remove("modifiedAt")
+      manifest.writeText(data.toString())
+      library.dao.saveBackup(broken.copy(digest = manifest.readText().sha256()))
+      assertEquals(mapOf(backup.id to true, broken.id to null), backups.compareLatest("g1", server))
+    }
+  }
+
+  @Test
   fun comparisonRejectsFractionalNumbersInsteadOfRoundingToMatchingContent() {
     val server = object : Api(SessionStore(app)) {
       override fun json(method: String, path: String, body: JSONObject?) = JSONObject("""
         {"id":"v1","gameId":"g1","status":"completed","fileCount":1.9,"totalBytes":1.9,
          "targetKeys":["save","config"],"manifest":{"entries":[
-           {"targetKey":"save","path":"a","size":1.9,"hash":"${"1".sha256()}"}
+           {"targetKey":"save","path":"a","size":1.9,"hash":"${"1".sha256()}","modifiedAt":"2026-02-20T00:00:00Z"}
          ]}}
       """)
     }
