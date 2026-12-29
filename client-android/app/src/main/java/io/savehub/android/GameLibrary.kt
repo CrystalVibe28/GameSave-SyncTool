@@ -47,7 +47,9 @@ internal fun Screen.issue(game: Game, background: BackgroundState, now: Long): S
     game.id in pendingConfirmGameIds -> Attention.PENDING.text
     local.bound == 0 || local.bound < local.total -> "請設定這台裝置的存檔位置"
     local.overdue(background, now) -> "超過 24 小時未成功比對"
-    else -> background.attention.lineSequence().firstOrNull { it.startsWith("${game.name}：") }
+    else -> background.attention.lineSequence().firstOrNull {
+      it.startsWith("${game.name}：") && it != "${game.name}：超過 24 小時未成功比對"
+    }
       ?.removePrefix("${game.name}：")
   }
 }

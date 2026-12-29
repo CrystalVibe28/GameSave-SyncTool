@@ -500,6 +500,29 @@ class LibraryStorageTest {
   }
 
   @Test
+  fun foregroundComparisonOnlyClearsOverdueUntilTheVersionIsActuallyApplied() {
+    val notices = mutableListOf<List<String>>()
+    val schedule = BackgroundSync(app, { _, _ -> }, {}, { notices += it }, {})
+    schedule.enable(account, false, false)
+    val game = Game("a", "A", 1, 0, null, null, null, 0)
+    val batch = schedule.batch(account.scope, false)
+    batch.issues["a"] = "A：已暫存"
+    batch.issues["b"] = "B：衝突"
+    val all = batch.issues.values + "A：超過 24 小時未成功比對"
+    schedule.finish(account.scope, all, false, batch)
+    schedule.compared("other", game, synced = true)
+    assertEquals(all.joinToString("\n"), schedule.state().attention)
+    schedule.compared(account.scope, game, synced = false)
+    assertEquals("A：已暫存\nB：衝突", schedule.state().attention)
+    schedule.compared(account.scope, game, synced = true)
+    assertEquals("B：衝突", schedule.state().attention)
+    assertEquals(mapOf("b" to "B：衝突"), schedule.batch(account.scope, false).issues)
+    schedule.finish(account.scope, batch.issues.values.toList(), false, batch)
+    assertEquals(listOf("A：已暫存"), notices.last())
+    schedule.disable()
+  }
+
+  @Test
   fun retriesSurviveWorkerRestartButNotAccountChanges() {
     fun worker() = BackgroundSync(app, { _, _ -> }, {}, {}, {})
     val schedule = worker()

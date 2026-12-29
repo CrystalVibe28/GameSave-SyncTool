@@ -144,6 +144,16 @@ class SaveHubModel(application: Application) : AndroidViewModel(application) {
               }) { work(before) }
               else -> work(before)
             }
+            val game = result.game
+            if (game != null && result.account != null &&
+              (result.activity[game.id]?.compared ?: 0) > (before.activity[game.id]?.compared ?: 0)) {
+              val same = result.review?.let {
+                it.changed == 0 && it.removed.isEmpty() && it.remoteChanges.isEmpty() &&
+                  it.first.isEmpty() && it.unlinked.isEmpty() && it.historyWarning == null && !it.held &&
+                  !game.hasMissingBlobs && game.conflicts == 0
+              } == true
+              schedule.compared(result.account.scope, game, synced = same)
+            }
             if (result.account == null) lastStorage = null
             else if (result.storage != null) lastStorage = result.storage
             val pendingUploads = if (result.account != null) currentPendingUploadIds() else emptySet()
@@ -561,6 +571,7 @@ class SaveHubModel(application: Application) : AndroidViewModel(application) {
     val fingerprint = quotaFingerprint(review.scan, review.previousBase)
     try {
       uploader().submit(review)
+      schedule.compared(current.account.scope, review.scan.game, synced = true)
       pause.clear(current.account.scope, review.scan.game.id)
     } catch (e: ApiError) {
       if (isQuotaExceeded(e)) pause.pause(current.account.scope, review.scan.game.id, fingerprint)
@@ -819,6 +830,10 @@ class SaveHubModel(application: Application) : AndroidViewModel(application) {
 
   fun restore(plan: RestorePlan) = action("驗證檔案、備份並套用版本", transfer = true) {
     val result = Restore(current, api, documents()).apply(plan)
+    if (plan.source == Source.LATEST && plan.advanceBase && plan.selected.size == plan.scan.targets.size) {
+      current.settings.edit().putLong("last-compared:${plan.scan.game.id}", System.currentTimeMillis()).apply()
+      schedule.compared(current.account.scope, plan.scan.game, synced = true)
+    }
     cached(plan.scan.game.id).copy(message = result)
   }
 

@@ -217,6 +217,19 @@ class BackgroundSync internal constructor(
     BackgroundBatch(failed, issues.keys().asSequence().associateWith { issues.getString(it) })
   }
 
+  // 前景查看差異不代表問題已解決。只在雙方一致或完成同步後撤下該遊戲的其他提醒。
+  internal fun compared(expectedScope: String, game: Game, synced: Boolean) = synchronized(lock) {
+    if (prefs.getString(SCOPE, null) != expectedScope) return@synchronized
+    val issues = JSONObject(prefs.getString(ISSUES, null) ?: "{}")
+    val resolved = if (synced) issues.remove(game.id) as? String else null
+    val previous = prefs.getString(ATTENTION, null).orEmpty()
+    val remaining = previous.lines().filterNot {
+      it == resolved || it == "${game.name}：超過 24 小時未成功比對"
+    }.joinToString("\n")
+    prefs.edit().putString(ISSUES, issues.toString()).putString(ATTENTION, remaining).apply()
+    if (previous.isNotEmpty() && remaining.isEmpty()) onClearAttention()
+  }
+
   // 相同的待處理事項只提醒一次，畫面上仍會持續顯示。若已登出或換帳號則不寫回狀態與通知。
   internal fun finish(
     expectedScope: String, attention: List<String>, retrying: Boolean, batch: BackgroundBatch? = null
