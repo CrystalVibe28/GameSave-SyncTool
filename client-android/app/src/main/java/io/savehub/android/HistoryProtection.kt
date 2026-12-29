@@ -60,27 +60,32 @@ internal fun Library.checkHistory(id: String, data: JSONObject, api: Api): Boole
     edit.putString("history:$id", marker.toString()).remove("review-history:$id")
   } else {
     edit.putString("review-history:$id", marker.toString())
-    if (state != null && (state.pendingSnapshot != null || state.pendingCreateDigest != null || state.pendingPublishSource != null)) {
-      val dir = File(gameDirectory(id), "archived-requests")
-      check(dir.isDirectory || dir.mkdirs()) { "無法保留原始請求，已暫停同步" }
-      val request = state.pendingCreateDigest?.let { digest ->
-        File(gameDirectory(id), "pending-create.json").readText().also { check(it.sha256() == digest) }
-      }
-      val record = JSONObject().put("history", old).put("base", base).put("operation", state.operation)
-        .put("digest", state.digest).put("create", request).put("complete", state.pendingSnapshot)
-        .put("publishSource", state.pendingPublishSource).put("publishExpected", state.pendingPublishExpected).toString()
-      val to = File(dir, record.sha256() + ".json")
-      if (!to.isFile || to.readText() != record) {
-        val temp = File.createTempFile("request-", ".tmp", dir)
-        try {
-          temp.outputStream().use { it.write(record.toByteArray()); it.fd.sync() }
-          check(temp.renameTo(to)) { "無法保存待確認請求" }
-        } finally { temp.delete() }
-      }
-    }
   }
   check(edit.commit()) { "無法保存伺服器歷史紀錄，已暫停同步" }
+  // 即使儲存空間不足或原始請求已損毀，重新連線時仍須阻擋重送。
+  if (!verified) archivePendingRequest(id, state)
   return verified
+}
+
+private fun Library.archivePendingRequest(id: String, state: UploadState?) {
+  if (state == null || (!state.awaitingConfirm() && state.pendingPublishSource == null)) return
+  val old = settings.getString("history:$id", null)?.let(::JSONObject)
+  val dir = File(gameDirectory(id), "archived-requests")
+  check(dir.isDirectory || dir.mkdirs()) { "無法保留原始請求，已暫停同步" }
+  val request = state.pendingCreateDigest?.let { digest ->
+    File(gameDirectory(id), "pending-create.json").readText().also { check(it.sha256() == digest) }
+  }
+  val record = JSONObject().put("history", old).put("base", state.base).put("operation", state.operation)
+    .put("digest", state.digest).put("create", request).put("complete", state.pendingSnapshot)
+    .put("publishSource", state.pendingPublishSource).put("publishExpected", state.pendingPublishExpected).toString()
+  val to = File(dir, record.sha256() + ".json")
+  if (!to.isFile || to.readText() != record) {
+    val temp = File.createTempFile("request-", ".tmp", dir)
+    try {
+      temp.outputStream().use { it.write(record.toByteArray()); it.fd.sync() }
+      check(temp.renameTo(to)) { "無法保存待確認請求" }
+    } finally { temp.delete() }
+  }
 }
 
 // 只有明確選版才解除原請求的待辦身分。原請求已另存，不繼承舊操作 ID。
@@ -88,6 +93,7 @@ internal fun Library.acceptHistory(id: String, seen: String) {
   check(historyWarning(id) == seen) { "遠端版本歷史已變更，請重新比對" }
   val marker = JSONObject(seen)
   val state = dao.upload(id)
+  archivePendingRequest(id, state)
   if (state != null) dao.saveUpload(UploadState(id, base = state.base))
   if (marker.completeMarker()) {
     check(settings.edit().putString("history:$id", seen).remove("review-history:$id").commit())

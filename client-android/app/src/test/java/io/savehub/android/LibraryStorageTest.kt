@@ -480,6 +480,34 @@ class LibraryStorageTest {
   }
 
   @Test
+  fun failedRequestArchiveCannotForgetTheRollbackOrDiscardThePendingOperation() {
+    withLibrary { library ->
+      val id = "g1"
+      val original = JSONObject("""{"id":"g1","serverGeneration":"55555555-5555-4555-8555-555555555555","latestRevision":2,"latest":{"id":"v2"}}""")
+      val older = JSONObject(original.toString()).put("latestRevision", 1).put("latest", JSONObject().put("id", "v1"))
+      val server = Api(SessionStore(app))
+      assertTrue(library.checkHistory(id, original, server))
+      val pending = UploadState(id, base = "v2", pendingSnapshot = "pending")
+      library.dao.saveUpload(pending)
+      val dir = File(library.gameDirectory(id), "archived-requests")
+      dir.parentFile!!.mkdirs()
+      dir.writeText("cannot create archive here")
+      assertThrows(IllegalStateException::class.java) { library.observeHistory(id, older, server) }
+      val warning = library.historyWarning(id)
+      assertNotNull(warning)
+      assertThrows(IllegalStateException::class.java) { library.acceptHistory(id, warning!!) }
+      assertEquals(pending, library.dao.upload(id))
+      assertTrue(dir.delete())
+      assertFalse(library.checkHistory(id, original, server))
+      assertTrue(dir.listFiles().orEmpty().isNotEmpty())
+      assertEquals(pending, library.dao.upload(id))
+      library.acceptHistory(id, library.historyWarning(id)!!)
+      assertEquals("v2", library.dao.upload(id)?.base)
+      assertNull(library.dao.upload(id)?.pendingSnapshot)
+    }
+  }
+
+  @Test
   fun pollingRemembersTheHighestRevisionWithoutChangingTheBase() {
     val server = object : Api(SessionStore(app)) {
       override fun json(method: String, path: String, body: JSONObject?): JSONObject =
