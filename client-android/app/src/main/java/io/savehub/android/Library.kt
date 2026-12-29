@@ -480,7 +480,11 @@ class Library(context: Context, val account: Account, private val api: Api) {
     var page = 1
     do {
       val data = api.json("GET", "/games?page=$page&perPage=100")
-      games += data.getJSONArray("games").objects().map(::parseGame)
+      for (item in data.getJSONArray("games").objects()) {
+        val game = parseGame(item)
+        observeHistory(game.id, item, api)
+        games += game
+      }
       page++
     } while (page <= data.getJSONObject("meta").getInt("totalPages"))
     db.runInTransaction {
@@ -507,13 +511,15 @@ class Library(context: Context, val account: Account, private val api: Api) {
   fun setArchived(gameId: String, archived: Boolean): Game {
     // 先取得待確認上傳的結果，才不會把已完成的版本當成未送出。
     if (archived) reconcilePendingUpload(gameId)
-    val game = try {
-      parseGame(api.json("POST", "/games/$gameId/${if (archived) "archive" else "unarchive"}"))
+    val response = try {
+      api.json("POST", "/games/$gameId/${if (archived) "archive" else "unarchive"}")
     } catch (e: ApiError) {
       // 遊戲不存在會回報 game_not_found，一般的 not_found 代表舊版伺服器沒有這個端點。
       if (e.code == "not_found") error("伺服器版本尚未支援遊戲封存，請先更新伺服器")
       throw e
     }
+    val game = parseGame(response)
+    observeHistory(gameId, response, api)
     check(game.id == gameId && game.isArchived == archived) { "無法確認封存狀態，請重新整理" }
     db.runInTransaction {
       saveGames(listOf(game))

@@ -377,16 +377,20 @@ class BackgroundSyncWorker(context: Context, params: WorkerParameters) : Corouti
     }
   }
 
-  private fun requireActive(gameId: String) {
-    if (api.json("GET", "/games/$gameId").archived()) throw NeedsUser(Attention.ARCHIVED)
+  private fun requireActive(library: Library, gameId: String) {
+    val fresh = api.json("GET", "/games/$gameId")
+    val trusted = library.checkHistory(gameId, fresh, api)
+    if (fresh.archived()) throw NeedsUser(Attention.ARCHIVED)
+    if (!trusted) throw NeedsUser(Attention.PROTECTED)
   }
 
   private fun syncGame(library: Library, documents: Documents, gameId: String) {
     if (library.earlierDevices.hasRecovery(gameId)) throw NeedsUser(Attention.OLD_RECOVERY)
     if (library.playing(gameId) != null || library.fixed(gameId) || library.deferred(gameId)) throw NeedsUser(Attention.PROTECTED)
     // 必須先於任何會寫入伺服器的步驟；比對會重送待確認的上傳，因此待確認時也要在這裡停下。
-    requireActive(gameId)
     val game = library.refreshGame(gameId)
+    if (game.isArchived) throw NeedsUser(Attention.ARCHIVED)
+    if (library.historyWarning(gameId) != null) throw NeedsUser(Attention.PROTECTED)
     if (library.dao.targets(gameId).none { it.hint != null }) return
     if (game.conflicts > 0) throw NeedsUser(Attention.CONFLICT)
 
@@ -411,7 +415,7 @@ class BackgroundSyncWorker(context: Context, params: WorkerParameters) : Corouti
         return
       }
       AutoStep.UPLOAD -> {
-        requireActive(gameId)
+        requireActive(library, gameId)
         try {
           upload.submit(review, settleConfig = false)
           pause.clear(library.account.scope, gameId)
@@ -423,7 +427,7 @@ class BackgroundSyncWorker(context: Context, params: WorkerParameters) : Corouti
       AutoStep.STAGE -> {
         val restore = Restore(library, api, documents)
         val plan = restore.preview(review.scan.game, Source.LATEST, review = review, stageOnly = true)
-        requireActive(gameId)
+        requireActive(library, gameId)
         restore.prefetch(plan)
         throw NeedsUser(Attention.STAGED)
       }

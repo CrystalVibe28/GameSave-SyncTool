@@ -41,7 +41,9 @@ class LibraryStorageTest {
       if (method == "GET" && path == "/games/g1") return JSONObject("""{"id":"g1","name":"Fake RPG","configVersion":1,"openConflictCount":0,"serverGeneration":"55555555-5555-4555-8555-555555555555","latestRevision":1,"latest":{"id":"v1"}}""")
       if (path == "/games/g1/unarchive") {
         closed = false
-        return JSONObject("""{"id":"g1","name":"Fake RPG","configVersion":1,"openConflictCount":0}""")
+        return json("GET", "/games/g1").put("latest", JSONObject("""
+          {"id":"v1","deviceName":"desktop","completedAt":"2026-01-01T00:00:00Z","fileCount":1}
+        """))
       }
       writes += "$path ${body?.optString("expectedLatestSnapshotId").orEmpty()}".trim()
       if (closed) throw ApiError(409, "game_archived", "遊戲已封存")
@@ -418,6 +420,53 @@ class LibraryStorageTest {
       library.settings.edit().putString("play:g1", "{}").commit()
       assertThrows(IllegalStateException::class.java) { backups.compareLatest("g1", server) }
       assertEquals(List(3) { "GET /games/g1/latest" }, calls)
+    }
+  }
+
+  @Test
+  fun pollingAnArchivedGameRemembersTheGenerationEvenIfTheOriginalServerReturns() {
+    val generation = "55555555-5555-4555-8555-555555555555"
+    val original = JSONObject("""{"id":"g1","serverGeneration":"$generation","latestRevision":1,"latest":{"id":"v1"}}""")
+    val server = object : Api(SessionStore(app)) {
+      override fun json(method: String, path: String, body: JSONObject?): JSONObject {
+        check(method == "GET" && path.startsWith("/games?"))
+        return JSONObject("""
+          {"games":[{"id":"g1","name":"Fake RPG","archivedAt":"2026-01-03T00:00:00Z","configVersion":1,
+           "openConflictCount":0,"serverGeneration":"11111111-1111-4111-8111-111111111111","latestRevision":1,
+           "latest":{"id":"v1","deviceName":"desktop","completedAt":"2026-01-01T00:00:00Z","fileCount":1}}],
+           "meta":{"totalPages":1}}
+        """)
+      }
+    }
+    withLibrary(server) {
+      assertTrue(it.checkHistory("g1", original, server))
+      it.dao.saveUpload(UploadState("g1", base = "v1", pendingSnapshot = "v2"))
+      it.refreshGames()
+      assertFalse(it.checkHistory("g1", original, server))
+      assertEquals("v2", it.dao.upload("g1")?.pendingSnapshot)
+      assertTrue(File(it.gameDirectory("g1"), "archived-requests").listFiles().orEmpty().isNotEmpty())
+    }
+  }
+
+  @Test
+  fun pollingAnArchivedGameAlsoChecksHistoryReturnedByUnarchive() {
+    val server = object : Api(SessionStore(app)) {
+      override fun json(method: String, path: String, body: JSONObject?): JSONObject {
+        check(method == "POST" && path == "/games/g1/unarchive")
+        return JSONObject("""
+          {"id":"g1","name":"Fake RPG","configVersion":1,"openConflictCount":0,
+           "serverGeneration":"11111111-1111-4111-8111-111111111111","latestRevision":1,
+           "latest":{"id":"v1","deviceName":"desktop","completedAt":"2026-01-01T00:00:00Z","fileCount":1}}
+        """)
+      }
+    }
+    withLibrary(server) {
+      val original = JSONObject("""{"id":"g1","serverGeneration":"55555555-5555-4555-8555-555555555555","latestRevision":1,"latest":{"id":"v1"}}""")
+      assertTrue(it.checkHistory("g1", original, server))
+      it.dao.saveUpload(UploadState("g1", base = "v1", pendingSnapshot = "v2"))
+      it.setArchived("g1", false)
+      assertFalse(it.checkHistory("g1", original, server))
+      assertEquals("v2", it.dao.upload("g1")?.pendingSnapshot)
     }
   }
 
