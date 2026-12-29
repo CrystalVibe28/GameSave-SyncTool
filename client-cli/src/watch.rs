@@ -1597,6 +1597,90 @@ mod tests {
     }
 
     #[test]
+    fn excluded_writes_do_not_postpone_a_changed_save() {
+        struct Sink<'a> {
+            control: &'a WatchControl,
+            synced: &'a std::sync::atomic::AtomicUsize,
+            changes: usize,
+        }
+        impl WatchEventSink for Sink<'_> {
+            fn emit(&mut self, event: &WatchEvent) {
+                match event {
+                    WatchEvent::LocalChangeDetected { .. } => self.changes += 1,
+                    WatchEvent::SyncResult { .. } if self.synced.fetch_add(1, Ordering::SeqCst) == 1 => {
+                        self.control.request_stop();
+                    }
+                    _ => {}
+                }
+            }
+        }
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let dir = tempfile::tempdir().unwrap();
+        let save = dir.path().join("save");
+        for sub in ["logs", ".savehub"] {
+            fs::create_dir_all(save.join(sub)).unwrap();
+        }
+        fs::write(save.join("slot.sav"), "v1").unwrap();
+        let open = || {
+            let global = crate::cli::GlobalOptions {
+                data_dir: Some(dir.path().join("data")),
+                ..Default::default()
+            };
+            AppContext::open(global, Some(crate::credentials::TokenBackend::File)).unwrap()
+        };
+        // 伺服器無法連線時仍以快取的遊戲清單排程
+        open().engine.store.set_setting("server", "http://127.0.0.1:1").unwrap();
+        let ctx = open();
+        crate::credentials::save_token_file(&ctx.paths.token_file_path, Some("test")).unwrap();
+        let games = serde_json::json!([{
+            "id": "g1", "name": "G", "configVersion": 1, "latest": null, "openConflictCount": 0, "deletedAt": null
+        }]);
+        ctx.engine.store.set_setting("games", &games.to_string()).unwrap();
+        let target = serde_json::json!({
+            "id": "t1", "key": "save", "kind": "directory",
+            "includePatterns": ["**/*"], "excludePatterns": ["*.LOG", "logs"]
+        });
+        ctx.engine.store.set_path("g1", "t1", save.to_str().unwrap(), &target.to_string()).unwrap();
+
+        let config = WatchConfig {
+            interval: Duration::from_millis(100),
+            debounce: Duration::from_secs(1),
+            ..WatchConfig::from_cli(Vec::new(), 1, 1, 60, false, true)
+        };
+        let control = WatchControl::default();
+        let synced = AtomicUsize::new(0);
+        let mut sink = Sink { control: &control, synced: &synced, changes: 0 };
+        thread::scope(|scope| {
+            scope.spawn(|| {
+                let start = Instant::now();
+                let mut first_sync = None;
+                let mut saved = false;
+                for i in 1.. {
+                    if control.stopping() || start.elapsed() > Duration::from_secs(8) {
+                        break;
+                    }
+                    for log in ["game.log", "logs/a.txt", ".savehub/tmp"] {
+                        fs::write(save.join(log), "x".repeat(i)).unwrap();
+                    }
+                    if synced.load(Ordering::SeqCst) > 0 {
+                        let at = *first_sync.get_or_insert_with(Instant::now);
+                        if !saved && at.elapsed() > Duration::from_millis(500) {
+                            fs::write(save.join("slot.sav"), "v2-changed").unwrap();
+                            saved = true;
+                        }
+                    }
+                    thread::sleep(Duration::from_millis(20));
+                }
+                control.request_stop();
+            });
+            run_with_sink(&ctx, config, &mut sink, &control, None).unwrap();
+        });
+        assert_eq!(synced.load(Ordering::SeqCst), 2, "排除檔持續寫入時，存檔靜止後仍須同步");
+        assert_eq!(sink.changes, 1, "只有存檔算本機變更");
+    }
+
+    #[test]
     fn once_watch_does_not_start_realtime() {
         let dir = tempfile::tempdir().unwrap();
         let ctx = AppContext::open(
