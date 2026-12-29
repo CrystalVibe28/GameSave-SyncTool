@@ -215,6 +215,14 @@ class UploadFlowTest {
   private fun Library.send(review: Review, settleConfig: Boolean = true) =
     LocalUpload(this).submit(review, settleConfig)
 
+  // 內容相同時不寫入檔案，只檢查保護與基準的變化。
+  private fun Library.applyUnchanged(source: Source, id: String, advance: Boolean = true) {
+    val scan = LocalUpload(this).scan(refreshGame("g"))
+    val plan = RestorePlan(scan, source, versionOf(server.snapshot(id)), scan.targets, emptyList(), advance)
+    val documents = Documents(app.contentResolver, DocumentsContract.buildTreeDocumentUri("io.savehub.test", "root"))
+    Backups(this, documents, "g").apply(plan, id.takeIf { advance }) {}
+  }
+
   private fun needs(expected: Attention, review: Review) {
     assertEquals(expected, assertThrows(NeedsUser::class.java) { autoStep(review) }.attention)
   }
@@ -258,6 +266,147 @@ class UploadFlowTest {
     assertThrows(IllegalStateException::class.java) { library.send(library.compare(false), false) }
     assertTrue(server.creates.isEmpty())
     assertEquals("s1", library.dao.upload("g")?.base)
+  }
+
+  // 「保留兩份，稍後決定」記在這個鍵，與固定版本一樣依帳號與裝置隔離。
+  private fun postpone() = protection().edit().putBoolean("deferred:g", true).commit()
+  private fun postponed() = protection().getBoolean("deferred:g", false)
+
+  @Test
+  fun postponedChoiceKeepsThePendingRequestAcrossRestartUntilResumed() {
+    target("save")
+    local = mapOf("save" to files("a" to "mine"))
+    server.publish("s1", "save" to files("a" to "old"))
+    var pending: UploadState? = null
+    withLibrary { library ->
+      library.start("s1", 1)
+      server.lose = "/snapshots"
+      assertThrows(IOException::class.java) { library.send(library.compare()) }
+      pending = library.dao.upload("g")
+      assertTrue(checkNotNull(pending).awaitingConfirm())
+    }
+    postpone()
+    withLibrary { library ->
+      library.reconcilePendingUpload("g")
+      for (manual in listOf(false, true)) {
+        assertThrows(IllegalStateException::class.java) { library.send(library.compare(manual), manual) }
+      }
+      // 改綁會讓舊請求標記到新位置，套用遠端則會清掉待確認紀錄。
+      val target = library.dao.targets("g").single()
+      assertThrows(IllegalStateException::class.java) {
+        library.bind(target, Binding(target.id, "content://root", "save", "doc-save", "SAF/save"))
+      }
+      assertThrows(IllegalStateException::class.java) { library.applyUnchanged(Source.LATEST, "s1") }
+      server.conflicted += "new-1"
+      assertThrows(IllegalStateException::class.java) { library.resolve(Resolution.LATEST) }
+      assertEquals(1, server.creates.size)
+      assertTrue(server.calls.none { it.startsWith("PUT") || it.endsWith("/resolve") })
+      assertEquals(pending, library.dao.upload("g"))
+      assertTrue(postponed())
+    }
+    protection().edit().remove("deferred:g").commit()
+    withLibrary { library ->
+      library.reconcilePendingUpload("g")
+      assertEquals(2, server.creates.size)
+      assertEquals(server.creates.first().toString(), server.creates.last().toString())
+      assertFalse(checkNotNull(library.dao.upload("g")).awaitingConfirm())
+    }
+  }
+
+  @Test
+  fun comparingDoesNotEndThePostponedChoiceOrConfirmConfig() = withLibrary { library ->
+    server.configVersion = 2
+    target("save")
+    local = mapOf("save" to files("a" to "same"))
+    server.publish("s1", "save" to files("a" to "same"))
+    library.start("s1", 1)
+    postpone()
+    library.compare()
+    assertEquals(1, library.confirmedConfigVersion("g"))
+    assertThrows(IllegalStateException::class.java) { library.applyUnchanged(Source.HISTORY, "s1") }
+    assertThrows(IllegalStateException::class.java) {
+      library.publish(library.refreshGame("g"), versionOf(server.snapshot("s1")))
+    }
+    assertTrue(postponed())
+    assertEquals(UploadState("g", base = "s1"), library.dao.upload("g"))
+  }
+
+  @Test
+  fun uploadingAfterAFreshComparisonEndsThePostponedChoice() = withLibrary { library ->
+    target("save")
+    local = mapOf("save" to files("a" to "mine"))
+    server.publish("s1", "save" to files("a" to "old"))
+    server.publish("s2", "save" to files("a" to "other"))
+    library.start("s1", 1)
+    postpone()
+    assertThrows(IllegalStateException::class.java) { library.send(library.compare(false), false) }
+    // 固定與遊玩保護各自獨立，選版不能代為解除。
+    protection().edit().putBoolean("fixed:g", true).commit()
+    assertThrows(IllegalStateException::class.java) { library.send(library.compare()) }
+    assertTrue(postponed() && library.fixed("g"))
+    protection().edit().remove("fixed:g").commit()
+    // 本機在比對後又變更就不算選定，仍維持暫停。
+    val stale = library.compare()
+    local = mapOf("save" to files("a" to "newer"))
+    assertThrows(IllegalStateException::class.java) { library.send(stale) }
+    assertTrue(postponed())
+    assertTrue(server.creates.isEmpty())
+    assertEquals("s1", library.dao.upload("g")?.base)
+
+    val error = assertThrows(ApiError::class.java) { library.send(library.compare()) }
+    assertEquals("snapshot_conflict", error.code)
+    assertFalse(postponed())
+    assertEquals("s2", server.latest)
+  }
+
+  @Test
+  fun lostResponseAfterChoosingLocalCanStillBeConfirmed() = withLibrary { library ->
+    target("save")
+    local = mapOf("save" to files("a" to "mine"))
+    server.publish("s1", "save" to files("a" to "old"))
+    library.start("s1", 1)
+    postpone()
+    server.lose = "/complete"
+    assertThrows(IOException::class.java) { library.send(library.compare()) }
+    assertFalse(postponed())
+    library.reconcilePendingUpload("g")
+    assertEquals(UploadState("g", base = "new-1"), library.dao.upload("g"))
+  }
+
+  @Test
+  fun downloadingLatestEndsThePostponedChoiceOnlyWhenTheBaseAdvances() = withLibrary { library ->
+    target("save")
+    local = mapOf("save" to files("a" to "same"))
+    server.publish("s1", "save" to files("a" to "old"))
+    server.publish("s2", "save" to files("a" to "same"))
+    library.start("s1", 1)
+    postpone()
+    library.applyUnchanged(Source.LATEST, "s2", advance = false)
+    assertTrue(postponed())
+    assertEquals("s1", library.dao.upload("g")?.base)
+    library.applyUnchanged(Source.LATEST, "s2")
+    assertFalse(postponed())
+    assertEquals("s2", library.dao.upload("g")?.base)
+  }
+
+  @Test
+  fun resolvingAConflictEndsThePostponedChoiceOnlyForTheAdoptedLocalVersion() {
+    for (choice in Resolution.entries) {
+      server = FakeServer(app)
+      target("save")
+      server.publish("s1", "save" to files("a" to "old"))
+      server.publish("s2", "save" to files("a" to "other"))
+      local = mapOf("save" to files("a" to "mine"))
+      withLibrary { library ->
+        library.start("s1", 1)
+        assertThrows(ApiError::class.java) { library.send(library.compare()) }
+        postpone()
+        library.resolve(choice)
+        // 選遠端後還要確認套用到本機，取消預覽時兩邊仍應保留。
+        assertEquals(choice == Resolution.LATEST, postponed())
+      }
+      protection().edit().clear().commit()
+    }
   }
 
   @Test
