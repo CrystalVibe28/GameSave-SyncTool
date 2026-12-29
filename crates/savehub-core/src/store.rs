@@ -608,16 +608,33 @@ impl Store {
 
     /// 清單同時記錄釘選狀態，重建索引後才不會失去保護。
     pub fn pin_backup(&self, id: &str, pinned: bool) -> Result<()> {
-        let targets: Option<String> = self
-            .db()
-            .query_row("SELECT targets FROM backups WHERE id = ?", [id], |r| r.get(0))
-            .optional()?;
-        if let Some(targets) = from_json::<Vec<BackupTarget>>(targets)? {
-            backup_location::set_pinned(&targets, pinned)?;
+        let mut db = self.db();
+        let tx = db.transaction()?;
+        let targets: String = tx
+            .query_row(
+                "UPDATE backups SET pinned = ? WHERE id = ? RETURNING targets",
+                params![pinned, id],
+                |row| row.get(0),
+            )
+            .optional()?
+            .ok_or_else(|| Error::Invalid("找不到本機備份，請重新整理清單".into()))?;
+        backup_location::set_pinned(&serde_json::from_str::<Vec<BackupTarget>>(&targets)?, pinned)?;
+        Ok(tx.commit()?)
+    }
+
+    /// 計算輪替清單後可能已釘選、搬移或開始復原。和釘選共用寫入交易，刪檔失敗時保留索引。
+    pub(crate) fn discard_unprotected(&self, backup: &Backup) -> Result<()> {
+        let mut db = self.db();
+        let tx = db.transaction()?;
+        let removed = tx.execute(
+            "DELETE FROM backups WHERE id = ? AND pinned = 0 AND targets = ?
+             AND NOT EXISTS (SELECT 1 FROM games WHERE id = backups.game_id AND journal IS NOT NULL)",
+            params![backup.id, serde_json::to_string(&backup.targets)?],
+        )?;
+        if removed == 1 {
+            backup_location::discard(backup)?;
         }
-        self.db()
-            .execute("UPDATE backups SET pinned = ? WHERE id = ?", params![pinned, id])?;
-        Ok(())
+        Ok(tx.commit()?)
     }
 
     pub fn delete_backup(&self, id: &str) -> Result<()> {

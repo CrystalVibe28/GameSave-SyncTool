@@ -416,8 +416,7 @@ fn same_contents(files: &Files, backup: &Backup) -> bool {
 
 /// 刪除備份檔案與記錄。磁碟離線時失敗並保留記錄，否則檔案會留在磁碟上而無從得知。
 pub fn delete(store: &Store, backup: &Backup) -> Result<()> {
-    discard(backup)?;
-    store.delete_backup(&backup.id)
+    store.discard_unprotected(backup)
 }
 
 /// 只刪除備份檔案，用於還沒加入索引的備份。
@@ -835,6 +834,44 @@ mod tests {
         c.write("first slot");
         c.backup();
         assert!(c.expired(&|_| None).is_empty(), "空目標和非空目標不能互相取代");
+    }
+
+    #[test]
+    fn rotation_rechecks_protection_after_selecting_candidates() {
+        for pin in [true, false] {
+            let c = case();
+            c.use_root("backups");
+            let old = c.backup();
+            c.backup();
+            let stale = expired_local(&c.store, "g").unwrap().pop().unwrap();
+            assert_eq!(stale.id, old.id);
+            if pin {
+                c.store.pin_backup(&old.id, true).unwrap();
+            } else {
+                let journal = Journal {
+                    targets: vec![],
+                    backup_id: old.id.clone(),
+                    paused: Some(old.id.clone()),
+                };
+                c.store.set_journal("g", Some(&journal)).unwrap();
+            }
+            delete(&c.store, &stale).unwrap();
+            assert!(c.ids().contains(&old.id));
+            assert_eq!(c.saved(&old.id).pinned, pin);
+            verify(&old).unwrap();
+        }
+    }
+
+    #[test]
+    fn rotation_does_not_report_a_late_pin_as_success() {
+        let c = case();
+        c.use_root("backups");
+        let old = c.backup();
+        c.backup();
+        let stale = expired_local(&c.store, "g").unwrap().pop().unwrap();
+        delete(&c.store, &stale).unwrap();
+        assert!(!c.ids().contains(&old.id));
+        assert!(c.store.pin_backup(&old.id, true).is_err());
     }
 
     #[test]
