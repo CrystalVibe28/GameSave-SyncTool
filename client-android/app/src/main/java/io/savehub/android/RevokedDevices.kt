@@ -1,0 +1,132 @@
+package io.savehub.android
+
+import android.content.Context
+import android.net.Uri
+import java.io.File
+
+data class RevokedDevice(val account: Account, val backups: Int, val pending: Boolean)
+
+data class ClaimResult(val claimed: Int, val damaged: Int, val recovery: Boolean)
+
+/**
+ * 裝置撤銷後重新登入會換發識別碼，本機資料的位置也跟著改變。這裡把同伺服器同帳號的舊備份與中斷復原搬到目前的位置；
+ * 綁定、同步基準與待確認上傳都不繼承。呼叫者必須持有 SyncRuntime.operations。
+ */
+class RevokedDevices(
+  private val context: Context,
+  private val library: Library,
+  private val api: Api,
+  private val space: (File) -> Long = File::getUsableSpace,
+  private val release: (String) -> Unit = { releaseTreePermission(context.contentResolver, Uri.parse(it)) }
+) {
+  private val dao = library.dao
+  private val transfer get() = api.transfer.value
+
+  private fun <T> open(account: Account, work: (Library) -> T): T {
+    val old = Library(context, account, api)
+    try {
+      return work(old)
+    } finally {
+      old.close()
+    }
+  }
+
+  // 資料位置是伺服器、使用者與裝置的雜湊。以目前登入的帳號重算不符，就是其他帳號的資料，不會開啟。
+  fun find(): List<RevokedDevice> =
+    context.getSharedPreferences(LIBRARY_DEVICES, Context.MODE_PRIVATE).all.mapNotNull { (scope, id) ->
+      val account = library.account.copy(deviceId = id as? String ?: return@mapNotNull null)
+      if (account.scope != scope || account == library.account ||
+        !context.getDatabasePath("library-$scope.db").exists()) return@mapNotNull null
+      open(account) { RevokedDevice(account, it.dao.allBackups().size, it.dao.pending() != null) }
+        .takeIf { it.backups > 0 || it.pending }
+    }
+
+  /** 需要連線，由伺服器確認目前登入有效且舊裝置已撤銷。可重複執行以接續中斷的認領。 */
+  fun claim(device: RevokedDevice): ClaimResult {
+    check(find().any { it.account == device.account }) { "這些備份不屬於目前登入的帳號" }
+    check(dao.pending() == null) { "請先復原目前中斷的操作，再找回舊備份" }
+    val active = parseDeviceList(api.json("GET", "/devices"), library.account.deviceId).map { it.id }
+    check(library.account.deviceId in active && device.account.deviceId !in active) {
+      "伺服器尚未確認舊裝置已撤銷，未搬移任何備份"
+    }
+    return open(device.account, ::move)
+  }
+
+  private fun move(old: Library): ClaimResult {
+    val rows = old.dao.allBackups()
+    val job = old.dao.pending()
+    val source = OfflineBackups(old)
+    var claimed = 0
+    var damaged = 0
+    var recovery = false
+    transfer?.begin(rows.sumOf { row -> source.directory(row.gameId, row.id).size() })
+    if (job != null) {
+      val row = Backup(job.backupId, job.gameId, 0, 0, job.digest)
+      // 已有同一份備份代表上次認領後已完成復原，只差刪除舊紀錄，不可再復原一次。
+      val done = dao.allBackups().any { it.id == job.backupId }
+      if (done || copy(source, row)) {
+        if (!done) {
+          // 復原需要暫存的新內容，才能辨認只寫到一半的檔案。
+          val stage = File(old.gameDirectory(job.gameId), "stage")
+          if (stage.isDirectory) stage.copyRecursively(File(library.gameDirectory(job.gameId), "stage"), overwrite = true)
+          // 使用者必須重新選取原資料夾，才能寫入舊裝置綁定的位置。
+          if (library.root != job.root) release(job.root)
+          dao.begin(job)
+          recovery = true
+        }
+        old.dao.end(job.backupId)
+        source.directory(job.gameId, job.backupId).deleteRecursively()
+        File(old.gameDirectory(job.gameId), "stage").deleteRecursively()
+      } else damaged++
+    }
+    for (row in rows) {
+      transfer?.check()
+      val existing = dao.allBackups().find { it.id == row.id }
+      if (existing != null && existing.digest != row.digest || existing == null && !copy(source, row)) {
+        damaged++
+        continue
+      }
+      if (existing == null) {
+        dao.saveBackup(row)
+        claimed++
+      }
+      // 新位置登記後才移除舊副本，中斷時兩邊至少有一份完整備份。
+      old.dao.forgetBackup(row.id)
+      source.directory(row.gameId, row.id).deleteRecursively()
+    }
+    return ClaimResult(claimed, damaged, recovery)
+  }
+
+  private fun File.size() = walkTopDown().filter { it.isFile }.sumOf { it.length() }
+
+  // 逐檔核對雜湊後複製。false 代表來源損毀，原樣留在舊位置。
+  private fun copy(source: OfflineBackups, row: Backup): Boolean {
+    val from = source.directory(row.gameId, row.id)
+    val to = OfflineBackups(library).directory(row.gameId, row.id)
+    try {
+      val blobs = source.read(row).files.map { it.blob }.toSet()
+      check(diskBytes(blobs) < space(context.noBackupFilesDir)) { "手機空間不足，請釋出空間後再繼續找回" }
+      check(!to.exists() || to.deleteRecursively()) { "無法清除上次未完成的搬移" }
+      check(to.mkdirs()) { "無法建立備份目錄" }
+      for (blob in blobs) {
+        val file = File(from, blob.hash)
+        if (file.length() != blob.size) throw DamagedBackup("備份缺少檔案")
+        file.inputStream().use { input ->
+          File(to, blob.hash).outputStream().use {
+            input.copyVerified(it, blob, transfer)
+            it.fd.sync()
+          }
+        }
+      }
+      File(to, "manifest.json").outputStream().use {
+        it.write(File(from, "manifest.json").readBytes())
+        it.fd.sync()
+      }
+      return true
+    } catch (e: Exception) {
+      to.deleteRecursively()
+      if (e is DamagedBackup) return false
+      throw e
+    }
+  }
+}

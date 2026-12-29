@@ -201,6 +201,8 @@ enum class HistoryFilter(val wire: String, val label: String) {
 
 data class SyncConfig(val game: Game, val unlinked: Set<String>)
 
+internal const val LIBRARY_DEVICES = "library-devices"
+
 val Account.scope: String get() = "$server/$userId/$deviceId".sha256()
 
 class Library(context: Context, val account: Account, private val api: Api) {
@@ -233,6 +235,11 @@ class Library(context: Context, val account: Account, private val api: Api) {
   fun confirmSubmission(gameId: String, snapshotId: String) {
     val saved = settings.getString("submitted:$gameId", null) ?: return
     if (saved.substringAfter(':') == snapshotId) confirmConfig(gameId, saved.substringBefore(':').toInt())
+  }
+
+  init {
+    // 裝置撤銷後會換發識別碼與資料位置。先記下目前的識別碼，同伺服器同帳號日後才能找回這裡的備份。
+    context.getSharedPreferences(LIBRARY_DEVICES, Context.MODE_PRIVATE).edit().putString(scope, account.deviceId).apply()
   }
 
   fun close() = db.close()
