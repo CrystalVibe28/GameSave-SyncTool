@@ -14,6 +14,7 @@ use ureq::http::{Method, Request, Response};
 use ureq::tls::{RootCerts, TlsConfig};
 use ureq::{Agent, Body, SendBody};
 
+use crate::disk_space::ensure;
 use crate::hashing::{copy_hash, hash_file};
 use crate::manifest::{FileEntry, Files};
 use crate::scanner::Kind;
@@ -722,6 +723,7 @@ impl Api {
         if source.metadata().map_err(Error::io(path))?.len() != size {
             return Err(Error::LocalChanged);
         }
+        ensure(&std::env::temp_dir(), size)?;
         let mut file = tempfile::tempfile().map_err(Error::io(std::env::temp_dir()))?;
         let copied = copy_hash(&mut source.take(size.saturating_add(1)), &mut file).map_err(Error::io(path))?;
         if copied != hash || file.stream_position().map_err(Error::io(path))? != size {
@@ -833,6 +835,7 @@ impl Api {
     /// 下載到 `to`，已有的部分內容會續傳；完成後必定通過 hash 驗證。
     pub fn download(&self, entry: &FileEntry, to: &Path) -> Result<()> {
         let mut offset = fs::metadata(to).map(|m| m.len()).unwrap_or(0);
+        ensure(to, entry.size.saturating_sub(offset))?;
         if offset > entry.size {
             offset = 0;
         }
@@ -1134,6 +1137,7 @@ mod tests {
         parse_content_range_206, parse_content_range_416, snapshot_status,
     };
     use crate::Error;
+    use crate::disk_space::{TEST_AVAILABLE, is_full};
     use crate::hashing::hash_bytes;
     use crate::manifest::FileEntry;
 
@@ -1430,6 +1434,52 @@ mod tests {
         assert_eq!(requests[1].body, b"1111");
         assert_eq!(requests[2].body, b"2222");
         assert_eq!(fs::read(&file).unwrap(), b"33334444");
+    }
+
+    #[test]
+    fn upload_stops_before_sending_when_the_verified_copy_does_not_fit() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("save.bin");
+        fs::write(&file, b"11112222").unwrap();
+        // 副本固定是整個檔案，不因只剩後半段待傳而減少
+        let head = || http_reply("404 Not Found", &[("Upload-Offset", "4")], b"");
+        let (url, handle) = spawn_mock(vec![head()]);
+        TEST_AVAILABLE.set(Some(7));
+        assert!(is_full(api_for(url).upload(&hash_bytes(b"11112222"), &file, 8, 8)));
+        assert_eq!(handle.join().unwrap().len(), 1);
+
+        let (url, handle) = spawn_mock(vec![head(), http_reply("204 No Content", &[], b"")]);
+        TEST_AVAILABLE.set(Some(8));
+        api_for(url).upload(&hash_bytes(b"11112222"), &file, 8, 8).unwrap();
+        assert_eq!(handle.join().unwrap()[1].body, b"2222");
+    }
+
+    #[test]
+    fn download_checks_only_the_remaining_bytes_and_keeps_the_partial_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let data = b"0123456789";
+        let entry = FileEntry {
+            path: "save.bin".into(),
+            hash: hash_bytes(data),
+            size: 10,
+            modified_at: Timestamp::UNIX_EPOCH,
+        };
+        let dst = dir.path().join("partial");
+        fs::write(&dst, &data[..4]).unwrap();
+        let resume = http_reply("206 Partial Content", &[("Content-Range", "bytes 4-9/10")], &data[4..]);
+        // 不足時不應送出任何請求；沒有伺服器可連，送出就會是 Network 錯誤
+        TEST_AVAILABLE.set(Some(5));
+        assert!(is_full(api_for("http://127.0.0.1:9".into()).download(&entry, &dst)));
+        assert_eq!(fs::read(&dst).unwrap(), &data[..4]);
+
+        let (url, handle) = spawn_mock(vec![resume]);
+        TEST_AVAILABLE.set(Some(6));
+        api_for(url).download(&entry, &dst).unwrap();
+        assert_eq!(fs::read(&dst).unwrap(), data);
+        handle.join().unwrap();
+        // 已完整下載時不需要空間
+        TEST_AVAILABLE.set(Some(0));
+        api_for("http://127.0.0.1:9".into()).download(&entry, &dst).unwrap();
     }
 
     #[test]

@@ -1,16 +1,19 @@
 //! 套用檔案清單到本機。順序固定為：暫存 -> 備份 -> 記錄 journal -> 替換；
 //! 替換途中失敗或當機時，以 journal 與備份回復原狀。
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs::{self, File};
-use std::io::{self, Seek};
+use std::io::{self, Read, Seek};
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
+use crate::disk_space::{ensure, ensure_all};
 use crate::hashing::{copy_hash, hash_file, modified, set_modified};
 use crate::manifest::{FileEntry, diff, fold, same};
-use crate::scanner::{HashCache, Kind, Target, scan};
+use crate::scanner::{HashCache, Target, scan};
+#[cfg(test)]
+use crate::scanner::Kind;
 use crate::{Error, Result};
 
 /// 把一個目標從 `local` 變成 `remote`；兩者都已套用過濾規則。
@@ -104,15 +107,52 @@ fn refuse_symlinks(root: &Path, destination: &Path) -> Result<()> {
     Ok(())
 }
 
+/// 寫滿 `size` 還需要的空間；`path` 已有的內容會被續傳或取代。
+fn missing_bytes(path: &Path, size: u64) -> u64 {
+    size.saturating_sub(fs::symlink_metadata(path).map_or(0, |m| m.len()))
+}
+
+fn total_size(entries: &[FileEntry]) -> u64 {
+    entries.iter().fold(0, |sum, e| sum.saturating_add(e.size))
+}
+
+/// 下載前一併估算暫存與之後的備份。替換只在同一磁碟改名，復原時會先移除新檔，都不需要額外空間。
+fn ensure_apply_space(changes: &[Change]) -> Result<()> {
+    if changes.iter().all(|c| same(&c.local, &c.remote)) {
+        return Ok(());
+    }
+    ensure_all(changes.iter().map(|change| {
+        let dir = staging_dir(&change.target);
+        let d = diff(&change.local, &change.remote);
+        let mut seen = HashSet::new();
+        // 暫存檔名須與 `stage` 一致，重試時才不會重複計算已下載的內容
+        let staging = d.added.iter().chain(&d.changed).enumerate().fold(0u64, |sum, (i, e)| {
+            let path = if seen.insert(&e.hash) {
+                dir.join(&e.hash)
+            } else {
+                dir.join(format!("{}-{i}", e.hash))
+            };
+            sum.saturating_add(missing_bytes(&path, e.size))
+        });
+        (
+            change.target.app_dir(),
+            staging.saturating_add(total_size(&change.local)),
+        )
+    }))
+}
+
 /// 把所有要寫入的檔案準備到同一磁碟的暫存區，不改動存檔。
 /// `fetch` 可保留未完成的檔案供下次續傳；完成後一律重新驗證 hash。
 pub fn stage(
     changes: &[Change],
     fetch: &mut dyn FnMut(&Target, &FileEntry, &Path) -> Result<()>,
 ) -> Result<Vec<Staged>> {
-    let mut out = Vec::new();
     for change in changes {
         change.target.check(&change.remote)?;
+    }
+    ensure_apply_space(changes)?;
+    let mut out = Vec::new();
+    for change in changes {
         let d = diff(&change.local, &change.remote);
         let mut old: HashMap<_, _> = change.local.iter().map(|e| (fold(&e.path), e.clone())).collect();
         let dir = staging_dir(&change.target);
@@ -163,6 +203,7 @@ pub fn copy_verified(from: &Path, to: &Path, entry: &FileEntry) -> Result<()> {
     if let Some(parent) = to.parent() {
         fs::create_dir_all(parent).map_err(Error::io(parent))?;
     }
+    ensure(to, missing_bytes(to, entry.size))?;
     let mut writer = File::options()
         .read(true)
         .write(true)
@@ -174,7 +215,10 @@ pub fn copy_verified(from: &Path, to: &Path, entry: &FileEntry) -> Result<()> {
 }
 
 fn copy_to(from: &Path, writer: &mut File, to: &Path, entry: &FileEntry) -> Result<()> {
-    let mut reader = File::open(from).map_err(Error::io(from))?;
+    // 多讀一個位元組就能發現檔案變大，避免遊戲持續追加而寫滿磁碟
+    let mut reader = File::open(from)
+        .map_err(Error::io(from))?
+        .take(entry.size.saturating_add(1));
     let hash = copy_hash(&mut reader, writer).map_err(Error::io(to))?;
     if hash != entry.hash || writer.stream_position().map_err(Error::io(to))? != entry.size {
         return Err(Error::LocalChanged);
@@ -192,6 +236,8 @@ fn copy_to(from: &Path, writer: &mut File, to: &Path, entry: &FileEntry) -> Resu
 
 /// 備份所有目標目前的完整內容。
 pub fn backup(changes: &[Change], backup_id: &str) -> Result<()> {
+    // 下載可能很久，開始複製前重新確認整份備份放得下
+    ensure_all(changes.iter().map(|c| (c.target.app_dir(), total_size(&c.local))))?;
     for change in changes {
         let dir = backup_dir(&change.target, backup_id);
         for entry in &change.local {
@@ -420,6 +466,7 @@ pub fn recover(journal: &Journal) -> Result<()> {
                 let work = root.join(crate::APP_DIR).join("recovery");
                 refuse_symlinks(root, &work)?;
                 fs::create_dir_all(&work).map_err(Error::io(&work))?;
+                ensure(&work, old.size)?;
                 let mut temp = tempfile::NamedTempFile::new_in(&work).map_err(Error::io(&work))?;
                 copy_to(&backup_file(&target.backup, &old.path), temp.as_file_mut(), &work, old)?;
                 refuse_symlinks(&target.root, &file.path)?;
@@ -438,6 +485,7 @@ pub fn recover(journal: &Journal) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::disk_space::{TEST_AVAILABLE, is_full};
     use crate::manifest::same;
     use crate::scanner::{HashCache, scan, test_target};
 
@@ -742,6 +790,89 @@ mod tests {
                 b"mine"
             );
         }
+    }
+
+    #[test]
+    fn stage_reserves_staging_and_backup_of_all_targets_before_fetching() {
+        // 每個目標需要暫存 4、備份 3，兩個目標在同一磁碟共 14
+        let [a, b] = [(); 2].map(|()| case(&[("x", "old")], &[("x", "new!")]));
+        let source = a.source.clone();
+        let changes = [a.change, b.change];
+        let mut fetched = 0;
+        let mut run = || {
+            stage(&changes, &mut |_, e, to| {
+                fetched += 1;
+                copy_verified(&source.join(&e.path), to, e)
+            })
+            .map(|_| ())
+        };
+        TEST_AVAILABLE.set(Some(13));
+        assert!(is_full(run()));
+        assert!(!changes[0].target.app_dir().exists(), "預檢不足時不應建立暫存");
+        TEST_AVAILABLE.set(Some(14));
+        run().unwrap();
+        // 重試時已在暫存區的內容不再計入，只剩備份的 6
+        TEST_AVAILABLE.set(Some(6));
+        run().unwrap();
+        assert_eq!(fetched, 4);
+    }
+
+    #[test]
+    fn stage_counts_duplicate_copies_but_not_unchanged_targets() {
+        let c = case(&[], &[("a", "dup"), ("b", "dup")]);
+        let changes = std::slice::from_ref(&c.change);
+        let mut fetch = |_: &Target, e: &FileEntry, to: &Path| copy_verified(&c.source.join(&e.path), to, e);
+        TEST_AVAILABLE.set(Some(5));
+        assert!(is_full(stage(changes, &mut fetch).map(|_| ())));
+        TEST_AVAILABLE.set(Some(6));
+        stage(changes, &mut fetch).unwrap();
+        TEST_AVAILABLE.set(Some(0));
+        stage(changes, &mut fetch).unwrap();
+        let same = case(&[("a", "1")], &[("a", "1")]);
+        stage(std::slice::from_ref(&same.change), &mut |_, _, _| panic!("不應下載")).unwrap();
+    }
+
+    #[test]
+    fn backup_checks_the_whole_backup_before_copying() {
+        let c = case(&[("a", "123"), ("b", "456")], &[]);
+        let changes = std::slice::from_ref(&c.change);
+        TEST_AVAILABLE.set(Some(5));
+        assert!(is_full(backup(changes, "b1")));
+        assert!(!c.change.target.app_dir().exists());
+        TEST_AVAILABLE.set(Some(6));
+        backup(changes, "b1").unwrap();
+    }
+
+    #[test]
+    fn copy_keeps_destination_when_full_and_never_exceeds_the_checked_size() {
+        let c = case(&[], &[("a", "12345")]);
+        let (from, to) = (c.source.join("a"), c.source.join("copy"));
+        let entry = &c.change.remote[0];
+        fs::write(&to, "xy").unwrap();
+        TEST_AVAILABLE.set(Some(2));
+        assert!(is_full(copy_verified(&from, &to, entry)));
+        assert_eq!(fs::read(&to).unwrap(), b"xy");
+        // 目的地原有的內容會被取代，只需要再多 3
+        TEST_AVAILABLE.set(Some(3));
+        copy_verified(&from, &to, entry).unwrap();
+        // 遊戲在掃描後持續追加時，不可跟著寫滿磁碟
+        fs::write(&from, vec![b'1'; 1 << 20]).unwrap();
+        assert!(matches!(copy_verified(&from, &to, entry), Err(Error::LocalChanged)));
+        assert_eq!(fs::metadata(&to).unwrap().len(), 6);
+    }
+
+    #[test]
+    fn recover_reports_full_disk_and_can_be_retried() {
+        let c = case(&[("a", "old")], &[("a", "new")]);
+        let s = staged(&c);
+        backup(std::slice::from_ref(&c.change), "b1").unwrap();
+        let j = journal(&s, "b1");
+        swap(&s).unwrap();
+        TEST_AVAILABLE.set(Some(2));
+        assert!(is_full(recover(&j)));
+        TEST_AVAILABLE.set(Some(3));
+        recover(&j).unwrap();
+        assert!(same(&now(&c), &c.change.local));
     }
 
     #[test]

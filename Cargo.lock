@@ -1037,6 +1037,7 @@ dependencies = [
  "jiff",
  "log",
  "rusqlite",
+ "rustix",
  "rustls",
  "rustls-platform-verifier",
  "serde",
@@ -1047,6 +1048,7 @@ dependencies = [
  "tungstenite",
  "ureq",
  "uuid",
+ "windows-sys 0.61.2",
  "zip",
 ]
 

@@ -4,6 +4,7 @@ pub mod catalog;
 pub mod catalog_client;
 pub mod confirmation;
 pub mod detection;
+mod disk_space;
 pub mod engine;
 mod error;
 pub mod events;
