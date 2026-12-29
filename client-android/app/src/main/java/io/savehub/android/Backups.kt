@@ -180,7 +180,10 @@ class Backups(private val library: Library, private val documents: Documents, pr
         check(dao.progress(backup.id, index + 1, 0) == 1)
       }
       val restored = verifyResult(plan)
-      if (plan.source != Source.LATEST) library.hold(Scan(plan.scan.game, restored))
+      val partial = plan.selected.size < plan.scan.targets.size
+      if (plan.source != Source.LATEST || (partial && library.settings.contains("held:$gameId"))) {
+        library.hold(Scan(plan.scan.game, restored))
+      }
       library.finishRestore(gameId, latest, backup)
     } catch (failure: Exception) {
       val pending = dao.pending()

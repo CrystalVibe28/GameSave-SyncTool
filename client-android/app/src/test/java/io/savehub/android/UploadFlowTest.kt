@@ -312,6 +312,23 @@ class UploadFlowTest {
   }
 
   @Test
+  fun temporaryProgressOrUnboundTargetDoesNotReleaseHeldSave() = withLibrary { library ->
+    target("save")
+    target("other")
+    server.publish("s1", "save" to files("a" to "live"), "other" to files("b" to "live"))
+    library.start("s1", 1)
+    val original = mapOf("save" to files("a" to "held"), "other" to files("b" to "held"))
+    local = original
+    library.hold(library.compare().scan)
+    local = original + ("save" to files("a" to "temp"))
+    assertFalse(library.compare(false).held)
+    local = original
+    assertTrue(library.compare(false).held)
+    server.targets.remove("other")
+    assertTrue(library.compare(false).held)
+  }
+
+  @Test
   fun failedPublicationDoesNotReleaseRestoredProgress() = withLibrary { library ->
     target("save")
     local = mapOf("save" to files("a" to "new"))

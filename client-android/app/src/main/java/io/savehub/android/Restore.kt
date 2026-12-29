@@ -189,7 +189,9 @@ class Restore(
     }
     if (latest != null) {
       plan.historyWarning?.let { library.acceptHistory(plan.scan.game.id, it) }
-      check(library.settings.edit().remove("held:${plan.scan.game.id}").commit())
+      if (plan.selected.size == plan.scan.targets.size) {
+        check(library.settings.edit().remove("held:${plan.scan.game.id}").commit())
+      }
     }
     if (plan.filePick != null) {
       return if (plan.changes.isEmpty()) "本機內容已相同，無需還原"

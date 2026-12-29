@@ -75,26 +75,29 @@ internal fun Library.acceptHistory(id: String, seen: String) {
   }
 }
 
-private fun List<ScannedTarget>.progress() = flatMap { part ->
-  part.entries.map { entry ->
-    (part.target.id + "\u0000" + fold(entry.path)).sha256() to "${entry.size}:${entry.hash}"
-  }
-}.toMap()
+private fun ScannedTarget.bindingKey() =
+  listOf(target.id, binding.root, binding.documentId).joinToString("\u0000").sha256()
+
+private fun ScannedTarget.progress() = entries.associate { entry ->
+  fold(entry.path).sha256() to "${entry.size}:${entry.hash}"
+}
 
 internal fun Library.hold(scan: Scan) {
-  val record = JSONObject().put("config", scan.game.configVersion).put("files", JSONObject(scan.targets.progress()))
+  val targets = JSONObject()
+  for (part in scan.targets) targets.put(part.bindingKey(), JSONObject(part.progress()))
+  val record = JSONObject().put("config", scan.game.configVersion).put("targets", targets)
   check(settings.edit().putString("held:${scan.game.id}", record.toString()).commit()) { "無法記錄本機還原狀態" }
 }
 
 internal fun Library.held(scan: Scan): Boolean {
-  val key = "held:${scan.game.id}"
-  val record = settings.getString(key, null)?.let(::JSONObject) ?: return false
-  val before = record.getJSONObject("files")
-  val now = scan.targets.progress()
+  val record = settings.getString("held:${scan.game.id}", null)?.let(::JSONObject) ?: return false
+  val targets = record.optJSONObject("targets") ?: return true
   val sameRules = record.getInt("config") == scan.game.configVersion
-  // 放寬規則新增的檔案、縮小範圍造成的缺檔，都不能單獨解除還原保護。
-  val changed = if (sameRules) before.length() != now.size || now.any { (k, v) -> before.optString(k) != v }
-    else now.any { (k, v) -> before.has(k) && before.getString(k) != v }
-  if (changed) check(settings.edit().remove(key).commit())
-  return !changed
+  // 只比較原本有記錄且仍綁定的位置。比對是唯讀的，短暫寫入不能永久解除保護。
+  return scan.targets.all { part ->
+    val before = targets.optJSONObject(part.bindingKey()) ?: return@all true
+    val now = part.progress()
+    if (sameRules) before.length() == now.size && now.all { (k, v) -> before.optString(k) == v }
+    else now.none { (k, v) -> before.has(k) && before.getString(k) != v }
+  }
 }

@@ -182,8 +182,8 @@ open class Upload(private val library: Library, private val api: Api, private va
       review.historyWarning?.let { library.acceptHistory(game.id, it) }
       if (settleConfig) {
         library.confirmConfig(game.id, game.configVersion)
-        if (review.held) check(library.settings.edit().remove("held:${game.id}").commit())
       }
+      check(library.settings.edit().remove("held:${game.id}").commit())
     }
     val body = JSONObject().put("configVersion", game.configVersion)
       .put("baseSnapshotId", review.uploadBase ?: JSONObject.NULL)
