@@ -370,10 +370,11 @@ fn expired_with(store: &Store, game_id: &str, on_server: &mut dyn FnMut(&str) ->
         recent += u32::from(!backup.pinned);
         let proven = !backup.pinned
             && recent > game.backup_keep
+            && matches_index(game_id, &backup)
             && (snapshot_of(&backup)
                 .and_then(|id| on_server(&id))
                 .is_some_and(|files| same_contents(&files, &backup))
-                || kept.iter().any(|k| same_contents(&files(k), &backup) && verify(k).is_ok()));
+                || kept.iter().any(|k| same_contents(&files(k), &backup) && matches_index(game_id, k)));
         if proven {
             out.push(backup);
         } else {
@@ -390,15 +391,17 @@ fn files(backup: &Backup) -> Files {
 
 /// 只供使用者核對，損毀或清單與索引不符時不能判定。不可據此清理備份。
 pub(crate) fn compare_latest(game_id: &str, backup: &Backup, latest: &Files) -> Option<bool> {
+    matches_index(game_id, backup).then(|| same_contents(latest, backup))
+}
+
+// 比對索引與可獨立重建的實體副本。舊備份缺清單或分散在不同磁碟時保留，等待遷移。
+fn matches_index(game_id: &str, backup: &Backup) -> bool {
     let dirs = folders(&backup.targets);
-    if dirs.len() != 1 {
-        return None;
-    }
-    let (owner, saved) = load(dirs.first()?).ok()?;
-    if owner != game_id || saved.id != backup.id || saved.targets != backup.targets {
-        return None;
-    }
-    Some(same_contents(latest, &saved))
+    dirs.len() == 1 && dirs.first().is_some_and(|dir| {
+        load(dir).is_ok_and(|(owner, saved)| {
+            owner == game_id && saved.id == backup.id && saved.targets == backup.targets && saved.pinned == backup.pinned
+        })
+    })
 }
 
 // 舊版刻意缺少的檔案也是進度的一部分。還原點必須包含相同的目標（含空目標）及精確路徑。
@@ -872,6 +875,27 @@ mod tests {
         delete(&c.store, &stale).unwrap();
         assert!(!c.ids().contains(&old.id));
         assert!(c.store.pin_backup(&old.id, true).is_err());
+    }
+
+    #[test]
+    fn rotation_preserves_changed_contents_even_if_the_index_matches() {
+        let c = case();
+        c.use_root("backups");
+        let old = c.backup();
+        c.backup();
+        fs::write(old.targets[0].dir.join("slot"), "2").unwrap();
+        assert!(expired_local(&c.store, "g").unwrap().is_empty());
+    }
+
+    #[test]
+    fn rotation_requires_an_independently_recoverable_copy() {
+        let c = case();
+        c.use_root("backups");
+        c.backup();
+        let copy = c.backup();
+        let manifest = copy.targets[0].dir.parent().unwrap().join(MANIFEST);
+        fs::remove_file(manifest).unwrap();
+        assert!(expired_local(&c.store, "g").unwrap().is_empty());
     }
 
     #[test]
