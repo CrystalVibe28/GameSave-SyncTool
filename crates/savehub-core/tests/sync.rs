@@ -607,17 +607,20 @@ fn progress_distinguishes_upload_staging_and_confirmed_swap() {
     let seen = |phase, total| events.lock().unwrap().iter().any(|event| {
         event["phase"] == json!(phase) && event["total"] == json!(total)
     });
+    let completed = |phase| events.lock().unwrap().iter().any(|event| {
+        event["phase"] == json!(phase) && event["done"] == 1 && event["total"] == 1
+    });
     let id = &one.game;
     one.write("a", "local");
     assert_eq!(engine.sync(id).unwrap(), Status::Synced);
-    assert!(seen("upload", 1));
+    assert!(completed("upload"), "最後一項上傳成功後仍停在 0/1");
     assert_eq!(two.sync(), Status::Synced);
     two.write("a", "remote");
     two.write("b", "remote");
     assert_eq!(two.sync(), Status::Synced);
     events.lock().unwrap().clear();
     assert!(matches!(engine.sync_background(id).unwrap(), Status::Staged { .. }));
-    assert!(seen("download", 1), "同目標的相同內容只下載一次");
+    assert!(completed("download"), "相同內容只下載一次，完成時應顯示 1/1");
     assert!(!seen("applying", 0));
     assert_eq!(one.read("a"), "local");
     events.lock().unwrap().clear();

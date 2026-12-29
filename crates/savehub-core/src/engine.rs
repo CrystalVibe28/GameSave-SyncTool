@@ -1380,15 +1380,21 @@ impl Engine {
             d.added.iter().chain(&d.changed).map(|e| &e.hash).collect::<HashSet<_>>().len()
         }).sum();
         let mut done = 0;
-        restore::stage_into(changes, backup_root, &mut |target, entry, to| {
+        let mut downloaded = false;
+        let staged = restore::stage_into(changes, backup_root, &mut |target, entry, to| {
             // 已完整下載的暫存仍要驗證，與本機備份還原都不算網路傳輸。
             let cached = entry.size > 0 && fs::metadata(to).is_ok_and(|m| m.len() == entry.size);
             let phase = if from_server && !cached { SyncPhase::Download } else { SyncPhase::Checking };
             self.set_status(game_id, Status::Syncing { phase, done, total });
             fetch(target, entry, to)?;
+            downloaded |= phase == SyncPhase::Download;
             done += 1;
             Ok(())
-        })
+        })?;
+        if downloaded {
+            self.set_status(game_id, Status::Syncing { phase: SyncPhase::Download, done, total });
+        }
+        Ok(staged)
     }
 
     /// 暫存、確認本機未變、備份、替換。成功後呼叫端必須以 `finish` 清除 journal。
@@ -1563,6 +1569,9 @@ impl Engine {
                 missing.len()
             )));
         }
+        if total > 0 {
+            self.set_status(&game.id, Status::Syncing { phase: SyncPhase::Upload, done: total, total });
+        }
         match self.scan_all(bound) {
             Ok(now) if &now == local => {}
             changed => {
@@ -1608,7 +1617,8 @@ impl Engine {
         let expected = self.expected(game)?;
         let check_game = || self.recheck(&game.id, &expected, false);
         let mut in_progress = false;
-        for (done, (hash, (target, entry))) in sources.into_iter().enumerate() {
+        let mut done = 0;
+        for (hash, (target, entry)) in sources {
             self.set_status(&game.id, Status::Syncing { phase: SyncPhase::Upload, done, total });
             let path = target.resolve(&entry.path);
             if let Err(e) = self.api.upload_checked(hash, &path, entry.size, REPAIR_CHUNK, || check_game().map(drop)) {
@@ -1622,6 +1632,10 @@ impl Engine {
                 }
                 return Err(e);
             }
+            done += 1;
+        }
+        if done > 0 {
+            self.set_status(&game.id, Status::Syncing { phase: SyncPhase::Upload, done, total });
         }
 
         let fresh = check_game()?;
