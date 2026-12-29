@@ -1430,6 +1430,18 @@ fn print_both_sides(targets: &BTreeMap<String, Diff>, keys: Option<&[String]>) {
     ui::print_diff_keys(targets, keys, true);
 }
 
+/// 換檔中斷後的復原同樣會改寫存檔，確認遊戲已關閉後才執行。復原後若仍混有其他變更，另行列出差異再選擇。
+fn handle_recovery(ctx: &AppContext, game: &Game) -> Result<SyncOutcome, CliError> {
+    let prompt = format!("確認復原遊戲「{}」上次中斷的換檔？（中斷後的新寫入會保留）", game.name);
+    match confirm_swap(ctx, &prompt) {
+        Ok(true) => {}
+        Ok(false) => return Ok(SyncOutcome::with_err(Status::RecoveryRequired, recovery_error(game))),
+        Err(e) => return Ok(SyncOutcome::with_err(Status::RecoveryRequired, e)),
+    }
+    let next = ctx.engine.recover_confirmed(&game.id)?;
+    finish_followup_status(ctx, game, next, "已復原上次中斷的換檔")
+}
+
 /// NAS 回退、換發世代或版本關係不明時，列出兩邊差異後才選版。
 /// `seen` 是使用者先前看到的比對；只有 `--choose` 而沒有它時，不代表已比對過這次的變動。
 fn handle_history(
@@ -1753,7 +1765,7 @@ fn handle_sync_status(
                 format!("遊戲「{}」目前離線，無法連線至伺服器。", game.name)
             }),
         )),
-        Status::RecoveryRequired => Ok(SyncOutcome::with_err(Status::RecoveryRequired, recovery_error(game))),
+        Status::RecoveryRequired => handle_recovery(ctx, game),
         Status::HistoryChanged => handle_history(ctx, game, None, None),
         active @ Status::Playing { .. } => Ok(SyncOutcome::with_err(active, playing_error(game))),
         Status::Held if ctx.engine.fixed(&game.id)? => Ok(SyncOutcome::with_err(

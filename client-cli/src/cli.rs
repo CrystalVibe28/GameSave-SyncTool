@@ -2566,6 +2566,8 @@ const HELP_SYNC: &str = "\
   - 雙方皆有變更：上傳本機版本供保留並回報衝突（退出碼 3），不覆蓋任一方。
   - 本機目標為空而遠端仍有檔案：回傳綁定當時狀態的確認 token；可用 --recover-remote 安全取回，
     或明確傳入 `--confirm-empty-token <TOKEN>`（若內容或遠端已變更，token 會自動失效）。
+  - 上次換檔中斷、尚未復原：暫停同步並保留現狀。完全關閉遊戲後以 `--game-closed --yes`
+    （或互動確認）復原；中斷後的新寫入會保留。單獨使用 `--yes` 不會復原。
   - 替換中斷且混入其他變更（Interrupted）：暫停同步，請檢視差異後以 `--interrupted restore`
     改回中斷前備份／伺服器最新版，或以 `--interrupted keep` 確認沿用目前存檔繼續同步。
   - 套用清單規則後遊戲停在等待首次同步：先列出 `Engine::first_sync` 預覽與 token。

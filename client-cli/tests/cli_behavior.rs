@@ -834,48 +834,59 @@ fn fixed_local_version_is_never_uploaded_until_chosen() {
     assert_ne!(one.latest(game), before);
 }
 
-#[test]
-fn changed_nas_history_needs_a_compared_choice() {
-    let Some((one, _two, game)) = two_devices() else { return };
-    let game = game.as_str();
-    let before = one.latest(game);
+/// 讓 NAS 的歷史不再接續本機記錄，並留下本機新進度 `a=mine`。
+fn changed_history() -> Option<(Cli, String, String)> {
+    let (one, _two, game) = two_devices()?;
+    let before = one.latest(&game);
     one.write("a", "mine");
     let changed = serde_json::json!({
         "generation": "11111111-1111-4111-8111-111111111111", "revision": 9, "latest": before
     });
-    let rollback = || set_setting(&one, &format!("history:{game}"), &changed.to_string());
-    rollback();
+    set_setting(&one, &format!("history:{game}"), &changed.to_string());
+    Some((one, game, before))
+}
+
+fn history_token(cli: &Cli, game: &str) -> String {
+    let (code, out) = cli.json(&["sync", game, "--yes"]);
+    assert_eq!((code, &out["results"][0]["status"]["state"]), (ACTION, &"historyChanged".into()), "{out}");
+    let preview = &out["results"][0]["preview"];
+    assert_eq!(preview["targets"]["save"]["changed"][0]["path"], "a", "{out}");
+    preview["token"].as_str().unwrap().into()
+}
+
+#[test]
+fn changed_nas_history_needs_a_compared_choice_before_uploading() {
+    let Some((one, game, before)) = changed_history() else { return };
+    let game = game.as_str();
     // 沒有看過這次比對時，一般的 --choose 不能代替選版
     for args in [
-        &["sync", game, "--yes"][..],
-        &["sync", game, "--choose", "local", "--yes"],
-        &["pull", game, "--choose", "remote", "--yes", "--game-closed"],
+        &["sync", game, "--choose", "local", "--yes"][..],
         &["sync", game, "--choose", "local", "--history-token", "stale", "--yes"],
     ] {
         let (code, out) = one.json(args);
         assert_eq!(code, ACTION, "{args:?} {out}");
-        assert_eq!((one.latest(game), one.read("a").as_deref()), (before.clone(), Some("mine")), "{args:?}");
+        assert_eq!(one.latest(game), before, "{args:?}");
     }
-    let token = || {
-        let (_, out) = one.json(&["sync", game]);
-        assert_eq!(out["results"][0]["status"]["state"], "historyChanged", "{out}");
-        assert_eq!(out["results"][0]["preview"]["targets"]["save"]["changed"][0]["path"], "a");
-        out["results"][0]["preview"]["token"].as_str().unwrap().to_string()
-    };
-    let seen = token();
+    let seen = history_token(&one, game);
+    let (code, out) = one.json(&["sync", game, "--choose", "local", "--history-token", &seen]);
+    assert_eq!(code, 0, "{out}");
+    assert_ne!(one.latest(game), before);
+    assert_eq!(one.read("a").as_deref(), Some("mine"));
+}
+
+#[test]
+fn changed_nas_history_needs_the_game_closed_before_downloading() {
+    let Some((one, game, before)) = changed_history() else { return };
+    let game = game.as_str();
+    let unseen = ["pull", game, "--choose", "remote", "--yes", "--game-closed"];
+    assert_eq!(one.json(&unseen).0, ACTION);
+    let seen = history_token(&one, game);
     let remote = ["sync", game, "--choose", "remote", "--history-token", &seen, "--yes"];
     assert_eq!(one.json(&remote).0, ACTION, "--yes 不能代替關閉遊戲");
     assert_eq!(one.read("a").as_deref(), Some("mine"));
     let (code, out) = one.json(&[&remote[..], &["--game-closed"]].concat());
     assert_eq!((code, one.read("a").as_deref()), (0, Some("1")), "{out}");
-
-    one.write("a", "mine");
-    rollback();
-    let seen = token();
-    let (code, out) = one.json(&["sync", game, "--choose", "local", "--history-token", &seen]);
-    assert_eq!(code, 0, "{out}");
-    assert_ne!(one.latest(game), before);
-    assert_eq!(one.read("a").as_deref(), Some("mine"));
+    assert_eq!(one.latest(game), before);
 }
 
 /// 將 `a` 換成 `half` 後中斷，留下還沒復原的紀錄。
@@ -927,4 +938,52 @@ fn interrupted_swap_is_recovered_only_after_the_game_is_confirmed_closed() {
     let (code, out) = one.json(&["sync", game, "--yes", "--game-closed"]);
     assert_eq!((code, one.read("a").as_deref()), (0, Some("1")), "{out}");
     assert_eq!(one.latest(game), before);
+}
+
+#[test]
+fn recovery_keeps_writes_made_after_the_interruption() {
+    let Some((one, _two, game)) = two_devices() else { return };
+    let game = game.as_str();
+    let before = one.latest(game);
+    crash_during_swap(&one, game);
+    one.write("a", "played");
+    // 同一次命令的 --interrupted 是在看到差異前給的，不可直接沿用
+    let (code, out) = one.json(&["sync", game, "--interrupted", "restore", "--yes", "--game-closed"]);
+    assert_eq!((code, &out["results"][0]["status"]["state"]), (ACTION, &"interrupted".into()), "{out}");
+    assert_eq!((one.read("a").as_deref(), one.latest(game)), (Some("played"), before));
+}
+
+#[test]
+fn watch_and_daemon_back_up_running_play_sessions() {
+    use std::io::{BufRead, BufReader};
+    let Some((one, _two, game)) = two_devices() else { return };
+    let game = game.as_str();
+    let before = one.latest(game);
+    assert_eq!(one.json(&["play", "start", game, "--yes"]).0, 0);
+    let runs = [
+        (env!("CARGO_BIN_EXE_savehub"), &["watch"][..]),
+        (env!("CARGO_BIN_EXE_savehubd"), &[]),
+    ];
+    for (i, (bin, args)) in runs.into_iter().enumerate() {
+        one.write("a", &format!("playing-{i}"));
+        let mut child = std::process::Command::new(bin)
+            .args(args)
+            .arg("--json")
+            .arg("--data-dir")
+            .arg(one.path("data"))
+            .env("SAVEHUB_DAEMON_SOCKET", one.path("data").join("d.sock"))
+            .stdout(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut lines = BufReader::new(child.stdout.take().unwrap()).lines();
+        assert!(lines.any(|l| l.unwrap().contains(r#""state":"playing""#)), "{bin}");
+        let pid = child.id().to_string();
+        assert!(std::process::Command::new("kill").args(["-TERM", &pid]).status().unwrap().success());
+        lines.for_each(drop);
+        assert!(child.wait().unwrap().success(), "{bin}");
+        let (_, backups) = one.json(&["backup", "list", game]);
+        assert_eq!((backups.as_array().unwrap().len(), &backups[0]["reason"]), (i + 1, &"play".into()), "{bin}");
+    }
+    assert_eq!(one.latest(game), before);
+    assert!(one.json(&["status", game]).1["games"][0]["playing"].is_object());
 }
