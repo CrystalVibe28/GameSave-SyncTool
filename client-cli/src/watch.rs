@@ -744,6 +744,7 @@ pub(crate) fn start_play_renewal(engine: Arc<Engine>, every: Duration) -> (Sende
     let (stop, stopped) = channel();
     let handle = thread::spawn(move || {
         loop {
+            let round = Instant::now();
             let ids: HashSet<String> = match engine.store.all_paths() {
                 Ok(paths) => paths.into_iter().map(|(id, _)| id).collect(),
                 Err(e) => {
@@ -759,7 +760,7 @@ pub(crate) fn start_play_renewal(engine: Arc<Engine>, every: Duration) -> (Sende
                     eprintln!("遊玩備份未完成，仍保護本機存檔：{e}");
                 }
             }
-            if stopped.recv_timeout(every) != Err(RecvTimeoutError::Timeout) {
+            if stopped.recv_timeout(every.saturating_sub(round.elapsed())) != Err(RecvTimeoutError::Timeout) {
                 return;
             }
         }
@@ -1729,6 +1730,34 @@ mod tests {
             long,
             "自訂的較長間隔不可因連線而縮短"
         );
+    }
+
+    #[test]
+    fn play_renewal_counts_backup_time_towards_the_next_round() {
+        let dir = tempfile::tempdir().unwrap();
+        let save = dir.path().join("save");
+        fs::create_dir(&save).unwrap();
+        let slot = save.join("slot");
+        fs::write(&slot, "v1").unwrap();
+        let ctx = unreachable_context(dir.path(), &save);
+        ctx.engine.store.set_setting("play:g1", &serde_json::json!({
+            "sessionId": "s1", "revision": null, "startedAt": "2026-01-01T00:00:00Z"
+        }).to_string()).unwrap();
+        let every = Duration::from_secs(4);
+        let (sent, seen) = channel();
+        let engine = Arc::try_unwrap(ctx.engine).ok().unwrap().with_wait(move |_| {
+            if fs::read(&slot).unwrap() == b"v1" {
+                // 第一輪等候中遊戲再次寫入，這輪已用完續期間隔。
+                thread::sleep(every);
+                fs::write(&slot, "v2").unwrap();
+            }
+            sent.send(()).unwrap();
+        });
+        let renewal = start_play_renewal(Arc::new(engine), every);
+        seen.recv_timeout(Duration::from_secs(30)).unwrap();
+        let second = seen.recv_timeout(every / 2);
+        stop_play_renewal(renewal);
+        second.expect("前一輪已耗盡續期間隔，不應再等整輪");
     }
 
     #[test]
