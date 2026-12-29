@@ -2648,6 +2648,40 @@ fn changed_generation_keeps_the_original_request_without_replaying_it() {
 }
 
 #[test]
+fn confirmed_swap_rearms_the_warning_after_a_verified_full_backup() {
+    let Some((one, two)) = pair() else { return };
+    let disk = tempfile::tempdir().unwrap();
+    let root = backup_location::folder_for(disk.path());
+    let offline = disk.path().join("unplugged");
+    backup_location::set_root(&two.engine.store, &root).unwrap();
+    let game = &two.game;
+    two.engine.set_deferred(game, true).unwrap();
+    fs::rename(&root, &offline).unwrap();
+    two.write("a", "local progress");
+    assert!(two.engine.sync_background(game).is_err());
+    assert!(two.engine.take_backup_reminder(game).unwrap());
+
+    one.write("a", "remote progress");
+    assert_eq!(one.sync(), Status::Synced);
+    fs::rename(&offline, &root).unwrap();
+    two.engine.set_deferred(game, false).unwrap();
+    assert!(two.engine.progress_backup_failed(game).unwrap(), "解除暫停不代表備份成功");
+    let id = one.latest();
+    let preview = two.engine.preview(game, &Source::Snapshot { id: id.clone() }).unwrap();
+    two.engine.choose(game, &["save".into()], true, &id, &preview.token).unwrap();
+    let copy = two.engine.store.backups(game).unwrap().remove(0);
+    backup_location::verify(&copy).unwrap();
+    assert_eq!(fs::read(copy.targets[0].dir.join("a")).unwrap(), b"local progress");
+    assert!(!two.engine.progress_backup_failed(game).unwrap());
+
+    two.engine.set_deferred(game, true).unwrap();
+    fs::rename(&root, &offline).unwrap();
+    two.write("a", "new progress");
+    assert!(two.engine.sync_background(game).is_err());
+    assert!(two.engine.take_backup_reminder(game).unwrap());
+}
+
+#[test]
 fn external_backups_are_used_for_downloads_and_block_on_disconnect() {
     let Some((one, two)) = pair() else { return };
     let disk = tempfile::tempdir().unwrap();

@@ -1427,6 +1427,15 @@ impl Engine {
             }
             return Err(e);
         }
+        // 選版可能直接結束暫停。只有換檔前的副本涵蓋所有綁定且驗證成功，才解除備份警告。
+        if has_files && self.progress_backup_failed(game_id).unwrap_or(false)
+            && let Ok(paths) = self.store.paths(game_id)
+            && paths.len() == changes.len()
+            && paths.iter().all(|p| changes.iter().any(|c| c.target.id == p.target_id && c.target.path == p.path))
+            && backup_location::verify(&backup).is_ok()
+        {
+            self.mark_progress_failure(game_id, false);
+        }
         Ok(())
     }
 

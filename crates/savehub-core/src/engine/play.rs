@@ -286,12 +286,16 @@ impl Engine {
             && let Ok(failed) = self.progress_backup_failed(id)
             && failed != result.is_err()
         {
-            let value = if result.is_err() { "pending" } else { "" };
-            if self.store.set_setting(&format!("progress-backup:{id}"), value).is_ok() {
-                (self.changed)();
-            }
+            self.mark_progress_failure(id, result.is_err());
         }
         result
+    }
+
+    pub(super) fn mark_progress_failure(&self, id: &str, failed: bool) {
+        let value = if failed { "pending" } else { "" };
+        if self.store.set_setting(&format!("progress-backup:{id}"), value).is_ok() {
+            (self.changed)();
+        }
     }
 
     fn save_progress(&self, id: &str) -> Result<()> {
