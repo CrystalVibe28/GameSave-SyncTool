@@ -145,9 +145,11 @@ open class Upload(private val library: Library, private val api: Api, private va
     // 只有遠端移除且基準清楚時仍走下載預覽，須列出刪檔並取得換檔確認。
     val downloadOnly = first.any { it in emptied } ||
       (first.isEmpty() && remoteChanges.isNotEmpty() && !localChanges && !configChanged)
-    return Review(scan.copy(game = game), removed.sorted(), changed, emptied, latest?.let(::versionOf),
+    val result = Review(scan.copy(game = game), removed.sorted(), changed, emptied, latest?.let(::versionOf),
       base, unlinked, first, remoteChanges, downloadOnly, remoteRemoved, excluded, changedPaths.sorted(),
       configChanged, remoteNames, history, held, library.needsRecoveryChoice(game.id))
+    library.settings.edit().putLong("last-compared:${game.id}", System.currentTimeMillis()).apply()
+    return result
   }
 
   // 背景同步必須傳入 settleConfig = false，只有使用者操作才能確認設定版本。

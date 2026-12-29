@@ -176,6 +176,21 @@ class RestoreFlowTest {
   }
 
   @Test
+  fun libraryRecordsPlayOnlyOnManualStartAndComparisonOnlyAfterReadingBothSides() = background {
+    val game = game()
+    val local = library.settings
+    val play = PlayProtection(library, api, documents)
+    lease = { throw ApiError(404, "not_found", "舊伺服器") }
+    assertTrue(!local.contains("last-compared:g"))
+    val preview = play.preview(game)
+    assertTrue(local.getLong("last-compared:g", 0) > 0)
+    assertTrue(!local.contains("last-played:g"))
+    assertTrue(!play.start(preview, takeOver = false))
+    val started = java.time.Instant.parse(library.playing("g")!!.getString("startedAt"))
+    assertEquals(started.toEpochMilli(), local.getLong("last-played:g", 0))
+  }
+
+  @Test
   fun backgroundOnlyKeepsTheNeededVerifiedStage() = background {
     remote = remote + ("fresh.sav" to "4444")
     downloaded("2222", "4444", "過期版本")

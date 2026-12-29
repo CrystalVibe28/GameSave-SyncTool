@@ -88,16 +88,21 @@ internal class PlayProtection(private val library: Library, private val api: Api
     val session = JSONObject().put("sessionId", UUID.randomUUID().toString())
       .put("baseId", plan.base ?: JSONObject.NULL).put("startedAt", Instant.now().toString())
       .put("sourceId", if (plan.differs) JSONObject.NULL else game.latestId ?: JSONObject.NULL)
+    fun started(leased: Boolean): Boolean {
+      val time = Instant.parse(session.getString("startedAt")).toEpochMilli()
+      library.settings.edit().putLong("last-played:$id", time).apply()
+      return leased
+    }
     persist(id, session)
-    if (plan.revision == null) return false
+    if (plan.revision == null) return started(false)
     val body = JSONObject().put("action", "start").put("sessionId", session.getString("sessionId"))
       .put("expectedRevision", plan.revision).put("expectedLatestSnapshotId", game.latestId ?: JSONObject.NULL)
     plan.occupantId?.let { body.put("expectedSessionId", it) }
     try {
       val result = api.json("PUT", "/games/$id/play-session", body)
-      if (result.optJSONObject("session")?.optString("sessionId") != session.getString("sessionId")) return false
+      if (result.optJSONObject("session")?.optString("sessionId") != session.getString("sessionId")) return started(false)
       persist(id, session.put("revision", result.getLong("revision")))
-      return true
+      return started(true)
     } catch (e: ApiError) {
       if (e.status in 400..499 && e.status !in listOf(408, 429)) {
         persist(id, null)
@@ -106,7 +111,7 @@ internal class PlayProtection(private val library: Library, private val api: Api
     } catch (_: IOException) {
       // 伺服器可能已受理，本機保護不可解除。
     }
-    return false
+    return started(false)
   }
 
   private fun update(id: String, session: JSONObject, action: String) {
