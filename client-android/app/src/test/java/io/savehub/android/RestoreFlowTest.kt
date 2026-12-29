@@ -1,6 +1,7 @@
 package io.savehub.android
 
 import android.app.Application
+import android.app.Notification
 import android.database.Cursor
 import android.net.Uri
 import android.provider.DocumentsContract
@@ -432,6 +433,31 @@ class RestoreFlowTest {
     assertEquals(12_000L, slept)
     assertEquals("1111", save())
     assertEquals("v2", library.dao.upload("g")?.base)
+  }
+
+  @Test
+  fun replaceShowsWaitingAndRejectsLateCancellation() = background {
+    downloaded("2222")
+    val transfer = Transfer("還原")
+    val notices = SyncNotices(app)
+    assertEquals(1, notices.foreground(transfer).notification.actions.size)
+    var writing: Notification? = null
+    tree.onOpenForWrite = {
+      writing = notices.foreground(transfer).notification
+      // 使用者可能剛好在換檔前點擊舊的取消按鈕。
+      transfer.cancel()
+    }
+    try {
+      api.track(transfer) { restore.apply(restore.preview(game(), Source.LATEST)) }
+    } finally {
+      tree.onOpenForWrite = null
+    }
+    val notice = checkNotNull(writing)
+    assertEquals("正在換檔，請稍候", notice.extras.getCharSequence(Notification.EXTRA_TEXT)?.toString())
+    assertTrue(notice.actions.isNullOrEmpty())
+    transfer.check()
+    assertEquals("2222", save())
+    assertNull(library.dao.pending())
   }
 
   @Test

@@ -17,6 +17,8 @@ import androidx.work.WorkerParameters
 import androidx.work.workDataOf
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.withTimeoutOrNull
 
 // 超過此大小才需要前景服務；較小的傳輸在一般背景時限內即可完成。
 const val LARGE_TRANSFER = 32L * 1024 * 1024
@@ -54,12 +56,14 @@ class SyncNotices(private val context: Context) {
   }
 
   private fun progress(transfer: Transfer): Notification {
-    val (done, total) = transfer.progress.value
+    val (done, total, applying) = transfer.progress.value
+    val notice = builder(PROGRESS_CHANNEL).setContentTitle(transfer.label).setOngoing(true).setOnlyAlertOnce(true)
+    if (applying) return notice.setContentText(APPLYING_MESSAGE).setProgress(0, 0, true).build()
     val cancel = PendingIntent.getBroadcast(
       context, 0, Intent(context, CancelTransferReceiver::class.java).setAction(transfer.cancelAction),
       PendingIntent.FLAG_IMMUTABLE
     )
-    return builder(PROGRESS_CHANNEL).setContentTitle(transfer.label).setOngoing(true).setOnlyAlertOnce(true)
+    return notice
       .setProgress(100, if (total > 0) (done * 100 / total).toInt() else 0, total == 0L)
       .addAction(Notification.Action.Builder(null, "取消", cancel).build())
       .build()
@@ -71,8 +75,10 @@ class SyncNotices(private val context: Context) {
   // 前景服務由 WorkManager 持有，這裡只更新同一則通知。呼叫者取消或傳輸結束時停止。
   suspend fun follow(api: Api, transfer: Transfer) {
     while (api.transfer.value === transfer) {
+      val applying = transfer.progress.value.applying
       manager?.notify(PROGRESS_ID, progress(transfer))
-      delay(1_000)
+      // 傳輸量每秒更新；開始換檔時立即收回取消按鈕。
+      if (applying) delay(1_000) else withTimeoutOrNull(1_000) { transfer.progress.first { it.applying } }
     }
   }
 

@@ -170,15 +170,21 @@ private fun SaveHub(model: SaveHubModel) {
   }
   state.busy?.let { label ->
     val transfer by model.transfer.collectAsState()
-    val ongoing by model.ongoingTransfer.collectAsState()
+    val ongoing = model.ongoingTransfer.collectAsState().value
+    val progress = ongoing?.progress?.collectAsState()?.value
     AlertDialog(
       onDismissRequest = {},
-      confirmButton = { transfer?.let { TextButton(onClick = it::cancel) { Text("取消傳輸") } } },
+      confirmButton = {
+        if (ongoing != null && ongoing === transfer && progress?.applying == false) {
+          TextButton(onClick = ongoing::cancel) { Text("取消傳輸") }
+        }
+      },
       text = {
         Column(verticalArrangement = Arrangement.spacedBy(16.dp)) {
           Text(label)
-          ongoing?.let { TransferProgress(it, waiting = it !== transfer) }
-            ?: LinearProgressIndicator(Modifier.fillMaxWidth())
+          if (ongoing != null && progress != null) {
+            TransferProgress(ongoing, progress, waiting = ongoing !== transfer)
+          } else LinearProgressIndicator(Modifier.fillMaxWidth())
         }
       }
     )
@@ -214,9 +220,13 @@ private fun Panel(content: @Composable ColumnScope.() -> Unit) {
 }
 
 @Composable
-private fun TransferProgress(transfer: Transfer, waiting: Boolean) {
-  val progress by transfer.progress.collectAsState()
+private fun TransferProgress(transfer: Transfer, progress: Transfer.Progress, waiting: Boolean) {
   val context = LocalContext.current
+  if (progress.applying) {
+    Hint(APPLYING_MESSAGE)
+    LinearProgressIndicator(Modifier.fillMaxWidth())
+    return
+  }
   if (waiting) Hint("正在等待「${transfer.label}」完成。")
   if (progress.total == 0L) {
     LinearProgressIndicator(Modifier.fillMaxWidth())

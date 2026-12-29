@@ -57,6 +57,7 @@ class FakeDocumentsProvider : DocumentsProvider() {
     val node = tree.node(documentId) ?: throw FileNotFoundException(documentId)
     if (node.directory) throw FileNotFoundException(documentId)
     val file = tree.contentFile(node)
+    if (mode.contains('w')) tree.onOpenForWrite?.invoke()
     if (mode.contains('w') && tree.truncateOnWrite) {
       file.writeBytes(ByteArray(0))
     }
@@ -134,6 +135,7 @@ class FakeTree {
   var failOpen = false
   var failQuery = false
   var truncateOnWrite = false
+  var onOpenForWrite: (() -> Unit)? = null
   var renameOnCreate = false
 
   fun attach(cacheDir: File) {
@@ -150,6 +152,7 @@ class FakeTree {
     failOpen = false
     failQuery = false
     truncateOnWrite = false
+    onOpenForWrite = null
     renameOnCreate = false
     if (::rootDir.isInitialized) {
       rootDir.deleteRecursively()

@@ -175,7 +175,7 @@ class Restore(
       backups.apply(plan, latest, { api.transfer.value?.check() }) {
         api.transfer.value?.check()
         verify(plan)
-        api.transfer.value?.check()
+        if (plan.changes.isEmpty()) api.transfer.value?.check() else api.transfer.value?.beginApply()
       }
     } catch (e: Exception) {
       val root = plan.filePick != null && plan.changes.any { it.location.path == "." }
