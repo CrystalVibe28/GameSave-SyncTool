@@ -27,6 +27,7 @@ fn covers_all_planned_cli_commands_and_help_topics() {
         Some("device"),
         Some("storage"),
         Some("game"),
+        Some("play"),
         Some("target"),
         Some("sync"),
         Some("upload"),
@@ -723,4 +724,155 @@ fn restore_and_conflict_resolution_need_the_game_closed() {
     assert_eq!(two.read("a").as_deref(), Some("1"));
     assert_eq!(two.json(&["pull", game, "--use-remote", "--yes", "--game-closed"]).0, 0);
     assert_eq!(two.read("a").as_deref(), Some("one"));
+}
+
+/// 直接改寫裝置的本機設定，模擬離線或 NAS 換發世代。
+fn set_setting(cli: &Cli, key: &str, value: &str) {
+    let store = savehub_core::store::Store::open(&cli.path("data").join("client.db")).unwrap();
+    store.set_setting(key, value).unwrap();
+}
+
+#[test]
+fn play_and_history_options_must_be_explicit() {
+    for args in [
+        &["sync", "g1", "--history-token", "t"][..],
+        &["sync", "--choose", "local", "--history-token", "t"],
+        &["sync", "g1", "--choose", "local", "--history-token", "t", "--start-token", "s"],
+        &["play", "start"],
+        &["play", "pause", "g1"],
+        &["play", "end", "g1", "--take-over"],
+        &["game", "fix"],
+    ] {
+        assert_eq!(parse_args(args.iter().copied()).unwrap_err().code, exit_code::USAGE, "{args:?}");
+    }
+    assert!(parse_args(["play", "end", "g1", "--game-closed"]).unwrap().global.game_closed);
+    for (topic, text) in [("play", "--take-over"), ("game", "game unfix"), ("sync", "--history-token")] {
+        assert!(help_text(Some(topic)).contains(text), "{topic}");
+    }
+}
+
+#[test]
+fn playing_blocks_sync_until_the_game_is_confirmed_closed() {
+    let Some((one, two, game)) = two_devices() else { return };
+    let game = game.as_str();
+    assert_eq!(two.json(&["pull", game, "--yes", "--game-closed"]).0, 0);
+    // 開始前要確認比對結果
+    assert_eq!(one.json(&["play", "start", game]).0, ACTION);
+    let (code, out) = one.json(&["play", "start", game, "--yes"]);
+    assert_eq!((code, &out["localOnly"], &out["preview"]["differs"]), (0, &false.into(), &false.into()), "{out}");
+    let before = one.latest(game);
+    one.write("a", "playing");
+    assert_eq!(one.json(&["sync", game, "--yes"]).0, ACTION);
+    assert_eq!(one.json(&["game", "delete", game, "--yes"]).0, ACTION);
+    assert_eq!(one.latest(game), before);
+    let (_, status) = one.json(&["status", game]);
+    assert!(status["games"][0]["playing"]["startedAt"].is_string(), "{status}");
+
+    // --yes 不能代替明確接管
+    let (code, out) = two.json(&["play", "start", game, "--yes"]);
+    assert_eq!(code, ACTION);
+    assert!(out["error"].as_str().unwrap().contains("--take-over"), "{out}");
+    assert_eq!(two.json(&["play", "start", game, "--yes", "--take-over"]).0, 0);
+
+    // 被接管後仍保留自己的基準與進度；--yes 不能代替關閉遊戲
+    assert_eq!(one.json(&["play", "end", game, "--yes"]).0, ACTION);
+    assert_eq!(one.latest(game), before);
+    let (code, out) = one.json(&["play", "end", game, "--game-closed"]);
+    assert_eq!((code, &out["ended"], &out["status"]["state"]), (0, &true.into(), &"synced".into()), "{out}");
+    assert_ne!(one.latest(game), before);
+
+    // 兩台都有新進度時保留雙版本
+    two.write("a", "two");
+    let (code, out) = two.json(&["play", "end", game, "--game-closed"]);
+    assert_eq!((code, &out["ended"], &out["status"]["state"]), (ACTION, &true.into(), &"conflict".into()), "{out}");
+    assert_eq!(two.read("a").as_deref(), Some("two"));
+}
+
+#[test]
+fn playing_works_offline_and_keeps_the_original_progress() {
+    let Some((one, _two, game)) = two_devices() else { return };
+    let server = std::env::var("SAVEHUB_TEST_URL").unwrap();
+    let game = game.as_str();
+    let before = one.latest(game);
+    set_setting(&one, "server", "http://127.0.0.1:1");
+    let (code, out) = one.json(&["play", "start", "Hades", "--yes"]);
+    assert_eq!((code, &out["localOnly"], &out["preview"]["offline"]), (0, &true.into(), &true.into()), "{out}");
+    one.write("a", "offline");
+    let (code, out) = one.json(&["play", "end", "Hades", "--game-closed"]);
+    assert_eq!((code, &out["ended"]), (exit_code::OFFLINE as i32, &true.into()), "{out}");
+    set_setting(&one, "server", &server);
+    assert_eq!(one.latest(game), before);
+    assert_eq!(one.json(&["sync", game]).0, 0);
+    assert_ne!(one.latest(game), before);
+}
+
+#[test]
+fn fixed_local_version_is_never_uploaded_until_chosen() {
+    let Some((one, _two, game)) = two_devices() else { return };
+    let game = game.as_str();
+    let before = one.latest(game);
+    let (code, out) = one.json(&["game", "fix", game]);
+    assert_eq!((code, &out["fixed"]), (0, &true.into()), "{out}");
+    one.write("a", "fixed");
+    let (code, out) = one.json(&["sync", game]);
+    assert_eq!(code, ACTION);
+    assert!(out["error"].as_str().unwrap().contains("game unfix"), "{out}");
+    assert_eq!(one.json(&["upload", game, "--from-held"]).0, ACTION);
+    assert_eq!(one.json(&["pull", game, "--use-remote", "--yes", "--game-closed"]).0, ACTION);
+    assert_eq!((one.latest(game), one.read("a").as_deref()), (before.clone(), Some("fixed")));
+    assert_eq!(one.json(&["backup", "list", game]).1[0]["reason"], "play");
+    assert_eq!(one.json(&["status", game]).1["games"][0]["fixed"], true);
+
+    // 解除固定只列出差異，不套用任何一邊
+    let (code, out) = one.json(&["game", "unfix", game]);
+    assert_eq!((code, &out["fixed"]), (0, &false.into()), "{out}");
+    assert_eq!(out["preview"]["targets"]["save"]["changed"][0]["path"], "a", "{out}");
+    assert_eq!(one.json(&["sync", game]).0, ACTION);
+    assert_eq!(one.latest(game), before);
+    assert_eq!(one.json(&["upload", game, "--from-held"]).0, 0);
+    assert_ne!(one.latest(game), before);
+}
+
+#[test]
+fn changed_nas_history_needs_a_compared_choice() {
+    let Some((one, _two, game)) = two_devices() else { return };
+    let game = game.as_str();
+    let before = one.latest(game);
+    one.write("a", "mine");
+    let changed = serde_json::json!({
+        "generation": "11111111-1111-4111-8111-111111111111", "revision": 9, "latest": before
+    });
+    let rollback = || set_setting(&one, &format!("history:{game}"), &changed.to_string());
+    rollback();
+    // 沒有看過這次比對時，一般的 --choose 不能代替選版
+    for args in [
+        &["sync", game, "--yes"][..],
+        &["sync", game, "--choose", "local", "--yes"],
+        &["pull", game, "--choose", "remote", "--yes", "--game-closed"],
+        &["sync", game, "--choose", "local", "--history-token", "stale", "--yes"],
+    ] {
+        let (code, out) = one.json(args);
+        assert_eq!(code, ACTION, "{args:?} {out}");
+        assert_eq!((one.latest(game), one.read("a").as_deref()), (before.clone(), Some("mine")), "{args:?}");
+    }
+    let token = || {
+        let (_, out) = one.json(&["sync", game]);
+        assert_eq!(out["results"][0]["status"]["state"], "historyChanged", "{out}");
+        assert_eq!(out["results"][0]["preview"]["targets"]["save"]["changed"][0]["path"], "a");
+        out["results"][0]["preview"]["token"].as_str().unwrap().to_string()
+    };
+    let seen = token();
+    let remote = ["sync", game, "--choose", "remote", "--history-token", &seen, "--yes"];
+    assert_eq!(one.json(&remote).0, ACTION, "--yes 不能代替關閉遊戲");
+    assert_eq!(one.read("a").as_deref(), Some("mine"));
+    let (code, out) = one.json(&[&remote[..], &["--game-closed"]].concat());
+    assert_eq!((code, one.read("a").as_deref()), (0, Some("1")), "{out}");
+
+    one.write("a", "mine");
+    rollback();
+    let seen = token();
+    let (code, out) = one.json(&["sync", game, "--choose", "local", "--history-token", &seen]);
+    assert_eq!(code, 0, "{out}");
+    assert_ne!(one.latest(game), before);
+    assert_eq!(one.read("a").as_deref(), Some("mine"));
 }
