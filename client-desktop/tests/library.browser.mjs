@@ -73,8 +73,11 @@ function browser(name, scenario) {
     t.after(() => { server.close(); server.closeAllConnections(); });
     const chrome = spawn(process.env.CHROME_BIN || "google-chrome", [
       "--headless", "--no-first-run", "--disable-background-networking", "--disable-sync", "--remote-debugging-pipe",
-      "--user-data-dir=" + profile, "http://127.0.0.1:" + server.address().port,
-    ], { stdio: ["ignore", "ignore", "ignore", "pipe", "pipe"] });
+      "--user-data-dir=" + join(profile, "data"), "http://127.0.0.1:" + server.address().port,
+    ], {
+      env: { ...process.env, TMPDIR: profile, TEMP: profile, TMP: profile },
+      stdio: ["ignore", "ignore", "ignore", "pipe", "pipe"],
+    });
     const exited = once(chrome, "close");
     const timeout = setTimeout(() => result.reject(Error("前端互動逾時")), 30000);
     try {
