@@ -475,6 +475,31 @@ class LibraryStorageTest {
   }
 
   @Test
+  fun interruptedNewPeriodDoesNotReuseThePreviousFailedIds() {
+    val schedule = BackgroundSync(app, { _, _ -> }, {}, {}, {})
+    schedule.enable(account, false, false)
+    val old = schedule.batch(account.scope, false)
+    old.transient("a")
+    schedule.finish(account.scope, emptyList(), true, old)
+    schedule.batch(account.scope, false)
+    assertTrue(schedule.batch(account.scope, true).shouldRun("b"))
+    schedule.disable()
+  }
+
+  @Test
+  fun upgradingAnExistingScheduleStartsOnePersistentDeadline() {
+    val prefs = app.getSharedPreferences("background-sync", android.content.Context.MODE_PRIVATE)
+    prefs.edit().clear().putString("scope", account.scope).apply()
+    val schedule = BackgroundSync(app, { _, _ -> }, {}, {}, {})
+    val first = schedule.state().enabledAt
+    assertTrue(first > 0)
+    assertEquals(first, prefs.getLong("enabledAt", 0))
+    schedule.enable(account, true, true)
+    assertEquals(first, schedule.state().enabledAt)
+    schedule.disable()
+  }
+
+  @Test
   fun retriesSurviveWorkerRestartButNotAccountChanges() {
     fun worker() = BackgroundSync(app, { _, _ -> }, {}, {}, {})
     val schedule = worker()

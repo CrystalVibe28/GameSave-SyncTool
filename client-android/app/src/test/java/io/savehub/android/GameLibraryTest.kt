@@ -24,6 +24,13 @@ class GameLibraryTest {
     assertEquals(listOf(b, c), screen.filteredGames("需要處理", BackgroundState(attention = "B：等待選版"), now))
   }
 
+  @Test fun aFreshManualComparisonSupersedesAnOldOverdueNotice() {
+    val current = Screen(games = listOf(a), rootAccess = RootAccess.READ_WRITE,
+      activity = mapOf(a.id to GameActivity(bound = 1, total = 1, compared = now)))
+    val old = BackgroundState(enabled = true, attention = "A：超過 24 小時未成功比對")
+    assertEquals(emptyList<Game>(), current.filteredGames("需要處理", old, now))
+  }
+
   @Test fun anOldRootDoesNotCountAsABindingWhenSettingUpAnotherDevice() {
     val bound = Target("target", a.id, "slot", true, "", "", "slot")
     val other = bound.copy(id = "other")
