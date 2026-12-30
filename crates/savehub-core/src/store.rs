@@ -475,6 +475,18 @@ impl Store {
         Ok(())
     }
 
+    /// 輪詢只核對發出請求前已存在、回應時仍相同的遊玩或離線結束紀錄。
+    pub(crate) fn poll_play_records(&self) -> Result<std::collections::HashMap<String, (String, String)>> {
+        let db = self.db();
+        let mut query = db.prepare(
+            "SELECT g.id, s.key, s.value FROM games g JOIN settings s
+             ON s.key IN ('play:' || g.id, 'play-rescue:' || g.id)
+             WHERE s.value NOT IN ('null', '')",
+        )?;
+        let rows = query.query_map([], |r| Ok((r.get(0)?, (r.get(1)?, r.get(2)?))))?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
     /// 只列出本機已有核對基準、且未進入選版保護的遊戲。不在網路請求期間持有資料庫鎖。
     pub(crate) fn poll_history(&self) -> Result<std::collections::HashMap<String, String>> {
         let db = self.db();

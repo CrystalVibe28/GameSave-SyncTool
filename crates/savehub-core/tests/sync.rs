@@ -3899,3 +3899,18 @@ fn rescue_discovered_by_history_review_does_not_pause_again_after_selection() {
     assert_eq!(one.engine.choose_history(&id, &seen.token, true).unwrap(), Status::Synced);
     assert!(!one.engine.deferred(&id).unwrap());
 }
+
+#[test]
+fn rescue_list_received_after_an_unrelated_play_start_does_not_pause_it() {
+    let Some((one, _, proxy, _)) = lossy_pair() else { return };
+    let store = Store::open(&one.dir.path().join("client.db")).unwrap();
+    let id = one.game.clone();
+    *proxy.list_hook.lock().unwrap() = Some(Box::new(move || {
+        let play = json!({"sessionId":Uuid::new_v4().to_string(), "startedAt":Timestamp::now(),
+            "rescueId":Uuid::new_v4().to_string()});
+        store.set_setting(&format!("play:{id}"), &play.to_string()).unwrap();
+    }));
+    one.engine.poll_games().unwrap();
+    assert!(one.engine.playing(&one.game).unwrap().is_some());
+    assert!(!one.engine.deferred(&one.game).unwrap());
+}

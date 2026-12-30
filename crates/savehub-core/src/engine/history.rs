@@ -120,13 +120,16 @@ impl Engine {
     pub fn poll_games(&self) -> Result<Vec<Game>> {
         let _gate = self.running();
         let before = self.store.poll_history()?;
+        let plays = self.store.poll_play_records()?;
         self.api.list_games(false, |view: VersionedGame| {
             let id = &view.game.id;
             // 遲到的舊清單不可解除結束遊玩後的核對。只在看見不同識別碼時加上保護。
-            if self.pending_rescue(id)?.is_some() || self.playing(id)?.is_some() {
+            if let Some((key, value)) = plays.get(id) {
                 let game = self.game_lock(id);
                 let _guard = lock(&game);
-                self.observe_rescue(&view, true)?;
+                if self.store.setting(key)?.as_ref() == Some(value) {
+                    self.observe_rescue(&view, true)?;
+                }
             }
             if let Some(recorded) = before.get(id) {
                 let previous = serde_json::from_str(recorded)?;
