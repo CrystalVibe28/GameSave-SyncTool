@@ -3843,3 +3843,59 @@ fn rescue_invalidates_an_earlier_resume_token_even_with_identical_content() {
     assert!(one.engine.review_resume(id, Some(&seen.token)).unwrap().is_some());
     assert!(one.engine.deferred(id).unwrap());
 }
+
+fn unseen_rescue(held: bool) -> Option<(Device, String)> {
+    let user = user()?;
+    let (mut one, two) = pair_of(&user, &user);
+    let id = one.game.clone();
+    one.write("a", "unsent");
+    if held {
+        one.engine.set_fixed(&id, true).unwrap();
+        one.engine.set_fixed(&id, false).unwrap();
+    }
+    let plan = one.engine.preview_play(&id).unwrap();
+    one.engine.start_play(&id, &plan.token, false).unwrap();
+    one.engine = offline(one.dir.path());
+    one.engine.end_play(&id).unwrap();
+    two.engine.api.delete_game(&id).unwrap();
+    two.engine.api.restore_game(&id).unwrap();
+    one.restart(&user);
+    Some((one, id))
+}
+
+#[test]
+fn rescue_found_while_previewing_held_upload_blocks_the_action() {
+    let Some((one, id)) = unseen_rescue(true) else { return };
+    assert!(one.engine.preview_held(&id).is_err());
+    assert!(one.engine.deferred(&id).unwrap());
+    assert!(one.engine.store.game(&id).unwrap().held.is_some());
+    assert_eq!(one.read("a"), "unsent");
+}
+
+#[test]
+fn rescue_discovered_during_choice_cannot_install_a_stale_preview() {
+    let Some((one, id)) = unseen_rescue(false) else { return };
+    let latest = one.latest();
+    let source = Source::Snapshot { id: latest.clone() };
+    let seen = one.engine.preview(&id, &source).unwrap();
+    let choose = |token: &str| one.engine.choose(&id, &["save".into()], true, &latest, token);
+    assert!(choose(&seen.token).is_err());
+    assert_eq!(one.read("a"), "unsent");
+    assert!(one.engine.deferred(&id).unwrap());
+    assert!(choose(&seen.token).is_err());
+    let fresh = one.engine.preview(&id, &source).unwrap();
+    assert_ne!(fresh.token, seen.token);
+    assert_eq!(choose(&fresh.token).unwrap(), Status::Synced);
+    assert_eq!(one.read("a"), "1");
+}
+
+#[test]
+fn rescue_discovered_by_history_review_does_not_pause_again_after_selection() {
+    let Some((one, id)) = unseen_rescue(false) else { return };
+    one.engine.store.set_setting(&format!("review-history:{id}"), "true").unwrap();
+    let seen = one.engine.preview_history(&id).unwrap();
+    assert!(one.engine.deferred(&id).unwrap());
+    assert_eq!(one.read("a"), "unsent");
+    assert_eq!(one.engine.choose_history(&id, &seen.token, true).unwrap(), Status::Synced);
+    assert!(!one.engine.deferred(&id).unwrap());
+}

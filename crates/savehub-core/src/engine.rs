@@ -185,8 +185,8 @@ fn local_preview_token(id: &str, bound: &[Bound], files: &Files) -> String {
     hash_bytes(json!([id, bindings, token(files)]).to_string().as_bytes())
 }
 
-fn version_token(local: &str, source: &Source, files: &Files) -> String {
-    let selected = json!([source, files.keys().collect::<Vec<_>>(), token(files)]);
+fn version_token(local: &str, source: &Source, files: &Files, rescue: Option<String>) -> String {
+    let selected = json!([source, rescue, files.keys().collect::<Vec<_>>(), token(files)]);
     format!("{local}:{}", hash_bytes(selected.to_string().as_bytes()))
 }
 
@@ -692,7 +692,9 @@ impl Engine {
             return Ok(Status::Playing { local_only: session.revision.is_none() });
         }
         // 在線上核對遊玩期間有無救回，必須早於第一次重送或任何寫入。
-        if self.pending_rescue(game_id)?.is_some() && !self.deferred(game_id)? {
+        if self.pending_rescue(game_id)?.is_some()
+            && (!self.deferred(game_id)? || matches!(mode, RunMode::Choose | RunMode::Resolve))
+        {
             match self.checked_game(game_id) {
                 Ok(_) => {}
                 Err(e) if e.code() == "game_not_found" => {
@@ -703,6 +705,10 @@ impl Engine {
                 }),
                 Err(Error::HistoryChanged) => return Ok(Status::HistoryChanged),
                 Err(e) => return Err(e),
+            }
+            // 本次操作開始後才發現救回，不能沿用確認視窗中的選擇。
+            if self.deferred(game_id)? && matches!(mode, RunMode::Choose | RunMode::Resolve) {
+                return Ok(Status::Held);
             }
         }
         let deferred = self.deferred(game_id)?;
@@ -1776,7 +1782,7 @@ impl Engine {
         let local = self.scan_all(&bound)?;
         let current = local_preview_token(game_id, &bound, &local);
         let matches = match source {
-            Some((source, files)) => version_token(&current, source, files) == seen,
+            Some((source, files)) => version_token(&current, source, files, self.known_rescue(game_id)?) == seen,
             // 保留中斷後的本機內容時，畫面可能同時列出與舊副本的差異，但不會套用該副本。
             None => seen.split_once(':').map_or(seen, |(local, _)| local) == current,
         };
@@ -1817,7 +1823,7 @@ impl Engine {
             })
             .collect();
         Ok(Preview {
-            token: version_token(&local_preview_token(game_id, &bound, &local), source, &files),
+            token: version_token(&local_preview_token(game_id, &bound, &local), source, &files, self.known_rescue(game_id)?),
             targets,
         })
     }

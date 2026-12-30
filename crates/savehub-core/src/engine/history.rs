@@ -276,6 +276,7 @@ impl Engine {
             return Err(Error::Invalid("請先解除固定或處理復原".into()));
         }
         let view = self.versioned_game(id)?;
+        self.observe_rescue(&view, false)?;
         if view.game.is_archived() {
             return Err(archived_error());
         }
@@ -357,6 +358,9 @@ impl Engine {
             return Err(Error::Invalid("還原或同步狀態已變更，請重新比對".into()));
         }
         self.require_active_history(id)?;
+        if self.deferred(id)? {
+            return Err(Error::Invalid("遊戲已救回，請重新比對並選版".into()));
+        }
         let (mut plan, view, bound, local, remote) = self.compare_history(id)?;
         if self.expected(&view.game)?.marker != view.marker() {
             self.require_active_history(id)?;
