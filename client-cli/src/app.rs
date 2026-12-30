@@ -1319,6 +1319,48 @@ impl SyncOutcome {
     }
 }
 
+/// 只在查詢或結束遊玩時補查本機紀錄。清單中消失的遊戲不參與一般名稱或前綴解析。
+fn play_games(ctx: &AppContext) -> Result<(Vec<Game>, bool), CliError> {
+    match ctx.engine.api.games().map_err(CliError::from) {
+        Ok(games) => {
+            ctx.engine.store.set_setting("games", &serde_json::to_string(&games).map_err(CoreError::from)?)?;
+            Ok((games, true))
+        }
+        Err(e) if e.code == exit_code::OFFLINE => Ok((bound_games(ctx)?, false)),
+        Err(e) => Err(e),
+    }
+}
+
+fn play_status(ctx: &AppContext) -> Result<(), CliError> {
+    let (games, online) = play_games(ctx)?;
+    let mut seen = HashSet::new();
+    let mut rows = Vec::new();
+    for (id, _) in ctx.engine.store.all_paths()? {
+        if !seen.insert(id.clone()) {
+            continue;
+        }
+        let Some(session) = ctx.engine.playing(&id)? else { continue };
+        let name = games.iter().find(|g| g.id == id).map(|g| g.name.as_str());
+        let missing = online.then_some(name.is_none());
+        if !ctx.global.json {
+            let state = match missing {
+                Some(true) => "遠端已找不到遊戲，請以完整 ID 在本機結束",
+                Some(false) => "遊玩保護中",
+                None => "離線，無法確認遠端狀態",
+            };
+            println!("{id}  {}  {state}", ui::single_line(name.unwrap_or("遊玩中的遊戲")));
+        }
+        rows.push(json!({ "gameId": id, "name": name, "playing": session, "remoteMissing": missing }));
+    }
+    if ctx.global.json {
+        return ui::print_json(&json!({ "games": rows }));
+    }
+    if rows.is_empty() {
+        println!("這台裝置目前沒有遊玩中的遊戲。");
+    }
+    Ok(())
+}
+
 /// 開始或結束遊玩保護。離線時以快取的遊戲清單解析名稱。
 fn cmd_play(ctx: &AppContext, sub: PlayCommand) -> Result<(), CliError> {
     ctx.require_logged_in()?;
@@ -1330,6 +1372,7 @@ fn cmd_play(ctx: &AppContext, sub: PlayCommand) -> Result<(), CliError> {
         Ok(())
     };
     match sub {
+        PlayCommand::Status => play_status(ctx),
         PlayCommand::Start { game, take_over } => {
             let game = resolve_local_game(ctx, &game)?;
             let plan = ctx.engine.preview_play(&game.id).map_err(|e| game_error(&game, e))?;
@@ -1389,18 +1432,52 @@ fn cmd_play(ctx: &AppContext, sub: PlayCommand) -> Result<(), CliError> {
             Ok(())
         }
         PlayCommand::End { game } => {
-            let game = resolve_local_game(ctx, &game)?;
+            let (games, _) = play_games(ctx)?;
+            let id = game.trim();
+            let local = !games.iter().any(|g| g.id == id)
+                && ctx.engine.store.all_paths()?.iter().any(|(key, _)| key == id)
+                && ctx.engine.playing(id)?.is_some();
+            let found = if local {
+                None
+            } else {
+                Some(resolve_game_from_list(&games, id).map_err(|mut e| {
+                    e.message.push_str(" 若遠端已找不到遊戲，請用 savehub play status 查詢完整 ID。");
+                    e
+                })?)
+            };
             if !ctx.global.game_closed {
                 if !ui::is_stdin_tty() {
                     return Err(CliError::action_required(
                         "結束遊玩前請先完全關閉遊戲，再加上 --game-closed 重試（--yes 不能代替）。",
                     ));
                 }
-                let prompt = "我已完全關閉遊戲，確認結束遊玩？（先備份本機，再與伺服器比對並同步）";
+                let prompt = if local {
+                    "我已完全關閉遊戲，確認備份後只在本機結束遊玩？救回後仍會暫停同步。"
+                } else {
+                    "我已完全關閉遊戲，確認結束遊玩？（先備份本機，再與伺服器比對並同步）"
+                };
                 if !ui::confirm(prompt, false)? {
-                    return cancelled(&game);
+                    if let Some(game) = found.as_ref() {
+                        return cancelled(game);
+                    }
+                    if ctx.global.json {
+                        return ui::print_json(&json!({ "gameId": id, "cancelled": true }));
+                    }
+                    println!("已取消，沒有改變遊玩狀態。");
+                    return Ok(());
                 }
             }
+            let Some(game) = found else {
+                ctx.engine.end_play_local(id)?;
+                if ctx.global.json {
+                    return ui::print_json(&json!({
+                        "gameId": id, "ended": true, "localOnly": true,
+                        "status": Status::Held, "error": null, "exitCode": 0,
+                    }));
+                }
+                println!("[{id}] 已備份並在本機結束遊玩。救回後仍暫停同步，請重新比對。");
+                return Ok(());
+            };
             let status = ctx.engine.end_play(&game.id)?;
             let outcome = finish_followup_status(ctx, &game, status, "已結束遊玩")?;
             if ctx.global.json {

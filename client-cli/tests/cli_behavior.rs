@@ -989,3 +989,34 @@ fn watch_and_daemon_back_up_running_play_sessions() {
     assert_eq!(one.latest(game), before);
     assert!(one.json(&["status", game]).1["games"][0]["playing"].is_object());
 }
+
+#[test]
+fn deleted_game_can_only_end_locally_by_full_id_and_stays_paused_after_rescue() {
+    let Some((one, two, game)) = two_devices() else { return };
+    let game = game.as_str();
+    let before = one.latest(game);
+    assert_eq!(one.json(&["play", "start", game, "--yes"]).0, 0);
+    one.write("a", "unpublished");
+    assert_eq!(two.json(&["game", "delete", game, "--yes"]).0, 0);
+    // 另一個指令已更新快取，遊戲只剩本機綁定與遊玩紀錄。
+    set_setting(&one, "games", "[]");
+    let (code, out) = one.json(&["play", "status"]);
+    assert_eq!(code, 0, "{out}");
+    assert_eq!(out["games"][0]["gameId"], game, "{out}");
+    assert_eq!(out["games"][0]["remoteMissing"], true, "{out}");
+    assert_eq!(one.json(&["game", "list"]).1, serde_json::json!([]));
+    for query in ["Hades", &game[..8]] {
+        assert_ne!(one.json(&["play", "end", query, "--game-closed"]).0, 0);
+    }
+    assert_eq!(one.json(&["play", "end", game, "--yes"]).0, ACTION);
+    let (code, out) = one.json(&["play", "end", game, "--game-closed"]);
+    assert_eq!(code, 0, "{out}");
+    assert_eq!(out["ended"], true);
+    assert_eq!(out["status"]["state"], "held");
+    assert_eq!(one.json(&["play", "status"]).1["games"], serde_json::json!([]));
+    assert_eq!(two.json(&["game", "restore", game]).0, 0);
+    assert_eq!(one.json(&["backup", "list", game]).1[0]["reason"], "play");
+    assert_eq!(one.json(&["sync", game]).0, ACTION);
+    assert_eq!(one.read("a").as_deref(), Some("unpublished"));
+    assert_eq!(one.latest(game), before);
+}

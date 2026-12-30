@@ -256,6 +256,7 @@ pub enum Command {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum PlayCommand {
+    Status,
     Start { game: String, take_over: bool },
     End { game: String },
 }
@@ -1155,6 +1156,7 @@ fn parse_target(args: &[String]) -> Result<TargetCommand, CliError> {
 fn parse_play(args: &[String]) -> Result<PlayCommand, CliError> {
     let args: Vec<&str> = args.iter().map(String::as_str).collect();
     match args[..] {
+        ["status"] => Ok(PlayCommand::Status),
         ["start", game] if !game.starts_with('-') => Ok(PlayCommand::Start {
             game: game.into(),
             take_over: false,
@@ -1167,7 +1169,7 @@ fn parse_play(args: &[String]) -> Result<PlayCommand, CliError> {
         }
         ["end", game] if !game.starts_with('-') => Ok(PlayCommand::End { game: game.into() }),
         _ => Err(CliError::usage(
-            "用法：savehub play start <遊戲> [--take-over]，或 savehub play end <遊戲>",
+            "用法：savehub play status、savehub play start <遊戲> [--take-over]，或 savehub play end <遊戲>",
         )),
     }
 }
@@ -2424,6 +2426,7 @@ SaveHub Linux CLI — 個人自架遊戲存檔同步管理工具
 同步、歷史與還原：
   upload [<遊戲>]       執行三方同步上傳本機變更（--from-held 可上傳還原後的存檔）
   pull [<遊戲>]         執行三方同步拉取遠端更新（--use-remote 可改回伺服器最新版）
+  play status          列出本機遊玩中的遊戲與完整 ID
   play start|end <遊戲> 開始或結束遊玩保護（期間只備份本機，不上傳也不替換存檔）
   sync [<遊戲>]         雙向三方同步，並處理待套用的新版、版本選擇或衝突
   history <遊戲>        檢視伺服器 snapshot 版本歷史
@@ -2541,10 +2544,13 @@ const HELP_GAME: &str = "\
 
 const HELP_PLAY: &str = "\
 用法：
+  savehub play status
   savehub play start <遊戲> [--take-over] [--yes]
   savehub play end <遊戲> [--game-closed]
 
 說明：
+  status 列出這台裝置正在保護的遊戲與完整 ID。遠端已找不到時，只能用完整 ID 結束，
+  先在本機備份，救回後仍暫停同步。
   start 先比對本機與伺服器，確認後才開始遊玩保護。遊玩期間只備份本機進度，
   不上傳、不下載，也不替換存檔，直到執行 end。離線時仍可開始，但無法確認其他裝置的進度。
   - 其他裝置正在遊玩時須加上 --take-over（或互動確認）；`--yes` 不能代替。
