@@ -257,7 +257,12 @@ async fn deleted_games(app: State<'_, App>) -> Reply<Vec<Game>> {
 
 #[tauri::command]
 async fn restore_game(app: State<'_, App>, game_id: String) -> Reply<()> {
-    configure(&app, game_id, |e, id| e.api.restore_game(id)).await
+    configure(&app, game_id, |e, id| {
+        if e.playing(id)?.is_some() {
+            return Err(savehub_core::Error::Invalid("請先結束本機遊玩".into()));
+        }
+        e.api.restore_game(id)
+    }).await
 }
 
 #[tauri::command]

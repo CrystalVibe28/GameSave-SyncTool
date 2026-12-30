@@ -1428,12 +1428,12 @@ export function createCatalogController(hooks: CatalogControllerHooks): CatalogC
         disabled: games.length === 0,
         click: async () => {
           const gid = prefillSelect.value;
-          const found = games.find((g) => g.id === gid);
+          const found = hooks.getGames().find((g) => g.id === gid);
           if (!found) return;
           const from = account;
           try {
             const remoteTargets = await api.targets(found.id);
-            if (from !== account) return;
+            if (from !== account || !hooks.getGames().some(g => g.id === gid)) return;
             subGame.name = found.name;
             if (!subGame.id) subGame.id = slugifyName(found.name);
             if (remoteTargets.length > 0 && subGame.profiles.length > 0) {

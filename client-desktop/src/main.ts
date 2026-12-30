@@ -33,7 +33,7 @@ const alertBox = h("p", { role: "alert", class: "error" });
 const exportBox = h("p", { role: "status", class: "hint" });
 const main = h("main");
 const catalogView = createCatalogController({
-  getGames: () => state.games,
+  getGames: () => state.games.filter(g => !g.remoteMissing),
   refreshApp: () => refresh(),
   openGame: (gameId) => {
     selected = gameId;
@@ -1331,7 +1331,9 @@ function renderDeleted(games: DeletedGame[]) {
               { class: "slot" },
               h("strong", {}, g.name),
               h("span", { class: "quiet" }, `刪除於 ${time(g.deletedAt)}`),
-              h("span", { class: "actions" }, button("救回", () => restoreGame(g), { "aria-label": `救回 ${g.name}` })),
+              state.games.some(item => item.id === g.id && item.status?.state === "playing")
+                ? h("span", { class: "quiet" }, "請先結束本機遊玩")
+                : h("span", { class: "actions" }, button("救回", () => restoreGame(g), { "aria-label": `救回 ${g.name}` })),
             ),
           ),
         )

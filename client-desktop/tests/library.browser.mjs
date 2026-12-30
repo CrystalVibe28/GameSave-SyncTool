@@ -515,3 +515,57 @@ browser("上傳還原版本前必須先預覽影響範圍，取消仍保留還�
   const sent = calls.filter(c => c.cmd === "upload_held");
   check(sent.length === 1 && sent[0].args.token === "reviewed", "未核對本次預覽");
 });
+
+browser("已刪除的遊戲仍在遊玩時，設定不得提供救回入口", async ({
+  games, calls, commands, refresh, next, find, check,
+}) => {
+  games[0].status = { state: "playing", localOnly: true };
+  games[0].remoteMissing = true;
+  const deletedAt = "2026-01-01T00:00:00Z";
+  commands.deleted_games = () => [
+    { id: games[0].id, name: games[0].name, deletedAt },
+    { id: "other", name: "其他遊戲", deletedAt },
+  ];
+  await refresh();
+  find("SaveHub 設定").click();
+  await next();
+  const main = document.querySelector("main");
+  check(!main.querySelector("button[aria-label='救回 遊戲甲']"), "仍提供受保護遊戲的救回操作");
+  check(main.textContent.includes("請先結束本機遊玩"), "沒有說明無法救回的原因");
+  check(main.querySelector("button[aria-label='救回 其他遊戲']"), "其他遊戲也被禁止救回");
+  check(!calls.some(c => c.cmd === "restore_game"), "未確認就送出了救回請求");
+});
+
+browser("遠端已找不到的受保護遊戲不可供規則清單操作", async ({
+  games, refresh, next, find, check,
+}) => {
+  games[0].status = { state: "playing", localOnly: true };
+  games[0].remoteMissing = true;
+  await refresh();
+  find("遊戲規則清單").click();
+  await next();
+  find("投稿新規則與我的投稿").click();
+  const input = document.querySelector("select[aria-label='帶入既有遊戲的規則']");
+  check(!input.querySelector("option[value='a1']"), "可從已消失的遊戲查詢規則");
+  check(input.querySelector("option[value='b2']"), "其他遊戲的規則被一併隱藏");
+});
+
+browser("規則頁開啟後遊戲才消失，舊的選單也不可查詢那款遊戲", async ({
+  games, calls, refresh, next, find, check,
+}) => {
+  games[0].status = { state: "playing", localOnly: true };
+  await refresh();
+  find("遊戲規則清單").click();
+  await next();
+  find("投稿新規則與我的投稿").click();
+  await next();
+  const input = document.querySelector("select[aria-label='帶入既有遊戲的規則']");
+  input.value = "a1";
+  games[0].remoteMissing = true;
+  await refresh();
+  calls.length = 0;
+  const btn = find("帶入規則結構");
+  btn.click();
+  await next();
+  check(!calls.some(c => c.cmd === "targets" && c.args.gameId === "a1"), "失效選單仍查詢已消失的遊戲");
+});
