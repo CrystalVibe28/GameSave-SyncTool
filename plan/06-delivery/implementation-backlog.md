@@ -102,7 +102,7 @@
 - 定期完整性巡檢、NAS 通知與指標（程式碼已合入 `master`：`integrity.go`、`alerts.go`、`metrics.go`；沿用 Milestone 1 `verify` 與儲存區檢查）；待驗收見「NAS 巡檢與告警 Tests」。
 - 使用者儲存配額（程式碼已合入 `master`：`migrations/0014_storage_quota.sql`、server `quota.go`、本機管理指令與三端顯示／暫停）；待驗收見「Server Tests」配額項目與 Windows／Linux／Android 既有 `quota_exceeded` 項目。
 - E2EE 僅評估（`docs/e2ee-evaluation.md`）：不含加密實作、金鑰交換或加密傳輸驗收；跨端邊界見「跨端案例」E2EE 條目。
-- 封裝與更新管線（程式碼與設定已合入 `master`，不代表已在 runner 實建或已發布）：GitHub Actions `.github/workflows/ci.yml`、`desktop.yml`、`android.yml` 於 PR 與推送 `master` 做測試與建置（NSIS、debug APK 等 GitHub Actions artifacts，不建 Release）；`release.yml` 於 `v*` tag 發布 GitHub Release（手動觸發只演練），產物含無 Authenticode 的 NSIS 與固定正式簽章 APK，不含 `.sig`／`latest.json`。Forgejo `.forgejo/workflows/package.yml` 僅手動產生站內 artifact；Windows 選用簽章更新（`client-desktop/src-tauri/src/updater.rs`、`.forgejo/scripts/windows-updater.mjs`）只在 Forgejo `package.yml` 或本機手動建置且預設停用。待驗收見「封裝與發行驗收」與「Linux Daemon Tests」封裝項目。
+- 封裝與更新管線：一般 CI 測試建置，發行演練另驗證 Android 與 Windows 更新簽章、API 映像及 PostgreSQL 就緒狀態。GitHub Actions 在推送版本標籤後發布 GHCR 映像與 GitHub Release。Forgejo 只保留手動備用設定。見[封裝與發行驗收](testing-acceptance.md#封裝與發行驗收)。
 - Android 依引擎建議存檔路徑（原始碼已實作：`EnginePathSuggester.kt`、`GameCatalogScreen.kt`、`SavePathGuide.kt`；介面見 [Android 客戶端計劃](../03-platforms/client-android.md#依引擎建議路徑) 與 [Android 自架遊戲清單介面](../../docs/android-game-catalog.md)）：Winlator／mtool 結構與引擎標記比對、根目錄篩選保護與手動退路。驗收尚未執行，見「Android Tests」依引擎建議條目。
 
 ## 存檔安全與操作體驗

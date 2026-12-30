@@ -147,11 +147,11 @@
 
 - 所有元件版本與 `VERSION` 一致；推送 `v*` tag 與 `VERSION` 不符時 GitHub `release.yml` 的 `version` job 失敗且不發布。Linux 封裝內容沿用「Linux Daemon Tests」首項（含 `savehub`、`savehubd` 與 `savehubd.service`）。
 - GitHub PR 與推送 `master`：觸發 `ci.yml`（含版本核對與 E2E）及符合路徑過濾的 `desktop.yml`／`android.yml`；只產生測試結果與 GitHub Actions artifacts（NSIS、debug APK），不建立 tag、不建立 GitHub Release、不推送容器映像。
-- GitHub 發行與演練：推送 `v*` tag 觸發 `release.yml` 時，須待 `version` 與 `ci`、`desktop`、`android`、`sign-android`、`server`、`cli` 全數成功後，才由 `publish` job 建立正式 Release，附上 `*-setup.exe`（無 Authenticode）、`savehub-android.apk`、`savehub-cli-linux-amd64.tar.gz` 與 `savehub-api-linux-amd64`；任一 job 失敗不發布，也不產生 `.sig`／`latest.json` 或容器映像。手動 `workflow_dispatch` 觸發 `release.yml` 只產生 artifacts 與執行摘要說明，不發布 Release。
+- GitHub 發行與演練：`release.yml` 先核對版本、測試、建置、簽署並驗證更新檔，再以 PostgreSQL 啟動 API 檢查就緒狀態。手動演練不發布。推送穩定版 tag 時驗證 GHCR 版本號和最新版本的 `latest` 指向同一份映像，並核對 Release 的 Windows 安裝檔、簽章與清單、正式 APK、Linux CLI 壓縮檔及 API 執行檔。
 - Forgejo 手動封裝與產物衛生：Forgejo `package.yml` 僅手動觸發，產物只留在 Forgejo 站內 artifact，不建立 tag 或公開 Release；所有管線產物均不含 `.env`、私鑰、keystore 或 token。
-- Windows NSIS 與選用簽章更新界線：GitHub `desktop.yml`／`release.yml` 在 `windows-latest` 建置未啟用 updater 的 NSIS；只有 Forgejo `package.yml` 或本機手動建置能啟用選用簽章更新，啟用時須產出安裝檔、`.sig` 與 `latest.json`，且版本、`https://` 下載網址與簽章彼此對應；未提供有效端點與公鑰時執行期 updater 維持停用。
+- Windows NSIS：一般 CI 停用更新。發行演練和正式版須產出安裝檔、`.sig` 與 `latest.json`，且版本、HTTPS 下載網址與簽章彼此對應。更新簽章不等於 Authenticode。
 - Android 簽章與安裝安全：一般 CI 使用 debug APK。GitHub Release 和手動演練須驗證正式 APK 憑證指紋，缺少 Secrets 或指紋不同時不得發布。確認下載附件中無 debug 與未簽章 APK。以相同正式簽章、`io.savehub.android` 和遞增的 `versionCode` 驗證覆蓋升級。舊 debug 版與正式版簽章不同，無法直接覆蓋。解除安裝會清除 app 私有資料、設定、已持久化的 SAF 授權、未完成同步／還原紀錄與 app 內本機備份，任何需要移除舊版的驗收都必須先確認存檔已同步完成或另存至 app 私有目錄外，不得把卸載當成預設升級步驟。
-- 選用更新遇非 `https://`、本機或範例網域端點、無效公鑰，或任何 `dangerous*`／`allowDowngrades` 設定時保持停用；只在使用者主動檢查並確認後安裝，同步或還原進行中不安裝，轉址至非 `https://` 時中止。
+- 選用更新遇非 `https://`、本機或範例網域端點、無效公鑰，或任何 `dangerous*`／`allowDowngrades` 設定時保持停用；可手動檢查，亦可設定啟動時檢查和自動下載，僅在使用者確認後安裝，同步或還原進行中不安裝，轉址至非 `https://` 時中止。
 
 ## 跨端案例
 

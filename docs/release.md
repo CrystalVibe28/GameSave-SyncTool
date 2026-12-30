@@ -16,7 +16,7 @@
 
 任一測試或建置失敗、或 tag 與 `VERSION` 不一致時，都不會發布。發行說明由 [`release-notes.sh`](../.github/scripts/release-notes.sh) 依前一個 tag 之後的 `feat`、`fix`、`perf` commit 標題產生。
 
-Release 附上Windows 安裝檔、更新簽章與 `latest.json`（未做 Authenticode 簽章）、固定正式簽章的 `savehub-android.apk`、Linux CLI 壓縮檔與 server 執行檔，另將 Linux amd64 API 映像推送至 GHCR。
+Release 附上 Windows 安裝檔、更新簽章與 `latest.json`（未做 Authenticode 簽章）、固定正式簽章的 `savehub-android.apk`、Linux CLI 壓縮檔與 server 執行檔，另將 Linux amd64 API 映像推送至 GHCR。
 
 Android 沿用 `io.savehub.android`。正式版使用同一張簽章憑證並逐版遞增 `versionCode`，可直接覆蓋更新。**首次從舊版 debug APK 切換**時簽章不同，需先移除舊版。解除安裝會一併刪除 app 私有資料、設定、已持久化的 SAF 授權、Room 內未完成的上傳／還原紀錄，以及存放於 app 內的本機備份，可能造成資料遺失與中斷後無法復原。非必要不要解除安裝；確需移除前，必須先確認重要存檔已同步到伺服器或複製到 app 私有目錄外的安全位置，並確認沒有未完成的上傳／還原操作。
 
@@ -114,7 +114,7 @@ SaveHub Windows 桌面端整合官方 Tauri v2 updater（`tauri-plugin-updater`�
 - 可在設定中手動檢查，或選擇啟動時自動檢查、自動下載。安裝前仍需確認。
 - 檢查與下載只使用 HTTPS；端點或安裝檔網址若轉址到 `http://`，該次檢查或下載會失敗，因此託管主機的每一段轉址都必須是 HTTPS。
 - 連線逾時為 15 秒，超過 30 秒沒有收到資料就中止；每個端點的檢查總共最多 60 秒。下載不設總時間上限，只要持續收到資料就不會中斷。逾時後可在設定頁重試，下載會從頭開始。
-- 正在同步、還原、匯出或變更同步設定時不能開始更新。下載完成後會先暫停同步引擎，暫停後不會有新的操作開始，直到安裝程式啟動、SaveHub 結束；下載期間若已開始同步或匯出，就取消這次安裝。因此更新不會中斷存檔寫入。
+- 下載的更新檔留在記憶體中，關閉應用程式後需重新下載。正在同步、還原、匯出或變更同步設定時不可安裝。安裝前會暫停同步引擎，避免中斷存檔寫入。
 - 安裝程式啟動失敗時會恢復同步，但通知區圖示可能已經消失，需要重新啟動 SaveHub。
 - 依官方 Tauri v2 行為，Windows 安裝程式啟動後 SaveHub 會立即結束以便覆寫執行檔，安裝完成後自動重新啟動。
 
@@ -199,7 +199,7 @@ cargo build --release -p savehub-cli --locked
 
 預期執行檔為 `target/release/savehub` 與 `target/release/savehubd`。`package.yml` 會將兩者與 [`savehubd.service`](../client-cli/systemd/savehubd.service) 打包成 `savehub-cli-linux.tar.gz`。在實際跑過建置與驗證前，不要把它當成可交付的 Linux 發行版。
 
-安裝與啟動步驟見 [client-cli/README.md](../client-cli/README.md) 的「常駐同步」。更新時先停止 `savehubd`，替換兩個執行檔後再啟動。Linux 不做自動更新。
+安裝與啟動步驟見 [client-cli/README.md](../client-cli/README.md) 的「常駐同步」。使用 `savehub update --check` 查詢。更新時先停止 `savehubd`，執行 `savehub update` 驗證並替換同一目錄內的兩個執行檔後再啟動。Linux 不做自動更新。
 
 ## 手動封裝 workflow
 
@@ -226,4 +226,4 @@ cargo build --release -p savehub-cli --locked
 8. 發行說明只描述實際產出並核對過的檔案。
 9. 一般 Rust 測試通過，不能代替已設定 `SAVEHUB_TEST_URL` 的 E2E。
 
-商店上架、Windows Authenticode 憑證簽章與非 Windows 平台自動更新仍不在目前範圍。
+商店上架、Windows Authenticode 憑證簽章與無人確認的安裝仍不在目前範圍。

@@ -123,4 +123,4 @@ SaveHub 的 Forgejo Actions 定義放在 [`.forgejo/workflows/`](../.forgejo/wor
 - Linux 的 Cargo 套件名為 `savehub-cli`，執行檔為 `savehub` 與 `savehubd`（位於 `target/release/`）。
 - 不要把 secret、私鑰、keystore、`.env` 或真實存檔寫進 workflow 或倉庫。
 - `compose.yml` 只使用 `deploy/.env.example` 與檢查用佔位密碼；不要改成讀取 runner 或 NAS 上的真實 `deploy/.env`，也不要拿掉 `config -q`。
-- Windows Authenticode 程式碼簽章、非 Windows 自動更新不在目前範圍。
+- Windows Authenticode 程式碼簽章、無人確認的安裝不在目前範圍。

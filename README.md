@@ -14,6 +14,14 @@ SaveHub 是個人自架的遊戲存檔同步管理系統，目標是讓使用者
 - [`docs/`](docs/README.md)：維運指南、實作文件與發行／CI 維護說明。
 - `plan/`：產品、架構、平台與交付計劃。
 
+## 取得與更新
+
+從 [GitHub Release](https://github.com/CrystalVibe28/GameSave-SyncTool/releases/latest) 取得安裝檔。從 0.0.3 起，Windows 正式版可在設定頁、Android 正式版可在登入頁與遊戲庫檢查和下載新版。啟動時檢查與自動下載預設關閉，安裝時仍需確認。檢查更新會連線到 GitHub，不需要登入 NAS。
+
+Android 0.0.2 的 debug 簽章無法直接覆蓋為正式版。移除舊版會清除本機備份、設定、未完成操作與資料夾授權，請先完成同步或將重要資料另存到 App 以外。詳見[發行注意事項](docs/release.md)。
+
+Linux x86_64 用 `savehub update --check` 查詢。停止 `savehubd` 後執行 `savehub update`，再重新啟動常駐同步。詳見 [Linux CLI](client-cli/README.md#手動更新)。
+
 ## 本機檢查
 
 ```bash

@@ -28,7 +28,7 @@
 
 - Forgejo 沒有 runner，不能跑 workflow；所有 CI、編譯與 Release 都由 GitHub Actions（`.github/workflows/`）負責，新增或修改 workflow 只改這裡。
 - `.forgejo/workflows/` 只是未驗證的備用設定。`.forgejo/scripts/` 仍被 GitHub workflow 使用，不可刪除。
-- `ci.yml`：推送 `master` 或 PR 時執行，只改 `docs/`、`plan/` 或 Markdown 時略過。`desktop.yml` 與 `android.yml`：改到對應目錄時才執行。`release.yml`：推送 `v*` tag 時執行。四者都可手動觸發。
+- `ci.yml`：推送 `master` 或 PR 時執行，只改 `docs/`、`plan/` 或 Markdown 時略過。`desktop.yml` 與 `android.yml`：改到對應目錄時才執行。`release.yml`：推送 `v*` tag 時執行。`image.yml`：由發行流程呼叫，測試 API 映像並僅於版本 tag 推送 GHCR。五者都可手動觸發。
 - 推送後以 `gh run list` 確認結果；失敗時先看 log 分辨程式問題或下載等環境問題，後者用 `gh run rerun <run-id> --failed` 重跑。未在 GitHub 跑過的 job 不可寫成已通過。
 - 細節見 `docs/ci.md`。
 
