@@ -346,6 +346,45 @@ browser("切換遊戲時捨棄遲到的預覽，並取消已開啟的選版", as
   check(!calls.some(c => ["set_deferred", "choose", "sync"].includes(c.cmd)), "取消時誤改同步狀態");
 });
 
+browser("側欄切回同款遊戲時，離開前的預覽不會重新開啟", async ({
+  games, commands, refresh, find, next, check,
+}) => {
+  games[0].latest = { id: "v2", deviceName: "手機", totalBytes: 8, fileCount: 1 };
+  games[0].status = { state: "staged", keys: ["save"] };
+  const targets = { save: { added: [], changed: [], removed: [] } };
+  commands.preview = () => ({ token: "local:remote", targets });
+  commands.preview_current = () => ({ token: "local", targets });
+  let finish;
+  commands.backup_location = () => new Promise(resolve => { finish = resolve; });
+  await refresh();
+  find("比較並套用…").click();
+  await next();
+  document.querySelectorAll("nav li button")[1].click();
+  document.querySelectorAll("nav li button")[0].click();
+  finish({ path: "D:\\SafeCopy" });
+  await next();
+  check(!document.querySelector("dialog[open]"), "已離開的預覽重新出現");
+  commands.backup_location = () => ({ path: "D:\\SafeCopy" });
+  find("比較並套用…").click();
+  await next();
+  check(document.querySelector("dialog[open]")?.textContent.includes("遊戲甲"), "切回後無法重新選版");
+});
+
+browser("側欄切回同款遊戲時，過期的衝突查詢不可觸發同步", async ({
+  games, commands, calls, refresh, find, next, check,
+}) => {
+  games[0].status = { state: "conflict", conflictId: "c1" };
+  let finish;
+  commands.conflicts = () => new Promise(resolve => { finish = resolve; });
+  await refresh();
+  find("比較並選擇").click();
+  document.querySelectorAll("nav li button")[1].click();
+  document.querySelectorAll("nav li button")[0].click();
+  finish({ localConflictId: null, conflicts: [] });
+  await next();
+  check(!calls.some(c => c.cmd === "sync"), "已離開的衝突查詢觸發同步");
+});
+
 browser("釘選與解除後即時更新標記，下一次點擊送出相反操作", async ({
   games, commands, calls, refresh, find, next, check,
 }) => {

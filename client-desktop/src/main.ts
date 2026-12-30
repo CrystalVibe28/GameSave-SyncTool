@@ -1513,7 +1513,10 @@ function render() {
     gameView = new AbortController();
     activeGame = visible?.id ?? null;
   }
-  if (visible) gameViews.set(visible, gameView.signal);
+  // 側欄切換時 state 可能沿用同一個物件。每次繪製都保留自己的畫面信號，
+  // 以免切回同款遊戲後，先前的預覽或衝突查詢重新取得操作權。
+  const g = visible && { ...visible };
+  if (g) gameViews.set(g, gameView.signal);
   const before: AppState | undefined = shown ? JSON.parse(shown)[0] : undefined;
   shown = view;
   if (!state.loggedIn) {
@@ -1543,7 +1546,6 @@ function render() {
     catalogView.mount(main);
     return;
   }
-  const g = game();
   if (!g) {
     detailShown = "";
     ++detailTurn;
