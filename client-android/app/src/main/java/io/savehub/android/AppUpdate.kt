@@ -142,6 +142,7 @@ internal fun parseLatestRelease(body: String): AppRelease {
     throw AppUpdateException("最新發行不是穩定版")
   }
   val tag = json.optString("tag_name")
+  if (!STABLE_TAG.matches(tag)) throw AppUpdateException("發行標籤不是穩定版版本號")
   val versionName = parseStableVersion(tag)
   val assets = json.optJSONArray("assets") ?: throw AppUpdateException("最新穩定版沒有附件")
   val matches = (0 until assets.length()).map { assets.getJSONObject(it) }

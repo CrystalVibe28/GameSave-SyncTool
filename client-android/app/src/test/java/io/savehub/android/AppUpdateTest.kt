@@ -11,13 +11,13 @@ import org.junit.Test
 import java.io.File
 
 class AppUpdateTest {
-  private val digest = "a".repeat(64)
+  private val sampleDigest = "a".repeat(64)
   private val cert = UPDATE_RELEASE_CERT_SHA256
 
   private fun asset(
     name: String = UPDATE_APK_NAME,
     size: Long = 12,
-    digest: String? = "sha256:$digest",
+    digest: String? = "sha256:$sampleDigest",
     url: String = "https://github.com/CrystalVibe28/GameSave-SyncTool/releases/download/v0.0.3/$UPDATE_APK_NAME",
     state: String = "uploaded"
   ) = JSONObject()
@@ -58,7 +58,7 @@ class AppUpdateTest {
     assertEquals("v0.0.3", parsed.tag)
     assertEquals("0.0.3", parsed.versionName)
     assertEquals(12L, parsed.apkSize)
-    assertEquals(digest, parsed.sha256)
+    assertEquals(sampleDigest, parsed.sha256)
   }
 
   @Test
@@ -66,6 +66,7 @@ class AppUpdateTest {
     assertThrows(AppUpdateException::class.java) { parseLatestRelease(release(prerelease = true)) }
     assertThrows(AppUpdateException::class.java) { parseLatestRelease(release(draft = true)) }
     assertThrows(AppUpdateException::class.java) { parseLatestRelease(release(tag = "v0.0.3-rc1")) }
+    assertThrows(AppUpdateException::class.java) { parseLatestRelease(release(tag = "0.0.3")) }
     assertThrows(AppUpdateException::class.java) {
       parseLatestRelease(release(assets = JSONArray().put(asset(digest = null))))
     }
