@@ -14,7 +14,7 @@ use crate::{App, Reply, blocking, read};
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct LocationView {
-    /// 未能設定時為 None，備份仍放在各存檔位置的 `.savehub`。
+    /// 首次建立失敗時保留預定位置，由 error 說明原因。
     path: Option<PathBuf>,
     is_default: bool,
     /// 目前無法使用的原因，例如外接磁碟沒有連接。
@@ -56,10 +56,7 @@ fn collect(engine: &Engine) -> Result<Vec<String>> {
 /// 必須在自動同步開始前呼叫。選過其他位置時不改動；無法使用預設位置時由設定頁顯示原因。
 pub fn init(handle: &AppHandle, engine: Arc<Engine>) -> Result<()> {
     let default = default_path(handle)?;
-    let current = backup_location::root(&engine.store)?;
-    if current.is_none_or(|path| path == default) {
-        let _ = backup_location::set_root(&engine.store, &default);
-    }
+    backup_location::init_default(&engine.store, &default)?;
     let handle = handle.clone();
     let work = move || {
         let _ = collect(&engine);

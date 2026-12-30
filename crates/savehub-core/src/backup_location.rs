@@ -30,7 +30,16 @@ const FOLDER: &str = "SaveHub-Backups";
 #[derive(Serialize, Deserialize)]
 struct Root {
     path: PathBuf,
-    id: String,
+    #[serde(flatten)]
+    state: RootState,
+}
+
+// 沿用既有的 { path, id } 設定。首次建立失敗也要記住預定位置，避免退回遊戲內備份。
+#[derive(Serialize, Deserialize)]
+#[serde(untagged)]
+enum RootState {
+    Unavailable { error: String },
+    Selected { id: String },
 }
 
 #[derive(Serialize, Deserialize)]
@@ -106,8 +115,21 @@ pub fn set_root(store: &Store, path: &Path) -> Result<()> {
             id
         }
     };
-    let root = Root { path: path.into(), id };
+    let root = Root { path: path.into(), state: RootState::Selected { id } };
     store.set_setting(SETTING, &serde_json::to_string(&root)?)
+}
+
+/// 桌面版在啟動自動同步前設定預設備份目錄。
+pub fn init_default(store: &Store, default: &Path) -> Result<()> {
+    // 已有位置時必須由 ready 核對原來的磁碟標記，不能在啟動時重新認領。
+    if current(store)?.is_none() && let Err(error) = set_root(store, default) {
+        let root = Root {
+            path: default.into(),
+            state: RootState::Unavailable { error: error.to_string() },
+        };
+        store.set_setting(SETTING, &serde_json::to_string(&root)?)?;
+    }
+    Ok(())
 }
 
 fn current(store: &Store) -> Result<Option<Root>> {
@@ -125,7 +147,13 @@ pub fn ready(store: &Store) -> Result<Option<PathBuf>> {
     let Some(root) = current(store)? else {
         return Ok(None);
     };
-    if marker(&root.path).as_deref() != Some(&root.id) {
+    let id = match root.state {
+        RootState::Selected { id } => id,
+        RootState::Unavailable { error } => {
+            return invalid(format!("無法設定預設備份位置，已停止需要備份的操作。請在設定中更換位置。{error}"));
+        }
+    };
+    if marker(&root.path).as_deref() != Some(&id) {
         return invalid(format!(
             "無法使用備份位置 {}，磁碟可能沒有連接。需要備份的操作已停止，請接上磁碟或在設定中更換位置",
             root.path.display()
@@ -844,6 +872,42 @@ mod tests {
         let c = case();
         std::os::unix::fs::symlink(c.path("save"), c.path("link")).unwrap();
         assert!(set_root(&c.store, &c.path("link/inner")).is_err());
+    }
+
+    #[test]
+    fn desktop_default_failure_never_falls_back_to_the_game_folder() {
+        let c = case();
+        let default = c.path("backups");
+        fs::write(&default, "blocked").unwrap();
+        init_default(&c.store, &default).unwrap();
+        assert!(ready(&c.store).is_err());
+        assert_eq!(root(&c.store).unwrap(), Some(default.clone()));
+        let changes = std::slice::from_ref(&c.change);
+        assert!(required(&c.store, changes).is_err());
+        assert!(create(&c.store, "g", "restore", changes).is_err());
+        assert!(!c.path("save/.savehub").exists());
+        assert_eq!(fs::read_to_string(&default).unwrap(), "blocked");
+        let custom = c.use_root("custom");
+        init_default(&c.store, &default).unwrap();
+        assert_eq!(ready(&c.store).unwrap(), Some(custom));
+    }
+
+    #[test]
+    fn desktop_default_requires_its_original_marker_on_restart() {
+        let c = case();
+        let default = c.path("backups");
+        init_default(&c.store, &default).unwrap();
+        let path = default.join(MARKER);
+        let original = fs::read(&path).unwrap();
+        fs::remove_file(&path).unwrap();
+        init_default(&c.store, &default).unwrap();
+        assert!(ready(&c.store).is_err());
+        assert!(!path.exists());
+        write_json(&path, &Marker { id: Uuid::new_v4().to_string() }).unwrap();
+        init_default(&c.store, &default).unwrap();
+        assert!(ready(&c.store).is_err());
+        fs::write(&path, original).unwrap();
+        assert_eq!(ready(&c.store).unwrap(), Some(default));
     }
 
     #[test]
