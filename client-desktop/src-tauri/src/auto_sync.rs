@@ -849,12 +849,9 @@ impl WatchRules {
     }
 
     fn ignores(&self, rel: &str, path: &Path) -> bool {
-        if self.include.allows(rel) && self.exclude.allows(rel) {
-            return false;
-        }
-        // 即使事件抵達時檔案已刪除，也能確認遭排除的祖先目錄下沒有同步內容。
-        // 其餘無法辨識的路徑可能是整個目錄改名或移除，仍須補掃。
-        rel.rsplit_once('/').is_some_and(|(parent, _)| !self.exclude.allows(parent)) || path.is_file()
+        // 掃描器也會略過整個排除目錄。即使已經刪除，符合排除規則的路徑仍可忽略。
+        // 只是不符合納入規則時，未知路徑可能是含有存檔的目錄，仍須補掃。
+        !self.exclude.allows(rel) || (!self.include.allows(rel) && path.is_file())
     }
 }
 
@@ -1068,6 +1065,15 @@ mod tests {
     }
 
     #[test]
+    fn deleted_excluded_files_do_not_delay_saves_but_unidentified_removals_still_rescan() {
+        let rules = WatchRules::new(&["**/*.sav".into()], &["**/*.log".into()]).unwrap();
+        let missing = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+        assert!(rules.ignores("session/current.log", &missing));
+        assert!(!rules.ignores("session/unknown", &missing));
+        assert!(!rules.ignores("session/slot.sav", &missing));
+    }
+
+    #[test]
     fn excluded_writes_do_not_restart_debounce_but_unknown_paths_still_rescan() {
         let root = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
         std::fs::create_dir_all(root.join("logs")).unwrap();
@@ -1081,7 +1087,7 @@ mod tests {
         assert_eq!(hit("slot.sav"), Some("game"));
         assert_eq!(hit("writing.log"), None);
         assert_eq!(hit("logs/file.sav"), None);
-        assert_eq!(hit("logs"), Some("game"));
+        assert_eq!(hit("logs"), None);
         assert_eq!(hit("removed"), Some("game"));
         assert_eq!(hit("profiles/removed"), Some("game"));
         std::fs::remove_dir_all(root).unwrap();
