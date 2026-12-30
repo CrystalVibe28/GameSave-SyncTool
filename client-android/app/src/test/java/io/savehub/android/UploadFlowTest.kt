@@ -427,7 +427,7 @@ class UploadFlowTest {
   }
 
   @Test
-  fun lostResponseAfterChoosingLocalCanStillBeConfirmed() = withLibrary { library ->
+  fun lostResponseAfterChoosingLocalKeepsDeferredUntilExplicitlyResumed() = withLibrary { library ->
     target("save")
     local = mapOf("save" to files("a" to "mine"))
     server.publish("s1", "save" to files("a" to "old"))
@@ -435,9 +435,31 @@ class UploadFlowTest {
     postpone()
     server.lose = "/complete"
     assertThrows(IOException::class.java) { library.send(library.compare()) }
-    assertFalse(postponed())
+    // 回應遺失尚未確認成功或衝突，須維持暫停，不可自動重送。
+    assertTrue(postponed())
+    library.reconcilePendingUpload("g")
+    assertTrue(checkNotNull(library.dao.upload("g")).awaitingConfirm())
+    // 使用者明確恢復同步後，可完成原待確認請求的協調。
+    library.setDeferred("g", false)
     library.reconcilePendingUpload("g")
     assertEquals(UploadState("g", base = "new-1"), library.dao.upload("g"))
+  }
+
+  @Test
+  fun lostCreateResponseAfterChoosingLocalKeepsDeferredUntilExplicitlyResumed() = withLibrary { library ->
+    target("save")
+    local = mapOf("save" to files("a" to "mine"))
+    server.publish("s1", "save" to files("a" to "old"))
+    library.start("s1", 1)
+    postpone()
+    server.lose = "/snapshots"
+    assertThrows(IOException::class.java) { library.send(library.compare()) }
+    assertTrue(postponed())
+    library.reconcilePendingUpload("g")
+    assertTrue(checkNotNull(library.dao.upload("g")).awaitingConfirm())
+    library.setDeferred("g", false)
+    library.reconcilePendingUpload("g")
+    assertFalse(checkNotNull(library.dao.upload("g")).awaitingConfirm())
   }
 
   @Test

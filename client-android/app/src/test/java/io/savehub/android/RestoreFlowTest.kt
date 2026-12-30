@@ -68,6 +68,7 @@ class RestoreFlowTest {
   // null 代表舊伺服器沒有這個欄位；Any? 同時覆蓋非法型別與非 UUID 字串。
   private var rescueId: Any? = "77777777-7777-4777-8777-777777777777"
   private var puts = 0
+  private var allowComplete = false
   private var onOffset: () -> Unit = {}
   private var onPut: () -> Unit = {}
   private val api = object : Api(SessionStore(app)) {
@@ -108,6 +109,7 @@ class RestoreFlowTest {
       ))
       "/games/g/snapshots" -> JSONObject().put("snapshotId", "pending").put("status", "pending")
         .put("missingBlobHashes", JSONArray().put("1111".sha256())).put("maxUploadBytes", 2)
+      "/snapshots/pending/complete" -> if (allowComplete) snapshot().put("id", "pending") else error("未預期的請求 $method $path")
       "/games/g/latest", "/snapshots/v2" -> snapshot()
       "/sync-targets/t/binding" -> JSONObject()
       else -> error("未預期的請求 $method $path")
@@ -656,11 +658,44 @@ class RestoreFlowTest {
     assertEquals("mine", unknown.readText())
   }
 
+  private fun fastUpload() = object : Upload(library, api, documents) {
+    override fun pause(millis: Long) = Unit
+  }
+
   private fun submitLocal() {
-    val upload = object : Upload(library, api, documents) {
-      override fun pause(millis: Long) = Unit
-    }
+    val upload = fastUpload()
     upload.submit(upload.review(upload.scan(game())))
+  }
+
+  @Test
+  fun cancelledBlobUploadAfterChoosingLocalKeepsDeferredAndResumableState() = background {
+    library.setDeferred("g", true)
+    val transfer = Transfer("上傳")
+    onPut = {
+      transfer.cancel()
+      transfer.check()
+    }
+    val upload = fastUpload()
+    val review = upload.review(upload.scan(game()))
+    assertThrows(TransferCancelled::class.java) {
+      api.track(transfer) { upload.submit(review) }
+    }
+    assertEquals(1, puts)
+    reopen()
+    assertTrue("取消傳輸後應維持稍後決定暫停", library.deferred("g"))
+    val state = checkNotNull(library.dao.upload("g"))
+    assertTrue("取消後應保留可續傳操作資訊", state.resumableUpload())
+    assertFalse(state.awaitingConfirm())
+    assertEquals("v1", state.base)
+    val resumed = fastUpload()
+    val autoReview = resumed.review(resumed.scan(game()), settleConfig = false)
+    assertThrows(IllegalStateException::class.java) { resumed.submit(autoReview, settleConfig = false) }
+    // 使用者重新比對並明確上傳成功後才解除暫停。
+    onPut = {}
+    allowComplete = true
+    resumed.submit(resumed.review(resumed.scan(game())))
+    assertFalse(library.deferred("g"))
+    assertEquals("pending", library.dao.upload("g")?.base)
   }
 
   @Test

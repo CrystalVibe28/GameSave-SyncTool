@@ -188,6 +188,7 @@ open class Upload(private val library: Library, private val api: Api, private va
         library.confirmConfig(game.id, game.configVersion)
       }
       library.releaseHold(game.id)
+      if (library.deferred(game.id)) library.setDeferred(game.id, false)
     }
     val body = JSONObject().put("configVersion", game.configVersion)
       .put("baseSnapshotId", review.uploadBase ?: JSONObject.NULL)
@@ -230,21 +231,30 @@ open class Upload(private val library: Library, private val api: Api, private va
       api.transfer.value?.check()
     }
 
-    // 從這裡起視為已選版。記錄待確認請求到送出之間不可再因取消退出，
-    // 否則下次比對會把從未送出的請求當成回應遺失而重送。
-    if (library.deferred(game.id)) library.setDeferred(game.id, false)
+    // 記錄待確認請求到送出之間不可再因取消退出，否則下次比對會把從未送出的請求當成回應遺失而重送。
+    // 到真正成功或確定衝突才解除「稍後決定」，避免取消、失聯或中斷後失去暫停。
     // 送出前先保存完整請求。即使內容無變更而回應遺失，且其他裝置已推進最新版，也能原樣重送。
     val prepared = state.copy(operation = operation, digest = digest, linkingIds = linkingIds)
     val pending = prepared.copy(pendingCreateDigest = library.savePendingCreate(game.id, payload))
     dao.saveUpload(pending)
-    val created = library.create(pending, body)
+    val created = try {
+      library.create(pending, body)
+    } catch (e: ApiError) {
+      if (e.code == "snapshot_conflict" && dao.upload(game.id)?.awaitingConfirm() != true && library.deferred(game.id)) {
+        library.setDeferred(game.id, false)
+      }
+      throw e
+    }
     when (created.getString("status")) {
       "completed" -> {
         accepted()
         return
       }
       "failed" -> error("上傳已逾時，請重新比較後再上傳")
-      "conflicted" -> throw ApiError(409, "snapshot_conflict", "兩個版本都已保存，請先處理同步衝突")
+      "conflicted" -> {
+        if (library.deferred(game.id)) library.setDeferred(game.id, false)
+        throw ApiError(409, "snapshot_conflict", "兩個版本都已保存，請先處理同步衝突")
+      }
     }
     val hashes = created.getJSONArray("missingBlobHashes")
     val missingHashes = List(hashes.length()) { hashes.getString(it) }
@@ -280,7 +290,14 @@ open class Upload(private val library: Library, private val api: Api, private va
     // 若成為衝突，使用者選擇採用本機後才能確認這次的設定。
     if (settleConfig) library.rememberSubmission(game.id, created.getString("snapshotId"), game.configVersion)
     dao.saveUpload(ready)
-    library.complete(ready)
+    try {
+      library.complete(ready)
+    } catch (e: ApiError) {
+      if (e.code == "snapshot_conflict" && dao.upload(game.id)?.awaitingConfirm() != true && library.deferred(game.id)) {
+        library.setDeferred(game.id, false)
+      }
+      throw e
+    }
     accepted()
   }
 
