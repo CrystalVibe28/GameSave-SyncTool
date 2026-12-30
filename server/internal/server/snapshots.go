@@ -327,6 +327,10 @@ func (s *Server) createSnapshot(w http.ResponseWriter, r *request) error {
 		if err != nil {
 			return err
 		}
+		// 新操作即使沿用最新版，也取代此裝置先前的上傳。重送已在上方返回，後續失敗則一併回滾。
+		if _, err := tx.Exec(ctx, `UPDATE snapshots SET status = 'failed' WHERE game_id = $1 AND device_id = $2 AND status = 'pending'`, gameID, r.deviceID); err != nil {
+			return err
+		}
 		if same && !missing {
 			out.SnapshotID, out.Status = *g.latest, "completed"
 			if _, err := tx.Exec(ctx, `INSERT INTO unchanged_operations (device_id, operation_id, game_id, request_hash, snapshot_id)
@@ -343,9 +347,6 @@ func (s *Server) createSnapshot(w http.ResponseWriter, r *request) error {
 			return err
 		}
 
-		if _, err := tx.Exec(ctx, `UPDATE snapshots SET status = 'failed' WHERE game_id = $1 AND device_id = $2 AND status = 'pending'`, gameID, r.deviceID); err != nil {
-			return err
-		}
 		keys := []string{}
 		var rows [][]any
 		for _, t := range in.Targets {

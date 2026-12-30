@@ -81,6 +81,50 @@ func TestRetriesAndNoChange(t *testing.T) {
 	}
 }
 
+func TestUnchangedOperationSupersedesOnlyOlderPendingOnSameDeviceAndGame(t *testing.T) {
+	e := newEnv(t)
+	a, b, game, _ := pair(e)
+	url := "/games/" + game + "/snapshots"
+	latest := map[string]files{"save": {"f": "v1"}}
+	earlier := a.snapshotBody(game, latest)
+	a.do("POST", url, earlier).want(200)
+
+	phone := b.begin(game, map[string]files{"save": {"f": "phone"}})
+	base := a.base
+	other := a.game("Other")
+	a.bind(a.target(other, "save", "directory"))
+	a.base = nil
+	otherUpload := a.begin(other, map[string]files{"save": {"f": "other"}})
+	a.base = base
+
+	local := map[string]files{"save": {"f": "older"}}
+	old := a.snapshotBody(game, local)
+	created := a.do("POST", url, old).want(201)
+	a.uploadMissing(created, local)
+	oldID := created.str("snapshotId")
+	// 重送舊操作或新的操作遭拒都不能中止較新的上傳。
+	a.do("POST", url, earlier).want(200)
+	rejected := a.snapshotBody(game, latest)
+	rejected["configVersion"] = 999
+	a.do("POST", url, rejected).want(409, "config_outdated")
+	if r := a.do("POST", url, old).want(200); r.str("status") != "pending" || r.str("snapshotId") != oldID {
+		t.Fatalf("pending upload changed on replay or rejection: %s", r.raw)
+	}
+
+	if r := a.do("POST", url, a.snapshotBody(game, latest)).want(200); r.str("snapshotId") != base {
+		t.Fatalf("unexpected latest: %s", r.raw)
+	}
+	a.do("POST", "/snapshots/"+oldID+"/complete", nil).want(409, "snapshot_already_failed")
+	if r := a.do("POST", url, old).want(200); r.str("status") != "failed" || r.str("snapshotId") != oldID {
+		t.Fatalf("lost result of superseded upload: %s", r.raw)
+	}
+	if got, _ := a.latest(game); got != base {
+		t.Fatal("late completion moved latest")
+	}
+	b.do("POST", "/snapshots/"+phone+"/complete", nil).want(200)
+	a.do("POST", "/snapshots/"+otherUpload+"/complete", nil).want(200)
+}
+
 // 同一裝置對兩款遊戲同時送出同一個 operationId，只能有一筆成立，另一筆要得到明確的錯誤。
 func TestOperationIDIsUniqueAcrossGames(t *testing.T) {
 	e := newEnv(t)
