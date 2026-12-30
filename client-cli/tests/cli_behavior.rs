@@ -1070,3 +1070,15 @@ fn resume_token_cannot_be_combined_with_another_decision() {
         assert!(parse_args(args.iter().copied()).is_err(), "{args:?}");
     }
 }
+
+#[test]
+fn deferred_manual_sync_preserves_progress_offline() {
+    let Some((one, _two, game)) = two_devices() else { return };
+    set_setting(&one, &format!("deferred:{game}"), "true");
+    set_setting(&one, "server", "http://127.0.0.1:1");
+    one.write("a", "offline");
+    assert_ne!(one.json(&["sync", &game]).0, 0);
+    let store = savehub_core::store::Store::open(&one.path("data").join("client.db")).unwrap();
+    assert_eq!(store.backups(&game).unwrap().len(), 1);
+    assert_eq!(store.setting(&format!("deferred:{game}")).unwrap().as_deref(), Some("true"));
+}

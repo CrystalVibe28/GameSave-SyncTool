@@ -269,6 +269,12 @@ impl Engine {
         if !self.deferred(id)? {
             return Err(Error::Invalid("遊戲已不在「稍後決定」狀態，請重新比對".into()));
         }
+        self.require_stopped(id)?;
+        if self.fixed(id)? || self.store.game(id)?.journal.is_some() {
+            return Err(Error::Invalid("請先解除固定或處理復原".into()));
+        }
+        // 手動比對時即使 NAS 離線，也要先保留暫停期間新寫入的進度。
+        self.backup_progress(id)?;
         let current = self.checked_game(id)?;
         let expected = self.expected(&current)?;
         let (mut plan, view, ..) = self.compare_history(id)?;
