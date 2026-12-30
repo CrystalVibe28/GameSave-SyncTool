@@ -2251,6 +2251,9 @@ impl Engine {
     fn require_separate_paths<'a>(&self, targets: impl Iterator<Item = &'a Target>) -> Result<()> {
         let rows = self.store.all_paths()?;
         for target in targets {
+            if backup_location::overlaps(&self.store, &target.path)? {
+                return Err(Error::Invalid("存檔位置與本機備份目錄重疊，請先確認綁定位置".into()));
+            }
             if rows.iter().any(|(_, row)| row.target_id != target.id && paths_overlap(&target.path, &row.path)) {
                 return Err(Error::Invalid("存檔位置與另一個同步目標重疊，請先確認綁定位置".into()));
             }
@@ -2564,6 +2567,23 @@ mod tests {
     fn offline_engine(dir: &Path) -> Engine {
         let store = Store::open(&dir.join("client.db")).unwrap();
         Engine::new(store, Api::new("http://127.0.0.1:9".into(), Box::new(NoToken)), Box::new(|| {}))
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn existing_binding_must_not_be_redirected_into_the_backup_root() {
+        let dir = tempfile::tempdir().unwrap();
+        let engine = offline_engine(dir.path());
+        let vault = dir.path().join("vault");
+        backup_location::set_root(&engine.store, &vault).unwrap();
+        let alias = dir.path().join("alias");
+        fs::create_dir_all(alias.join("slot")).unwrap();
+        let target = crate::scanner::test_target(Kind::Directory, &alias.join("slot"), &[]);
+        engine.require_separate_paths([&target].into_iter()).unwrap();
+        fs::rename(&alias, dir.path().join("original")).unwrap();
+        fs::create_dir(vault.join("slot")).unwrap();
+        std::os::unix::fs::symlink(&vault, alias).unwrap();
+        assert!(engine.require_separate_paths([&target].into_iter()).is_err());
     }
 
     #[test]
