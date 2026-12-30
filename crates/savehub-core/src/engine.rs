@@ -218,6 +218,34 @@ fn download_changes(bound: &[Bound], keys: &[String], remote: &Files, local: &Fi
     }).collect()
 }
 
+struct TransferState {
+    id: String,
+    cancelled: bool,
+}
+
+// 同款遊戲的操作由遊戲鎖序列化。只有資料傳輸階段開放取消，提交和換檔不在此範圍。
+struct Transfer<'a> {
+    engine: &'a Engine,
+    game: &'a str,
+}
+
+impl Transfer<'_> {
+    // 與取消共用同一把鎖。關閉後才到達的取消請求不可影響換檔或下次操作。
+    fn finish(self) -> Result<()> {
+        let state = lock(&self.engine.transfers).remove(self.game);
+        if state.is_some_and(|s| s.cancelled) {
+            return Err(Error::Cancelled);
+        }
+        Ok(())
+    }
+}
+
+impl Drop for Transfer<'_> {
+    fn drop(&mut self) {
+        lock(&self.engine.transfers).remove(self.game);
+    }
+}
+
 pub struct Engine {
     pub store: Store,
     pub api: Api,
@@ -225,6 +253,7 @@ pub struct Engine {
     gate: RwLock<()>,
     locks: Mutex<HashMap<String, Arc<Mutex<()>>>>,
     statuses: Mutex<HashMap<String, Status>>,
+    transfers: Mutex<HashMap<String, TransferState>>,
     /// 已嘗試但無法補齊的 (latest id, local token, config version)，避免每次完整掃描都重發全部 HEAD。
     repair_misses: Mutex<HashMap<String, (String, String, i64)>>,
     changed: Box<dyn Fn() + Send + Sync>,
@@ -475,6 +504,7 @@ impl Engine {
             gate: RwLock::default(),
             locks: Mutex::default(),
             statuses: Mutex::default(),
+            transfers: Mutex::default(),
             repair_misses: Mutex::default(),
             changed,
             wait: Box::new(std::thread::sleep),
@@ -579,6 +609,32 @@ impl Engine {
         (self.changed)();
     }
 
+    fn begin_transfer<'a>(&'a self, game: &'a str) -> Transfer<'a> {
+        let state = TransferState { id: Uuid::new_v4().to_string(), cancelled: false };
+        lock(&self.transfers).insert(game.into(), state);
+        Transfer { engine: self, game }
+    }
+
+    pub fn transfer_id(&self, game: &str) -> Option<String> {
+        lock(&self.transfers).get(game).filter(|s| !s.cancelled).map(|s| s.id.clone())
+    }
+
+    pub fn cancel_transfer(&self, game: &str, id: &str) -> bool {
+        let mut transfers = lock(&self.transfers);
+        let Some(state) = transfers.get_mut(game).filter(|s| s.id == id && !s.cancelled) else {
+            return false;
+        };
+        state.cancelled = true;
+        true
+    }
+
+    fn check_transfer(&self, game: &str) -> Result<()> {
+        if lock(&self.transfers).get(game).is_some_and(|s| s.cancelled) {
+            return Err(Error::Cancelled);
+        }
+        Ok(())
+    }
+
     fn set_status(&self, game_id: &str, status: Status) {
         lock(&self.statuses).insert(game_id.into(), status);
         (self.changed)();
@@ -665,6 +721,11 @@ impl Engine {
                 self.sync_locked(game_id, confirm_empty, force_repair)
             }
         };
+        if matches!(result, Err(Error::Cancelled)) {
+            lock(&self.statuses).remove(game_id);
+            (self.changed)();
+            return Err(Error::Cancelled);
+        }
         let status = result.unwrap_or_else(|e| match e {
             Error::HistoryChanged => Status::HistoryChanged,
             Error::Network(_) => Status::Offline {
@@ -1390,11 +1451,13 @@ impl Engine {
         }).sum();
         let mut done = 0;
         let mut downloaded = false;
+        let transfer = self.begin_transfer(game_id);
         let staged = restore::stage_into(changes, backup_root, &mut |target, entry, to| {
             // 已完整下載的暫存仍要驗證，與本機備份還原都不算網路傳輸。
             let cached = entry.size > 0 && fs::metadata(to).is_ok_and(|m| m.len() == entry.size);
             let phase = if from_server && !cached { SyncPhase::Download } else { SyncPhase::Checking };
             self.set_status(game_id, Status::Syncing { phase, done, total });
+            self.check_transfer(game_id)?;
             fetch(target, entry, to)?;
             downloaded |= phase == SyncPhase::Download;
             done += 1;
@@ -1403,6 +1466,7 @@ impl Engine {
         if downloaded {
             self.set_status(game_id, Status::Syncing { phase: SyncPhase::Download, done, total });
         }
+        transfer.finish()?;
         Ok(staged)
     }
 
@@ -1544,6 +1608,7 @@ impl Engine {
         self.store.set_pending(&game.id, None)?;
         let mut missing = created.missing_blob_hashes;
         let total = missing.len();
+        let transfer = self.begin_transfer(&game.id);
         for b in bound {
             for entry in &local[&b.target.key] {
                 if !missing.remove(&entry.hash) {
@@ -1561,7 +1626,9 @@ impl Engine {
                 if let Err(e) = self
                     .api
                     .upload_checked(&entry.hash, &path, entry.size, created.max_upload_bytes, || {
-                        self.recheck(&game.id, &expected, true).map(drop)
+                        self.check_transfer(&game.id)?;
+                        self.recheck(&game.id, &expected, true)?;
+                        self.check_transfer(&game.id)
                     })
                 {
                     if matches!(e, Error::LocalChanged) {
@@ -1583,6 +1650,7 @@ impl Engine {
         if total > 0 {
             self.set_status(&game.id, Status::Syncing { phase: SyncPhase::Upload, done: total, total });
         }
+        self.check_transfer(&game.id)?;
         match self.scan_all(bound) {
             Ok(now) if &now == local => {}
             changed => {
@@ -1591,6 +1659,7 @@ impl Engine {
             }
         }
         self.recheck(&game.id, &expected, true)?;
+        transfer.finish()?;
         let pending = Pending::Complete {
             snapshot_id: created.snapshot_id.clone(),
             files: local.clone(),
@@ -1629,10 +1698,15 @@ impl Engine {
         let check_game = || self.recheck(&game.id, &expected, false);
         let mut in_progress = false;
         let mut done = 0;
+        let transfer = self.begin_transfer(&game.id);
         for (hash, (target, entry)) in sources {
             self.set_status(&game.id, Status::Syncing { phase: SyncPhase::Upload, done, total });
             let path = target.resolve(&entry.path);
-            if let Err(e) = self.api.upload_checked(hash, &path, entry.size, REPAIR_CHUNK, || check_game().map(drop)) {
+            if let Err(e) = self.api.upload_checked(hash, &path, entry.size, REPAIR_CHUNK, || {
+                self.check_transfer(&game.id)?;
+                check_game()?;
+                self.check_transfer(&game.id)
+            }) {
                 // 另一台裝置正在補同一個 blob 不算同步失敗；不進錯誤退避，交給最後的旗標重讀判斷
                 if e.code() == "upload_in_progress" {
                     in_progress = true;
@@ -1649,6 +1723,7 @@ impl Engine {
             self.set_status(&game.id, Status::Syncing { phase: SyncPhase::Upload, done, total });
         }
 
+        transfer.finish()?;
         let fresh = check_game()?;
         if !fresh.has_missing_blobs {
             lock(&self.repair_misses).remove(&game.id);

@@ -4,6 +4,8 @@ pub type Result<T> = std::result::Result<T, Error>;
 
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
+    #[error("已取消本次傳輸，原同步排程不變")]
+    Cancelled,
     #[error("無法連線到伺服器：{0}")]
     Network(String),
     #[error("{message}（{code}）")]

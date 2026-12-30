@@ -3617,3 +3617,63 @@ fn held_upload_preview_requires_online_recheck_and_keeps_the_original_base() {
     assert_eq!(two.read("a"), "remote");
     assert_eq!(one.engine.store.game(&one.game).unwrap().base_id, Some(base));
 }
+
+#[test]
+fn transfer_cancel_stops_before_completion_or_swap_and_does_not_pause_the_next_run() {
+    use savehub_core::engine::SyncPhase;
+
+    let Some(user) = user() else { return };
+    let (one, two) = pair_of(&user, &user);
+    let id = &one.game;
+    let stop = Arc::new(AtomicBool::new(true));
+    let engine = Arc::new_cyclic(|weak: &std::sync::Weak<Engine>| {
+        let weak = weak.clone();
+        let id = one.game.clone();
+        let stop = stop.clone();
+        let mut previous = None;
+        let changed = Mutex::new(move || {
+            let engine = weak.upgrade().unwrap();
+            let Some(Status::Syncing { phase, done, total }) = engine.status(&id) else { return };
+            if phase == SyncPhase::Applying {
+                assert!(engine.transfer_id(&id).is_none());
+            }
+            if !matches!(phase, SyncPhase::Upload | SyncPhase::Download) || total == 0 || done != total {
+                return;
+            }
+            let current = engine.transfer_id(&id).unwrap();
+            if let Some(old) = previous.as_deref() {
+                assert!(!engine.cancel_transfer(&id, old));
+            }
+            if stop.swap(false, Ordering::SeqCst) {
+                assert!(engine.cancel_transfer(&id, &current));
+            }
+            previous = Some(current);
+        });
+        Engine::new(Store::open(&one.dir.path().join("client.db")).unwrap(),
+            Api::new(String::new(), Box::<Memory>::default()), Box::new(move || changed.lock().unwrap()()))
+            .with_wait(|_| {})
+    });
+    engine.login(&user.0, &user.1, PASSWORD, "one").unwrap();
+    let base = two.latest();
+    one.write("a", "offline progress");
+    assert!(matches!(engine.sync_background(id), Err(Error::Cancelled)));
+    assert_eq!(two.latest(), base);
+    assert_eq!(one.read("a"), "offline progress");
+    assert!(one.pending().is_none());
+    assert!(!engine.deferred(id).unwrap());
+    assert!(engine.transfer_id(id).is_none());
+    assert_eq!(engine.sync_background(id).unwrap(), Status::Synced);
+    assert_eq!(two.sync(), Status::Synced);
+    two.write("a", "another device");
+    assert_eq!(two.sync(), Status::Synced);
+    let latest = two.latest();
+    let preview = engine.preview(id, &Source::Snapshot { id: latest.clone() }).unwrap();
+    stop.store(true, Ordering::SeqCst);
+    let apply = || engine.choose(id, &["save".into()], true, &latest, &preview.token);
+    assert!(matches!(apply(), Err(Error::Cancelled)));
+    assert_eq!(one.read("a"), "offline progress");
+    assert!(engine.store.game(id).unwrap().journal.is_none());
+    assert!(!engine.deferred(id).unwrap());
+    assert_eq!(apply().unwrap(), Status::Synced);
+    assert_eq!(one.read("a"), "another device");
+}
