@@ -1785,12 +1785,23 @@ fn sync_single_game(
     {
         return handle_history(ctx, game, *choose, Some(seen));
     }
+    let explicit_empty_token = match intent {
+        SyncIntent::Sync { confirm_empty_token, .. } | SyncIntent::Upload { confirm_empty_token, .. } => {
+            confirm_empty_token.as_deref()
+        }
+        SyncIntent::Pull { .. } => None,
+    };
     let resume = match intent {
         SyncIntent::Sync { resume_token, .. } => resume_token.as_deref(),
         _ => None,
     };
-    if resume.is_some() || (ctx.engine.deferred(&game.id)? && ctx.engine.playing(&game.id)?.is_none()
-        && !ctx.engine.fixed(&game.id)? && ctx.engine.store.game(&game.id)?.journal.is_none())
+    // NAS 選版本身的二次清空確認由 confirm_history 重新驗證，不能導回一般恢復預覽。
+    let confirming_history = explicit_empty_token.is_some_and(|token| token.starts_with("history-"));
+    if resume.is_some() || (!confirming_history
+        && ctx.engine.deferred(&game.id)?
+        && ctx.engine.playing(&game.id)?.is_none()
+        && !ctx.engine.fixed(&game.id)?
+        && ctx.engine.store.game(&game.id)?.journal.is_none())
     {
         match ctx.engine.review_resume(&game.id, resume) {
             Ok(None) => {} // 已核對並解除暫停，接著沿用原基準走一般同步。
@@ -1811,13 +1822,6 @@ fn sync_single_game(
             Err(e) => return Err(game_error(game, e)),
         }
     }
-    let explicit_empty_token = match intent {
-        SyncIntent::Sync { confirm_empty_token, .. } | SyncIntent::Upload { confirm_empty_token, .. } => {
-            confirm_empty_token.as_deref()
-        }
-        SyncIntent::Pull { .. } => None,
-    };
-
     let start_token = match intent {
         SyncIntent::Sync { start_token, .. } => start_token.as_deref(),
         _ => None,

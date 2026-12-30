@@ -1082,3 +1082,53 @@ fn deferred_manual_sync_preserves_progress_offline() {
     assert_eq!(store.backups(&game).unwrap().len(), 1);
     assert_eq!(store.setting(&format!("deferred:{game}")).unwrap().as_deref(), Some("true"));
 }
+
+#[test]
+fn deferred_history_empty_needs_a_separate_confirmation_and_can_finish() {
+    let Some((one, game, before)) = changed_history() else { return };
+    let game = game.as_str();
+    set_setting(&one, &format!("deferred:{game}"), "true");
+    fs::remove_file(one.path("save/a")).unwrap();
+    fs::remove_file(one.path("save/old")).unwrap();
+    let (code, out) = one.json(&["sync", game]);
+    assert_eq!(code, ACTION, "{out}");
+    let seen = out["results"][0]["preview"]["token"].as_str().unwrap();
+    let (code, out) = one.json(&["sync", game, "--choose", "local", "--history-token", seen]);
+    assert_eq!(code, ACTION, "{out}");
+    let token = out["results"][0]["status"]["token"].as_str().unwrap();
+    assert!(token.starts_with("history-"));
+    assert_eq!(one.latest(game), before);
+    let (code, out) = one.json(&["sync", game, "--confirm-empty-token", token]);
+    assert_eq!(code, 0, "{out}");
+    assert_ne!(one.latest(game), before);
+}
+
+#[test]
+fn resume_token_does_not_authorize_a_swap_or_override_a_nas_rollback() {
+    let Some((one, two, game)) = two_devices() else { return };
+    let game = game.as_str();
+    assert_eq!(two.json(&["pull", game, "--yes", "--game-closed"]).0, 0);
+    set_setting(&one, &format!("deferred:{game}"), "true");
+    two.write("a", "remote");
+    assert_eq!(two.json(&["sync", game]).0, 0);
+    let compare = || {
+        let (code, out) = one.json(&["sync", game]);
+        assert_eq!(code, ACTION, "{out}");
+        out["results"][0]["preview"]["token"].as_str().unwrap().to_owned()
+    };
+    let token = compare();
+    let (code, out) = one.json(&["sync", game, "--resume-token", &token, "--yes"]);
+    assert_eq!((code, &out["results"][0]["status"]["state"]), (ACTION, &"staged".into()), "{out}");
+    assert_eq!(one.read("a").as_deref(), Some("1"));
+    set_setting(&one, &format!("deferred:{game}"), "true");
+    let token = compare();
+    let marker = serde_json::json!({
+        "generation": "11111111-1111-4111-8111-111111111111", "revision": 9, "latest": two.latest(game)
+    });
+    set_setting(&one, &format!("history:{game}"), &marker.to_string());
+    let (code, out) = one.json(&["sync", game, "--resume-token", &token, "--yes"]);
+    assert_eq!((code, &out["results"][0]["status"]["state"]), (ACTION, &"historyChanged".into()), "{out}");
+    let store = savehub_core::store::Store::open(&one.path("data").join("client.db")).unwrap();
+    assert_eq!(store.setting(&format!("deferred:{game}")).unwrap().as_deref(), Some("true"));
+    assert_eq!(one.read("a").as_deref(), Some("1"));
+}
