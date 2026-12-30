@@ -257,6 +257,8 @@ struct Lossy {
     gets: Arc<AtomicUsize>,
     rollback: Arc<AtomicBool>,
     rollback_on_snapshot: Arc<AtomicBool>,
+    rollback_on_put: Arc<AtomicBool>,
+    puts: Arc<AtomicUsize>,
     advanced_list: Arc<AtomicBool>,
     missing_file: Arc<AtomicBool>,
 }
@@ -288,6 +290,8 @@ impl Lossy {
             gets: Arc::default(),
             rollback: Arc::default(),
             rollback_on_snapshot: Arc::default(),
+            rollback_on_put: Arc::default(),
+            puts: Arc::default(),
             advanced_list: Arc::default(),
             missing_file: Arc::default(),
         };
@@ -298,6 +302,8 @@ impl Lossy {
         let gets = proxy.gets.clone();
         let rollback = proxy.rollback.clone();
         let rollback_on_snapshot = proxy.rollback_on_snapshot.clone();
+        let rollback_on_put = proxy.rollback_on_put.clone();
+        let puts = proxy.puts.clone();
         let advanced_list = proxy.advanced_list.clone();
         let missing_file = proxy.missing_file.clone();
         let (missing, heads) = (proxy.missing.clone(), proxy.heads.clone());
@@ -358,6 +364,12 @@ impl Lossy {
                     rollback.store(true, Ordering::SeqCst);
                     let body = r#"{"error":{"code":"snapshot_not_found","message":"missing"}}"#;
                     reply = format!("HTTP/1.1 404 Not Found\r\nContent-Length: {}\r\n\r\n{body}", body.len()).into_bytes();
+                }
+                if first.starts_with("PUT ") && first.contains("/blobs/") {
+                    puts.fetch_add(1, Ordering::SeqCst);
+                    if rollback_on_put.swap(false, Ordering::SeqCst) {
+                        rollback.store(true, Ordering::SeqCst);
+                    }
                 }
                 if rollback.load(Ordering::SeqCst) {
                     let key = br#""serverGeneration":""#;
@@ -3447,4 +3459,21 @@ fn polling_alarm_during_stability_wait_stops_the_in_flight_write() {
         }
         assert_eq!(one.engine.store.game(&one.game).unwrap().base_id, Some(base));
     }
+}
+
+#[test]
+fn ordinary_upload_stops_between_chunks_if_generation_changes() {
+    let Some((one, _, proxy, _)) = lossy_pair() else { return };
+    let base = one.latest();
+    let before = proxy.puts.load(Ordering::SeqCst);
+    let completed = proxy.posts("/complete");
+    // 超過整合測試的單段上限，使用每輪不同的內容以免伺服器去重。
+    let data = one.game.repeat((1 << 20) / one.game.len() + 1);
+    one.write("a", &data);
+    proxy.rollback_on_put.store(true, Ordering::SeqCst);
+    assert_eq!(one.engine.sync(&one.game).unwrap(), Status::HistoryChanged);
+    assert_eq!(proxy.puts.load(Ordering::SeqCst), before + 1);
+    assert_eq!(proxy.posts("/complete"), completed);
+    assert_eq!(one.engine.store.game(&one.game).unwrap().base_id, Some(base));
+    assert_eq!(one.read("a"), data);
 }

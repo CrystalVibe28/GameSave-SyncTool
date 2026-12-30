@@ -1551,7 +1551,9 @@ impl Engine {
                 let path = b.target.resolve(&entry.path);
                 if let Err(e) = self
                     .api
-                    .upload(&entry.hash, &path, entry.size, created.max_upload_bytes)
+                    .upload_checked(&entry.hash, &path, entry.size, created.max_upload_bytes, || {
+                        self.recheck(&game.id, &expected, true).map(drop)
+                    })
                 {
                     if matches!(e, Error::LocalChanged) {
                         let _ = self.api.fail(&created.snapshot_id);
