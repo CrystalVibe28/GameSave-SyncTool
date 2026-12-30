@@ -169,6 +169,7 @@ open class Upload(private val library: Library, private val api: Api, private va
     api.transfer.value?.check()
 
     val currentGame = api.json("GET", "/games/${game.id}")
+    library.requireNotRescued(game.id, currentGame)
     val verified = library.checkHistory(game.id, currentGame, api)
     check(parseGame(currentGame).let { it.latestId == game.latestId && it.configVersion == game.configVersion && !it.isArchived }) {
       "伺服器版本或設定已變更，請重新比對"
@@ -257,6 +258,7 @@ open class Upload(private val library: Library, private val api: Api, private va
     // 按 hash 上傳時伺服器看不到遊戲 ID，每段送出前和完成前都必須重查。
     fun recheck() {
       val data = api.json("GET", "/games/${game.id}")
+      library.requireNotRescued(game.id, data)
       library.checkHistory(game.id, data, api)
       val fresh = parseGame(data)
       fresh.requireActive()

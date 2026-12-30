@@ -54,6 +54,7 @@ class MissingRepair(private val library: Library, private val api: Api, private 
     val expected = library.settings.getString("history:${game.id}", null)
     fun recheck(): Game {
       val data = api.json("GET", "/games/${game.id}")
+      library.requireNotRescued(game.id, data)
       val trusted = library.checkHistory(game.id, data, api)
       val current = parseGame(data)
       current.requireActive()

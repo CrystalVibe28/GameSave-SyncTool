@@ -180,7 +180,11 @@ class SaveHubModel(application: Application) : AndroidViewModel(application) {
           } catch (e: Exception) {
             val job = runCatching { library?.dao?.pending() }.getOrNull()
             val fallback = job?.let(::recoveryScreen)
-              ?: before.copy(scan = null, rootAccess = rootAccess(library?.root))
+              ?: before.copy(
+                scan = null, rootAccess = rootAccess(library?.root),
+                // 操作途中可能剛記下暫停，畫面要立即提供比對與恢復同步。
+                deferred = before.game?.let { library?.deferred(it.id) } ?: before.deferred
+              )
             val pendingUploads = if (fallback.account != null) {
               runCatching { currentPendingUploadIds() }.getOrDefault(fallback.pendingUploadGameIds)
             } else emptySet()

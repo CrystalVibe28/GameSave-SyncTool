@@ -379,9 +379,10 @@ class BackgroundSyncWorker(context: Context, params: WorkerParameters) : Corouti
 
   private fun requireActive(library: Library, gameId: String) {
     val fresh = api.json("GET", "/games/$gameId")
+    val safe = library.checkRescue(gameId, fresh)
     val trusted = library.checkHistory(gameId, fresh, api)
     if (fresh.archived()) throw NeedsUser(Attention.ARCHIVED)
-    if (!trusted) throw NeedsUser(Attention.PROTECTED)
+    if (!safe || !trusted) throw NeedsUser(Attention.PROTECTED)
   }
 
   private fun syncGame(library: Library, documents: Documents, gameId: String) {

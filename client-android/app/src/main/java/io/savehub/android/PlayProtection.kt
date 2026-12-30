@@ -84,8 +84,12 @@ internal class PlayProtection(private val library: Library, private val api: Api
     }
   }
 
-  private fun persist(id: String, value: JSONObject?) {
-    check(library.settings.edit().putString("play:$id", value?.toString()).commit()) { "無法保存遊玩狀態" }
+  // rescue 是這次遊玩要核對的救回識別碼。升級前開始的遊玩沒有紀錄，一律視為無法核對。
+  private fun persist(id: String, value: JSONObject?, rescue: String? = null) {
+    val key = rescueCheckKey(id)
+    val edit = library.settings.edit().putString("play:$id", value?.toString())
+    if (!library.settings.contains(key)) edit.putString(key, rescue.orEmpty())
+    check(edit.commit()) { "無法保存遊玩狀態" }
   }
 
   fun start(plan: PlayPreview, takeOver: Boolean): Boolean {
@@ -102,7 +106,9 @@ internal class PlayProtection(private val library: Library, private val api: Api
       library.settings.edit().putLong("last-played:$id", time).apply()
       return leased
     }
-    persist(id, session)
+    // 上一次遊玩後還沒連線核對時，沿用較早的識別碼。
+    val checking = library.settings.contains(rescueCheckKey(id))
+    persist(id, session, library.knownRescue(id))
     if (plan.revision == null) return started(false)
     val body = JSONObject().put("action", "start").put("sessionId", session.getString("sessionId"))
       .put("expectedRevision", plan.revision).put("expectedLatestSnapshotId", game.latestId ?: JSONObject.NULL)
@@ -115,6 +121,7 @@ internal class PlayProtection(private val library: Library, private val api: Api
     } catch (e: ApiError) {
       if (e.status in 400..499 && e.status !in listOf(408, 429)) {
         persist(id, null)
+        if (!checking) library.settings.edit().remove(rescueCheckKey(id)).commit()
         throw e
       }
     } catch (_: IOException) {

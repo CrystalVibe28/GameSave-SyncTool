@@ -24,6 +24,7 @@ import org.robolectric.annotation.Implementation
 import org.robolectric.annotation.Implements
 import org.robolectric.annotation.RealObject
 import java.io.File
+import java.io.IOException
 import java.util.concurrent.Callable
 import java.util.concurrent.ExecutionException
 import java.util.concurrent.Executors
@@ -63,6 +64,9 @@ class RestoreFlowTest {
   private var archived = false
   private var gone = false
   private var listed = false
+  private var offline = false
+  // null 代表舊伺服器沒有這個欄位；Any? 同時覆蓋非法型別與非 UUID 字串。
+  private var rescueId: Any? = "77777777-7777-4777-8777-777777777777"
   private var puts = 0
   private var onOffset: () -> Unit = {}
   private var onPut: () -> Unit = {}
@@ -81,14 +85,19 @@ class RestoreFlowTest {
       return start + chunk.size == size
     }
 
-    override fun json(method: String, path: String, body: JSONObject?): JSONObject = when (path) {
+    override fun json(method: String, path: String, body: JSONObject?): JSONObject = when {
+      offline -> throw IOException("離線")
+      else -> online(method, path, body)
+    }
+
+    private fun online(method: String, path: String, body: JSONObject?): JSONObject = when (path) {
       "/games?page=1&perPage=100" -> JSONObject().put("meta", JSONObject().put("totalPages", 1))
         .put("games", JSONArray().apply { if (listed) put(json("GET", "/games/g", null)) })
       "/games/g/play-session" -> lease(body)
       "/games/g" -> if (gone) throw ApiError(404, "game_not_found", "遊戲不存在") else
         JSONObject().put("id", "g").put("name", "Fake RPG").put("configVersion", 1)
         .put("hasMissingBlobs", missing).put("archivedAt", if (archived) CREATED else JSONObject.NULL)
-        .put("serverGeneration", generation).put("latestRevision", 2)
+        .put("serverGeneration", generation).put("latestRevision", 2).put("rescueId", rescueId)
         .put("openConflictCount", 0).put("latest", snapshot())
       "/snapshots/v1" -> snapshot().put("id", "v1")
       "/games/g/sync-targets" -> JSONObject().put("syncTargets", JSONArray().put(
@@ -308,6 +317,168 @@ class RestoreFlowTest {
     assertFalse(library.remoteMissing("g"))
     play.end(game)
     assertRescuedGameStaysPaused()
+  }
+
+  private fun reopen() {
+    val account = library.account
+    library.close()
+    library = Library(app, account, api)
+  }
+
+  private fun leased() {
+    lease = { body ->
+      if (body == null) JSONObject().put("revision", 1)
+      else JSONObject().put("revision", 2).put("session", JSONObject().put("sessionId", body.getString("sessionId")))
+    }
+  }
+
+  private fun assertPausedUntilResumed() {
+    assertTrue(library.deferred("g"))
+    val upload = Upload(library, api, documents)
+    val review = upload.review(upload.scan(game()), settleConfig = false)
+    assertThrows(IllegalStateException::class.java) { upload.submit(review, settleConfig = false) }
+    assertEquals("v1", library.dao.upload("g")?.base)
+    assertNull(library.dao.upload("g")?.pendingCreateDigest)
+    assertEquals(0, puts)
+    library.setDeferred("g", false)
+    library.requireWritable("g")
+    upload.review(upload.scan(game()))
+    assertFalse("明確恢復後不可再次暫停", library.deferred("g"))
+  }
+
+  @Test
+  fun rescueDuringOfflinePlayPausesAfterRestartAndAnotherOfflinePlay() = background {
+    val game = game()
+    offline = true
+    repeat(2) {
+      val play = PlayProtection(library, api, documents)
+      play.start(play.preview(game), takeOver = false)
+      tree.write(SAVE, "333$it".toByteArray())
+      play.end(game)
+      reopen()
+    }
+    assertFalse(library.deferred("g"))
+    offline = false
+    rescueId = "88888888-8888-4888-8888-888888888888"
+    val upload = Upload(library, api, documents)
+    // 發現當下就停止，使用者必須再比對一次。
+    assertThrows(IllegalStateException::class.java) { upload.review(upload.scan(game)) }
+    reopen()
+    assertPausedUntilResumed()
+    assertEquals("3331", save())
+  }
+
+  @Test
+  fun rescueFoundByPollingPausesBeforeAnySync() = background {
+    val game = game()
+    offline = true
+    val play = PlayProtection(library, api, documents)
+    play.start(play.preview(game), takeOver = false)
+    play.end(game)
+    offline = false
+    listed = true
+    rescueId = "88888888-8888-4888-8888-888888888888"
+    library.refreshGames()
+    assertPausedUntilResumed()
+  }
+
+  @Test
+  fun rescueFoundWhileReplayingOrPublishingKeepsTheRequestAndBase() = background {
+    val game = game()
+    offline = true
+    val play = PlayProtection(library, api, documents)
+    play.start(play.preview(game), takeOver = false)
+    play.end(game)
+    offline = false
+    val original = rescueId
+    rescueId = "88888888-8888-4888-8888-888888888888"
+    val source = Version("v1", "desktop", CREATED, null, 1)
+    // 假伺服器沒有發布端點，送出就會以其他錯誤失敗。
+    val error = assertThrows(IllegalStateException::class.java) { library.publish(game, source) }
+    assertTrue(error.message, error.message!!.contains("救回"))
+    assertEquals(UploadState("g", base = "v1"), library.dao.upload("g"))
+    assertTrue(library.deferred("g"))
+
+    library.setDeferred("g", false)
+    offline = true
+    play.start(play.preview(game), takeOver = false)
+    play.end(game)
+    offline = false
+    rescueId = original
+    val pending = UploadState("g", base = "v1", pendingSnapshot = "pending")
+    library.dao.saveUpload(pending)
+    library.reconcilePendingUpload("g")
+    assertEquals(pending, library.dao.upload("g"))
+    assertTrue(library.deferred("g"))
+  }
+
+  @Test
+  fun serverWithoutRescueIdCannotProveTheGameWasNeverRescued() = background {
+    for (bad in listOf<Any?>(
+      null, JSONObject.NULL, "", "not-a-uuid", "1-2-3-4-5", 123, true,
+      JSONObject().put("id", "77777777-7777-4777-8777-777777777777")
+    )) {
+      rescueId = bad
+      val game = game()
+      offline = true
+      val play = PlayProtection(library, api, documents)
+      play.start(play.preview(game), takeOver = false)
+      play.end(game)
+      offline = false
+      val upload = Upload(library, api, documents)
+      assertThrows(IllegalStateException::class.java) { upload.review(upload.scan(game)) }
+      assertPausedUntilResumed()
+    }
+  }
+
+  @Test
+  fun staleListPollCannotClearPendingRescueCheck() = background {
+    val game = game()
+    offline = true
+    val play = PlayProtection(library, api, documents)
+    play.start(play.preview(game), takeOver = false)
+    play.end(game)
+    offline = false
+    listed = true
+    // 清單輪詢若遲到並帶回舊的 rescueId，不可解除待核對紀錄。
+    library.refreshGames()
+    assertFalse(library.deferred("g"))
+    rescueId = "88888888-8888-4888-8888-888888888888"
+    val upload = Upload(library, api, documents)
+    assertThrows(IllegalStateException::class.java) { upload.review(upload.scan(game)) }
+    assertPausedUntilResumed()
+  }
+
+  @Test
+  fun playStartedBeforeUpgradeHasNoProofAndPauses() = background {
+    val game = game()
+    library.settings.edit().putString("play:g", JSONObject().put("sessionId", "old").put("baseId", "v1").toString()).commit()
+    PlayProtection(library, api, documents).end(game)
+    assertThrows(IllegalStateException::class.java) { library.refreshGame("g") }
+    assertPausedUntilResumed()
+  }
+
+  @Test
+  fun unchangedRescueIdKeepsNormalSyncAfterOnlineAndOfflinePlay() = background {
+    leased()
+    for (away in listOf(false, true)) {
+      val game = game()
+      val play = PlayProtection(library, api, documents)
+      play.start(play.preview(game), takeOver = false)
+      offline = away
+      listed = true
+      if (!away) library.refreshGames()
+      play.end(game)
+      offline = false
+      val upload = Upload(library, api, documents)
+      upload.review(upload.scan(game()), settleConfig = false)
+      assertFalse(library.deferred("g"))
+      library.requireWritable("g")
+    }
+    // 沒有遊玩過就不受救回影響，維持原本的比對。
+    rescueId = "88888888-8888-4888-8888-888888888888"
+    library.refreshGame("g")
+    assertFalse(library.deferred("g"))
   }
 
   @Test

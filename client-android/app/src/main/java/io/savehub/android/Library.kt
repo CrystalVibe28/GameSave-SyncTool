@@ -311,7 +311,7 @@ class Library(context: Context, val account: Account, private val api: Api) {
     if (state.pendingCreateDigest == null && state.pendingSnapshot == null) return
     if (earlierDevices.hasRecovery(gameId)) return
     val fresh = api.json("GET", "/games/$gameId")
-    if (!checkHistory(gameId, fresh, api) || fresh.archived()) return
+    if (!checkRescue(gameId, fresh) || !checkHistory(gameId, fresh, api) || fresh.archived()) return
     try {
       when {
         state.pendingCreateDigest != null -> {
@@ -346,7 +346,7 @@ class Library(context: Context, val account: Account, private val api: Api) {
       if (lookup.status == 404) throw error
       throw lookup
     }
-    if (!liveGameAllowsClearingPending(game, gameId) || !checkHistory(gameId, game, api) || game.archived()) throw error
+    if (!liveGameAllowsClearingPending(game, gameId) || !checkRescue(gameId, game) || !checkHistory(gameId, game, api) || game.archived()) throw error
   }
 
   // state 必須已記下 body 的摘要。伺服器會先依 operationId 回傳原結果，因此首次送出與重送走同一流程。
@@ -495,7 +495,7 @@ class Library(context: Context, val account: Account, private val api: Api) {
       val data = api.json("GET", "/games?page=$page&perPage=100")
       for (item in data.getJSONArray("games").objects()) {
         val game = parseGame(item)
-        observeHistory(game.id, item, api)
+        observeHistory(game.id, item, api, fromList = true)
         games += game
       }
       page++
@@ -546,7 +546,9 @@ class Library(context: Context, val account: Account, private val api: Api) {
   }
 
   fun createGame(name: String): Game {
-    val game = parseGame(api.json("POST", "/games", JSONObject().put("name", name.trim())))
+    val data = api.json("POST", "/games", JSONObject().put("name", name.trim()))
+    val game = parseGame(data)
+    checkRescue(game.id, data)
     dao.saveGames(listOf(game))
     return game
   }
@@ -562,6 +564,7 @@ class Library(context: Context, val account: Account, private val api: Api) {
     val current = api.json("GET", "/games/$id")
     val game = parseGame(current)
     check(game.id == id)
+    requireNotRescued(id, current)
     checkHistory(id, current, api)
     val data = api.json("GET", "/games/$id/sync-targets")
     val unlinked = mutableSetOf<String>()

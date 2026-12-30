@@ -6,25 +6,61 @@ import java.util.UUID
 
 internal fun Library.historyWarning(id: String) = settings.getString("review-history:$id", null)
 
+private fun String.isUuid() =
+  runCatching { UUID.fromString(this).toString().equals(this, ignoreCase = true) }.getOrDefault(false)
+
+private fun JSONObject.rescueUuid(): String =
+  (opt("rescueId") as? String)?.takeIf { it.isUuid() }?.lowercase().orEmpty()
+
 private fun JSONObject.completeMarker(): Boolean {
   val revision = opt("revision")
   if (revision !is Int && revision !is Long) return false
   val generation = optString("generation")
-  return runCatching { UUID.fromString(generation).toString().equals(generation, ignoreCase = true) }.getOrDefault(false) &&
+  return generation.isUuid() &&
     if (isNull("latest")) optLong("revision", -1) == 0L else optLong("revision", -1) > 0L
 }
 
 // 封存期間也必須記住世代異常，解封後不得重送還原前的操作。
 internal fun Library.requireActiveHistory(id: String, api: Api) {
   val fresh = api.json("GET", "/games/$id")
+  requireNotRescued(id, fresh)
   val trusted = checkHistory(id, fresh, api)
   if (fresh.archived()) throw ApiError(409, "game_archived", "遊戲已封存，同步已暫停。請先解封再操作。")
   check(trusted) { "請先重新比對 NAS 版本並選版" }
 }
 
+// 開始遊玩時記下的救回識別碼，保留到結束遊玩後第一次連線比對。空字串代表當時不知道。
+internal fun rescueCheckKey(id: String) = "play-rescue:$id"
+internal fun Library.knownRescue(id: String) =
+  settings.getString("rescue:$id", null)?.takeIf { it.isUuid() }?.lowercase().orEmpty()
+
+// 遊玩期間或之後曾被刪除再救回，或無法證明沒有發生時，先記下「稍後決定」並回傳 false。
+// 清單輪詢（fromList = true）可提早發現救回，但不可用遲到的清單解除待核對紀錄。
+// 只在發現的當下回傳 false，之後由持久的暫停狀態接手，直到使用者比對選版或恢復同步。
+internal fun Library.checkRescue(id: String, data: JSONObject, fromList: Boolean = false): Boolean {
+  val current = data.rescueUuid()
+  val expected = settings.getString(rescueCheckKey(id), null)
+  val active = playing(id) != null
+  val edit = settings.edit()
+  if (!fromList && current != knownRescue(id)) edit.putString("rescue:$id", current)
+  // 遊玩中只處理確定的救回，無法核對的情況留到結束後判斷。
+  val rescued = expected != null &&
+    if (active) current.isNotEmpty() && expected.isUuid() && current != expected.lowercase()
+    else current.isEmpty() || !expected.isUuid() || current != expected.lowercase()
+  if (rescued) edit.putBoolean("deferred:$id", true)
+  if (expected != null && !active && (!fromList || rescued)) edit.remove(rescueCheckKey(id))
+  check(edit.commit()) { "無法保存遊戲的救回紀錄，已停止同步" }
+  return !rescued
+}
+
+internal fun Library.requireNotRescued(id: String, data: JSONObject) = check(checkRescue(id, data)) {
+  "遊玩後發現遠端遊戲曾被刪除並救回，或無法確認。已保留兩份並暫停同步，請重新比對後選版或恢復同步。"
+}
+
 // 清單輪詢與同步共用 SyncRuntime.operations。記住已核對世代的最高版號，
 // 不從清單推進基準，也不為尚未核對舊基準的遊戲額外連線。
-internal fun Library.observeHistory(id: String, data: JSONObject, api: Api) {
+internal fun Library.observeHistory(id: String, data: JSONObject, api: Api, fromList: Boolean = false) {
+  checkRescue(id, data, fromList = fromList)
   if (settings.contains("history:$id") && historyWarning(id) == null) {
     checkHistory(id, data, api)
   }
