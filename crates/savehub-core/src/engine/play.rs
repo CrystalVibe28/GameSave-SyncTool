@@ -111,7 +111,8 @@ impl Engine {
         });
         let source_id = if at_base { row.base_id.clone() } else { None };
         let online = (|| -> Result<_> {
-            let game = self.api.game(id)?;
+            // 歷史不明仍能遊玩，結束時須保留兩邊供選版。
+            let game = self.observe_game(id, true)?;
             if game.is_archived() {
                 return Err(archived_error());
             }

@@ -7,8 +7,11 @@ use ureq::http::Method;
 struct VersionedGame {
     #[serde(flatten)]
     game: Game,
-    server_generation: Option<String>,
-    latest_revision: Option<i64>,
+    // 欄位型別錯誤也要持久記住歷史不可信，不能因整筆解析失敗而讓下輪照常重送。
+    #[serde(default)]
+    server_generation: Value,
+    #[serde(default)]
+    latest_revision: Value,
 }
 
 #[derive(Serialize, Deserialize, PartialEq)]
@@ -27,8 +30,8 @@ pub(super) struct Expected {
 impl VersionedGame {
     fn marker(&self) -> Marker {
         Marker {
-            generation: self.server_generation.clone(),
-            revision: self.latest_revision,
+            generation: self.server_generation.as_str().map(str::to_owned),
+            revision: self.latest_revision.as_i64(),
             latest: self.game.latest.as_ref().map(|s| s.id.clone()),
         }
     }
@@ -171,6 +174,10 @@ impl Engine {
     }
 
     pub(super) fn checked_game(&self, id: &str) -> Result<Game> {
+        self.observe_game(id, false)
+    }
+
+    pub(super) fn observe_game(&self, id: &str, preview_play: bool) -> Result<Game> {
         let view = self.versioned_game(id)?;
         let marker = view.marker();
         let key = format!("history:{id}");
@@ -192,7 +199,7 @@ impl Engine {
         if !confirmed {
             self.store.preserve_requests(id, false)?;
             // 封存時仍記住曾看過的異常世代。保留本機還原入口，解封後才要求選版。
-            if view.game.is_archived() {
+            if preview_play || view.game.is_archived() {
                 return Ok(view.game);
             }
             return Err(Error::HistoryChanged);

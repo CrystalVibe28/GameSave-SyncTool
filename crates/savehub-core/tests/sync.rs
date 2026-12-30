@@ -256,6 +256,7 @@ struct Lossy {
     list_hook: Arc<Mutex<Option<Box<dyn FnOnce() + Send>>>>,
     gets: Arc<AtomicUsize>,
     rollback: Arc<AtomicBool>,
+    bad_generation: Arc<AtomicBool>,
     rollback_on_snapshot: Arc<AtomicBool>,
     rollback_on_put: Arc<AtomicBool>,
     puts: Arc<AtomicUsize>,
@@ -289,6 +290,7 @@ impl Lossy {
             list_hook: Arc::default(),
             gets: Arc::default(),
             rollback: Arc::default(),
+            bad_generation: Arc::default(),
             rollback_on_snapshot: Arc::default(),
             rollback_on_put: Arc::default(),
             puts: Arc::default(),
@@ -301,6 +303,7 @@ impl Lossy {
         let list_hook = proxy.list_hook.clone();
         let gets = proxy.gets.clone();
         let rollback = proxy.rollback.clone();
+        let bad_generation = proxy.bad_generation.clone();
         let rollback_on_snapshot = proxy.rollback_on_snapshot.clone();
         let rollback_on_put = proxy.rollback_on_put.clone();
         let puts = proxy.puts.clone();
@@ -369,6 +372,14 @@ impl Lossy {
                     puts.fetch_add(1, Ordering::SeqCst);
                     if rollback_on_put.swap(false, Ordering::SeqCst) {
                         rollback.store(true, Ordering::SeqCst);
+                    }
+                }
+                if bad_generation.load(Ordering::SeqCst) {
+                    let key = br#""serverGeneration":"#;
+                    if let Some(pos) = reply.windows(key.len()).position(|w| w == key) {
+                        let start = pos + key.len();
+                        reply[start..start+38].fill(b' ');
+                        reply[start..start+5].copy_from_slice(b"false");
                     }
                 }
                 if rollback.load(Ordering::SeqCst) {
@@ -3500,4 +3511,35 @@ fn local_play_actions_after_remote_deletion_never_contact_the_server() {
     assert!(one.engine.backup_play_local(&one.game).is_err());
     assert_eq!(proxy.posts(""), posts);
     assert_eq!(proxy.gets.load(Ordering::SeqCst), reads);
+}
+
+#[test]
+fn nas_history_seen_in_play_preview_stays_blocked_when_original_returns() {
+    let Some((one, _, proxy, _)) = lossy_pair() else { return };
+    let sent = proxy.posts("/snapshots");
+    proxy.rollback.store(true, Ordering::SeqCst);
+    let plan = one.engine.preview_play(&one.game).unwrap();
+    one.engine.start_play(&one.game, &plan.token, false).unwrap();
+    one.write("a", "unsent");
+    proxy.rollback.store(false, Ordering::SeqCst);
+    assert_eq!(one.engine.end_play(&one.game).unwrap(), Status::HistoryChanged);
+    assert_eq!(proxy.posts("/snapshots"), sent);
+    assert_eq!(one.read("a"), "unsent");
+}
+
+#[test]
+fn nas_history_invalid_type_in_poll_blocks_replay_after_restart() {
+    let Some((mut one, _, proxy, user)) = lossy_pair() else { return };
+    one.write("a", "unsent");
+    proxy.lose("/snapshots");
+    assert!(matches!(one.sync(), Status::Offline { .. }));
+    let pending = one.pending().unwrap();
+    let sent = proxy.posts("/snapshots");
+    proxy.bad_generation.store(true, Ordering::SeqCst);
+    let _ = one.engine.poll_games();
+    proxy.bad_generation.store(false, Ordering::SeqCst);
+    one.restart(&user);
+    assert_eq!(one.engine.sync(&one.game).unwrap(), Status::HistoryChanged);
+    assert_eq!(one.pending(), Some(pending));
+    assert_eq!(proxy.posts("/snapshots"), sent);
 }
