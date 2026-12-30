@@ -515,7 +515,8 @@ paths:
       tags: [games]
       summary: 救回已刪除的遊戲
       description: |
-        僅限寬限期內。刪除前仍為 pending 的上傳會標記為 failed，請重新掃描並以新的 operationId 上傳。
+        僅限寬限期內。成功救回會在同一交易換發此遊戲的 `rescueId`（不影響 `serverGeneration` 與 `latestRevision`），
+        刪除前仍為 pending 的上傳會標記為 failed，請重新掃描並以新的 operationId 上傳。
       parameters:
         - $ref: "#/components/parameters/GameId"
       responses:
@@ -2570,6 +2571,13 @@ components:
           description: |
             此遊戲最新版的版號，尚無版本時為 0。完成上傳、發布與解決衝突時保留本機都會使它加一；重送、內容未變與產生衝突則不變。
             與同一回應的 `latest` 一致，只能在相同 `serverGeneration` 內比較。較舊的 server 不提供此欄位
+        rescueId:
+          type: string
+          format: uuid
+          description: |
+            此遊戲的救回識別碼。既有與新遊戲各自有初始 UUID，只在軟刪除的遊戲成功救回時於同一交易換發新值；
+            其他修改、一般快照還原、封存／解封、NAS 還原或失敗的救回皆不變，且獨立於 `serverGeneration` 與 `latestRevision`。
+            只比較是否相同，供 client 偵測離線期間錯過刪除又救回。較舊的 server 不提供此欄位
         openConflictCount:
           type: integer
           minimum: 0
