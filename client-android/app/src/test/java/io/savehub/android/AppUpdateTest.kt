@@ -3,6 +3,7 @@ package io.savehub.android
 import org.json.JSONArray
 import org.json.JSONObject
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertThrows
 import org.junit.Assert.assertTrue
@@ -167,5 +168,12 @@ class AppUpdateTest {
     assertTrue(message.contains("解除安裝"))
     assertTrue(message.contains("同步"))
     assertTrue(message.contains("匯出"))
+  }
+
+  @Test
+  fun asksForInstallPermissionOnlyAfterApkIsReady() {
+    assertFalse(needsInstallPermissionPrompt(downloaded = false, canInstallPackages = false))
+    assertFalse(needsInstallPermissionPrompt(downloaded = true, canInstallPackages = true))
+    assertTrue(needsInstallPermissionPrompt(downloaded = true, canInstallPackages = false))
   }
 }

@@ -29,4 +29,16 @@ class AppUpdateInstallerTest {
     shadowOf(app.packageManager).setCanRequestPackageInstalls(true)
     assertTrue(installer.canRequestInstalls())
   }
+
+  @Test
+  fun abandonsUncommittedInstallSessions() {
+    val installer = AppUpdateInstaller(app)
+    val sessions = app.packageManager.packageInstaller
+    val sessionId = sessions.createSession(
+      android.content.pm.PackageInstaller.SessionParams(android.content.pm.PackageInstaller.SessionParams.MODE_FULL_INSTALL)
+    )
+    assertTrue(sessions.mySessions.any { it.sessionId == sessionId && !it.isCommitted })
+    installer.abandonUncommittedSessions()
+    assertTrue(sessions.mySessions.none { it.sessionId == sessionId })
+  }
 }

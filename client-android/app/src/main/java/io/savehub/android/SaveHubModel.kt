@@ -104,7 +104,7 @@ class SaveHubModel(application: Application) : AndroidViewModel(application) {
   )
   private val updateCancel = AtomicBoolean(false)
   private var autoUpdateChecked = false
-  var update by mutableStateOf(
+  internal var update by mutableStateOf(
     AppUpdateUiState(
       settings = updateStore.settings(),
       installedVersion = runCatching { updateInstaller.installed().versionName }.getOrDefault(""),
@@ -130,12 +130,19 @@ class SaveHubModel(application: Application) : AndroidViewModel(application) {
     }
     AppUpdateEvents.listener = { success, message ->
       viewModelScope.launch {
+        val ready = !success && updateApkFile().isFile && update.release != null
         update = update.copy(
-          phase = if (success) AppUpdatePhase.IDLE else AppUpdatePhase.FAILED,
-          message = message
+          phase = when {
+            success -> AppUpdatePhase.IDLE
+            ready -> AppUpdatePhase.READY
+            else -> AppUpdatePhase.FAILED
+          },
+          message = message,
+          canInstallPackages = updateInstaller.canRequestInstalls()
         )
       }
     }
+    viewModelScope.launch(Dispatchers.IO) { updateInstaller.abandonUncommittedSessions() }
     viewModelScope.launch(Dispatchers.IO) {
       while (true) {
         delay(300_000L)
@@ -162,20 +169,30 @@ class SaveHubModel(application: Application) : AndroidViewModel(application) {
     maybeAutoCheckUpdate()
   }
 
-  fun setUpdateSettings(settings: AppUpdateSettings) {
+  internal fun setUpdateSettings(settings: AppUpdateSettings) {
     updateStore.save(settings)
     update = update.copy(settings = settings)
   }
 
-  fun refreshUpdatePermission() {
-    update = update.copy(canInstallPackages = updateInstaller.canRequestInstalls())
+  internal fun refreshUpdatePermission() {
+    val allowed = updateInstaller.canRequestInstalls()
+    val downloaded = update.phase == AppUpdatePhase.READY || (update.release != null && updateApkFile().isFile)
+    update = update.copy(
+      canInstallPackages = allowed,
+      phase = if (downloaded && update.phase == AppUpdatePhase.FAILED) AppUpdatePhase.READY else update.phase,
+      message = if (allowed && update.message?.contains("安裝未知應用程式") == true) null else update.message
+    )
   }
 
-  fun openUnknownSources() {
+  internal fun openUnknownSources() {
+    if (update.phase != AppUpdatePhase.READY && !(update.release != null && updateApkFile().isFile)) return
     getApplication<Application>().startActivity(updateInstaller.unknownSourcesIntent())
   }
 
-  fun checkUpdate() = runUpdateCheck(manual = true)
+  internal fun updateInstallBlocked() =
+    screen.busy != null || screen.pending != null || operations.isLocked
+
+  internal fun checkUpdate() = runUpdateCheck(manual = true)
 
   private fun maybeAutoCheckUpdate() {
     if (autoUpdateChecked || !update.settings.autoCheck) return
@@ -233,7 +250,7 @@ class SaveHubModel(application: Application) : AndroidViewModel(application) {
     }
   }
 
-  fun downloadUpdate() {
+  internal fun downloadUpdate() {
     val release = update.release ?: return
     if (update.phase == AppUpdatePhase.DOWNLOADING || update.phase == AppUpdatePhase.INSTALLING) return
     updateCancel.set(false)
@@ -274,19 +291,24 @@ class SaveHubModel(application: Application) : AndroidViewModel(application) {
     }
   }
 
-  fun cancelUpdateDownload() {
+  internal fun cancelUpdateDownload() {
     updateCancel.set(true)
   }
 
-  fun installUpdate() {
+  internal fun installUpdate() {
     val release = update.release ?: return
-    if (screen.busy != null || screen.pending != null) {
-      update = update.copy(message = "同步、還原或復原進行中時不能安裝更新。")
+    if (update.phase != AppUpdatePhase.READY) return
+    if (updateInstallBlocked()) {
+      update = update.copy(message = "同步、還原、復原或背景作業進行中時不能安裝更新。")
       return
     }
     refreshUpdatePermission()
     if (!update.canInstallPackages) {
-      update = update.copy(message = "請先允許 SaveHub 安裝未知應用程式。")
+      update = update.copy(phase = AppUpdatePhase.READY, message = "請先允許 SaveHub 安裝未知應用程式。")
+      return
+    }
+    if (!operations.tryLock()) {
+      update = update.copy(message = "同步、還原、復原或背景作業進行中時不能安裝更新。")
       return
     }
     update = update.copy(phase = AppUpdatePhase.INSTALLING, message = "請在系統畫面確認安裝。")
@@ -295,8 +317,14 @@ class SaveHubModel(application: Application) : AndroidViewModel(application) {
         updateInstaller.install(updateApkFile(), release)
       } catch (e: Exception) {
         withContext(Dispatchers.Main) {
-          update = update.copy(phase = AppUpdatePhase.FAILED, message = explainUpdateFailure(e))
+          update = update.copy(
+            phase = if (updateApkFile().isFile) AppUpdatePhase.READY else AppUpdatePhase.FAILED,
+            message = explainUpdateFailure(e),
+            canInstallPackages = updateInstaller.canRequestInstalls()
+          )
         }
+      } finally {
+        operations.unlock()
       }
     }
   }

@@ -35,28 +35,43 @@ internal class AppUpdateInstaller(private val context: Context) {
     Intent(Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES, Uri.parse("package:${app.packageName}"))
       .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
 
+  fun abandonUncommittedSessions() {
+    val installer = app.packageManager.packageInstaller
+    for (info in installer.mySessions) {
+      if (!info.isCommitted) runCatching { installer.abandonSession(info.sessionId) }
+    }
+  }
+
   fun install(apk: File, release: AppRelease) {
     verifyDownloadedApk(apk, release)
     verifyApkIdentity(installed(), inspect(apk), release)
     if (!canRequestInstalls()) throw AppUpdateException("請先允許 SaveHub 安裝未知應用程式")
+    abandonUncommittedSessions()
     val installer = app.packageManager.packageInstaller
     val params = PackageInstaller.SessionParams(PackageInstaller.SessionParams.MODE_FULL_INSTALL).apply {
       setAppPackageName(UPDATE_PACKAGE)
       setSize(apk.length())
     }
     val sessionId = installer.createSession(params)
-    installer.openSession(sessionId).use { session ->
-      apk.inputStream().use { input ->
-        session.openWrite("package", 0, apk.length()).use { output ->
-          input.copyTo(output)
-          session.fsync(output)
+    var committed = false
+    try {
+      installer.openSession(sessionId).use { session ->
+        apk.inputStream().use { input ->
+          session.openWrite("package", 0, apk.length()).use { output ->
+            input.copyTo(output)
+            session.fsync(output)
+          }
         }
+        val callback = Intent(app, AppUpdateInstallReceiver::class.java).setAction(INSTALL_ACTION)
+        var flags = PendingIntent.FLAG_UPDATE_CURRENT
+        if (Build.VERSION.SDK_INT >= 31) flags = flags or PendingIntent.FLAG_MUTABLE
+        val pending = PendingIntent.getBroadcast(app, sessionId, callback, flags)
+        session.commit(pending.intentSender)
+        committed = true
       }
-      val callback = Intent(app, AppUpdateInstallReceiver::class.java).setAction(INSTALL_ACTION)
-      var flags = PendingIntent.FLAG_UPDATE_CURRENT
-      if (Build.VERSION.SDK_INT >= 31) flags = flags or PendingIntent.FLAG_MUTABLE
-      val pending = PendingIntent.getBroadcast(app, sessionId, callback, flags)
-      session.commit(pending.intentSender)
+    } catch (error: Exception) {
+      if (!committed) runCatching { installer.abandonSession(sessionId) }
+      throw error
     }
   }
 

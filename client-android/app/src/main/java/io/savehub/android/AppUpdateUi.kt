@@ -77,7 +77,7 @@ internal fun AppUpdatePanel(model: SaveHubModel, installBlocked: Boolean) {
     state.message?.let {
       Text(it, color = if (state.phase == AppUpdatePhase.FAILED) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurface)
     }
-    if (!state.canInstallPackages) {
+    if (needsInstallPermissionPrompt(state.phase == AppUpdatePhase.READY, state.canInstallPackages)) {
       Text("安裝前需要允許 SaveHub 安裝未知應用程式。", color = MaterialTheme.colorScheme.error)
       OutlinedButton(onClick = model::openUnknownSources, modifier = Modifier.fillMaxWidth()) {
         Text("開啟安裝權限設定")
@@ -98,10 +98,10 @@ internal fun AppUpdatePanel(model: SaveHubModel, installBlocked: Boolean) {
       }
       if (state.phase == AppUpdatePhase.READY) {
         Button(
-          onClick = model::installUpdate,
-          enabled = !installBlocked && state.canInstallPackages,
+          onClick = { if (state.canInstallPackages) model.installUpdate() else model.openUnknownSources() },
+          enabled = !installBlocked,
           modifier = Modifier.weight(1f)
-        ) { Text("安裝更新") }
+        ) { Text(if (state.canInstallPackages) "安裝更新" else "授權後安裝") }
       }
     }
     if (installBlocked && state.phase == AppUpdatePhase.READY) {

@@ -193,3 +193,6 @@ internal fun explainUpdateFailure(error: Exception): String = when (error) {
   is AppUpdateException -> error.message ?: "更新失敗"
   else -> error.message?.takeIf { it.isNotBlank() } ?: "無法完成更新檢查"
 }
+
+internal fun needsInstallPermissionPrompt(downloaded: Boolean, canInstallPackages: Boolean) =
+  downloaded && !canInstallPackages
