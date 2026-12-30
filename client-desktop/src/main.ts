@@ -298,7 +298,7 @@ function statusPanel(g: Game, s: Status | null): (Node | string)[] {
           (g.autoSync ? "會依原基準重新比對。" : "請手動同步，依原基準重新比對。") +
           "若兩邊都有新進度，會保留兩份讓你選擇。",
         button("改回最新版", () => backToLatest(g)),
-        button("上傳為最新版", () => api.uploadHeld(g.id), { class: "primary" }),
+        button("上傳為最新版", () => uploadHeld(g), { class: "primary" }),
       );
     case "conflict":
       return line(
@@ -500,6 +500,19 @@ async function exportVersion(g: Game, snapshot: Summary) {
   } finally {
     exportBox.textContent = result;
   }
+}
+
+async function uploadHeld(g: Game) {
+  const plan = await api.previewHeld(g.id);
+  const answer = await askGame(g, "確認上傳這台電腦還原的進度？", [
+    h("p", {}, "上傳會影響其他裝置。若兩邊都從原基準修改過存檔，會保留兩份讓你選擇。"),
+    h("p", {}, `原基準為 ${g.baseId ?? "尚未建立"}，伺服器最新版為 ${plan.latestId ?? "尚未建立"}。`),
+    h("h3", {}, "若採用本機版，伺服器上的檔案將有以下變動"),
+    diffView(reverseDiffs(plan.targets), removedRemotely),
+  ], [{ value: "upload", label: "確認上傳還原版本", primary: true }], () => api.setDeferred(g.id, true));
+  if (answer !== "upload") return;
+  const next = await api.uploadHeld(g.id, plan.token);
+  if (next.state === "confirmEmpty") await confirmEmpty(g, next.keys, next.token);
 }
 
 async function compareHistory(g: Game) {

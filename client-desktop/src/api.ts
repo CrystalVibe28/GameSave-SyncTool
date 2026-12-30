@@ -270,7 +270,8 @@ export const api = {
   repair: (gameId: string) => invoke<Status>("repair", { gameId }),
   recoverConfirmed: (gameId: string) => invoke<Status>("recover_confirmed", { gameId }),
   keepInterrupted: (gameId: string, token: string) => invoke<Status>("keep_interrupted", { gameId, token }),
-  uploadHeld: (gameId: string) => invoke<Status>("upload_held", { gameId }),
+  previewHeld: (gameId: string) => invoke<Preview & { latestId: string | null }>("preview_held", { gameId }),
+  uploadHeld: (gameId: string, token: string) => invoke<Status>("upload_held", { gameId, token }),
   setOptions: (gameId: string, autoSync: boolean, backupKeep: number) =>
     invoke<void>("set_options", { gameId, autoSync, backupKeep }),
   retention: (gameId: string) => invoke<Retention>("retention", { gameId }),

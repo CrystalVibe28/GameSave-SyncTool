@@ -487,3 +487,31 @@ browser("從通知直達待處理遊戲，過期通知不誤開別款或執行�
   check(document.querySelector("main h1").textContent === "遊戲乙", "失效通知切換到別款遊戲");
   check(!calls.some(c => ["recover_confirmed", "sync", "choose", "set_deferred"].includes(c.cmd)), "開啟通知不應改變進度");
 });
+
+browser("上傳還原版本前必須先預覽影響範圍，取消仍保留還原保護", async ({
+  games, commands, calls, refresh, find, next, check,
+}) => {
+  games[0].status = { state: "held" };
+  games[0].held = true;
+  games[0].baseId = "base1";
+  commands.preview_held = () => ({
+    token: "reviewed", latestId: "latest2",
+    targets: { save: { added: [{ path: "extra.sav" }], removed: [], changed: [] } },
+  });
+  commands.upload_held = () => ({ state: "synced" });
+  await refresh();
+  find("上傳為最新版").click();
+  await next();
+  check(!calls.some(c => c.cmd === "upload_held"), "預覽前已解除保護");
+  const body = document.querySelector("dialog[open]")?.textContent;
+  check(body?.includes("save/extra.sav") && body.includes("移除") && body.includes("保留兩份"), "未提示變更與分岔");
+  find("取消").click();
+  await next();
+  check(!calls.some(c => ["set_deferred", "upload_held"].includes(c.cmd)), "取消後仍更改排程或上傳");
+  find("上傳為最新版").click();
+  await next();
+  find("確認上傳還原版本").click();
+  await next();
+  const sent = calls.filter(c => c.cmd === "upload_held");
+  check(sent.length === 1 && sent[0].args.token === "reviewed", "未核對本次預覽");
+});
