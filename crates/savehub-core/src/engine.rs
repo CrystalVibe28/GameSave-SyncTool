@@ -836,13 +836,18 @@ impl Engine {
     /// 封存或解除封存。等進行中的同步結束才送出，封存前也先確認上次結果不明的上傳；解封後接著重新掃描同步。
     /// 關閉自動同步的遊戲只解封，不代替使用者同步，此時回傳 None。
     pub fn set_archived(&self, game_id: &str, archived: bool) -> Result<Option<Status>> {
-        if !archived && !self.store.game(game_id)?.auto_sync {
+        if !archived && (!self.store.game(game_id)?.auto_sync || self.deferred(game_id)?) {
             let _running = self.running();
             let game_lock = self.game_lock(game_id);
             let _guard = lock(&game_lock);
+            let paused = self.deferred(game_id)?;
+            if paused {
+                self.require_stopped(game_id)?;
+                self.require_recovered(game_id)?;
+            }
             self.api.unarchive_game(game_id)?;
             self.clear_archived_status(game_id);
-            return Ok(None);
+            return Ok(paused.then_some(Status::Held));
         }
         if archived {
             let _running = self.running();

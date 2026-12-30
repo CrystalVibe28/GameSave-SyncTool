@@ -917,6 +917,9 @@ fn cmd_game(ctx: &AppContext, sub: GameCommand) -> Result<(), CliError> {
                         Status::ConfirmEmpty { keys, token } => {
                             handle_confirm_empty(ctx, &game, keys, token, false, false)?
                         }
+                        Status::Held if ctx.engine.deferred(&game.id)? => {
+                            finish_followup_status(ctx, &game, Status::Held, "已解除封存，仍保留兩端進度，請重新比對")?
+                        }
                         status => finish_followup_status(ctx, &game, status, "解除封存後已重新比對")?,
                     })
                 }

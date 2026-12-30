@@ -1170,3 +1170,18 @@ fn deferred_recovery_can_restore_without_resuming_sync() {
     assert_eq!(store.setting(&format!("deferred:{game}")).unwrap().as_deref(), Some("true"));
     assert!(!store.backups(game).unwrap().is_empty());
 }
+
+#[test]
+fn deferred_unarchive_does_not_resume_sync() {
+    let Some((one, two, game)) = two_devices() else { return };
+    let game = game.as_str();
+    let before = one.latest(game);
+    assert_eq!(one.json(&["game", "options", game, "--auto-sync", "true"]).0, 0);
+    set_setting(&one, &format!("deferred:{game}"), "true");
+    assert_eq!(two.json(&["game", "archive", game, "--yes"]).0, 0);
+    one.write("a", "unpublished");
+    let (code, out) = one.json(&["game", "unarchive", game, "--yes"]);
+    assert_eq!(code, 0, "{out}");
+    assert_eq!(one.latest(game), before);
+    assert_eq!(one.json(&["sync", game]).0, ACTION);
+}
