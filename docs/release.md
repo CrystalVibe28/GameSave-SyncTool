@@ -16,7 +16,7 @@
 
 任一測試或建置失敗、或 tag 與 `VERSION` 不一致時，都不會發布。發行說明由 [`release-notes.sh`](../.github/scripts/release-notes.sh) 依前一個 tag 之後的 `feat`、`fix`、`perf` commit 標題產生。
 
-Release 附上未做 Authenticode 簽章的 Windows 安裝檔、固定正式簽章的 `savehub-android.apk`、Linux CLI 壓縮檔與 server 執行檔，不推送容器映像，也不產生 Windows 簽章更新檔。
+Release 附上未做 Authenticode 簽章的 Windows 安裝檔、固定正式簽章的 `savehub-android.apk`、Linux CLI 壓縮檔與 server 執行檔，另將 Linux amd64 API 映像推送至 GHCR。
 
 Android 沿用 `io.savehub.android`。正式版使用同一張簽章憑證並逐版遞增 `versionCode`，可直接覆蓋更新。**首次從舊版 debug APK 切換**時簽章不同，需先移除舊版。解除安裝會一併刪除 app 私有資料、設定、已持久化的 SAF 授權、Room 內未完成的上傳／還原紀錄，以及存放於 app 內的本機備份，可能造成資料遺失與中斷後無法復原。非必要不要解除安裝；確需移除前，必須先確認重要存檔已同步到伺服器或複製到 app 私有目錄外的安全位置，並確認沒有未完成的上傳／還原操作。
 
@@ -64,7 +64,9 @@ cargo update --workspace --manifest-path client-desktop/src-tauri/Cargo.toml
 
 ## Go server
 
-部署入口是 Docker Compose，不是單獨散布的執行檔。
+GitHub 的 [image.yml](../.github/workflows/image.yml) 在發行演練和推送 tag 時都會以 PostgreSQL 啟動 API，驗證就緒狀態與版本。只有推送 tag 時才以 `GITHUB_TOKEN` 的 `packages: write` 權限發布 `ghcr.io/crystalvibe28/savehub-api:<版本號>`，最新穩定版本另加 `latest`。首次發行後請核對 [Package](https://github.com/users/CrystalVibe28/packages/container/package/savehub-api) 可見性，私有套件需要先登入 GHCR。
+
+部署入口是 Docker Compose。使用預建映像的步驟見 [README](../README.md#部署)。以下為自行建置方式。
 
 ```bash
 cp deploy/.env.example deploy/.env   # 填入 POSTGRES_PASSWORD 與 BLOB_HOST_DIR

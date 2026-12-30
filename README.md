@@ -38,6 +38,15 @@ SAVEHUB_TEST_URL=http://localhost:8080 cargo test -p savehub-core
 
 ## 部署
 
+Linux amd64 可直接使用 GHCR 的 API 映像。在 `deploy/.env` 設定 PostgreSQL 密碼、blob 目錄及 `SAVEHUB_API_IMAGE=ghcr.io/crystalvibe28/savehub-api:0.0.3`，再執行下列指令。也可用 `:latest` 追蹤最新穩定版，正式環境建議固定版號，升級前先備份。私有套件需先登入 GHCR。
+
+```bash
+docker compose -f deploy/compose.yaml pull savehub-api
+docker compose -f deploy/compose.yaml up -d --no-build
+```
+
+若要在 NAS 自行建置，保留預設的 `savehub-api:local`。
+
 ```bash
 cp deploy/.env.example deploy/.env   # 填入 POSTGRES_PASSWORD 與 BLOB_HOST_DIR
 docker compose -f deploy/compose.yaml up -d --build

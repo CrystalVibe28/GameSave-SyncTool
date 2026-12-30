@@ -98,8 +98,15 @@ jobs:
           path: savehub-cli-linux-amd64.tar.gz
           if-no-files-found: error
 
-  publish:
+  image:
     needs: [ci, desktop, sign-android, server, cli]
+    permissions:
+      contents: read
+      packages: write
+    uses: ./.github/workflows/image.yml
+
+  publish:
+    needs: image
     runs-on: ubuntu-latest
     permissions:
       contents: write
