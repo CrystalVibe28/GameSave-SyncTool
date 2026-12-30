@@ -101,7 +101,7 @@ class OfflineBackupController(private val model: SaveHubModel) {
 
   private fun list(api: Api, library: Library, context: Context, message: String? = null) = OfflineState(
     message = message,
-    names = library.dao.games().associate { it.id to it.name },
+    names = library.dao.allGames().associate { it.id to it.name },
     backups = library.dao.allBackups(),
     revoked = RevokedDevices(context, library, api).find()
   )

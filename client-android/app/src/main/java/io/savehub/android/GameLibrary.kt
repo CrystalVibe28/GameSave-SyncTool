@@ -11,6 +11,11 @@ data class GameActivity(
   }
 }
 
+internal const val REMOTE_MISSING = "遠端已找不到遊戲"
+
+// 遠端已找不到的遊戲只在遊玩保護期間留在畫面上。
+internal fun Library.shownGames() = dao.allGames().filter { !it.remoteMissing || playing(it.id) != null }
+
 internal fun Library.gameActivity(games: List<Game>, bindings: List<Binding>): Map<String, GameActivity> {
   val location = root
   val byId = bindings.filter { it.root == location }.associateBy { it.targetId }
@@ -38,6 +43,7 @@ internal fun Screen.issue(game: Game, background: BackgroundState, now: Long): S
   val local = activity[game.id] ?: GameActivity()
   return when {
     local.recovery || pending?.gameId == game.id -> "請先處理中斷復原"
+    game.remoteMissing -> REMOTE_MISSING
     game.isArchived -> null
     sessionExpired -> "請重新登入"
     rootAccess != RootAccess.READ_WRITE -> "請設定或重新授權遊戲庫"

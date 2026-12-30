@@ -29,7 +29,9 @@ data class Game(
   // 舊版伺服器未回傳此欄位時維持 false，不影響原本手動同步。
   @ColumnInfo(defaultValue = "0") val hasMissingBlobs: Boolean = false,
   // 有值代表已封存。舊版伺服器沒有此欄位，視為未封存。
-  val archivedAt: String? = null
+  val archivedAt: String? = null,
+  // 遊玩期間從遠端消失。只留在這台裝置顯示、備份與結束遊玩，不進入同步排程。
+  @ColumnInfo(defaultValue = "0") val remoteMissing: Boolean = false
 )
 
 @Entity
@@ -96,8 +98,18 @@ data class RestoreJob(
 
 @Dao
 interface LibraryDao {
-  @Query("SELECT * FROM Game ORDER BY name COLLATE NOCASE, id")
+  // 所有同步與排程都從這裡取得遊戲，因此不含遠端已找不到的項目。
+  @Query("SELECT * FROM Game WHERE remoteMissing = 0 ORDER BY name COLLATE NOCASE, id")
   fun games(): List<Game>
+
+  @Query("SELECT * FROM Game ORDER BY name COLLATE NOCASE, id")
+  fun allGames(): List<Game>
+
+  @Query("SELECT * FROM Game WHERE id = :id")
+  fun game(id: String): Game?
+
+  @Query("UPDATE Game SET remoteMissing = 1 WHERE id = :id")
+  fun markMissing(id: String)
 
   @Query("DELETE FROM Game")
   fun clearGames()
@@ -453,7 +465,7 @@ class Library(context: Context, val account: Account, private val api: Api) {
   }
 
   fun setRoot(uri: String) {
-    if (uri != root) dao.games().forEach { requireStopped(it.id) }
+    if (uri != root) dao.allGames().forEach { requireStopped(it.id) }
     check(settings.edit().putString("root", uri).commit()) { "無法保存遊戲庫位置" }
   }
 
@@ -488,9 +500,13 @@ class Library(context: Context, val account: Account, private val api: Api) {
       }
       page++
     } while (page <= data.getJSONObject("meta").getInt("totalPages"))
+    val listed = games.map { it.id }.toSet()
+    val missing = dao.allGames().filter { it.id !in listed && playing(it.id) != null }
+    missing.forEach { markRemoteMissing(it.id) }
     db.runInTransaction {
       dao.clearGames()
       saveGames(games)
+      dao.saveGames(missing.map { it.copy(remoteMissing = true) })
       historyCache.prune()
     }
   }
@@ -537,7 +553,7 @@ class Library(context: Context, val account: Account, private val api: Api) {
 
   fun refreshGame(id: String): Game {
     // 重新開啟遊戲詳情時仍要保留開始遊玩時的位置，直到最後一次本機備份完成。
-    if (playing(id) != null) return checkNotNull(dao.games().find { it.id == id }) { "找不到遊玩中的本機遊戲" }
+    if (playing(id) != null) return checkNotNull(dao.game(id)) { "找不到遊玩中的本機遊戲" }
     return refreshConfig(id).game
   }
 

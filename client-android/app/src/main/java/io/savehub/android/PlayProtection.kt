@@ -22,7 +22,16 @@ internal fun Library.deferred(id: String) = settings.getBoolean("deferred:$id", 
 
 // 「稍後決定」只暫停傳輸，不改變基準、待確認請求或其他保護。
 internal fun Library.setDeferred(id: String, deferred: Boolean) {
+  check(deferred || !remoteMissing(id)) { "$REMOTE_MISSING，目前只能備份、匯出與結束遊玩" }
   check(settings.edit().putBoolean("deferred:$id", deferred).commit()) { "無法保存稍後選版狀態" }
+}
+
+internal fun Library.remoteMissing(id: String) = dao.game(id)?.remoteMissing == true
+
+// 先記下「稍後決定」再標記。即使遊戲被其他裝置救回或 app 重新啟動，仍須由使用者比對選版或恢復同步。
+internal fun Library.markRemoteMissing(id: String) {
+  setDeferred(id, true)
+  dao.markMissing(id)
 }
 
 internal fun Library.requireStopped(id: String) {
@@ -115,13 +124,20 @@ internal class PlayProtection(private val library: Library, private val api: Api
   }
 
   private fun update(id: String, session: JSONObject, action: String) {
-    if (session.isNull("revision")) return
-    val body = JSONObject().put("action", action).put("sessionId", session.getString("sessionId"))
-      .put("expectedRevision", session.getLong("revision"))
+    // 遠端遊戲已消失時不再聯絡伺服器，只處理本機。
+    if (library.remoteMissing(id)) return
     try {
+      if (session.isNull("revision")) {
+        // 沒有租約時，結束前仍要確認遊戲是否已被刪除，才能決定是否保留暫停。
+        if (action == "end") api.json("GET", "/games/$id")
+        return
+      }
+      val body = JSONObject().put("action", action).put("sessionId", session.getString("sessionId"))
+        .put("expectedRevision", session.getLong("revision"))
       api.json("PUT", "/games/$id/play-session", body)
       if (session.has("unconfirmed")) persist(id, session.apply { remove("unconfirmed") })
     } catch (e: Exception) {
+      if (e is ApiError && e.code == "game_not_found") return library.markRemoteMissing(id)
       if (e is ApiError && e.code == "play_session_changed") session.remove("revision")
       persist(id, session.put("unconfirmed", true))
     }

@@ -10,6 +10,7 @@ import org.json.JSONArray
 import org.json.JSONObject
 import org.junit.After
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertThrows
 import org.junit.Assert.assertTrue
@@ -60,6 +61,8 @@ class RestoreFlowTest {
 
   private var missing = false
   private var archived = false
+  private var gone = false
+  private var listed = false
   private var puts = 0
   private var onOffset: () -> Unit = {}
   private var onPut: () -> Unit = {}
@@ -79,8 +82,11 @@ class RestoreFlowTest {
     }
 
     override fun json(method: String, path: String, body: JSONObject?): JSONObject = when (path) {
+      "/games?page=1&perPage=100" -> JSONObject().put("meta", JSONObject().put("totalPages", 1))
+        .put("games", JSONArray().apply { if (listed) put(json("GET", "/games/g", null)) })
       "/games/g/play-session" -> lease(body)
-      "/games/g" -> JSONObject().put("id", "g").put("name", "Fake RPG").put("configVersion", 1)
+      "/games/g" -> if (gone) throw ApiError(404, "game_not_found", "遊戲不存在") else
+        JSONObject().put("id", "g").put("name", "Fake RPG").put("configVersion", 1)
         .put("hasMissingBlobs", missing).put("archivedAt", if (archived) CREATED else JSONObject.NULL)
         .put("serverGeneration", generation).put("latestRevision", 2)
         .put("openConflictCount", 0).put("latest", snapshot())
@@ -196,6 +202,112 @@ class RestoreFlowTest {
     val backup = library.dao.backups("g").single()
     assertEquals("3333", File(directory, "backups/${backup.id}/${"3333".sha256()}").readText())
     assertEquals("3333", save())
+  }
+
+  @Test
+  fun deletedRemoteGameKeepsOnlyLocalPlayActionsAcrossRestart() = background {
+    val game = game()
+    lease = { body ->
+      if (body == null) JSONObject().put("revision", 1)
+      else JSONObject().put("revision", 2).put("session", JSONObject().put("sessionId", body.getString("sessionId")))
+    }
+    val play = PlayProtection(library, api, documents)
+    assertTrue(play.start(play.preview(game), takeOver = false))
+    tree.write(SAVE, "3333".toByteArray())
+    library.refreshGames()
+    val account = library.account
+    library.close()
+    library = Library(app, account, api)
+    assertTrue("遠端清單不能繼續排程這款遊戲", library.dao.games().isEmpty())
+    assertEquals(listOf("g"), library.shownGames().map { it.id })
+    assertTrue(library.deferred("g"))
+    assertThrows(IllegalStateException::class.java) { library.setDeferred("g", false) }
+    val kept = library.refreshGame("g")
+    assertEquals(game.name, kept.name)
+    val fresh = Screen(games = listOf(kept), game = kept, playing = true,
+      activity = library.gameActivity(listOf(kept), library.dao.bindings()))
+    val prior = Screen(game = game, playing = true, versions = VersionList(Source.HISTORY, emptyList()))
+    val updated = prior.withGame(fresh)
+    assertNull(updated.versions)
+    assertEquals("遠端已找不到遊戲", updated.issue(kept, BackgroundState(), 0))
+    assertEquals(listOf(kept), updated.filteredGames("需要處理", BackgroundState(), 0))
+    assertThrows(IllegalStateException::class.java) { library.setRoot("content://other") }
+    assertThrows(IllegalStateException::class.java) { library.requireWritable("g") }
+    lease = { throw AssertionError("遠端遊戲消失後不可再發送遊玩請求") }
+    val resumed = PlayProtection(library, api, documents)
+    resumed.renew(kept)
+    val rows = library.dao.backups("g")
+    val exported = OfflineBackups(library).load(rows).single()
+    assertEquals(game.name, exported.gameName)
+    assertEquals("3333", File(directory, "backups/${rows.single().id}/${"3333".sha256()}").readText())
+    resumed.end(kept)
+    assertNull(library.playing("g"))
+    assertTrue(library.dao.games().isEmpty())
+    assertTrue(library.shownGames().isEmpty())
+    assertEquals("v1", library.dao.upload("g")?.base)
+    assertEquals("3333", save())
+    assertRescuedGameStaysPaused()
+  }
+
+  // 其他裝置救回後，只有手動比對選版或明確恢復才會繼續同步。
+  private fun assertRescuedGameStaysPaused() {
+    val account = library.account
+    library.close()
+    library = Library(app, account, api)
+    gone = false
+    listed = true
+    library.refreshGames()
+    assertEquals(listOf("g"), library.dao.games().map { it.id })
+    assertTrue(library.deferred("g"))
+    val upload = Upload(library, api, documents)
+    val review = upload.review(upload.scan(game()), settleConfig = false)
+    assertThrows(IllegalStateException::class.java) { upload.submit(review, settleConfig = false) }
+    assertEquals(0, puts)
+    assertTrue(library.deferred("g"))
+    assertEquals("v1", library.dao.upload("g")?.base)
+    library.setDeferred("g", false)
+    library.requireWritable("g")
+  }
+
+  @Test
+  fun deletionFoundOnlyWhenEndingPlayStillPausesTheRescuedGame() = background {
+    for (leased in listOf(true, false)) {
+      val game = game()
+      lease = { body ->
+        when {
+          gone -> throw ApiError(404, "game_not_found", "遊戲不存在")
+          !leased -> throw ApiError(404, "not_found", "舊伺服器")
+          body == null -> JSONObject().put("revision", 1)
+          else -> JSONObject().put("revision", 2)
+            .put("session", JSONObject().put("sessionId", body.getString("sessionId")))
+        }
+      }
+      val play = PlayProtection(library, api, documents)
+      assertEquals(leased, play.start(play.preview(game), takeOver = false))
+      gone = true
+      play.end(game)
+      assertNull(library.playing("g"))
+      assertTrue(library.remoteMissing("g"))
+      assertRescuedGameStaysPaused()
+    }
+  }
+
+  @Test
+  fun gameRescuedDuringPlayIsStillPausedAfterPlayEnds() = background {
+    val game = game()
+    lease = { body ->
+      if (body == null) JSONObject().put("revision", 1)
+      else JSONObject().put("revision", 2).put("session", JSONObject().put("sessionId", body.getString("sessionId")))
+    }
+    val play = PlayProtection(library, api, documents)
+    play.start(play.preview(game), takeOver = false)
+    library.refreshGames()
+    assertTrue(library.remoteMissing("g"))
+    listed = true
+    library.refreshGames()
+    assertFalse(library.remoteMissing("g"))
+    play.end(game)
+    assertRescuedGameStaysPaused()
   }
 
   @Test

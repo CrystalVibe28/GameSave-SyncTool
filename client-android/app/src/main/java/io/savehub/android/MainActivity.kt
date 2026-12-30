@@ -157,6 +157,7 @@ private fun SaveHub(model: SaveHubModel) {
           state.conflicts != null -> ConflictList(model, state.conflicts)
           state.historyFiles != null -> HistoryFiles(model, state.historyFiles)
           state.versions != null -> Versions(model, state.versions, checkNotNull(state.game))
+          state.game?.remoteMissing == true -> RemoteMissing(model, state.game)
           state.folder != null -> Browser(model, state, state.folder)
           state.game == null -> Games(model, state) {
             picker.launch(state.root?.let { Uri.parse(it) })
@@ -429,6 +430,31 @@ private fun AddDialog(game: Game?, dismiss: () -> Unit, submit: (String, Boolean
     confirmButton = { Button(onClick = { submit(value, directory) }, enabled = value.isNotBlank()) { Text("新增") } },
     dismissButton = { TextButton(onClick = dismiss) { Text("取消") } }
   )
+}
+
+// 遠端已找不到遊戲時只提供本機備份、匯出與結束遊玩。
+@Composable
+private fun RemoteMissing(model: SaveHubModel, game: Game) {
+  var ending by remember(game.id) { mutableStateOf(false) }
+  if (ending) AlertDialog(
+    onDismissRequest = { ending = false },
+    title = { Text("已完全關閉遊戲？") },
+    text = { Text("會先備份本機存檔，再結束保護。這款遊戲會離開清單並暫停同步，不會自動重建或上傳。") },
+    confirmButton = { Button(onClick = { ending = false; model.endPlay() }) { Text("已關閉，結束遊玩") } },
+    dismissButton = { TextButton(onClick = { ending = false }) { Text("繼續保護") } }
+  )
+  LazyColumn(contentPadding = insets, verticalArrangement = spacing) {
+    item {
+      Panel {
+        Heading(REMOTE_MISSING)
+        Hint("仍保護這台裝置的存檔，重新開啟後也有效。結束遊玩後，這款遊戲會離開清單，本機存檔與備份都會保留。")
+        Button(onClick = model::backupNow) { Text("備份本機進度") }
+        OutlinedButton(onClick = { model.versions(Source.BACKUP) }) { Text("本機備份") }
+        OutlinedButton(onClick = { ending = true }) { Text("結束遊玩") }
+      }
+    }
+    item { Panel { OfflineBackupEntry(model) } }
+  }
 }
 
 @Composable
@@ -1184,7 +1210,9 @@ private fun Versions(model: SaveHubModel, list: VersionList, game: Game) {
         version.purgeAt?.let { Hint("預計清理　${localTime(it)}") }
         if (!local) VersionNoteBlock(version.note)
         if (online) Row(horizontalArrangement = spacing) {
-          OutlinedButton(onClick = { model.preview(list.source, version.id) }) { Text("比對本機存檔") }
+          if (!game.remoteMissing) {
+            OutlinedButton(onClick = { model.preview(list.source, version.id) }) { Text("比對本機存檔") }
+          }
           if (!local) {
             TextButton(onClick = { model.listHistoryFiles(version) }) { Text("選擇檔案還原") }
           }

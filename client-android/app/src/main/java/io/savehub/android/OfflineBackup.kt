@@ -201,7 +201,7 @@ class OfflineBackups(
 
   /** 讀取並檢查要匯出的備份。超過上限時在選擇儲存位置之前就停止。 */
   fun load(rows: List<Backup>): List<OfflineBackup> {
-    val names = dao.games().associate { it.id to it.name }
+    val names = dao.allGames().associate { it.id to it.name }
     return rows.map { read(it, names[it.gameId].orEmpty()) }.also(::validate)
   }
 

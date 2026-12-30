@@ -114,7 +114,7 @@ class SaveHubModel(application: Application) : AndroidViewModel(application) {
         operations.withLock {
           val lib = library ?: return@withLock
           if (lib.dao.pending() != null) return@withLock
-          for (game in lib.dao.games()) {
+          for (game in lib.shownGames()) {
             if (lib.playing(game.id) == null && !lib.fixed(game.id) && !lib.deferred(game.id)) continue
             try {
               PlayProtection(lib, api, documents()).renew(game)
@@ -268,7 +268,9 @@ class SaveHubModel(application: Application) : AndroidViewModel(application) {
     if (library.account != before.account || library.dao.pending() != null) return null
     library.refreshGames()
     val id = before.game?.id ?: return before.withGame(cached())
-    if (library.dao.games().none { it.id == id }) return cached().copy(message = "這款遊戲已從伺服器移除", storage = before.storage)
+    val game = library.shownGames().find { it.id == id }
+      ?: return cached().copy(message = "這款遊戲已從伺服器移除", storage = before.storage)
+    if (game.remoteMissing) return before.withGame(cached(id))
     library.refreshGame(id)
     val updated = before.withGame(cached(id), library.historyWarning(id))
     return updated.copy(
@@ -329,7 +331,7 @@ class SaveHubModel(application: Application) : AndroidViewModel(application) {
   }
 
   private fun cached(id: String? = null): Screen {
-    val games = current.dao.games()
+    val games = current.shownGames()
     val selected = games.find { it.id == id }
     val bindings = current.dao.bindings()
     val session = id?.let { current.playing(it) }
@@ -519,6 +521,7 @@ class SaveHubModel(application: Application) : AndroidViewModel(application) {
   fun endPlay() = action("備份本機進度並重新比對") { state ->
     val game = checkNotNull(state.game)
     PlayProtection(current, api, documents()).end(game)
+    if (current.remoteMissing(game.id)) return@action endedWithoutRemote(game)
     if (current.fixed(game.id)) return@action cached(game.id).copy(message = "已結束遊玩，仍固定使用本機版本")
     try {
       val review = uploader().review(uploader().scan(game))
@@ -526,9 +529,18 @@ class SaveHubModel(application: Application) : AndroidViewModel(application) {
     } catch (_: IOException) {
       cached(game.id).copy(message = "已保存本機進度。目前離線，請在連線後比對。")
     } catch (e: Exception) {
+      if (e is ApiError && e.code == "game_not_found") {
+        current.markRemoteMissing(game.id)
+        return@action endedWithoutRemote(game)
+      }
       cached(game.id).copy(message = "已結束遊玩。" + explain(e))
     }
   }
+
+  private fun endedWithoutRemote(game: Game) = cached().copy(
+    message = "已備份本機進度並結束遊玩。遠端已找不到「${game.name}」，不會自動重建或上傳。" +
+      "若遊戲被救回，仍會暫停同步，直到你重新比對選版或恢復同步。"
+  )
 
   fun fixLocal(fixed: Boolean) = action("更新本機版本保護") {
     val game = checkNotNull(it.game)
@@ -1186,13 +1198,20 @@ class SaveHubModel(application: Application) : AndroidViewModel(application) {
 internal fun Screen.withGame(fresh: Screen, historyWarning: String? = null): Screen {
   // 封存或解封後，先前的掃描與比對一律作廢，必須重新掃描。
   val same = game?.isArchived == fresh.game?.isArchived
-  return copy(
+  val updated = copy(
     versions = versions?.let {
       if (it.source == Source.BACKUP && (!same || historyWarning != null || game?.latestId != fresh.game?.latestId)) {
         it.copy(backupComparison = null)
       } else it
     },
     scan = scan.takeIf { same }, review = review.takeIf { same },
-    games = fresh.games, activity = fresh.activity, rootAccess = fresh.rootAccess, game = fresh.game, targets = fresh.targets, bindings = fresh.bindings
+    games = fresh.games, activity = fresh.activity, rootAccess = fresh.rootAccess, game = fresh.game, targets = fresh.targets, bindings = fresh.bindings,
+    deferred = fresh.deferred
+  )
+  if (fresh.game?.remoteMissing != true) return updated
+  // 其餘畫面都需要伺服器上的遊戲，只留下本機備份清單。
+  return updated.copy(
+    versions = updated.versions?.takeIf { it.source == Source.BACKUP }, folder = null, scan = null, review = null,
+    noteEdit = null, historyFiles = null, conflicts = null, restore = null, gameSettings = null, playPreview = null
   )
 }
