@@ -122,6 +122,15 @@ internal fun requireApkDownloadUrl(raw: String, tag: String, initial: Boolean): 
   return uri
 }
 
+internal fun resolveUpdateRedirect(current: URI, location: String?, hops: Int, tag: String, api: Boolean): URI {
+  if (hops >= UPDATE_MAX_REDIRECTS) throw AppUpdateException("更新下載重新導向次數過多")
+  val target = location?.trim().orEmpty()
+  if (target.isEmpty()) throw AppUpdateException("更新下載缺少重新導向位置")
+  val next = current.resolve(target).toString()
+  return if (api) requireHttpsUrl(next, setOf("api.github.com"))
+  else requireApkDownloadUrl(next, tag, initial = false)
+}
+
 internal fun parseLatestRelease(body: String): AppRelease {
   if (body.length > UPDATE_MAX_JSON_BYTES) throw AppUpdateException("GitHub 發行資料過大")
   val json = try {

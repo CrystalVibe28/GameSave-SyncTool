@@ -95,6 +95,21 @@ class AppUpdateTest {
     }
     requireApkDownloadUrl("https://objects.githubusercontent.com/github-production-release-asset/1", "v0.0.3", initial = false)
     requireLatestApiUrl()
+    val current = requireApkDownloadUrl(
+      "https://github.com/CrystalVibe28/GameSave-SyncTool/releases/download/v0.0.3/$UPDATE_APK_NAME",
+      "v0.0.3",
+      initial = true
+    )
+    assertEquals(
+      "objects.githubusercontent.com",
+      resolveUpdateRedirect(current, "https://objects.githubusercontent.com/github-production-release-asset/1", 0, "v0.0.3", api = false).host
+    )
+    assertThrows(AppUpdateException::class.java) {
+      resolveUpdateRedirect(current, "https://evil.example/savehub-android.apk", 0, "v0.0.3", api = false)
+    }
+    assertThrows(AppUpdateException::class.java) {
+      resolveUpdateRedirect(current, "http://objects.githubusercontent.com/asset", 0, "v0.0.3", api = false)
+    }
   }
 
   @Test
