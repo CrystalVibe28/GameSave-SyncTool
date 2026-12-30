@@ -45,6 +45,15 @@ impl Target {
         }
     }
 
+    /// 單檔在替換或清空時可能不存在，持續比對其父目錄。
+    pub(crate) fn real_directory(&self) -> Result<PathBuf> {
+        let dir = match self.kind {
+            Kind::Directory => &self.path,
+            Kind::File => self.path.parent().ok_or_else(|| Error::Invalid("找不到存檔上層目錄".into()))?,
+        };
+        fs::canonicalize(dir).map_err(Error::io(dir))
+    }
+
     pub fn covers(&self, entry: &FileEntry) -> bool {
         self.kind == Kind::File || self.rules.allows(&entry.path)
     }

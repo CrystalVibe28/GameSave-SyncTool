@@ -169,6 +169,7 @@ pub struct ConflictView {
 /// 本裝置已綁定的目標，以及它在 server 的連結狀態。
 struct Bound {
     target: Target,
+    directory: PathBuf,
     /// 包含目標 ID、種類及未編譯的篩選規則，不含其他裝置的綁定。
     config: String,
     base: Option<Vec<FileEntry>>,
@@ -179,7 +180,7 @@ struct Bound {
 fn local_preview_token(id: &str, bound: &[Bound], files: &Files) -> String {
     let bindings: BTreeMap<_, _> = bound.iter().map(|b| {
         let path = &b.target.path;
-        (&b.target.id, (path, fs::canonicalize(path).ok(), &b.config, b.linked))
+        (&b.target.id, (path, &b.directory, &b.config, b.linked))
     }).collect();
     hash_bytes(json!([id, bindings, token(files)]).to_string().as_bytes())
 }
@@ -933,7 +934,11 @@ impl Engine {
         // 快取只供離線狀態提示。決策和使用者確認不可漏掉同大小、同修改時間的改寫。
         retry_busy(&self.wait, || {
             bound.iter().map(|b| {
-                Ok((b.target.key.clone(), scan(&b.target, &mut HashCache::new())?))
+                let files = scan(&b.target, &mut HashCache::new())?;
+                if b.target.real_directory()? != b.directory {
+                    return Err(Error::LocalChanged);
+                }
+                Ok((b.target.key.clone(), files))
             }).collect()
         })
     }
@@ -991,6 +996,7 @@ impl Engine {
             let config = serde_json::to_string(&config)?;
             self.store.set_target(&target.id, &config, base.as_deref())?;
             out.push(Bound {
+                directory: local.real_directory()?,
                 target: local,
                 config,
                 base,
@@ -2360,6 +2366,7 @@ mod tests {
     fn bound(key: &str, exclude: &[&str]) -> Bound {
         let rules = Rules::new(&["**/*".into()], &exclude.iter().map(|s| s.to_string()).collect::<Vec<_>>()).unwrap();
         Bound {
+            directory: PathBuf::from("/tmp").join(key),
             config: String::new(),
             target: Target {
                 id: format!("id-{key}"),

@@ -3543,3 +3543,36 @@ fn nas_history_invalid_type_in_poll_blocks_replay_after_restart() {
     assert_eq!(one.pending(), Some(pending));
     assert_eq!(proxy.posts("/snapshots"), sent);
 }
+
+#[cfg(unix)]
+#[test]
+fn alias_switch_during_confirmation_does_not_install_into_an_unbound_folder() {
+    for during_wait in [false, true] {
+        let Some((one, mut two)) = pair() else { return };
+        let latest = one.latest();
+        let alias = two.dir.path().join("alias");
+        let new = two.dir.path().join("other");
+        fs::create_dir_all(new.join("save")).unwrap();
+        fs::remove_file(two.path("a")).unwrap();
+        std::os::unix::fs::symlink(two.dir.path(), &alias).unwrap();
+        let target = two.engine.api.targets(&two.game).unwrap().remove(0);
+        two.engine.bind(&two.game, &target, alias.join("save").to_str().unwrap()).unwrap();
+        let path = new.join("save/a");
+        let redirect = move || {
+            fs::remove_file(&alias).unwrap();
+            std::os::unix::fs::symlink(&new, &alias).unwrap();
+        };
+        let result = if during_wait {
+            let source = Source::Snapshot { id: latest.clone() };
+            let preview = two.engine.preview(&two.game, &source).unwrap();
+            two.engine = two.engine.with_wait(move |_| redirect());
+            two.engine.choose(&two.game, &["save".into()], true, &latest, &preview.token)
+        } else {
+            let preview = two.engine.preview_history(&two.game).unwrap();
+            redirect();
+            two.engine.choose_history(&two.game, &preview.token, true)
+        };
+        assert!(!path.exists(), "未綁定的目錄被替換，during_wait={during_wait}");
+        assert!(matches!(result, Err(Error::LocalChanged)), "{result:?}");
+    }
+}

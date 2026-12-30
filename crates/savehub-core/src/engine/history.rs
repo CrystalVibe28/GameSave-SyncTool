@@ -237,13 +237,11 @@ impl Engine {
             Some(latest) => owned(id, self.api.snapshot(latest)?)?.files(),
             None => Files::new(),
         };
-        let paths: Vec<_> = bound.iter().map(|b| (&b.target.id, &b.target.path)).collect();
         let seen = json!([
             id,
             marker,
             view.game.config_version,
-            paths,
-            token(&local),
+            local_preview_token(id, &bound, &local),
             token(&remote)
         ]);
         let targets = bound

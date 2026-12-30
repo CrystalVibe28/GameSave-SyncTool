@@ -62,8 +62,10 @@ impl Engine {
             .paths(game_id)?
             .into_iter()
             .map(|r| {
+                let target = local_target(&r, &serde_json::from_str(&r.target)?)?;
                 Ok(Bound {
-                    target: local_target(&r, &serde_json::from_str(&r.target)?)?,
+                    directory: target.real_directory()?,
+                    target,
                     config: r.target,
                     base: r.base,
                     linked: true,
@@ -141,12 +143,10 @@ impl Engine {
         };
         let revision = lease.as_ref().map(|s| s.revision);
         let occupant = lease.and_then(|s| s.session);
-        let paths: Vec<_> = bound.iter().map(|b| (&b.target.id, &b.target.path)).collect();
         let seen = json!([
             id,
-            paths,
+            local_preview_token(id, &bound, &local),
             row.base_id,
-            token(&local),
             latest_id,
             version,
             offline,
