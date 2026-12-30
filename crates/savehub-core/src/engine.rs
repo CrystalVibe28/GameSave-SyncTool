@@ -731,6 +731,9 @@ impl Engine {
 
     /// 使用者確認要清空遠端目標。`seen` 是 `ConfirmEmpty` 的 token，已過期時會重新詢問。
     pub fn sync_confirm_empty(&self, game_id: &str, seen: &str) -> Result<Status> {
+        if let Some(token) = seen.strip_prefix("held-") {
+            return self.confirm_held(game_id, token, true);
+        }
         if let Some(token) = seen.strip_prefix("history-") {
             return self.confirm_history(game_id, token, false, true);
         }

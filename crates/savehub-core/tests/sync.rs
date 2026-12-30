@@ -3576,3 +3576,37 @@ fn alias_switch_during_confirmation_does_not_install_into_an_unbound_folder() {
         assert!(matches!(result, Err(Error::LocalChanged)), "{result:?}");
     }
 }
+
+#[test]
+fn held_upload_preview_requires_online_recheck_and_keeps_the_original_base() {
+    let Some((one, two)) = pair() else { return };
+    let original = one.latest();
+    one.write("a", "base");
+    assert_eq!(one.sync(), Status::Synced);
+    let base = one.latest();
+    assert_eq!(two.sync(), Status::Synced);
+    let source = Source::Snapshot { id: original };
+    let preview = one.engine.preview(&one.game, &source).unwrap();
+    assert_eq!(one.engine.restore(&one.game, &source, &preview.token).unwrap(), Status::Held);
+    let plan = one.engine.preview_held(&one.game).unwrap();
+    assert_eq!(plan.latest_id.as_ref(), Some(&base));
+    assert_eq!(plan.targets["save"].changed.len(), 1);
+    let disconnected = offline(one.dir.path());
+    assert!(disconnected.preview_held(&one.game).is_err());
+    assert!(disconnected.confirm_held_upload(&one.game, &plan.token).is_err());
+    assert!(one.engine.store.game(&one.game).unwrap().held.is_some());
+    one.write("a", "changed");
+    assert!(one.engine.confirm_held_upload(&one.game, &plan.token).is_err());
+    assert!(one.engine.store.game(&one.game).unwrap().held.is_some());
+    one.write("a", "1");
+    two.write("a", "remote");
+    assert_eq!(two.sync(), Status::Synced);
+    assert!(one.engine.confirm_held_upload(&one.game, &plan.token).is_err());
+    assert!(one.engine.store.game(&one.game).unwrap().held.is_some());
+    let again = one.engine.preview_held(&one.game).unwrap();
+    let confirmed = one.engine.confirm_held_upload(&one.game, &again.token).unwrap();
+    assert!(matches!(confirmed, Status::Conflict { .. }), "{confirmed:?}");
+    assert_eq!(one.read("a"), "1");
+    assert_eq!(two.read("a"), "remote");
+    assert_eq!(one.engine.store.game(&one.game).unwrap().base_id, Some(base));
+}

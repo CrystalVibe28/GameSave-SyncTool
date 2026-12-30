@@ -261,6 +261,60 @@ impl Engine {
         Ok((preview, view, bound, local, remote))
     }
 
+    // 只解除使用者剛確認過的還原版本。保留原基準，不能以 NAS 當下最新版作為上傳基準。
+    fn compare_held(&self, id: &str) -> Result<(HistoryPreview, Game, Vec<Bound>, Files, Files)> {
+        let row = self.store.game(id)?;
+        if row.held.is_none() || row.awaiting_start || row.pending.is_some() || row.publishing.is_some()
+            || row.conflict_id.is_some() || self.deferred(id)?
+        {
+            return Err(Error::Invalid("還原或同步狀態已變更，請重新比對".into()));
+        }
+        self.require_active_history(id)?;
+        let (mut plan, view, bound, local, remote) = self.compare_history(id)?;
+        if self.expected(&view.game)?.marker != view.marker() {
+            self.require_active_history(id)?;
+            return Err(Error::LocalChanged);
+        }
+        plan.token = hash_bytes(json!([plan.token, row.base_id, row.held]).to_string().as_bytes());
+        Ok((plan, view.game, bound, local, remote))
+    }
+
+    pub fn preview_held(&self, id: &str) -> Result<HistoryPreview> {
+        let _gate = self.running();
+        let game = self.game_lock(id);
+        let _guard = lock(&game);
+        Ok(self.compare_held(id)?.0)
+    }
+
+    pub fn confirm_held_upload(&self, id: &str, seen: &str) -> Result<Status> {
+        self.confirm_held(id, seen, false)
+    }
+
+    pub(super) fn confirm_held(&self, id: &str, seen: &str, clear: bool) -> Result<Status> {
+        {
+            let _gate = self.running();
+            let game = self.game_lock(id);
+            let _guard = lock(&game);
+            let (plan, current, bound, local, remote) = self.compare_held(id)?;
+            if plan.token != seen {
+                return Err(Error::LocalChanged);
+            }
+            let keys: Vec<_> = bound.iter().filter(|b| {
+                local[&b.target.key].is_empty() && covered(&b.target, &remote).is_some_and(|files| !files.is_empty())
+            }).map(|b| b.target.key.clone()).collect();
+            if !keys.is_empty() && !clear {
+                return Ok(Status::ConfirmEmpty { keys, token: format!("held-{seen}") });
+            }
+            let base = self.store.game(id)?.base_id;
+            if let Err(error) = self.upload(&current, &bound, &local, &remote, base, None) {
+                self.set_status(id, Status::Held);
+                return Err(error);
+            }
+            self.store.set_held(id, None)?;
+        }
+        self.sync(id)
+    }
+
     pub fn preview_history(&self, id: &str) -> Result<HistoryPreview> {
         let _gate = self.running();
         let game = self.game_lock(id);
