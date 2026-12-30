@@ -505,13 +505,18 @@ browser("上傳還原版本前必須先預覽影響範圍，取消仍保留還�
   check(!calls.some(c => c.cmd === "upload_held"), "預覽前已解除保護");
   const body = document.querySelector("dialog[open]")?.textContent;
   check(body?.includes("save/extra.sav") && body.includes("移除") && body.includes("保留兩份"), "未提示變更與分岔");
-  find("取消").click();
-  await next();
+  const respond = async label => {
+    const dialog = document.querySelector("dialog[open]");
+    const closed = new Promise(resolve => dialog.addEventListener("close", resolve, { once: true }));
+    find(label, dialog).click();
+    await closed;
+    await next();
+  };
+  await respond("取消");
   check(!calls.some(c => ["set_deferred", "upload_held"].includes(c.cmd)), "取消後仍更改排程或上傳");
   find("上傳為最新版").click();
   await next();
-  find("確認上傳還原版本").click();
-  await next();
+  await respond("確認上傳還原版本");
   const sent = calls.filter(c => c.cmd === "upload_held");
   check(sent.length === 1 && sent[0].args.token === "reviewed", "未核對本次預覽");
 });
