@@ -186,6 +186,7 @@ pub enum Command {
         start_token: Option<String>,
         /// 使用者比對過的 NAS 版本歷史，須與 `choose` 一起使用。
         history_token: Option<String>,
+        resume_token: Option<String>,
     },
     Play(PlayCommand),
     Upload {
@@ -1183,6 +1184,7 @@ fn parse_sync(args: &[String]) -> Result<Command, CliError> {
     let mut interrupted = None;
     let mut start_token = None;
     let mut history_token = None;
+    let mut resume_token = None;
     let mut i = 0;
     while i < args.len() {
         let (flag, inline) = split_flag(&args[i]);
@@ -1217,6 +1219,13 @@ fn parse_sync(args: &[String]) -> Result<Command, CliError> {
                     return Err(CliError::usage("--start-token 不可為空"));
                 }
                 start_token = Some(raw.to_string());
+            }
+            "--resume-token" => {
+                let raw = take_val(args, &mut i, "--resume-token", inline)?.trim();
+                if raw.is_empty() || resume_token.is_some() {
+                    return Err(CliError::usage("--resume-token 不可為空或重複指定"));
+                }
+                resume_token = Some(raw.to_string());
             }
             "--history-token" => {
                 let raw = take_val(args, &mut i, "--history-token", inline)?.trim();
@@ -1266,6 +1275,12 @@ fn parse_sync(args: &[String]) -> Result<Command, CliError> {
             "不可同時使用 --start-token 與 --interrupted；請先處理中斷復原後再開始首次同步",
         ));
     }
+    if resume_token.is_some()
+        && (game.is_none() || all || choose.is_some() || recover_remote || interrupted.is_some()
+            || start_token.is_some() || confirm_empty_token.is_some() || history_token.is_some())
+    {
+        return Err(CliError::usage("--resume-token 只用於恢復單一遊戲的同步，不可搭配其他確認選項"));
+    }
     if history_token.is_some()
         && (game.is_none()
             || choose.is_none()
@@ -1291,6 +1306,7 @@ fn parse_sync(args: &[String]) -> Result<Command, CliError> {
         interrupted,
         start_token,
         history_token,
+        resume_token,
     })
 }
 
@@ -2603,7 +2619,7 @@ const HELP_SYNC: &str = "\
 用法：
   savehub sync [<遊戲> | --all] [--choose local|remote] [--recover-remote]
                [--confirm-empty-token <TOKEN>] [--start-token <TOKEN>]
-               [--history-token <TOKEN>] [--interrupted keep|restore] [--yes] [--game-closed]
+               [--resume-token <TOKEN>] [--history-token <TOKEN>] [--interrupted keep|restore] [--yes] [--game-closed]
 
 說明：
   以共用核心執行安全三方比對同步；省略遊戲時同步所有本機已綁定的遊戲。
@@ -2623,7 +2639,9 @@ const HELP_SYNC: &str = "\
     非互動模式須另一次執行並傳入 `--start-token <TOKEN>`；預覽已改變時拒絕開始。
     `--yes` 不會代替這次同意。
   - 無法確認 NAS 版本歷史（例如 NAS 還原過備份）：停止自動寫入，列出兩個方向的變動與 token。
-    比對後以 `--choose local|remote --history-token <TOKEN>` 選版；沒有 token 的 --choose 不會執行。";
+    比對後以 `--choose local|remote --history-token <TOKEN>` 選版；沒有 token 的 --choose 不會執行。
+  「稍後決定」會保留兩端進度，sync 僅列出差異。以 sync <遊戲> --resume-token <TOKEN>
+    確認恢復後沿用原基準判斷分岔，套用新版仍須確認已關閉遊戲。";
 
 const HELP_UPLOAD: &str = "\
 用法：

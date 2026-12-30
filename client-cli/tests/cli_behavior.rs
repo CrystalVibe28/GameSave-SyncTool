@@ -98,6 +98,7 @@ fn covers_all_planned_cli_commands_and_help_topics() {
             interrupted: Some(InterruptedAction::KeepCurrent),
             start_token: None,
             history_token: None,
+            resume_token: None,
         }
     );
 
@@ -1019,4 +1020,53 @@ fn deleted_game_can_only_end_locally_by_full_id_and_stays_paused_after_rescue() 
     assert_eq!(one.json(&["sync", game]).0, ACTION);
     assert_eq!(one.read("a").as_deref(), Some("unpublished"));
     assert_eq!(one.latest(game), before);
+}
+
+#[test]
+fn resume_token_requires_a_fresh_comparison_and_keeps_the_original_base() {
+    let Some((one, two, game)) = two_devices() else { return };
+    let game = game.as_str();
+    assert_eq!(two.json(&["pull", game, "--yes", "--game-closed"]).0, 0);
+    set_setting(&one, &format!("deferred:{game}"), "true");
+    one.write("a", "mine");
+    let compare = || {
+        let (code, out) = one.json(&["sync", game, "--yes"]);
+        assert_eq!(code, ACTION, "{out}");
+        let preview = &out["results"][0]["preview"];
+        assert_eq!(preview["targets"]["save"]["changed"][0]["path"], "a", "{out}");
+        preview["token"].as_str().unwrap().to_owned()
+    };
+    let resume = |token: &str| one.json(&["sync", game, "--resume-token", token]);
+    let first = compare();
+    one.write("a", "mine again");
+    assert_eq!(resume(&first).0, ACTION);
+    let second = compare();
+    assert_ne!(first, second);
+    two.write("a", "theirs");
+    assert_eq!(two.json(&["sync", game]).0, 0);
+    let latest = two.latest(game);
+    assert_eq!(resume(&second).0, ACTION);
+    assert_eq!(one.latest(game), latest);
+    assert_eq!(one.read("a").as_deref(), Some("mine again"));
+    let third = compare();
+    assert_ne!(second, third);
+    let (code, out) = resume(&third);
+    assert_eq!((code, &out["results"][0]["status"]["state"]), (ACTION, &"conflict".into()), "{out}");
+    assert_eq!(one.latest(game), latest);
+    assert_eq!(one.read("a").as_deref(), Some("mine again"));
+    assert_ne!(resume(&third).0, 0);
+}
+
+#[test]
+fn resume_token_cannot_be_combined_with_another_decision() {
+    assert!(parse_args(["sync", "g1", "--resume-token", "t"]).is_ok());
+    for args in [
+        &["sync", "--resume-token", "t"][..],
+        &["sync", "g1", "--resume-token", ""],
+        &["sync", "g1", "--resume-token", "t", "--choose", "local"],
+        &["sync", "g1", "--resume-token", "t", "--start-token", "s"],
+        &["sync", "g1", "--resume-token", "t", "--recover-remote"],
+    ] {
+        assert!(parse_args(args.iter().copied()).is_err(), "{args:?}");
+    }
 }

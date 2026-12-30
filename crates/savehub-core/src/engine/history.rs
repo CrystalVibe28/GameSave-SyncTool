@@ -261,6 +261,34 @@ impl Engine {
         Ok((preview, view, bound, local, remote))
     }
 
+    /// 只在兩端仍符合上次比對時解除「稍後決定」。不重設原本的同步基準與還原保護。
+    pub fn review_resume(&self, id: &str, seen: Option<&str>) -> Result<Option<HistoryPreview>> {
+        let _gate = self.running();
+        let game = self.game_lock(id);
+        let _guard = lock(&game);
+        if !self.deferred(id)? {
+            return Err(Error::Invalid("遊戲已不在「稍後決定」狀態，請重新比對".into()));
+        }
+        let current = self.checked_game(id)?;
+        let expected = self.expected(&current)?;
+        let (mut plan, view, ..) = self.compare_history(id)?;
+        if view.marker() != expected.marker || view.game.config_version != expected.config {
+            if !view.marker().follows(&expected.marker) {
+                self.store.preserve_requests(id, false)?;
+                return Err(Error::HistoryChanged);
+            }
+            return Err(Error::LocalChanged);
+        }
+        let row = self.store.game(id)?;
+        plan.token = hash_bytes(json!(["resume", plan.token, row.base_id, row.held]).to_string().as_bytes());
+        if seen != Some(plan.token.as_str()) {
+            return Ok(Some(plan));
+        }
+        self.recheck(id, &expected, false)?;
+        self.store.set_setting(&format!("deferred:{id}"), "false")?;
+        Ok(None)
+    }
+
     // 只解除使用者剛確認過的還原版本。保留原基準，不能以 NAS 當下最新版作為上傳基準。
     fn compare_held(&self, id: &str) -> Result<(HistoryPreview, Game, Vec<Bound>, Files, Files)> {
         let row = self.store.game(id)?;

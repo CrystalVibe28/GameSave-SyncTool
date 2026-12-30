@@ -157,6 +157,7 @@ enum SyncIntent {
         interrupted: Option<InterruptedAction>,
         start_token: Option<String>,
         history_token: Option<String>,
+        resume_token: Option<String>,
     },
     Upload {
         from_held: bool,
@@ -237,6 +238,7 @@ pub fn execute(inv: Invocation) -> Result<(), CliError> {
             interrupted,
             start_token,
             history_token,
+            resume_token,
         } => {
             let ctx = AppContext::open(inv.global, None)?;
             cmd_sync_many(
@@ -250,6 +252,7 @@ pub fn execute(inv: Invocation) -> Result<(), CliError> {
                     interrupted,
                     start_token,
                     history_token,
+                    resume_token,
                 },
             )
         }
@@ -1781,6 +1784,32 @@ fn sync_single_game(
     } = intent
     {
         return handle_history(ctx, game, *choose, Some(seen));
+    }
+    let resume = match intent {
+        SyncIntent::Sync { resume_token, .. } => resume_token.as_deref(),
+        _ => None,
+    };
+    if resume.is_some() || (ctx.engine.deferred(&game.id)? && ctx.engine.playing(&game.id)?.is_none()
+        && !ctx.engine.fixed(&game.id)? && ctx.engine.store.game(&game.id)?.journal.is_none())
+    {
+        match ctx.engine.review_resume(&game.id, resume) {
+            Ok(None) => {} // 已核對並解除暫停，接著沿用原基準走一般同步。
+            Ok(Some(plan)) => {
+                if !ctx.global.json {
+                    println!("[{}] 稍後決定，仍暫停同步。伺服器最新版為 {}", game.name, plan.latest_id.as_deref().unwrap_or("無"));
+                    print_both_sides(&plan.targets, None);
+                }
+                let reason = if resume.is_some() { "確認碼已失效，請重新比對。" } else { "" };
+                let mut outcome = SyncOutcome::with_err(Status::Held, CliError::action_required(format!(
+                    "{reason}已保留兩邊進度。確認差異後可恢復同步，沿用原基準判斷分岔。\nsavehub sync {} --resume-token {}",
+                    game.id, plan.token
+                )));
+                outcome.preview = Some(Preview { token: plan.token, targets: plan.targets });
+                return Ok(outcome);
+            }
+            Err(CoreError::HistoryChanged) => return handle_history(ctx, game, None, None),
+            Err(e) => return Err(game_error(game, e)),
+        }
     }
     let explicit_empty_token = match intent {
         SyncIntent::Sync { confirm_empty_token, .. } | SyncIntent::Upload { confirm_empty_token, .. } => {
@@ -3874,6 +3903,7 @@ mod tests {
             interrupted: None,
             start_token: None,
             history_token: None,
+            resume_token: None,
         };
         let outcome = handle_sync_status(&ctx, &game, archived(), &intent, false, true).unwrap();
         let err = outcome.err.unwrap();
