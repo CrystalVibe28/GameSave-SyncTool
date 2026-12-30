@@ -29,6 +29,7 @@ jobs:
           node-version: 24
       - run: npm ci
       - run: npm run build
+      - run: node --test src/updater.test.mjs src/installer.test.mjs
       - run: cargo test --locked --manifest-path src-tauri/Cargo.toml
       - if: ${{ !inputs.release }}
         run: npm run tauri build -- -- --locked

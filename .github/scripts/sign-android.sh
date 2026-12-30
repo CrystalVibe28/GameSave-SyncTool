@@ -22,5 +22,11 @@ if [[ "$digest" != "$expected" ]]; then
   echo 'Android 發行憑證 SHA-256 指紋不符，停止發布。' >&2
   exit 1
 fi
+# 與應用程式內更新器的套件名稱及版本檢查一致。
+version=$(cat VERSION)
+code=$(sed -nE 's/^[[:space:]]*versionCode = ([0-9]+)$/\1/p' client-android/app/build.gradle.kts)
+test -n "$code"
+"$tools/aapt" dump badging "$tmp/signed.apk" |
+  grep -F "package: name='io.savehub.android' versionCode='$code' versionName='$version'"
 echo "Android 發行憑證 SHA-256: $digest"
 mv "$tmp/signed.apk" savehub-android.apk
