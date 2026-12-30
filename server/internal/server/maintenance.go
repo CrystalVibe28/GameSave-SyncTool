@@ -83,6 +83,32 @@ func AttachStorage(ctx context.Context, db *pgxpool.Pool, blobs *blobstore.Store
 	return err
 }
 
+// FinishRestore 在還原備份後、重新開放前執行：換發世代識別碼，讓 client 停止自動覆寫並重新比對。
+// 備份中的寬限期可能早已過去，因此一併重新起算，才不會一啟動就清除還能救回的項目。
+func (s *Server) FinishRestore(ctx context.Context) (generation string, err error) {
+	err = s.tx(ctx, func(tx pgx.Tx) error {
+		if err := tx.QueryRow(ctx, `UPDATE instance SET generation = gen_random_uuid() RETURNING generation`).Scan(&generation); err != nil {
+			return err
+		}
+		for _, sql := range []string{
+			// 舊世代尚未完成的操作只供查證。即使舊 complete 遲到也不能發布。
+			`UPDATE snapshots SET status = 'failed', expires_at = GREATEST(expires_at, now()) WHERE status = 'pending'`,
+			`UPDATE games SET deleted_at = now() WHERE deleted_at IS NOT NULL`,
+			`UPDATE snapshots SET deleted_at = now() WHERE deleted_at IS NOT NULL`,
+			`UPDATE blobs SET unreferenced_since = now() WHERE unreferenced_since IS NOT NULL`,
+		} {
+			if _, err := tx.Exec(ctx, sql); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
+	if errors.Is(err, pgx.ErrNoRows) {
+		err = errors.New("資料庫尚未初始化，請確認備份已還原")
+	}
+	return generation, err
+}
+
 // RunCleanup 啟動時與之後每小時清理一次，直到 ctx 結束。
 func (s *Server) RunCleanup(ctx context.Context) {
 	t := time.NewTicker(time.Hour)

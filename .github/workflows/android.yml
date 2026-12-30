@@ -3,9 +3,9 @@ name: android
 on:
   push:
     branches: [master]
-    paths: ["client-android/**", ".github/workflows/android.yml", "!**/*.md"]
+    paths: ["client-android/**", "tests/save-safety/**", ".github/workflows/android.yml", "!**/*.md"]
   pull_request:
-    paths: ["client-android/**", ".github/workflows/android.yml", "!**/*.md"]
+    paths: ["client-android/**", "tests/save-safety/**", ".github/workflows/android.yml", "!**/*.md"]
   workflow_dispatch:
   workflow_call:
 

@@ -35,12 +35,12 @@
 1. 輪詢 `GET /games`，`archivedAt` 有值時停止該遊戲的自動與手動上傳、自動下載，並停用上表中的變更操作。
 2. 任何寫入收到 `game_archived` 時視為暫停：保留本機變更與待上傳工作，不重試，也不自動解封。
 3. 還原到本機照常：綁定路徑、下載 blob、備份、套用。
-4. 解封後重新掃描並以**新的** `operationId` 建立 snapshot，不可重送封存前未完成的建立請求：
+4. 解封後先核對世代與版號。確認同一條歷史後，才可查證封存前結果不明的請求。
    - 失敗紀錄還在時，`complete` 回 409 `snapshot_already_failed`，重送建立請求得到 `status: failed`。
    - 失敗紀錄最多保留到封存後約 48 小時（上傳期限加 24 小時），封存期間也照常清除。之後 `complete` 回 404 `snapshot_not_found`，
      重送建立請求則會被當成**新的上傳**，可能把過時的內容送出。
    - 例外是封存前已完成、但回應遺失的上傳：只要該版本還在，解封後重送原請求會得到原本的結果。
-   - Rust core 無法分辨這兩種情況，因此解封後原樣重送一次來確認，且**只採用 `completed` 的結果**；其他結果一律以 `fail` 放棄，
+   - 兩端都以原始請求確認，且**只採用 `completed` 的結果**。對仍在等待完成的版本嘗試以 `fail` 放棄，
      再重新掃描並以新的 `operationId` 上傳，不會完成過時的內容。
 5. `archivedAt` 有值且 `hasMissingBlobs` 為 true 時不可自動修復，也不得建立修復 snapshot（`createSnapshot` 會得到 `game_archived`）。顯示缺檔警告並提示使用者先解封，
    解封後再依一般修復流程按 hash 補傳 blob（不建立新 snapshot）。封存期間匯出或下載也可能發現損壞，使 `hasMissingBlobs` 變成 true。

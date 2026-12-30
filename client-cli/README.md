@@ -37,6 +37,7 @@ savehub password
 savehub device list
 savehub device revoke <DEVICE_ID>
 savehub storage                             # NAS 空間與帳號配額
+savehub options [--background-kib 512]      # 這台裝置的背景同步限速（KiB/s，0 為不限）
 savehub logout
 
 # 遊戲與同步目標
@@ -47,6 +48,8 @@ savehub game archive "Hollow Knight"        # 全裝置停止同步並變成唯�
 savehub game unarchive "Hollow Knight"
 savehub game options "Hollow Knight" --auto-sync true --backup-keep 5
 savehub game retention "Hollow Knight" --max-snapshots 20 --keep-daily-days 7
+savehub game fix "Hollow Knight"            # 固定這台裝置的本機版本，只備份不上下傳
+savehub game unfix "Hollow Knight"          # 解除固定並列出差異，不套用任一邊
 savehub target add "Hollow Knight" --key save --kind directory --path ~/.config/unity3d/Team\ Cherry/Hollow\ Knight
 savehub target list "Hollow Knight"
 savehub target bind "Hollow Knight" save --path /path/to/save
@@ -64,10 +67,15 @@ savehub catalog submit --file ./my-rule.json --confirm
 savehub catalog submissions [--status pending]
 savehub catalog submission <SUBMISSION_ID>
 
+# 遊玩保護（離線也可使用）
+savehub play status
+savehub play start "Hollow Knight" [--take-over] [--yes]
+savehub play end "Hollow Knight" [--game-closed]
+
 # 同步、歷史、備份與還原
 savehub upload ["Hollow Knight"] [--from-held] [--choose local] [--confirm-empty-token <TOKEN>] [--keep-interrupted]
 savehub pull ["Hollow Knight"] [--use-remote] [--choose remote] [--restore-interrupted]
-savehub sync ["Hollow Knight" | --all] [--choose local|remote] [--recover-remote] [--confirm-empty-token <TOKEN>] [--start-token <TOKEN>] [--interrupted keep|restore]
+savehub sync ["Hollow Knight" | --all] [--choose local|remote] [--recover-remote] [--confirm-empty-token <TOKEN>] [--start-token <TOKEN>] [--history-token <TOKEN>] [--interrupted keep|restore] [--game-closed]
 savehub history "Hollow Knight" [--status completed|conflicted|trashed] [--page 1] [--all]
 savehub backup list "Hollow Knight"
 savehub backup pin <BACKUP_ID> [--unpin]
@@ -95,6 +103,19 @@ savehub watch ["Hollow Knight"...] [--interval 5] [--debounce 10] [--poll 60] [-
 ## 安全確認與退出碼
 
 - **清空保護**：本機目標為空而遠端仍有檔案時，核心回傳綁定當下本機與遠端狀態的確認 `token`；禁止無條件布林 `--confirm-empty`，須改用 `--recover-remote` 安全取回或明確提供 `--confirm-empty-token <TOKEN>`。
+- **關閉遊戲的確認**：會替換或復原本機存檔的操作都要確認遊戲已完全關閉。非互動模式須同時加上 `--game-closed` 與 `--yes`，單獨使用 `--yes` 不會執行。`--game-closed` 只能用於一款指定的遊戲。
+- **遊玩保護（`Playing`）**：`play start` 先比對本機與伺服器，確認後開始保護；到 `play end` 為止只備份本機，不上傳、不下載，也不替換存檔。
+  - 其他裝置正在遊玩時須以 `--take-over`（或互動確認）明確接管，`--yes` 不能代替。接管只解除占用，兩台都有新進度時仍會保留雙版本。
+  - 前景 `watch`（不含 `--once`）與 `savehubd` 啟動時及之後每 5 分鐘，會為這台裝置所有尚未結束的遊玩階段備份進度並續期，不受監看範圍與自動同步開關影響。兩者都沒有執行時不會備份或續期，其他裝置約 15 分鐘後會看到已無人占用；本機保護不受影響。
+  - 離線、伺服器不支援或回應遺失時，`localOnly` 為 `true`，表示伺服器尚未確認占用。
+  - `play status` 列出本機遊玩中的遊戲與完整 ID。JSON 的 `remoteMissing` 在離線時為 `null`。遠端已找不到的遊戲只能用 `play end <完整 ID> --game-closed` 在本機結束。會先備份，救回後仍維持「稍後決定」。
+  - 救回後執行 `savehub sync <遊戲>` 先看差異。以 `savehub sync <遊戲> --resume-token <確認碼>` 恢復同步（JSON 取 `results[0].preview.token`）。確認碼限單一遊戲，兩端內容、最新版或綁定改變時須重新比對。`--yes` 不會解除暫停。恢復後沿用原同步基準判斷分岔，套用下載仍須確認已關閉遊戲。
+  - 「稍後決定」期間手動比對會先在本機保存新進度，離線也能備份。解除封存、處理換檔中斷或選擇保留中斷後的寫入，都不會自動恢復同步。若偵測到 NAS 回退，需重新比對選版，原本的恢復確認碼會失效。
+  - 離線結束後，程式會在下次同步前核對遊玩前後的救回識別碼。即使錯過刪除事件，也能辨識已救回的遊戲。舊伺服器或舊遊玩紀錄缺少識別碼時，結束後會先暫停，須重新比對。
+  - `play end` 須確認遊戲已關閉（`--game-closed`）。會先備份本機，再依開始遊玩時的基準比對並同步。JSON 的 `ended: true` 表示遊玩已結束；若同時有 `error`，代表後續同步離線或需要處理。
+- **固定本機版本**：`game fix` 後不上傳也不下載，`sync`、`watch` 與 `savehubd` 只備份本機進度。`game unfix` 解除固定並列出與伺服器最新版的差異，之後以 `upload --from-held` 或 `pull --use-remote` 選擇；選擇前若又有新的存檔寫入，會照一般同步依原基準比對。
+- **NAS 版本歷史改變（`HistoryChanged`）**：NAS 還原過備份、換發世代、最新版消失，或伺服器太舊而沒有版號時，停止自動寫入並保留本機。`sync <遊戲>` 會列出兩個方向的變動與 token，比對後以 `--choose local|remote --history-token <TOKEN>` 選版；沒有 token 的 `--choose` 不會執行，內容再變動時 token 失效。
+- **換檔中斷（`RecoveryRequired`）**：先維持現狀並暫停同步。完全關閉遊戲後執行 `savehub sync <遊戲> --game-closed --yes`（或互動確認）才會復原。中斷後的新寫入會保留，並進入下述的 `Interrupted`。
 - **中斷復原（`Interrupted`）**：替換存檔途中中斷且事後又有檔案變動時，核心會暫停該遊戲同步並回報 `backup_id`；CLI 會顯示差異並要求明確選擇 `--interrupted restore`（改回中斷前備份／伺服器最新版）或 `--interrupted keep`（確認沿用目前存檔繼續同步）。若同時沒有中斷前備份與伺服器最新版，CLI 會以 `Engine::preview_current` 列出目前本機檔案供使用者確認後再呼叫 `keep_interrupted`。
 - **遠端缺檔補傳（`MissingBlobs`）**：`app.rs` 與 `watch.rs` 皆已相容 `Status::MissingBlobs` 與 `Game.has_missing_blobs` 輪詢標記，偵測到缺檔時會提示使用者於保有完整檔案的裝置執行同步補傳，並於前景 `watch` 避免重複洗版。
 - **清單套用與首次同步**：`catalog detect`／`search`／`suggest` 只預覽。套用必須同時提供 `--confirm --apply`，只建立遊戲與 `linked = false` 的綁定，遊戲進入等待首次同步。`savehub sync <遊戲>` 會列出 `Engine::first_sync` 預覽與 token；非互動模式須另一次執行 `--start-token <TOKEN>`。預覽內容改變時拒絕開始。`--yes`、`watch` 與 `savehubd` 都不會代替使用者開始。
@@ -122,6 +143,14 @@ SQLite 的 WAL 模式會記在資料庫檔頭。正常關閉後 `-wal`／`-shm` 
 
 寫檔時絕不覆寫既有檔案，拒絕目的地或任一祖先為符號連結，也不寫進資料目錄、`client.db` 與其 WAL／SHM、鎖定檔、token 檔或已綁定的存檔位置。單檔目標只阻擋同一個檔案；備份的 `dir` 一律視為目錄。換帳號後只剩備份的遊戲仍列入報告。若無法讀取資料庫而掌握不了綁定位置，會拒絕寫入。先寫入同目錄暫存檔並以不覆寫方式完成；檔案系統若不支援安全的不覆寫操作則明確失敗。失敗不留下半成品；新檔權限為 `0600`。`--json` 時預覽與寫入結果都包在 `written` 與 `diagnostics`；指定 `--output` 但未 `--confirm` 時仍只輸出一份含 `exitCode` 的 JSON。檢查與寫入之間仍可能有競態；無法取得一致唯讀內容時會拒絕，不會改用較寬鬆的開啟方式。
 
+## 背景同步限速
+
+`savehub options --background-kib <KiB/s>` 限制這台裝置背景同步的速度，上傳與下載合計。預設為 `0`（不限），不帶選項時只檢視。設定只存在本機資料目錄，不影響其他裝置，也不需要登入或連線。
+
+- 受限：`watch` 與 `savehubd` 的自動同步。
+- 不受限：`sync`、`upload`、`pull`、還原、匯出、`watch --once` 與 `savehub daemon sync`。
+- `savehubd` 或 `watch` 執行期間會占用資料目錄，須先停止才能變更。
+
 ## JSON 輸出
 
 加上 `--json` 後，結果與錯誤都寫到 stdout，`exitCode` 與程序退出碼相同。
@@ -130,6 +159,8 @@ SQLite 的 WAL 模式會記在資料庫檔頭。正常關閉後 `-wal`／`-shm` 
 - `sync`、`upload`、`pull` 的 `results` 逐款列出狀態；頂層的 `error` 與 `exitCode` 是其中最嚴重的一項，全部成功時為 `null` 與 `0`。
 - `sync`、`upload`、`pull` 未指定遊戲時，封存的遊戲以 `archived: true` 與 `exitCode: 0` 列出；明確指定時為錯誤與退出碼 `3`。
 - `game archive`／`game unarchive` 輸出遊戲欄位，另有 `status`：接著同步的結果，沒有同步時為 `null`。解封已生效但後續同步需要處理時，同時有 `error` 與 `exitCode`，並以 `archivedAt: null` 表示已解封。
+- `status` 的每款遊戲另有 `deferred`（稍後決定）、`fixed` 與 `playing`（沒有遊玩時為 `null`）。`play start` 輸出 `playing`、`localOnly` 與比對結果 `preview`；`game unfix` 的 `preview` 是改用伺服器版本時的變動，無法比較時為 `null` 並附上 `previewError`。
+- `options` 輸出 `backgroundKib`，`0` 為不限。
 - `restore` 的 `restored: true` 表示本機已換掉。若同時有 `error`，代表還原後的同步離線、失敗或需要處理。沒有執行還原時只有 `error` 與 `exitCode`。整版還原的 JSON 另有 `uncoveredTargetKeys`；預覽沒有可套用目標時以錯誤結束，不會回報 `restored: true`。
 - `publish`、`conflict resolve` 與 `restore --publish` 的 `published`／`resolved`：`true` 表示伺服器上的操作已生效，後續同步的問題另見 `status`、`error` 與 `exitCode`；`null` 表示結果不明，例如送出後斷線，或先前一次發布結果不明、封存期間再次發布被拒；`false` 表示確定沒有執行（取消、或伺服器明確拒絕）。`publish` 會先確認 snapshot 屬於指定遊戲。本機已還原但發布結果不明時，會是 `restored: true`、`published: null`。
 - `watch` 與 `savehubd` 每行輸出一個事件，最後一行一定是 `finished`，包含 `exitCode`、`error`、`cancelled`（收到結束訊號或 `savehub daemon stop`）與 `checkedGames`。`watch --once` 被中斷而沒有做完時，若取消前已有衝突、離線或登入失效等錯誤，會保留該錯誤與退出碼；否則退出碼為 `1`。同步途中登入失效時退出碼為 `5`。
@@ -141,7 +172,7 @@ SQLite 的 WAL 模式會記在資料庫檔頭。正常關閉後 `-wal`／`-shm` 
 
 ## 常駐同步 `savehubd`
 
-`savehubd` 與 `savehub watch` 共用同一個監看迴圈，同步所有開啟自動同步且已綁定本機路徑的遊戲。它不會代替使用者選擇版本：遇到衝突、首次連結、空目標確認、中斷復原、只還原到本機的內容，或套用清單後等待首次同步時，會暫停該遊戲並提示一次。封存的遊戲不上傳也不下載；`savehub daemon sync <遊戲>` 同樣停寫。
+`savehubd` 與 `savehub watch` 共用同一個監看迴圈，同步所有開啟自動同步且已綁定本機路徑的遊戲。它不會代替使用者選擇版本：遇到衝突、首次連結、空目標確認、中斷復原、NAS 版本歷史改變、遊玩保護、只還原到本機的內容，或套用清單後等待首次同步時，會暫停該遊戲並提示一次。封存的遊戲不上傳也不下載；`savehub daemon sync <遊戲>` 同樣停寫。
 
 ### 安裝與啟動
 
@@ -176,14 +207,22 @@ savehub daemon stop                      # 等目前的同步結束後停止
   systemctl --user start savehubd
   ```
 
+- 開始與結束遊玩同樣須先停止 `savehubd`。開始後重新啟動它，才會定期備份並續期：
+
+  ```bash
+  systemctl --user stop savehubd
+  savehub play start "Hollow Knight"     # 遊玩結束後改為 play end
+  systemctl --user start savehubd
+  ```
+
 - 停止時會等進行中的同步與 token 換發結束，最多 240 秒。逾時後 `systemctl stop` 會強制結束，下次啟動從中斷處復原；`savehub daemon stop` 則只回報尚未停止，不會強制結束。
 - 登入失效時 `savehubd` 以結束碼 5 結束，由 systemd 逐步拉長間隔重試。重新登入後以 `systemctl --user restart savehubd` 立即恢復。
 
 ### 變更偵測
 
-- 以 inotify 監看已綁定的目錄，收到事件後重新比對檔案大小與修改時間，靜止 `--debounce` 秒後才同步。
-- inotify 事件只用來喚醒掃描。即使沒有事件，仍每 30 秒掃描一次，涵蓋網路磁碟、mmap 寫入與以符號連結綁定的檔案。
-- 無法監看任一目錄時（例如超過 `fs.inotify.max_user_watches`，或磁碟尚未掛載），改為每 `--interval` 秒掃描，`savehub daemon status` 會顯示「定期掃描」。
+- 以 inotify 監看已綁定的目錄，收到事件後重新比對檔案大小、修改時間、裝置、inode 與狀態變更時間（ctime）。可偵測大小及修改時間相同但 inode 或 ctime 改變的存檔。靜止 `--debounce` 秒後才同步。
+- inotify 事件只用來喚醒掃描。事件與掃描都採用同步目標的包含、排除及保留目錄規則，排除的日誌不會延後真正存檔的同步。目錄改名、刪除、監看失效或佇列溢位時會重新核對。即使沒有事件，仍每 30 秒掃描一次，涵蓋網路磁碟、mmap 寫入與以符號連結綁定的檔案。
+- 無法監看任一目錄時（例如超過 `fs.inotify.max_user_watches`，或磁碟尚未掛載），改用定期掃描，最長等候 `--interval` 秒。若遠端輪詢、靜止等待、失敗重試或完整掃描先到期，就會提早喚醒。`savehub daemon status` 會顯示「定期掃描」。
 - 伺服器端變更以 `--poll` 秒輪詢（ADR-016）。前景 `watch`（不含 `--once`）與 `savehubd` 會另開一條 WebSocket；`Reload` 只提早輪詢，連線正常且上次輪詢成功時才把間隔放寬到 5 分鐘，`--poll` 設得更長時維持原值。斷線或輪詢失敗時恢復原本週期。輪詢仍是必要的 fallback。`--once` 不建立這條連線。
 
 ### 安全性

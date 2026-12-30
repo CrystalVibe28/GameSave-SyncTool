@@ -8,14 +8,14 @@ use std::time::{Duration, Instant};
 
 use notify::event::{EventKind, ModifyKind};
 use notify::{RecommendedWatcher, RecursiveMode, Watcher};
-use savehub_core::api::Game;
+use savehub_core::api::{Game, SyncTarget};
 use savehub_core::engine::{Engine, Status};
 use savehub_core::events::{
     ConnectionState, DEFAULT_CONNECTED_POLL_INTERVAL, DEFAULT_MAX_PENDING_EVENTS, EventConfig, EventNotice,
     EventReceiver, EventSubscriber, ReloadPlan,
 };
 use savehub_core::manifest::fold;
-use savehub_core::scanner::Kind;
+use savehub_core::scanner::{Kind, Rules};
 use savehub_core::{APP_DIR, Error};
 
 /// 遊戲常連續寫入多個檔案，靜止這麼久才視為存檔完成。
@@ -62,6 +62,8 @@ pub struct ManualSync {
 #[derive(Default)]
 pub struct Remote {
     pub games: Vec<Game>,
+    /// 只供遊玩中的本機操作。不得加入輪詢標記、同步排程或續租清單。
+    pub missing: Vec<Game>,
     pub error: Option<String>,
     pub watcher_error: Option<String>,
     /// 各遊戲的歷史版本或同步目標收到變更提示的次數，畫面據此重讀正在顯示的內容。
@@ -206,13 +208,13 @@ pub fn classify(result: &savehub_core::Result<Status>) -> Outcome {
             writing: true,
             quota_paused: false,
         },
-        Ok(Status::Error { .. }) | Err(_) => Outcome {
-            failed: true,
+        Ok(Status::AwaitingStart) | Err(Error::Cancelled) => Outcome {
+            failed: false,
             writing: false,
             quota_paused: false,
         },
-        Ok(Status::AwaitingStart) => Outcome {
-            failed: false,
+        Ok(Status::Error { .. }) | Err(_) => Outcome {
+            failed: true,
             writing: false,
             quota_paused: false,
         },
@@ -252,6 +254,43 @@ fn due_game(dirty: Option<&Dirty>, last: Option<&Last>, online: bool, current: &
         return online && now >= l.next_retry;
     }
     online && (l.marker != *current || now.saturating_duration_since(l.at) >= FULL_SCAN)
+}
+
+fn run_due(
+    engine: &Engine,
+    game: &Game,
+    dirty: &mut HashMap<String, Dirty>,
+    last: &mut HashMap<String, Last>,
+    online: bool,
+    now: Instant,
+) -> Option<savehub_core::Result<Status>> {
+    let id = &game.id;
+    if due_game(dirty.get(id), last.get(id), online, &marker(game), now) {
+        // 先清除，同步期間的新變動才會再觸發一次
+        dirty.remove(id);
+        return Some(engine.sync_background(id));
+    }
+    // NAS 離線時，備份磁碟仍可能重新接上。只補做本機備份，且不更新遠端比對時間或標記。
+    if !online
+        && !dirty.contains_key(id)
+        && let Some(l) = last.get_mut(id)
+        && !l.quota_paused
+        && !l.writing
+        && l.failures > 0
+        && now >= l.next_retry
+        && engine.progress_backup_failed(id).unwrap_or(false)
+    {
+        let result = engine.retry_progress_backup(id);
+        let writing = matches!(result, Err(Error::LocalChanged));
+        match result {
+            Ok(true) => l.failures = 0,
+            Ok(false) => {} // 取得鎖時保護狀態已改變，不改成執行同步
+            Err(_) if writing => {} // 沿用短等待，但不標成 dirty，以免啟動一般同步
+            Err(_) => l.failures += 1,
+        }
+        l.next_retry = now.max(Instant::now()) + retry_delay(l.failures, writing);
+    }
+    None
 }
 
 fn record_outcome(
@@ -330,21 +369,37 @@ fn apply_manual_syncs(
     }
 }
 
+/// 遊玩續期與暫停同步時的本機備份可能直接回傳錯誤，沒有新的同步狀態。
+pub(crate) fn notify_reminders(
+    engine: &Engine,
+    id: &str,
+    status: Option<&Status>,
+    mut notify: impl FnMut(&'static str),
+) {
+    if engine.take_backup_reminder(id).unwrap_or(false) {
+        notify("backup");
+    }
+    if let Some(status) = status
+        && let Ok(Some(reason)) = engine.reminder(id, status)
+    {
+        notify(reason);
+    }
+}
+
 pub fn run(
     engine: Arc<Engine>,
     remote: Arc<Mutex<Remote>>,
     changed: impl Fn(),
-    conflicted: impl Fn(&Game),
+    notify_attention: impl Fn(&Game, &str),
     sender: Sender<Message>,
     messages: Receiver<Message>,
 ) {
     let mut watcher = create_watcher(&sender).ok();
     let mut watched_roots: BTreeMap<PathBuf, RecursiveMode> = BTreeMap::new();
     let mut watched: Vec<(String, PathBuf, Kind)> = engine.watch_paths().unwrap_or_default();
+    let mut filters = watch_filters(&engine);
     let mut dirty: HashMap<String, Dirty> = HashMap::new();
     let mut last: HashMap<String, Last> = HashMap::new();
-    // 同一個衝突只通知一次，未解決前每次完整掃描都會再遇到它
-    let mut notified: HashSet<String> = HashSet::new();
     let mut next_poll = Instant::now();
     // 監看的重掛與重建不隨輪詢放寬，外接碟接回後仍能在一分鐘內恢復
     let mut next_watch = Instant::now();
@@ -359,7 +414,7 @@ pub fn run(
         loop {
             match message {
                 Ok(Message::Changed(path)) => {
-                    if let Some(game_id) = owner(&watched, &path) {
+                    if let Some(game_id) = filtered_owner(&watched, &filters, &path) {
                         let now = Instant::now();
                         dirty
                             .entry(game_id.to_string())
@@ -454,6 +509,7 @@ pub fn run(
                 watcher_error = Some("檔案監看回報異常，將於下一次監看重整時重建並補掃描".into());
             }
             watched = wanted;
+            filters = watch_filters(&engine);
 
             let mut manual_markers = None;
             if do_poll {
@@ -516,17 +572,10 @@ pub fn run(
             if !engine.store.game(&game.id).is_ok_and(|g| g.auto_sync) {
                 continue;
             }
-            if !due_game(dirty.get(&game.id), last.get(&game.id), online, &marker(&game), Instant::now()) {
+            let Some(result) = run_due(&engine, &game, &mut dirty, &mut last, online, Instant::now()) else {
                 continue;
-            }
-            // 先清除，同步期間的新變動才會再觸發一次
-            dirty.remove(&game.id);
-            let result = engine.sync(&game.id);
-            if let Ok(Status::Conflict { conflict_id }) = &result
-                && notified.insert(conflict_id.clone())
-            {
-                conflicted(&game);
-            }
+            };
+            notify_reminders(&engine, &game.id, result.as_ref().ok(), |reason| notify_attention(&game, reason));
             let outcome = classify(&result);
             let at = Instant::now();
             if !outcome.failed && !outcome.quota_paused {
@@ -625,7 +674,50 @@ fn create_watcher(sender: &Sender<Message>) -> notify::Result<RecommendedWatcher
 }
 
 fn poll(engine: &Engine, remote: &Mutex<Remote>) {
-    let result = engine.api.games();
+    let result = engine.poll_games();
+    update_games(engine, remote, result);
+}
+
+fn cached_games(engine: &Engine, key: &str) -> Vec<Game> {
+    engine.store.setting(key).ok().flatten()
+        .and_then(|text| serde_json::from_str(&text).ok()).unwrap_or_default()
+}
+
+impl Remote {
+    pub fn is_missing(&self, id: &str) -> bool {
+        self.missing.iter().any(|game| game.id == id)
+    }
+
+    pub fn initial(engine: &Engine) -> Self {
+        let mut missing = cached_games(engine, "missing-games");
+        missing.retain(|g| engine.playing(&g.id).is_ok_and(|s| s.is_some()));
+        Self { missing, ..Self::default() }
+    }
+}
+
+/// 啟動後第一次輪詢就可能少了遊戲。即使舊清單損壞，也從本機綁定找回未結束的遊玩。
+fn missing_plays(engine: &Engine, remote: &Remote, games: &[Game]) -> Vec<Game> {
+    let known = cached_games(engine, "games");
+    let old = cached_games(engine, "missing-games");
+    let mut seen: HashSet<_> = games.iter().map(|g| g.id.clone()).collect();
+    let mut missing = Vec::new();
+    for g in remote.games.iter().chain(&remote.missing).chain(&known).chain(&old) {
+        if seen.insert(g.id.clone()) && engine.playing(&g.id).is_ok_and(|s| s.is_some()) {
+            missing.push(g.clone());
+        }
+    }
+    for (id, _) in engine.store.all_paths().unwrap_or_default() {
+        if seen.insert(id.clone()) && engine.playing(&id).is_ok_and(|s| s.is_some()) {
+            missing.push(Game {
+                name: format!("遊玩中的遊戲（{id}）"), id, config_version: 0, latest: None,
+                open_conflict_count: 0, has_missing_blobs: false, deleted_at: None, archived_at: None,
+            });
+        }
+    }
+    missing
+}
+
+fn update_games(engine: &Engine, remote: &Mutex<Remote>, result: savehub_core::Result<Vec<Game>>) {
     // 關閉自動同步的遊戲不會自行同步，被解封後由這裡清除過期的封存狀態
     for game in result.iter().flatten().filter(|g| !g.is_archived()) {
         engine.clear_archived_status(&game.id);
@@ -633,6 +725,10 @@ fn poll(engine: &Engine, remote: &Mutex<Remote>) {
     let mut remote = remote.lock().unwrap_or_else(|e| e.into_inner());
     match result {
         Ok(games) => {
+            remote.missing = missing_plays(engine, &remote, &games);
+            if let Ok(text) = serde_json::to_string(&remote.missing) {
+                let _ = engine.store.set_setting("missing-games", &text);
+            }
             // 離線啟動時仍能列出遊戲
             if let Ok(text) = serde_json::to_string(&games) {
                 let _ = engine.store.set_setting("games", &text);
@@ -642,13 +738,17 @@ fn poll(engine: &Engine, remote: &Mutex<Remote>) {
         }
         Err(Error::LoggedOut) => {
             remote.games = Vec::new();
+            remote.missing.clear();
             remote.error = None;
         }
         Err(e) => {
-            if remote.games.is_empty()
-                && let Ok(Some(text)) = engine.store.setting("games")
-            {
-                remote.games = serde_json::from_str(&text).unwrap_or_default();
+            if remote.games.is_empty() {
+                let mut games = cached_games(engine, "games");
+                // 若上次在兩份清單寫入之間中斷，已知遺失的遊戲優先維持本機保護。
+                let missing = cached_games(engine, "missing-games");
+                games.retain(|g| !missing.iter().any(|old| old.id == g.id));
+                remote.missing = missing_plays(engine, &remote, &games);
+                remote.games = games;
             }
             remote.error = Some(e.to_string());
         }
@@ -735,26 +835,263 @@ fn watch(
     report
 }
 
+struct WatchRules {
+    include: Rules,
+    exclude: Rules,
+}
+
+impl WatchRules {
+    fn new(include: &[String], exclude: &[String]) -> savehub_core::Result<Self> {
+        Ok(Self {
+            include: Rules::new(include, &[])?,
+            exclude: Rules::new(&[], exclude)?,
+        })
+    }
+
+    fn ignores(&self, rel: &str, path: &Path) -> bool {
+        // 掃描器也會略過整個排除目錄。即使已經刪除，符合排除規則的路徑仍可忽略。
+        // 只是不符合納入規則時，未知路徑可能是含有存檔的目錄，仍須補掃。
+        !self.exclude.allows(rel) || (!self.include.allows(rel) && path.is_file())
+    }
+}
+
+fn watch_filters(engine: &Engine) -> HashMap<String, WatchRules> {
+    engine.store.all_paths().unwrap_or_default().into_iter().filter_map(|(_, row)| {
+        let target: SyncTarget = serde_json::from_str(&row.target).ok()?;
+        let rules = WatchRules::new(&target.include_patterns, &target.exclude_patterns).ok()?;
+        Some((fold_key(&row.path), rules))
+    }).collect()
+}
+
+#[cfg(test)]
 fn owner<'a>(watched: &'a [(String, PathBuf, Kind)], path: &Path) -> Option<&'a str> {
+    filtered_owner(watched, &HashMap::new(), path)
+}
+
+fn filtered_owner<'a>(
+    watched: &'a [(String, PathBuf, Kind)],
+    filters: &HashMap<String, WatchRules>,
+    path: &Path,
+) -> Option<&'a str> {
     let key = fold_key(path);
     if key.split('/').any(|part| part == APP_DIR) {
         return None;
     }
-    watched
-        .iter()
-        .find(|(_, root, kind)| {
-            let root_key = fold_key(root.as_path());
-            match kind {
-                Kind::Directory => key.starts_with(&format!("{root_key}/")),
-                Kind::File => key == root_key,
+    watched.iter().find_map(|(game_id, root, kind)| {
+        let root_key = fold_key(root);
+        match kind {
+            Kind::File => (key == root_key).then_some(game_id.as_str()),
+            Kind::Directory => {
+                let rel = key.strip_prefix(&root_key)?.strip_prefix('/')?;
+                if filters.get(&root_key).is_some_and(|rules| rules.ignores(rel, path)) {
+                    return None;
+                }
+                Some(game_id.as_str())
             }
-        })
-        .map(|hit| hit.0.as_str())
+        }
+    })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn offline_backup_fixture() -> (Engine, PathBuf, PathBuf) {
+        use savehub_core::{api::{Api, TokenStore}, store::Store};
+
+        struct Offline;
+        impl TokenStore for Offline {
+            fn load(&self) -> Option<String> { None }
+            fn save(&self, _: Option<&str>) -> Result<(), String> { Ok(()) }
+        }
+
+        let dir = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+        std::fs::create_dir(&dir).unwrap();
+        let store = Store::open(&dir.join("state.db")).unwrap();
+        let target = r#"{"id":"t","key":"save","kind":"directory","includePatterns":[],"excludePatterns":[]}"#;
+        let save = dir.join("unavailable");
+        store.set_path("g", "t", save.to_str().unwrap(), target).unwrap();
+        let engine = Engine::new(store, Api::new("http://127.0.0.1:1".into(), Box::new(Offline)), Box::new(|| {}));
+        engine.set_deferred("g", true).unwrap();
+        (engine.with_wait(|_| {}), dir, save)
+    }
+
+    #[test]
+    fn deleted_game_remains_local_while_playing_even_after_offline_restart() {
+        let (engine, dir, _) = offline_backup_fixture();
+        engine.store.set_setting("play:g", r#"{"sessionId":"session","startedAt":"2026-01-01T00:00:00Z"}"#).unwrap();
+        let remote = Mutex::new(Remote::default());
+        let mut original = game("g", false, false);
+        original.name = "已刪除遊戲".into();
+        update_games(&engine, &remote, Ok(vec![original.clone(), game("other", false, false)]));
+        // 重啟後的首次線上清單也可能已經沒有這款遊戲。
+        let remote = Mutex::new(Remote::default());
+        update_games(&engine, &remote, Ok(Vec::new()));
+        let cached = engine.store.setting("missing-games").unwrap().unwrap_or_default();
+        assert!(remote.lock().unwrap().games.is_empty(), "已刪除的項目不可再排入自動同步");
+        let restarted = Mutex::new(Remote::initial(&engine));
+        assert!(restarted.lock().unwrap().is_missing("g"));
+        update_games(&engine, &restarted, Err(Error::Invalid("offline".into())));
+        assert!(restarted.lock().unwrap().games.is_empty());
+        assert_eq!(restarted.lock().unwrap().missing[0].name, "已刪除遊戲");
+        update_games(&engine, &restarted, Ok(vec![original]));
+        assert!(restarted.lock().unwrap().missing.is_empty());
+        let restored = engine.store.setting("missing-games").unwrap();
+        engine.store.set_setting("play:g", "null").unwrap();
+        update_games(&engine, &restarted, Ok(Vec::new()));
+        let ended = engine.store.setting("missing-games").unwrap();
+        drop(engine);
+        std::fs::remove_dir_all(dir).unwrap();
+        assert!(cached.contains("已刪除遊戲") && !cached.contains("other"), "遊玩中遊戲與名稱已遺失");
+        assert_eq!(restored.as_deref(), Some("[]"));
+        assert_eq!(ended.as_deref(), Some("[]"));
+    }
+
+    #[test]
+    fn offline_retries_only_the_failed_local_backup_when_due() {
+        let (engine, dir, save) = offline_backup_fixture();
+        let game = game("g", false, false);
+        let start = Instant::now();
+        let mut dirty = HashMap::new();
+        let mut last = HashMap::new();
+        let failed = engine.sync_background("g");
+        assert!(failed.is_err() && engine.progress_backup_failed("g").unwrap());
+        record_outcome(&mut last, &mut dirty, "g", marker(&game), &classify(&failed), start);
+        let retry = start + RETRY[0];
+        let check = |dirty: &mut _, last: &mut _, now| {
+            assert!(run_due(&engine, &game, dirty, last, false, now).is_none(), "不可執行一般同步");
+        };
+        check(&mut dirty, &mut last, retry - Duration::from_secs(1));
+        assert_eq!(last["g"].failures, 1);
+        check(&mut dirty, &mut last, retry);
+        assert_eq!(last["g"].failures, 2, "備份位置仍無法使用時應再次退避");
+        assert!(last["g"].next_retry >= retry + RETRY[1]);
+        let retry = last["g"].next_retry;
+        std::fs::create_dir(&save).unwrap();
+        std::fs::write(save.join("slot"), "new").unwrap();
+        last.get_mut("g").unwrap().quota_paused = true;
+        check(&mut dirty, &mut last, retry);
+        last.get_mut("g").unwrap().quota_paused = false;
+        dirty.insert("g".into(), Dirty { first: retry, last: retry });
+        check(&mut dirty, &mut last, retry);
+        assert!(dirty.contains_key("g") && engine.store.backups("g").unwrap().is_empty());
+        dirty.clear();
+        engine.set_deferred("g", false).unwrap();
+        check(&mut dirty, &mut last, retry);
+        assert!(engine.store.backups("g").unwrap().is_empty(), "使用者已解除暫停");
+        engine.set_fixed("g", true).unwrap();
+        let retry = last["g"].next_retry;
+        check(&mut dirty, &mut last, retry);
+        assert_eq!(engine.store.backups("g").unwrap().len(), 1);
+        assert!(!engine.progress_backup_failed("g").unwrap());
+        assert_eq!(last["g"].failures, 0);
+        assert_eq!(last["g"].at, start, "本機備份不能視為與 NAS 比對成功");
+        engine.set_fixed("g", false).unwrap();
+        let offline = classify(&Ok(Status::Offline { pending: true }));
+        record_outcome(&mut last, &mut dirty, "g", marker(&game), &offline, retry);
+        let deadline = last["g"].next_retry;
+        check(&mut dirty, &mut last, deadline);
+        assert_eq!(last["g"].failures, 1);
+        assert_eq!(last["g"].next_retry, deadline, "離線時不重試一般傳輸");
+        drop(engine);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn writing_during_offline_retry_keeps_the_warning_and_short_delay() {
+        let (engine, dir, save) = offline_backup_fixture();
+        let game = game("g", false, false);
+        let mut dirty = HashMap::new();
+        let mut last = HashMap::new();
+        let failed = engine.sync_background("g");
+        record_outcome(&mut last, &mut dirty, "g", marker(&game), &classify(&failed), Instant::now());
+        std::fs::create_dir(&save).unwrap();
+        let slot = save.join("slot");
+        std::fs::write(&slot, "v1").unwrap();
+        let engine = engine.with_wait(move |_| std::fs::write(&slot, "v2").unwrap());
+        let due = last["g"].next_retry;
+        assert!(run_due(&engine, &game, &mut dirty, &mut last, false, due).is_none());
+        assert!(engine.progress_backup_failed("g").unwrap());
+        assert!(engine.store.backups("g").unwrap().is_empty());
+        drop(engine);
+        std::fs::remove_dir_all(dir).unwrap();
+        assert!(dirty.is_empty(), "備份重試不應排入一般同步");
+        assert_eq!(last["g"].failures, 1, "寫入中不升級退避");
+        assert_eq!(last["g"].next_retry, due + DEBOUNCE);
+    }
+
+    #[test]
+    fn backup_failures_notify_once_without_hiding_other_reminders() {
+        let (engine, dir, save) = offline_backup_fixture();
+        let mut sent = Vec::new();
+        for _ in 0..2 {
+            let result = engine.sync_background("g");
+            assert!(result.is_err());
+            notify_reminders(&engine, "g", result.as_ref().ok(), |r| sent.push(r));
+        }
+        std::fs::create_dir(&save).unwrap();
+        let recovered = engine.sync_background("g").unwrap();
+        notify_reminders(&engine, "g", Some(&recovered), |r| sent.push(r));
+        std::fs::remove_dir(&save).unwrap();
+        engine.store.set_setting("play:g", r#"{"sessionId":"session","startedAt":"2026-01-01T00:00:00Z"}"#).unwrap();
+        assert!(engine.renew_play("g").is_err());
+        notify_reminders(&engine, "g", None, |r| sent.push(r));
+        notify_reminders(&engine, "g", Some(&Status::RecoveryRequired), |r| sent.push(r));
+        drop(engine);
+        std::fs::remove_dir_all(dir).unwrap();
+        assert_eq!(sent, ["backup", "backup", "recovery"]);
+    }
+
+    #[test]
+    fn deletions_under_excluded_directories_do_not_delay_a_real_save() {
+        let root = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+        let log = root.join("logs/session/temp.sav");
+        std::fs::create_dir_all(log.parent().unwrap()).unwrap();
+        std::fs::write(&log, "tmp").unwrap();
+        std::fs::remove_file(&log).unwrap();
+        let watched = [("game".to_string(), root.clone(), Kind::Directory)];
+        let rules = WatchRules::new(&["**/*.sav".to_string()], &["logs".to_string()]).unwrap();
+        let filters = HashMap::from([(fold_key(&root), rules)]);
+        let first = Instant::now();
+        let mut dirty = Dirty { first, last: first };
+        for second in 1..=DEBOUNCE.as_secs() {
+            if filtered_owner(&watched, &filters, &log).is_some() {
+                dirty.last = first + Duration::from_secs(second);
+            }
+        }
+        std::fs::remove_dir_all(root).unwrap();
+        let current = marker(&game("game", false, false));
+        assert!(due_game(Some(&dirty), None, true, &current, first + DEBOUNCE));
+    }
+
+    #[test]
+    fn deleted_excluded_files_do_not_delay_saves_but_unidentified_removals_still_rescan() {
+        let rules = WatchRules::new(&["**/*.sav".into()], &["**/*.log".into()]).unwrap();
+        let missing = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+        assert!(rules.ignores("session/current.log", &missing));
+        assert!(!rules.ignores("session/unknown", &missing));
+        assert!(!rules.ignores("session/slot.sav", &missing));
+    }
+
+    #[test]
+    fn excluded_writes_do_not_restart_debounce_but_unknown_paths_still_rescan() {
+        let root = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+        std::fs::create_dir_all(root.join("logs")).unwrap();
+        let watched = [("game".to_string(), root.clone(), Kind::Directory)];
+        let rules = WatchRules::new(&["**/*.sav".to_string()], &["logs".to_string()]).unwrap();
+        let filters = HashMap::from([(fold_key(&root), rules)]);
+        let hit = |rel: &str| filtered_owner(&watched, &filters, &root.join(rel));
+        for rel in ["slot.sav", "writing.log", "logs/file.sav"] {
+            std::fs::write(root.join(rel), "v2").unwrap();
+        }
+        assert_eq!(hit("slot.sav"), Some("game"));
+        assert_eq!(hit("writing.log"), None);
+        assert_eq!(hit("logs/file.sav"), None);
+        assert_eq!(hit("logs"), None);
+        assert_eq!(hit("removed"), Some("game"));
+        assert_eq!(hit("profiles/removed"), Some("game"));
+        std::fs::remove_dir_all(root).unwrap();
+    }
 
     #[test]
     fn events_map_to_games_and_ignore_own_files() {
@@ -1006,6 +1343,12 @@ mod tests {
             next_retry: now,
         };
         assert!(!due_game(None, Some(&last), true, &current, now));
+    }
+
+    #[test]
+    fn cancellation_does_not_schedule_a_failure_retry() {
+        let outcome = classify(&Err(Error::Cancelled));
+        assert!(!outcome.failed && !outcome.writing && !outcome.quota_paused);
     }
 
     #[test]

@@ -71,6 +71,48 @@ class BackupRestoreProtectionTest {
   }
 
   @Test
+  fun backgroundStagingNeverCreatesFilesOrAdvancesTheBase() {
+    val backups = Backups(library, documents, game.id)
+    val plan = overwritePlan().copy(
+      source = Source.LATEST,
+      changes = listOf(Change(Location("saves", "root/saves", "fresh.sav"), null, blob("new"), null)),
+      advanceBase = true
+    )
+    library.dao.saveUpload(UploadState(game.id, base = "snap-1"))
+    // 使用已下載的副本，不需連線。即使只新增一檔，也必須等使用者確認。
+    stage(backups, "new")
+    Restore(library, Api(SessionStore(app)), documents).prefetch(plan)
+    assertEquals(null, FakeDocumentsProvider.tree.node("root/saves/fresh.sav"))
+    assertEquals("snap-1", library.dao.upload(game.id)?.base)
+    assertTrue(library.dao.backups(game.id).isEmpty())
+    assertTrue(blob("new").matches(File(backups.stage, hashOf("new"))))
+    assertEquals(null, library.dao.pending())
+  }
+
+  @Test
+  fun rollbackSkipsUnstartedChangeEvenIfGameWroteThePlannedContent() {
+    val tree = FakeDocumentsProvider.tree
+    val backups = Backups(library, documents, game.id)
+    val first = overwritePlan()
+    val second = Change(Location("saves", "root/saves", "fresh.sav"), null, blob("new"), null)
+    val plan = first.copy(changes = first.changes + second)
+    stage(backups, "new")
+    try {
+      backups.apply(plan, latest = "snap-2") {
+        tree.add("root/saves", "fresh.sav", false, bytes = "new".toByteArray())
+      }
+      fail("備份後新增的存檔應中止整批套用")
+    } catch (e: IllegalStateException) {
+      assertTrue(e.message.orEmpty().contains("已變更"))
+    }
+    // 已換檔的第一個位置要復原，第二個檔案即使剛好和下載內容相同也不能刪除。
+    assertEquals("old", tree.read("root/saves/slot1.sav").toString(Charsets.UTF_8))
+    assertEquals("new", tree.read("root/saves/fresh.sav").toString(Charsets.UTF_8))
+    assertEquals(null, library.dao.pending())
+    assertEquals(null, library.dao.upload(game.id)?.base)
+  }
+
+  @Test
   fun pendingRestoreBlocksNewPreviewUntilRecovered() {
     val backups = Backups(library, documents, game.id)
     val plan = overwritePlan()

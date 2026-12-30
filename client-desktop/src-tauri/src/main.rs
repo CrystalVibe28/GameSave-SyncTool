@@ -1,8 +1,10 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod auto_sync;
+mod backups;
 mod catalog_ui;
 mod diagnostics;
+mod play_export;
 mod secrets;
 mod updater;
 
@@ -102,17 +104,29 @@ async fn configure(
 struct GameView {
     #[serde(flatten)]
     game: Game,
+    remote_missing: bool,
     status: Option<Status>,
+    transfer_id: Option<String>,
     auto_sync: bool,
     backup_keep: u32,
     /// 目前是只還原到本機的內容；封存或離線時狀態不會顯示 `held`，因此另外提供。
     held: bool,
+    fixed: bool,
+    deferred: bool,
+    progress_backup_failed: bool,
+    last_played: Option<String>,
+    last_compared: Option<String>,
+    first_offline: Option<String>,
+    bound_targets: u32,
+    backup_count: u32,
+    base_id: Option<String>,
     revision: u64,
 }
 
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 struct AppView {
+    background_kib: u32,
     logged_in: bool,
     server: String,
     username: String,
@@ -129,14 +143,30 @@ fn state(app: State<'_, App>) -> Reply<AppView> {
     let setting = |key: &str| store.setting(key).ok().flatten().unwrap_or_default();
     let remote = app.remote.lock().unwrap_or_else(|e| e.into_inner());
     let mut games = Vec::new();
-    for game in &remote.games {
+    for game in remote.games.iter().chain(&remote.missing) {
+        let remote_missing = remote.is_missing(&game.id);
+        if remote_missing && app.engine.playing(&game.id).map_err(|e| e.to_string())?.is_none() {
+            continue;
+        }
         let row = store.game(&game.id).map_err(|e| e.to_string())?;
+        let (bound_targets, backup_count) = store.library_counts(&game.id).map_err(|e| e.to_string())?;
         games.push(GameView {
-            status: app.engine.status(&game.id),
+            remote_missing,
+            last_played: store.setting(&format!("last-played:{}", game.id)).map_err(|e| e.to_string())?,
+            last_compared: store.setting(&format!("last-compared:{}", game.id)).map_err(|e| e.to_string())?,
+            first_offline: store.setting(&format!("first-offline:{}", game.id)).map_err(|e| e.to_string())?,
+            base_id: row.base_id,
+            bound_targets,
+            backup_count,
+            transfer_id: app.engine.transfer_id(&game.id),
+            status: if remote_missing { Some(Status::Playing { local_only: true }) } else { app.engine.status(&game.id) },
             game: game.clone(),
             auto_sync: row.auto_sync,
             backup_keep: row.backup_keep,
             held: row.held.is_some(),
+            fixed: app.engine.fixed(&game.id).map_err(|e| e.to_string())?,
+            deferred: app.engine.deferred(&game.id).map_err(|e| e.to_string())?,
+            progress_backup_failed: app.engine.progress_backup_failed(&game.id).map_err(|e| e.to_string())?,
             revision: remote.revisions.get(&game.id).copied().unwrap_or_default(),
         });
     }
@@ -145,6 +175,7 @@ fn state(app: State<'_, App>) -> Reply<AppView> {
         device_name = std::env::var("COMPUTERNAME").unwrap_or_else(|_| "我的電腦".into());
     }
     Ok(AppView {
+        background_kib: setting("background_kib").parse().unwrap_or(0),
         logged_in: app.engine.api.logged_in(),
         server: setting("server"),
         username: setting("username"),
@@ -206,7 +237,12 @@ async fn update_game(app: State<'_, App>, game_id: String, name: String) -> Repl
 #[tauri::command]
 async fn delete_game(app: State<'_, App>, game_id: String) -> Reply<()> {
     let id = game_id.clone();
-    blocking(&app, move |e| e.api.delete_game(&id)).await?;
+    blocking(&app, move |e| {
+        if e.playing(&id)?.is_some() {
+            return Err(Error::Invalid("請先結束遊玩，再刪除遊戲".into()));
+        }
+        e.api.delete_game(&id)
+    }).await?;
     app.remote
         .lock()
         .unwrap_or_else(|e| e.into_inner())
@@ -223,7 +259,12 @@ async fn deleted_games(app: State<'_, App>) -> Reply<Vec<Game>> {
 
 #[tauri::command]
 async fn restore_game(app: State<'_, App>, game_id: String) -> Reply<()> {
-    configure(&app, game_id, |e, id| e.api.restore_game(id)).await
+    configure(&app, game_id, |e, id| {
+        if e.playing(id)?.is_some() {
+            return Err(savehub_core::Error::Invalid("請先結束本機遊玩".into()));
+        }
+        e.api.restore_game(id)
+    }).await
 }
 
 #[tauri::command]
@@ -246,6 +287,11 @@ async fn revoke_device(app: State<'_, App>, device_id: String) -> Reply<()> {
 async fn storage(app: State<'_, App>) -> Reply<Value> {
     let engine = app.engine.clone();
     read(move || engine.api.storage()).await
+}
+
+#[tauri::command]
+fn set_background_limit(app: State<'_, App>, kib: u32) -> Reply<()> {
+    app.engine.store.set_setting("background_kib", &kib.to_string()).map_err(|e| e.to_string())
 }
 
 #[tauri::command]
@@ -365,6 +411,85 @@ async fn delete_target(app: State<'_, App>, game_id: String, target_id: String) 
 }
 
 #[tauri::command]
+async fn preview_history(app: State<'_, App>, game_id: String) -> Reply<savehub_core::engine::HistoryPreview> {
+    blocking(&app, move |e| e.preview_history(&game_id)).await
+}
+
+#[tauri::command]
+async fn choose_history(app: State<'_, App>, game_id: String, token: String, use_remote: bool) -> Reply<Status> {
+    sync_blocking(&app, game_id.clone(), move |e| e.choose_history(&game_id, &token, use_remote)).await
+}
+
+#[tauri::command]
+async fn set_deferred(app: State<'_, App>, game_id: String, deferred: bool) -> Reply<()> {
+    if !deferred {
+        return Err("請先重新比對兩端，再確認恢復同步".into());
+    }
+    blocking(&app, move |e| e.set_deferred(&game_id, true)).await
+}
+
+#[tauri::command]
+async fn review_resume(
+    app: State<'_, App>,
+    game_id: String,
+    token: Option<String>,
+) -> Reply<Option<savehub_core::engine::HistoryPreview>> {
+    blocking(&app, move |e| e.review_resume(&game_id, token.as_deref())).await
+}
+
+#[tauri::command]
+async fn set_fixed(app: State<'_, App>, game_id: String, fixed: bool) -> Reply<()> {
+    blocking(&app, move |e| e.set_fixed(&game_id, fixed)).await
+}
+
+#[tauri::command]
+async fn preview_play(app: State<'_, App>, game_id: String) -> Reply<savehub_core::engine::PlayPreview> {
+    blocking(&app, move |e| e.preview_play(&game_id)).await
+}
+
+#[tauri::command]
+async fn start_play(app: State<'_, App>, game_id: String, token: String, take_over: bool) -> Reply<()> {
+    blocking(&app, move |e| e.start_play(&game_id, &token, take_over).map(|_| ())).await
+}
+
+#[tauri::command]
+async fn end_play(app: State<'_, App>, game_id: String) -> Reply<Status> {
+    if app.remote.lock().unwrap_or_else(|e| e.into_inner()).is_missing(&game_id) {
+        return Err("遠端已找不到遊戲，請重新確認結束本機保護".into());
+    }
+    sync_blocking(&app, game_id.clone(), move |e| e.end_play(&game_id)).await
+}
+
+fn require_missing(app: &App, game_id: &str) -> Reply<()> {
+    if !app.remote.lock().unwrap_or_else(|e| e.into_inner()).is_missing(game_id) {
+        return Err("遊戲清單已變更，請重新確認".into());
+    }
+    Ok(())
+}
+
+#[tauri::command]
+async fn backup_play_local(app: State<'_, App>, game_id: String) -> Reply<()> {
+    require_missing(&app, &game_id)?;
+    run_blocking(&app, move |e| e.backup_play_local(&game_id)).await.map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn end_play_local(app: State<'_, App>, game_id: String) -> Reply<()> {
+    require_missing(&app, &game_id)?;
+    run_blocking(&app, move |e| e.end_play_local(&game_id)).await.map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn export_play_backup(
+    handle: AppHandle, app: State<'_, App>, game_id: String, backup_id: String,
+) -> Reply<bool> {
+    let Some(path) = pick_path(handle, Kind::Directory).await? else { return Ok(false) };
+    require_missing(&app, &game_id)?;
+    run_blocking(&app, move |e| play_export::export_play(e, &game_id, &backup_id, path.as_ref()))
+        .await.map(|_| true).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
 async fn sync(app: State<'_, App>, game_id: String, confirm_empty: Option<String>) -> Reply<Status> {
     let id = game_id.clone();
     sync_blocking(&app, game_id, move |e| match confirm_empty {
@@ -381,15 +506,29 @@ async fn repair(app: State<'_, App>, game_id: String) -> Reply<Status> {
 }
 
 #[tauri::command]
+async fn recover_confirmed(app: State<'_, App>, game_id: String) -> Reply<Status> {
+    sync_blocking(&app, game_id.clone(), move |e| e.recover_confirmed(&game_id)).await
+}
+
+#[tauri::command]
 async fn keep_interrupted(app: State<'_, App>, game_id: String, token: String) -> Reply<Status> {
     let id = game_id.clone();
     sync_blocking(&app, game_id, move |e| e.keep_interrupted(&id, &token)).await
 }
 
 #[tauri::command]
-async fn upload_held(app: State<'_, App>, game_id: String) -> Reply<Status> {
-    let id = game_id.clone();
-    sync_blocking(&app, game_id, move |e| e.upload_held(&id)).await
+fn cancel_transfer(app: State<'_, App>, game_id: String, transfer_id: String) -> bool {
+    app.engine.cancel_transfer(&game_id, &transfer_id)
+}
+
+#[tauri::command]
+async fn preview_held(app: State<'_, App>, game_id: String) -> Reply<savehub_core::engine::HistoryPreview> {
+    blocking(&app, move |e| e.preview_held(&game_id)).await
+}
+
+#[tauri::command]
+async fn upload_held(app: State<'_, App>, game_id: String, token: String) -> Reply<Status> {
+    sync_blocking(&app, game_id.clone(), move |e| e.confirm_held_upload(&game_id, &token)).await
 }
 
 #[tauri::command]
@@ -428,6 +567,12 @@ async fn history(app: State<'_, App>, game_id: String, page: u32, status: Option
             .snapshots_with_status(&game_id, status.as_deref().unwrap_or("completed"), page)
     })
     .await
+}
+
+#[tauri::command]
+async fn compare_backups(app: State<'_, App>, game_id: String) -> Reply<std::collections::BTreeMap<String, Option<bool>>> {
+    let engine = app.engine.clone();
+    read(move || engine.compare_backups(&game_id)).await
 }
 
 #[tauri::command]
@@ -658,6 +803,32 @@ fn show(handle: &AppHandle) {
     }
 }
 
+fn show_attention(handle: &AppHandle, id: &str, name: Option<&str>, reason: &str) {
+    // 使用者正在看視窗時，畫面已經會提示
+    let window = handle.get_webview_window("main");
+    if window.is_some_and(|w| w.is_focused().unwrap_or(false)) {
+        return;
+    }
+    let text = match reason {
+        "backup" => "本機備份未完成，請檢查存檔與備份位置及剩餘空間。",
+        "recovery" => "換檔中斷，請先關閉遊戲並檢查復原。",
+        "history" => "無法確認伺服器版本歷史，請比對兩邊的進度。",
+        "conflict" => "兩台裝置都有新的存檔，請選擇要繼續使用的版本。",
+        "choice" => "存檔有差異，請比對並選擇要保留的版本。",
+        "staged" => "新版只下載到暫存區，請關閉遊戲後確認套用。",
+        "missing" => "伺服器缺少存檔內容，請檢查是否能補傳。",
+        "overdue" => "已超過 24 小時未成功比對，請確認網路與登入狀態。",
+        _ => "同步失敗，請開啟 SaveHub 查看原因。",
+    };
+    let _ = handle
+        .notification()
+        .builder()
+        .extra("gameId", id.to_owned())
+        .title(name.map_or_else(|| "本機備份需要處理".to_owned(), |name| format!("「{name}」需要處理")))
+        .body(text)
+        .show();
+}
+
 fn setup(app: &mut tauri::App) -> Result<(), Box<dyn StdError>> {
     let dir = app.path().app_local_data_dir()?;
     std::fs::create_dir_all(&dir)?;
@@ -668,7 +839,8 @@ fn setup(app: &mut tauri::App) -> Result<(), Box<dyn StdError>> {
         let _ = handle.emit("changed", ());
     };
     let engine = Arc::new(Engine::new(store, api, Box::new(notify_ui.clone())));
-    let remote = Arc::new(Mutex::new(Remote::default()));
+    backups::init(app.handle(), engine.clone())?;
+    let remote = Arc::new(Mutex::new(Remote::initial(&engine)));
     let (wake, messages) = channel();
     app.manage(App {
         engine: engine.clone(),
@@ -678,24 +850,55 @@ fn setup(app: &mut tauri::App) -> Result<(), Box<dyn StdError>> {
     });
     updater::init(app);
     let handle = app.handle().clone();
-    app.notification().on_action(move |_| show(&handle))?;
-    let handle = app.handle().clone();
-    let notify_conflict = move |game: &Game| {
-        // 使用者正在看視窗時，畫面已經會提示
-        let window = handle.get_webview_window("main");
-        if window.is_some_and(|w| w.is_focused().unwrap_or(false)) {
-            return;
+    app.notification().on_action(move |action| {
+        show(&handle);
+        if let Some(id) = action.notification().and_then(|n| n.extra().get("gameId")).and_then(Value::as_str) {
+            let _ = handle.emit("open-game", id);
         }
-        let _ = handle
-            .notification()
-            .builder()
-            .title(format!("「{}」需要選擇版本", game.name))
-            .body("兩台裝置都有新的存檔。開啟 SaveHub 選擇要繼續使用的版本，在那之前會暫停同步。")
-            .show();
+    })?;
+    // 租約與自動同步開關獨立，啟動時先為尚未結束的階段續期。
+    let playing = Arc::downgrade(&engine);
+    let handle = app.handle().clone();
+    let library = remote.clone();
+    std::thread::Builder::new().name("play-session".into()).spawn(move || {
+        while let Some(engine) = playing.upgrade() {
+            let next = Instant::now() + std::time::Duration::from_secs(300);
+            if let Ok(paths) = engine.store.all_paths() {
+                let ids: std::collections::HashSet<_> = paths.into_iter().map(|(id, _)| id).collect();
+                for id in ids {
+                    let missing = library.lock().unwrap_or_else(|e| e.into_inner()).is_missing(&id);
+                    let result = if missing {
+                        if !engine.playing(&id).is_ok_and(|s| s.is_some()) {
+                            continue;
+                        }
+                        engine.backup_play_local(&id)
+                    } else {
+                        engine.renew_play(&id)
+                    };
+                    if let Err(e) = result {
+                        eprintln!("遊玩備份未完成，仍保護本機存檔：{e}");
+                    }
+                    auto_sync::notify_reminders(&engine, &id, None, |reason| {
+                        // 啟動時可能還沒取得清單，通知仍可依遊戲 ID 導引。
+                        let library = library.lock().unwrap_or_else(|e| e.into_inner());
+                        let name = library.games.iter().chain(&library.missing)
+                            .find(|game| game.id == id).map(|game| game.name.clone());
+                        drop(library);
+                        show_attention(&handle, &id, name.as_deref(), reason);
+                    });
+                }
+            }
+            drop(engine);
+            std::thread::sleep(next.saturating_duration_since(Instant::now()));
+        }
+    })?;
+    let handle = app.handle().clone();
+    let notify_attention = move |game: &Game, reason: &str| {
+        show_attention(&handle, &game.id, Some(&game.name), reason);
     };
     std::thread::Builder::new()
         .name("auto-sync".into())
-        .spawn(move || auto_sync::run(engine, remote, notify_ui, notify_conflict, wake, messages))?;
+        .spawn(move || auto_sync::run(engine, remote, notify_ui, notify_attention, wake, messages))?;
 
     let open = MenuItem::with_id(app, "open", "開啟 SaveHub", true, None::<&str>)?;
     let quit = MenuItem::with_id(app, "quit", "結束並停止同步", true, None::<&str>)?;
@@ -705,7 +908,17 @@ fn setup(app: &mut tauri::App) -> Result<(), Box<dyn StdError>> {
         .show_menu_on_left_click(false)
         .on_menu_event(|handle, event| match event.id.as_ref() {
             "open" => show(handle),
-            _ => handle.exit(0),
+            "quit" => {
+                let handle = handle.clone();
+                let engine = handle.state::<App>().engine.clone();
+                std::thread::spawn(move || {
+                    let paused = engine.wait_for_shutdown();
+                    // exit 會將事件排入主執行緒。直到程序結束都不可再開放新操作。
+                    handle.exit(0);
+                    std::mem::forget(paused);
+                });
+            }
+            _ => {}
         })
         .on_tray_icon_event(|tray, event| {
             if let TrayIconEvent::Click {
@@ -756,6 +969,7 @@ fn main() {
             storage,
             autostart,
             set_autostart,
+            set_background_limit,
             export_diagnostics,
             targets,
             pick_path,
@@ -765,14 +979,29 @@ fn main() {
             update_target,
             delete_target,
             sync,
+            preview_history,
+            choose_history,
+            set_fixed,
+            set_deferred,
+            review_resume,
+            preview_play,
+            start_play,
+            end_play,
+            backup_play_local,
+            end_play_local,
+            export_play_backup,
             repair,
+            recover_confirmed,
             keep_interrupted,
+            cancel_transfer,
+            preview_held,
             upload_held,
             set_options,
             retention,
             set_retention,
             history,
             backups,
+            compare_backups,
             pin,
             preview,
             preview_current,
@@ -789,6 +1018,10 @@ fn main() {
             restore_file,
             conflicts,
             resolve,
+            backups::backup_location,
+            backups::set_backup_location,
+            backups::collect_backups,
+            backups::clear_old_backups,
             catalog_ui::catalog_sync,
             catalog_ui::catalog_search,
             catalog_ui::catalog_detect,

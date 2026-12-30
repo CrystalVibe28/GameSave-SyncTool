@@ -4,6 +4,8 @@ pub type Result<T> = std::result::Result<T, Error>;
 
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
+    #[error("已取消本次傳輸，原同步排程不變")]
+    Cancelled,
     #[error("無法連線到伺服器：{0}")]
     Network(String),
     #[error("{message}（{code}）")]
@@ -13,6 +15,8 @@ pub enum Error {
         message: String,
         conflict_id: Option<String>,
     },
+    #[error("無法確認 NAS 版本歷史，已暫停同步。請重新比對並選擇要保留的版本")]
+    HistoryChanged,
     #[error("請重新登入")]
     LoggedOut,
     #[error("本機檔案剛被修改，請重新確認")]

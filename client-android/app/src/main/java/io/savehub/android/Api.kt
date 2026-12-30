@@ -110,7 +110,7 @@ open class Api(private val store: SessionStore) {
     reply.checked()
   }
 
-  fun offset(hash: String, expectedSize: Long? = null): Long? {
+  open fun offset(hash: String, expectedSize: Long? = null): Long? {
     val response = request("HEAD", "/blobs/$hash")
     val offset = if (response.status == 404) response.offset ?: 0L else {
       response.checked()
@@ -123,11 +123,14 @@ open class Api(private val store: SessionStore) {
     return offset
   }
 
-  fun putBlob(hash: String, chunk: ByteArray, start: Long, size: Long): Boolean {
+  // beforeSend 在每次實際送出前呼叫，包含換發 token 後的重送。
+  open fun putBlob(
+    hash: String, chunk: ByteArray, start: Long, size: Long, beforeSend: () -> Unit = {}
+  ): Boolean {
     transfer.value?.check()
     val end = start + chunk.size
     val range = if (start == 0L && end == size) null else "bytes $start-${end - 1}/$size"
-    val response = request("PUT", "/blobs/$hash", chunk, true, range).checked()
+    val response = request("PUT", "/blobs/$hash", chunk, true, range, beforeSend = beforeSend).checked()
     if (response.status != 204) {
       check(response.status == 202 && response.offset == end && end < size) { "伺服器上傳進度異常" }
     }
@@ -141,25 +144,30 @@ open class Api(private val store: SessionStore) {
 
   private fun request(
     method: String, path: String, body: ByteArray? = null, blob: Boolean = false, range: String? = null,
-    download: Download? = null, stream: StreamHandler? = null
+    download: Download? = null, stream: StreamHandler? = null, beforeSend: () -> Unit = {}
   ): Reply {
     val data = checkNotNull(session) { "請重新登入" }
     val server = data.getString("server")
     if (accessToken == null) refresh(data)
+    beforeSend()
     val reply = send(server, method, path, accessToken, body, blob, range, download, stream)
     val code = if (reply.status == 401) {
       runCatching { reply.json().getJSONObject("error").optString("code") }.getOrNull()
     } else null
     if (reply.status != 401 || code == "invalid_credentials") return reply
     refresh(data)
+    beforeSend()
     return send(server, method, path, accessToken, body, blob, range, download, stream)
   }
+
+  // open 只供測試替換連線。
+  internal open fun connect(url: String) = URL(url).openConnection() as HttpsURLConnection
 
   private fun send(
     server: String, method: String, path: String, token: String?, body: ByteArray?,
     blob: Boolean = false, range: String? = null, download: Download? = null, stream: StreamHandler? = null
   ): Reply {
-    val connection = URL("$server/api/v1$path").openConnection() as HttpsURLConnection
+    val connection = connect("$server/api/v1$path")
     try {
       connection.instanceFollowRedirects = false
       connection.useCaches = false
@@ -174,7 +182,19 @@ open class Api(private val store: SessionStore) {
         connection.doOutput = true
         connection.setRequestProperty("Content-Type", if (blob) "application/octet-stream" else "application/json")
         connection.setFixedLengthStreamingMode(body.size)
-        connection.outputStream.use { it.write(body) }
+        val active = if (blob) transfer.value else null
+        connection.outputStream.use { output ->
+          if (active == null) output.write(body) else {
+            var offset = 0
+            while (offset < body.size) {
+              active.check()
+              val length = active.blockSize(body.size - offset)
+              active.consume(length)
+              output.write(body, offset, length)
+              offset += length
+            }
+          }
+        }
       }
       val status = connection.responseCode
       val text = when {

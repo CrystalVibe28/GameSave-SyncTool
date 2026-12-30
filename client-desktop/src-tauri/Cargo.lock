@@ -3443,12 +3443,13 @@ dependencies = [
 
 [[package]]
 name = "savehub-core"
-version = "0.0.1"
+version = "0.0.2"
 dependencies = [
  "globset",
  "jiff",
  "log",
  "rusqlite",
+ "rustix",
  "rustls",
  "rustls-platform-verifier",
  "serde",
@@ -3459,12 +3460,13 @@ dependencies = [
  "tungstenite",
  "ureq",
  "uuid",
+ "windows-sys 0.61.2",
  "zip",
 ]
 
 [[package]]
 name = "savehub-desktop"
-version = "0.0.1"
+version = "0.0.2"
 dependencies = [
  "base64 0.23.1",
  "keyring",

@@ -3,7 +3,7 @@ package io.savehub.android
 import androidx.room.migration.Migration
 import androidx.sqlite.db.SupportSQLiteDatabase
 
-const val LIBRARY_DB_VERSION = 6
+const val LIBRARY_DB_VERSION = 7
 
 private val CACHED_SNAPSHOT_COLUMNS = setOf(
   "accountKey", "gameId", "filter", "snapshotId", "deviceName", "time", "savedAt",
@@ -106,10 +106,17 @@ internal val MIGRATION_5_6 = object : Migration(5, 6) {
   }
 }
 
+internal val MIGRATION_6_7 = object : Migration(6, 7) {
+  override fun migrate(db: SupportSQLiteDatabase) {
+    db.execSQL("ALTER TABLE Game ADD COLUMN remoteMissing INTEGER NOT NULL DEFAULT 0")
+  }
+}
+
 internal val ALL_LIBRARY_MIGRATIONS = arrayOf(
   MIGRATION_1_2,
   MIGRATION_2_3,
   MIGRATION_3_4,
   MIGRATION_4_5,
-  MIGRATION_5_6
+  MIGRATION_5_6,
+  MIGRATION_6_7
 )

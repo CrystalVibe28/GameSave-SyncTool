@@ -48,13 +48,15 @@ func (s *Server) updateNote(w http.ResponseWriter, r *request) error {
 	return s.writeSnapshot(w, r, id)
 }
 
+// 與延長上傳期限的操作依相同順序鎖定。救回遊戲時也要處理舊版伺服器留下的上傳。
+const failGameUploads = `WITH p AS (SELECT id FROM snapshots WHERE game_id = $1 AND status = 'pending' ORDER BY id FOR UPDATE)
+	UPDATE snapshots s SET status = 'failed', expires_at = GREATEST(s.expires_at, now()) FROM p WHERE s.id = p.id`
+
 // archiveGame 讓遊戲唯讀並停止清理。上傳中的版本一併失敗，否則解封後仍能完成一份過時的上傳。
 func (s *Server) archiveGame(w http.ResponseWriter, r *request) error {
 	return s.changeArchive(w, r, true, "game_archived",
 		`UPDATE games SET archived_at = now() WHERE id = $1`,
-		// 與 extendPendingSnapshots 依相同順序鎖定，否則兩邊各鎖住一部分就會死結
-		`WITH p AS (SELECT id FROM snapshots WHERE game_id = $1 AND status = 'pending' ORDER BY id FOR UPDATE)
-		UPDATE snapshots s SET status = 'failed' FROM p WHERE s.id = p.id`)
+		failGameUploads)
 }
 
 // unarchiveGame 恢復同步與清理。封存期間不計寬限期，因此重新起算，才不會一解封就清除。

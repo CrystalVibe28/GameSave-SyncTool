@@ -118,18 +118,23 @@ pub fn emit_error(err: &CliError, json_mode: bool) {
 
 /// 印出各目標的檔案差異清單：移除項目一律排最前且不截斷，其餘項目超過 200 筆時彙整剩餘數量。
 pub fn print_diff(targets: &BTreeMap<String, Diff>) {
-    print_diff_keys(targets, None);
+    print_diff_keys(targets, None, false);
 }
 
 /// 僅印出指定 `only_keys` 目標的檔案差異（避免克隆未實作 `Clone` 的 `Diff`）。
-pub fn print_diff_keys(targets: &BTreeMap<String, Diff>, only_keys: Option<&[String]>) {
-    for line in format_diff_lines(targets, only_keys) {
+/// `reverse` 列出相反方向的變動，即改以比較前的內容取代比較後的內容。
+pub fn print_diff_keys(targets: &BTreeMap<String, Diff>, only_keys: Option<&[String]>, reverse: bool) {
+    for line in format_diff_lines(targets, only_keys, reverse) {
         println!("{line}");
     }
 }
 
 /// 產生差異顯示列：將「移除」排在最前且永不截斷，避免大量新增檔案遮住即將刪除的存檔。
-pub fn format_diff_lines(targets: &BTreeMap<String, Diff>, only_keys: Option<&[String]>) -> Vec<String> {
+pub fn format_diff_lines(
+    targets: &BTreeMap<String, Diff>,
+    only_keys: Option<&[String]>,
+    reverse: bool,
+) -> Vec<String> {
     let mut lines = Vec::new();
     let matches_filter = |key: &String| match only_keys {
         Some(allowed) => allowed.iter().any(|k| k == key),
@@ -141,7 +146,7 @@ pub fn format_diff_lines(targets: &BTreeMap<String, Diff>, only_keys: Option<&[S
         if !matches_filter(key) {
             continue;
         }
-        for entry in &diff.removed {
+        for entry in if reverse { &diff.added } else { &diff.removed } {
             let display_path = if entry.path == "." {
                 key.clone()
             } else {
@@ -158,7 +163,8 @@ pub fn format_diff_lines(targets: &BTreeMap<String, Diff>, only_keys: Option<&[S
         if !matches_filter(key) {
             continue;
         }
-        for (label, list) in [("變更", &diff.changed), ("新增", &diff.added)] {
+        let added = if reverse { &diff.removed } else { &diff.added };
+        for (label, list) in [("變更", &diff.changed), ("新增", added)] {
             for entry in list {
                 total_other += 1;
                 if shown_other < MAX_DIFF_LINES {
@@ -167,7 +173,13 @@ pub fn format_diff_lines(targets: &BTreeMap<String, Diff>, only_keys: Option<&[S
                     } else {
                         format!("{key}/{}", entry.path)
                     };
-                    lines.push(format!("  [{label}] {display_path} ({})", format_bytes(entry.size)));
+                    // 「變更」只記錄比較後的大小，反方向時那不是將寫入的內容
+                    let size = if reverse && label == "變更" {
+                        String::new()
+                    } else {
+                        format!(" ({})", format_bytes(entry.size))
+                    };
+                    lines.push(format!("  [{label}] {display_path}{size}"));
                     shown_other += 1;
                 }
             }
@@ -216,8 +228,10 @@ pub fn print_conflict(view: &ConflictView, current_device_id: &str) {
     );
     println!("     Snapshot ID：{}", view.latest.id);
     println!();
-    println!("  「{}」的版本相較於伺服器最新版的差異：", view.local.device_name);
+    println!("  若保留「{}」的版本，伺服器最新版會有以下變動：", view.local.device_name);
     print_diff(&view.targets);
+    println!("  若使用伺服器最新版，「{}」會有以下變動（替換前先備份）：", view.local.device_name);
+    print_diff_keys(&view.targets, None, true);
 }
 
 /// 互動式讀取一般文字欄位（輸出提示到 stderr，保持 stdout 乾淨）。
@@ -354,12 +368,17 @@ mod tests {
             diff.removed.push(entry(format!("del/{i}.sav")));
         }
         let targets: BTreeMap<String, Diff> = [("save".to_string(), diff)].into();
-        let lines = format_diff_lines(&targets, None);
+        let lines = format_diff_lines(&targets, None, false);
         // 前 5 列必須全為移除項目，其後 200 列新增 + 1 列彙整
         assert_eq!(lines.len(), 5 + MAX_DIFF_LINES + 1);
         for (i, line) in lines.iter().take(5).enumerate() {
             assert!(line.contains(&format!("[移除] save/del/{i}.sav")), "{line}");
         }
         assert!(lines.last().unwrap().contains("另外還有 50 個新增或變更的檔案"));
+        // 反方向（改以本機為準）時，伺服器會移除全部只存在遠端的檔案，同樣不可截斷
+        let lines = format_diff_lines(&targets, None, true);
+        assert_eq!(lines.len(), 255);
+        assert!(lines[..250].iter().all(|l| l.contains("[移除] save/add/")));
+        assert!(lines[250..].iter().all(|l| l.contains("[新增] save/del/")));
     }
 }

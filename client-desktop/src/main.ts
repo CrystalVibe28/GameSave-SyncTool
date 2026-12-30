@@ -1,11 +1,13 @@
 import { listen } from "@tauri-apps/api/event";
-import { api, type AppState, type Backup, type Conflict, type DeletedGame, type Device, type Diffs, type Game, type HistoryStatus, type Kind, type Source, type Status, type Storage, type Summary, type Target } from "./api";
-import { ask, edit, h, size, time } from "./dom";
+import { api, backupMatchLabel, backgroundLimit, filterGames, setupTargets, localSummary, retentionCandidates, checkRetentionPreview, overdue, type LibraryFilter, reverseDiffs, type AppState, type Backup, type Conflict, type DeletedGame, type Device, type Diffs, type Game, type HistoryStatus, type Kind, type Source, type Status, type Storage, type Summary, type Target } from "./api";
+import { ask, askVersion, edit, h, size, time } from "./dom";
+import { backupLocationHint, renderBackupLocation } from "./backups";
 import { createCatalogController } from "./catalog";
 import { renderUpdater } from "./updater";
 
 let state: AppState;
 let selected: string | null = null;
+let libraryFilter: LibraryFilter = "all";
 /** 顯示 SaveHub 設定而不是遊戲。 */
 let settings = false;
 /** 顯示遊戲規則清單（搜尋、自動偵測、套用與投稿）。 */
@@ -24,16 +26,18 @@ const deviceBox = h("section");
 const storageBox = h("section");
 const deletedBox = h("section");
 const appBox = h("section");
+const backupLocationBox = h("section");
 const updaterBox = h("section");
 const alertBox = h("p", { role: "alert", class: "error" });
 /** 匯出可能很久，期間版本清單會重建，因此結果另外保留。 */
 const exportBox = h("p", { role: "status", class: "hint" });
 const main = h("main");
 const catalogView = createCatalogController({
-  getGames: () => state.games,
+  getGames: () => state.games.filter(g => !g.remoteMissing),
   refreshApp: () => refresh(),
   openGame: (gameId) => {
     selected = gameId;
+    libraryFilter = "all";
     settings = false;
     catalogOpen = false;
     shown = "";
@@ -43,24 +47,44 @@ const catalogView = createCatalogController({
 
 const game = () => state.games.find((g) => g.id === selected);
 
+// 同一款遊戲可接收多次狀態更新。離開它時，已開的確認及未回來的預覽都失效。
+let activeGame: string | null = null;
+let gameView = new AbortController();
+const gameViews = new WeakMap<Game, AbortSignal>();
+
+function askGame(g: Game, title: string, body: Parameters<typeof ask>[1],
+  actions: Parameters<typeof ask>[2], defer?: () => Promise<void>) {
+  const signal = gameViews.get(g);
+  if (!signal || signal.aborted) return Promise.resolve("");
+  const heading = title.includes(`「${g.name}」`) ? title : `「${g.name}」${title}`;
+  return defer ? askVersion(heading, body, actions, defer, signal) : ask(heading, body, actions, signal);
+}
+
 /** 輪詢結果與同步狀態可能差一次更新，任一方顯示封存就停用變更操作。 */
 const isArchived = (g: Game) => g.archivedAt !== null || g.status?.state === "archived";
 
 /** 封存時只有需要立即處理的狀態仍優先顯示。 */
 const showsArchived = (g: Game) =>
-  isArchived(g) && !["syncing", "interrupted", "error"].includes(g.status?.state ?? "");
+  isArchived(g) && !["playing", "syncing", "recoveryRequired", "interrupted", "error"].includes(g.status?.state ?? "");
+
+// 中斷後的選版仍能用完整備份復原，不能單檔還原或發布可能混合的內容。
+const canRestore = (g: Game) => !g.fixed && !["playing", "recoveryRequired"].includes(g.status?.state ?? "");
+const canUseVersions = (g: Game) => canRestore(g) && g.status?.state !== "interrupted";
 
 /** 執行按鈕動作：期間停用按鈕，失敗時顯示原因。 */
 function button(label: string, action: () => Promise<unknown>, props: { class?: string; "aria-label"?: string } = {}) {
   const el = h("button", { type: "button", ...props }, label);
   el.addEventListener("click", async () => {
+    const { signal } = gameView;
     el.disabled = true;
     alertBox.textContent = "";
     try {
       await action();
     } catch (e) {
-      alertBox.textContent = String(e);
-      alertBox.scrollIntoView({ block: "nearest" });
+      if (!signal.aborted) {
+        alertBox.textContent = String(e);
+        alertBox.scrollIntoView({ block: "nearest" });
+      }
     } finally {
       el.disabled = false;
       await refresh();
@@ -108,8 +132,22 @@ function loginView() {
 // ── 狀態 ──────────────────────────────────────
 
 function statusText(g: Game): string {
+  if (g.remoteMissing) return "遠端已找不到遊戲";
+  if (g.status?.state === "recoveryRequired") return "換檔中斷，等待復原";
   if (showsArchived(g)) return "已封存";
   const s = g.status;
+  if (s?.state !== "playing" && s?.state !== "interrupted" && s?.state !== "syncing") {
+    if (g.fixed) return "已固定本機進度";
+    if (g.deferred) return "稍後選版，已暫停同步";
+  }
+  // 輪詢可能比下一次同步先得知遠端變更，手動模式也可能保留上次的成功結果。
+  if (!s || s.state === "synced") {
+    if (g.boundTargets === 0) return "尚未設定位置";
+    if (g.openConflictCount > 0) return "需要選擇版本";
+    if (g.hasMissingBlobs) return "遠端缺檔待補";
+    if (g.held) return "保留本機還原版本";
+    if (s && g.baseId !== (g.latest?.id ?? null)) return "版本已變動，等待比對";
+  }
   switch (s?.state) {
     case undefined:
       return state.offline ? "離線" : g.autoSync ? "等待同步" : "自動同步已關閉";
@@ -118,15 +156,27 @@ function statusText(g: Game): string {
     case "awaitingStart":
       return "等待開始首次同步";
     case "synced":
-      return state.offline ? "離線" : "已同步";
+      return overdue(g) ? "超過 24 小時未比對" : state.offline ? "離線" : "已同步";
     case "syncing":
+      if (s.phase === "checking") return "比對中";
+      if (s.phase === "applying") return "換檔中";
+      if (s.phase === "upload" || s.phase === "download") {
+        const direction = s.phase === "upload" ? "上傳中" : "下載中";
+        return s.total ? `${direction} ${s.done}/${s.total} 項` : direction;
+      }
       return s.total ? `同步中 ${s.done}/${s.total}` : "同步中";
     case "offline":
-      return s.pending ? "離線，有變更待上傳" : "離線";
+      return s.pending ? "離線，有變更待上傳" : overdue(g) ? "離線，超過 24 小時未比對" : "離線";
+    case "historyChanged":
+      return "需要核對 NAS 版本";
+    case "playing":
+      return "遊玩保護中";
     case "held":
       return "使用還原的版本";
     case "conflict":
       return "需要選擇版本";
+    case "staged":
+      return "有新版待套用";
     case "choose":
       return "需要選擇存檔";
     case "confirmEmpty":
@@ -147,7 +197,72 @@ function statusPanel(g: Game, s: Status | null): (Node | string)[] {
     h("div", {}, h("h2", {}, title), h("p", {}, text)),
     h("div", { class: "actions" }, ...actions),
   ];
+  if (g.remoteMissing) {
+    return line(statusText(g), "仍保護這台電腦的存檔。請在結束遊玩前匯出需要的備份，結束後這款遊戲會離開清單。",
+      button("備份本機進度", async () => { await api.backupPlayLocal(g.id); detailRevision++; }),
+      button("結束遊玩", async () => {
+        const answer = await askGame(g, "確定已關閉遊戲？", [
+          h("p", {}, "會先備份本機存檔，再結束保護。這款遊戲會離開清單，不會自動重建或上傳。救回後仍會暫停同步，請重新比對再選版。"),
+        ], [{ value: "end", label: "已關閉遊戲，僅結束本機保護", primary: true }]);
+        if (answer === "end") await api.endPlayLocal(g.id);
+      }));
+  }
   const syncNow = button("立即同步", () => api.sync(g.id));
+  const reconnect = g.autoSync
+    ? "恢復連線後會自動重新比對，套用前仍需確認。"
+    : "這款遊戲使用手動同步，恢復連線後請按「立即同步」。";
+  if (s?.state === "syncing") {
+    const title = statusText(g);
+    if (s.phase === "applying") {
+      return line(title, "正在換檔，請稍候。請等候換檔完成，保持遊戲關閉，並讓 SaveHub 繼續執行。");
+    }
+    if (s.phase === "checking") return line(title, "正在檢查存檔與同步狀態，完成後會自動更新。");
+    if (s.phase === "upload" || s.phase === "download") {
+      const transferId = g.transferId;
+      const direction = s.phase === "upload" ? "從這台電腦上傳至伺服器" : "從伺服器下載至這台電腦";
+      return [
+        h("div", {}, h("h2", {}, title),
+          s.total > 0 && h("progress", { "aria-label": title, value: s.done, max: s.total }),
+          h("p", {}, `${direction}。進度以已傳輸的項目計算，相同內容的檔案可能合併為一項。`)),
+        ...(transferId ? [h("div", { class: "actions" },
+          button("取消傳輸", () => api.cancelTransfer(g.id, transferId)),
+          h("small", {}, "只停止本次傳輸。已送出的部分會先完成，原同步排程不變。"))] : []),
+      ];
+    }
+    return line(title, "完成後會自動更新。");
+  }
+  if (s?.state === "recoveryRequired") {
+    return line("上次換檔中斷", "已暫停同步。請先關閉遊戲，再復原中斷前的存檔。", button("檢查復原", async () => {
+      const answer = await askGame(g,
+        "復原中斷前的存檔並同步？",
+        [h("p", {}, "若發現中斷後的新進度，會保留檔案並暫停，等你選擇版本。")],
+        [{ value: "recover", label: "復原並同步", primary: true, swaps: true }],
+      );
+      if (answer === "recover") await api.recoverConfirmed(g.id);
+    }));
+  }
+  if (g.deferred && !g.fixed && !showsArchived(g) && s?.state !== "playing" && s?.state !== "interrupted") {
+    const compare = s?.state === "historyChanged" ? () => compareHistory(g)
+      : g.openConflictCount || s?.state === "conflict" ? () => showConflicts(g)
+      : g.latest ? () => chooseSide(g) : null;
+    return line("已保留兩邊，等待選版", "這款遊戲已暫停同步。恢復前會先比對兩端，套用前仍須確認關閉遊戲。",
+      ...(compare ? [button("重新比對並選版", compare, { class: "primary" })] : []),
+      ...(s?.state === "historyChanged" ? [] : [button("恢復同步", () => resumeSync(g))]));
+  }
+  if (s?.state === "historyChanged") {
+    return line("無法確認 NAS 版本歷史", "伺服器可能已還原備份或尚未支援版號。已停止自動寫入並保留原請求。",
+      button("比較並選版", () => compareHistory(g)));
+  }
+  if (g.fixed && s?.state !== "playing") {
+    return line("已固定本機進度", "即使繼續遊玩也不會自動同步。解除固定後仍會保留本機，等你重新比對。",
+      button("解除固定並比對", async () => { await api.setFixed(g.id, false); await api.sync(g.id); }));
+  }
+  if (s?.state === "playing") {
+    return line("遊玩保護中", s.localOnly
+      ? "目前只有本機保護。伺服器尚未確認占用，其他裝置可能同時遊玩。"
+      : "遊玩期間只備份本機進度。關閉遊戲後，請結束遊玩並同步。",
+      button("結束遊玩並同步", () => endPlay(g), { class: "primary" }));
+  }
   if (showsArchived(g)) {
     const pending = (s?.state === "archived" || s?.state === "offline") && s.pending;
     return line(
@@ -174,20 +289,20 @@ function statusPanel(g: Game, s: Status | null): (Node | string)[] {
         "已套用清單規則。確認存檔位置後由你開始，在那之前這款遊戲的所有位置都不會上傳或下載。",
         button("檢視並開始首次同步…", () => startFirstSync(g), { class: "primary" }),
       );
-    case "syncing":
-      return line(statusText(g), "可以繼續使用其他功能，完成後會自動更新。");
     case "offline":
       return line(
         "連不上伺服器",
-        s.pending ? "這台電腦有新的存檔，恢復連線後會自動上傳。" : "恢復連線後會自動繼續同步。",
+        (s.pending ? "這台電腦有尚未上傳的變更。" : "") + reconnect,
         syncNow,
       );
     case "held":
       return line(
         "目前是還原的舊版本",
-        "這份存檔只在這台電腦，繼續遊玩並存檔後會自動上傳。若還原後改過存檔位置或檔案規則，只新增檔案時不會自動上傳，請按「上傳為最新版」。",
+        "這台電腦保留了還原後的進度。繼續遊玩並存檔後，" +
+          (g.autoSync ? "會依原基準重新比對。" : "請手動同步，依原基準重新比對。") +
+          "若兩邊都有新進度，會保留兩份讓你選擇。",
         button("改回最新版", () => backToLatest(g)),
-        button("上傳為最新版", () => api.uploadHeld(g.id), { class: "primary" }),
+        button("上傳為最新版", () => uploadHeld(g), { class: "primary" }),
       );
     case "conflict":
       return line(
@@ -195,10 +310,16 @@ function statusPanel(g: Game, s: Status | null): (Node | string)[] {
         "兩份都已保存在伺服器。選擇要繼續使用的版本之前，這款遊戲會暫停同步。",
         button("比較並選擇", () => showConflicts(g, s.conflictId), { class: "primary" }),
       );
+    case "staged":
+      return line(
+        "伺服器有新版，等你確認套用",
+        "新版已下載到暫存區並通過驗證，這台電腦的存檔還沒有改變。請先完全關閉遊戲，再比較並套用。",
+        button("比較並套用…", () => chooseSide(g, s.keys, true), { class: "primary" }),
+      );
     case "choose":
       return line(
         "這台電腦與伺服器的存檔不同",
-        "選擇要以哪一份為準，才會開始同步。",
+        "無法判斷該以哪一份為準，可能是第一次連結、存檔位置或檔案規則改變過，或缺少上次同步的紀錄。選擇之前不會上傳或替換任何一邊。",
         button("比較並選擇", () => chooseSide(g, s.keys), { class: "primary" }),
       );
     case "confirmEmpty":
@@ -225,17 +346,27 @@ function statusPanel(g: Game, s: Status | null): (Node | string)[] {
       return line("同步失敗", s.message, button("再試一次", () => api.sync(g.id), { class: "primary" }));
     default: {
       if (state.offline) {
-        return line("連不上伺服器", "目前無法與伺服器確認同步狀態，畫面保留的是最後一次已知結果。恢復連線後會自動繼續。", syncNow);
+        return line("連不上伺服器", "畫面保留的是最後一次已知結果。" + reconnect, syncNow);
       }
-      const saved = g.latest?.latestFileModifiedAt;
-      return line(statusText(g), saved ? `最新存檔：${time(saved)}，來自 ${g.latest!.deviceName}` : "還沒有上傳過存檔。", syncNow);
+      const summary = g.latest;
+      return line(statusText(g), summary
+        ? `伺服器最新版來自 ${summary.deviceName}，共 ${summary.fileCount} 個檔案，${size(summary.totalBytes)}。`
+        : "伺服器目前沒有最新版。", syncNow);
     }
   }
 }
 
 // ── 比較與還原 ────────────────────────────────
 
-function diffView(targets: Diffs): Node {
+const removedHere =
+  "「移除」是這台電腦（或比較基準）有、但目標版本沒有的檔案；若曾調整排除規則，其中可能有過去被排除、並非真正刪除的檔案，請點上方按鈕展開完整移除清單確認。符合目前排除規則的本機檔案不會被移除，還原前的本機存檔也會先備份。";
+const removedRemotely =
+  "「移除」是伺服器最新版有、但要上傳的版本沒有的檔案。其他裝置套用後也會移除它們；目前的伺服器版本仍會留在歷史中。";
+
+const pickKeys = (targets: Diffs, keys: string[]): Diffs =>
+  Object.fromEntries(Object.entries(targets).filter(([key]) => keys.includes(key)));
+
+function diffView(targets: Diffs, removedHint = removedHere): Node {
   const labels = { added: "新增", changed: "改變", removed: "移除" } as const;
   const grouped = { added: [] as string[], changed: [] as string[], removed: [] as string[] };
   for (const [key, diff] of Object.entries(targets)) {
@@ -284,21 +415,17 @@ function diffView(targets: Diffs): Node {
     h("p", { class: "quiet" }, `變動統計：新增 ${grouped.added.length}、改變 ${grouped.changed.length}、移除 ${grouped.removed.length}`),
     list,
     grouped.removed.length > 0 &&
-      h(
-        "p",
-        { class: "hint" },
-        "「移除」是這台電腦（或比較基準）有、但目標版本沒有的檔案；若曾調整排除規則，其中可能有過去被排除、並非真正刪除的檔案，請點上方按鈕展開完整移除清單確認。符合目前排除規則的本機檔案不會被移除，還原前的本機存檔也會先備份。",
-      ),
+      h("p", { class: "hint" }, removedHint),
   ];
   return h("div", { class: "diff-block" }, ...children);
 }
 
 async function restore(g: Game, source: Source, when: string) {
   const preview = await api.preview(g.id, source);
-  const answer = await ask(
+  const answer = await askGame(g,
     `還原 ${when} 的存檔？`,
-    [h("p", {}, "只會改變這台電腦。目前的存檔會先備份。"), diffView(preview.targets)],
-    [{ value: "yes", label: "還原到這台電腦", primary: true }],
+    [h("p", {}, "只會改變這台電腦。目前的存檔會先備份。"), await backupLocationHint(), diffView(preview.targets)],
+    [{ value: "yes", label: "還原到這台電腦", primary: true, swaps: true }],
   );
   if (answer) await api.restore(g.id, source, preview.token);
 }
@@ -306,7 +433,7 @@ async function restore(g: Game, source: Source, when: string) {
 /** 更新中斷後，以目前可能新舊混合的內容繼續同步。 */
 async function keepInterrupted(g: Game, source: Source | undefined, when: string) {
   const preview = source ? await api.preview(g.id, source) : await api.previewCurrent(g.id);
-  const answer = await ask(
+  const answer = await askGame(g,
     "使用目前的存檔繼續同步？",
     [
       h("p", {}, "目前的內容會當成這台電腦的新存檔。請先在遊戲中確認它可以正常讀取。"),
@@ -344,18 +471,19 @@ async function restoreFile(g: Game, snapshot: Summary, when: string) {
   };
   search.addEventListener("input", show);
   show();
-  const picked = await ask(`從 ${when} 的版本選擇檔案`, [h("label", {}, "搜尋檔名", search), count, list], []);
+  const picked = await askGame(g, `從 ${when} 的版本選擇檔案`, [h("label", {}, "搜尋檔名", search), count, list], []);
   if (!picked) return;
   const { source, label } = files[Number(picked)];
   const preview = await api.previewFile(g.id, source);
   const changed = Object.values(preview.targets).some((d) => d.added.length + d.changed.length + d.removed.length > 0);
-  const answer = await ask(
+  const answer = await askGame(g,
     `只還原「${label}」？`,
     [
       h("p", {}, changed ? "只會改變這台電腦上的這個檔案，目前的存檔會先備份。之後的存檔會等你決定才上傳。" : "這台電腦上的檔案已經相同，不需要還原。"),
+      changed && await backupLocationHint(),
       changed && diffView(preview.targets),
     ],
-    changed ? [{ value: "yes", label: "還原這個檔案", primary: true }] : [],
+    changed ? [{ value: "yes", label: "還原這個檔案", primary: true, swaps: true }] : [],
   );
   if (answer) await api.restoreFile(g.id, source, preview.token);
 }
@@ -378,8 +506,76 @@ async function exportVersion(g: Game, snapshot: Summary) {
   }
 }
 
+async function resumeSync(g: Game) {
+  const plan = await api.reviewResume(g.id, null);
+  if (!plan?.token) throw new Error("無法確認比對結果，請重新整理。");
+  const answer = await askGame(g, "確認恢復同步？", [
+    h("p", {}, `伺服器最新版為 ${plan.latestId ?? "尚未建立"}。恢復後會依原基準同步，本機的新進度可能上傳到其他裝置。`),
+    h("p", {}, "兩邊都有改動時會保留兩份。套用伺服器版前仍會請你確認已關閉遊戲。"),
+    h("h3", {}, "伺服器版相對於本機的差異"),
+    diffView(plan.targets, "下列檔案只在本機，恢復同步時不會自動移除。"),
+  ], [{ value: "resume", label: "確認恢復同步", primary: true }]);
+  if (answer !== "resume") return;
+  if (await api.reviewResume(g.id, plan.token) !== null) {
+    throw new Error("比對結果已變更，仍暫停同步。請重新比對。");
+  }
+  await api.sync(g.id);
+}
+
+async function uploadHeld(g: Game) {
+  const plan = await api.previewHeld(g.id);
+  const answer = await askGame(g, "確認上傳這台電腦還原的進度？", [
+    h("p", {}, "上傳會影響其他裝置。若兩邊都從原基準修改過存檔，會保留兩份讓你選擇。"),
+    h("p", {}, `原基準為 ${g.baseId ?? "尚未建立"}，伺服器最新版為 ${plan.latestId ?? "尚未建立"}。`),
+    h("h3", {}, "若採用本機版，伺服器上的檔案將有以下變動"),
+    diffView(reverseDiffs(plan.targets), removedRemotely),
+  ], [{ value: "upload", label: "確認上傳還原版本", primary: true }], () => api.setDeferred(g.id, true));
+  if (answer !== "upload") return;
+  const next = await api.uploadHeld(g.id, plan.token);
+  if (next.state === "confirmEmpty") await confirmEmpty(g, next.keys, next.token);
+}
+
+async function compareHistory(g: Game) {
+  const plan = await api.previewHistory(g.id);
+  const answer = await askGame(g, "重新確認 NAS 與本機版本", [
+    h("p", {}, "保留本機並重新上傳會影響所有裝置。未確認的舊請求會另行保留。"),
+    h("h3", {}, "上傳本機版對伺服器的影響"),
+    diffView(reverseDiffs(plan.targets), removedRemotely),
+    ...(plan.latestId ? [h("h3", {}, "套用伺服器版對本機的影響"), await backupLocationHint(), diffView(plan.targets)]
+      : [h("p", {}, "伺服器目前沒有最新版。本機進度仍保留。")]),
+  ], [
+    { value: "local", label: "保留本機並重新上傳" },
+    ...(plan.latestId ? [{ value: "remote", label: "改用伺服器版", swaps: true }] : []),
+  ], () => api.setDeferred(g.id, true));
+  if (answer === "remote" || answer === "local") {
+    const next = await api.chooseHistory(g.id, plan.token, answer === "remote");
+    if (next.state === "confirmEmpty") await confirmEmpty(g, next.keys, next.token);
+  }
+}
+
+async function startPlay(g: Game) {
+  const plan = await api.previewPlay(g.id);
+  const warning = plan.offline ? "目前離線，尚未確認其他裝置的進度。"
+    : plan.revision === null ? "伺服器不支援遊玩租約，只有本機保護。"
+    : plan.differs ? "本機和伺服器的進度不同。若要使用伺服器版，請先取消並同步。" : "本機進度與伺服器相同。";
+  const occupied = plan.occupant;
+  const answer = await askGame(g, `從這台電腦開始遊玩「${g.name}」？`, [
+    h("p", {}, warning),
+    h("p", {}, "開始後暫停上下傳及換檔，直到你手動結束遊玩。"),
+    ...(occupied ? [h("p", {}, `「${occupied.deviceName}」正在遊玩。接管只解除占用，兩台的進度可能分岔。`)] : []),
+  ], [{ value: "yes", label: occupied ? "接管並使用本機進度" : "使用本機進度開始遊玩", primary: !occupied }]);
+  if (answer) await api.startPlay(g.id, plan.token, !!occupied);
+}
+
+async function endPlay(g: Game) {
+  const answer = await askGame(g, "確定已關閉遊戲？", [
+    h("p", {}, "會先備份穩定的存檔，再依開始遊玩時的基準比對。遠端有新進度時仍需確認換檔。"),
+  ], [{ value: "yes", label: "已關閉遊戲，結束並同步", primary: true }]);
+  if (answer) await api.endPlay(g.id);
+}
+
 async function archiveGame(g: Game) {
-  const answer = await ask(
+  const answer = await askGame(g,
     `封存「${g.name}」？`,
     [
       h("p", {}, "所有裝置都會暫停同步這款遊戲，伺服器保留現有的所有版本，不再自動清理。各裝置上的存檔不會改變。"),
@@ -391,9 +587,9 @@ async function archiveGame(g: Game) {
 }
 
 async function publish(g: Game, snapshot: Summary) {
-  const answer = await ask(
+  const answer = await askGame(g,
     `把 ${time(snapshot.latestFileModifiedAt)} 的存檔發布為最新版？`,
-    [h("p", {}, "所有裝置都會換成這個版本。目前的最新版仍會留在歷史中。")],
+    [h("p", {}, "所有裝置都會收到這個版本。目前的最新版仍會留在歷史中。")],
     [{ value: "yes", label: "發布為最新版", primary: true }],
   );
   if (!answer || !g.latest) return;
@@ -409,16 +605,17 @@ async function publish(g: Game, snapshot: Summary) {
 async function backToLatest(g: Game, keys?: string[]) {
   if (!g.latest) return;
   const preview = await api.preview(g.id, { type: "snapshot", id: g.latest.id });
-  const answer = await ask(
+  const chosen = keys ?? Object.keys(preview.targets);
+  const answer = await askGame(g,
     "改用伺服器上的最新版？",
-    [h("p", {}, "這台電腦目前的存檔會先備份。"), diffView(preview.targets)],
-    [{ value: "yes", label: "改用最新版", primary: true }],
+    [h("p", {}, "這台電腦目前的存檔會先備份。"), await backupLocationHint(), diffView(pickKeys(preview.targets, chosen))],
+    [{ value: "yes", label: "改用最新版", primary: true, swaps: true }],
   );
-  if (answer) await api.choose(g.id, keys ?? Object.keys(preview.targets), true, g.latest.id, preview.token);
+  if (answer) await api.choose(g.id, chosen, true, g.latest.id, preview.token);
 }
 
 async function confirmEmpty(g: Game, keys: string[], token: string) {
-  const answer = await ask(
+  const answer = await askGame(g,
     `清空伺服器上的「${keys.join("」「")}」？`,
     [h("p", {}, "其他裝置上的這些檔案也會移除。舊版本仍會留在歷史中，之後可以還原。")],
     [{ value: "yes", label: "清空伺服器上的存檔" }],
@@ -459,12 +656,12 @@ async function startFirstSync(g: Game) {
   const actions = {
     none: preview.held ? "目前保留本機還原版本，解除等待後不會立即傳輸" : "已經相同或都沒有檔案，不會傳輸",
     upload: "上傳這台電腦的存檔",
-    download: "下載伺服器的存檔到這台電腦，現有檔案會先備份",
+    download: "下載伺服器的存檔到暫存區，等你關閉遊戲並確認後才套用，現有檔案會先備份",
     choose: "兩邊的存檔不同，開始後會先請你選擇，選擇前不傳輸也不覆蓋任何一邊",
     confirmEmpty: "這台電腦沒有符合規則的檔案但伺服器有存檔，開始後會先請你確認是否清空，確認前不會覆蓋",
     conflict: "兩邊都有新進度，開始後會先上傳這台電腦的存檔建立衝突版本，再由你比較選擇（不覆蓋伺服器最新版）",
   };
-  const answer = await ask(
+  const answer = await askGame(g,
     `開始「${g.name}」的首次同步？`,
     [
       preview.held &&
@@ -501,27 +698,47 @@ async function startFirstSync(g: Game) {
   if (answer) await api.startFirstSync(g.id, preview.token);
 }
 
-async function chooseSide(g: Game, keys: string[]) {
-  if (!g.latest) return;
-  const preview = await api.preview(g.id, { type: "snapshot", id: g.latest.id });
-  const targets = Object.fromEntries(keys.map((key) => [key, preview.targets[key]]));
-  const answer = await ask(
-    "要以哪一份存檔為準？",
+/** `staged` 表示伺服器新版已下載到暫存區，只差使用者確認套用。 */
+async function chooseSide(g: Game, keys?: string[], staged = false, latest = g.latest) {
+  if (!latest) return;
+  const preview = await api.preview(g.id, { type: "snapshot", id: latest.id });
+  keys ??= Object.keys(preview.targets);
+  if (!keys.length) throw new Error("沒有可共同比對的存檔位置，請先檢查設定。");
+  const targets = pickKeys(preview.targets, keys);
+  const local = localSummary(await api.previewCurrent(g.id), preview.token, keys);
+  const different = Object.values(targets).some(d => d.added.length || d.changed.length || d.removed.length);
+  const answer = await askGame(g,
+    staged ? "要套用伺服器的新版嗎？" : "要以哪一份存檔為準？",
     [
-      slot(g.latest, g.latest.deviceName, true),
+      h("div", { class: "versus" },
+        h("article", { class: "slot" },
+          h("h3", {}, `${state.deviceName}（這台電腦）`),
+          h("p", { class: "tag" }, different ? "與最新版不同，尚未確認上傳" : "選定位置與最新版相同"),
+          h("dl", {},
+            h("dt", {}, "最後存檔"), h("dd", {}, local.saved ? time(local.saved) : "無存檔"),
+            h("dt", {}, "選定位置"), h("dd", {}, `${local.count} 個檔案，共 ${size(local.bytes)}`),
+            h("dt", {}, "本機基準"), h("dd", {}, g.baseId ?? "尚未建立"),
+          ),
+        ),
+        slot(latest, `${latest.deviceName}（整款遊戲）`, true),
+      ),
       h("p", {}, `改用伺服器版本時，這台電腦的「${keys.join("」「")}」會有以下變動，並先備份：`),
+      await backupLocationHint(),
       diffView(targets),
+      h("p", {}, "使用這台電腦的存檔時會上傳為最新版。其他裝置下次比對時會看到以下變動。"),
+      diffView(reverseDiffs(targets), removedRemotely),
     ],
     [
       { value: "local", label: "使用這台電腦的存檔" },
-      { value: "remote", label: "使用伺服器的存檔" },
+      { value: "remote", label: "使用伺服器的存檔", primary: staged, swaps: true },
     ],
+    () => api.setDeferred(g.id, true),
   );
-  if (answer) await api.choose(g.id, keys, answer === "remote", g.latest.id, preview.token);
+  if (answer) await api.choose(g.id, keys, answer === "remote", latest.id, preview.token);
 }
 
 /** 列出未解決的衝突供使用者挑選（例如來自其他裝置的衝突）。 */
-async function pickConflict(candidates: Conflict[], localConflictId: string | null): Promise<string> {
+async function pickConflict(g: Game, candidates: Conflict[], localConflictId: string | null): Promise<string> {
   const rows = candidates.map((c) => {
     const open = (event: Event) => {
       const dialog = (event.currentTarget as HTMLElement).closest("dialog");
@@ -541,7 +758,7 @@ async function pickConflict(candidates: Conflict[], localConflictId: string | nu
       h("span", { class: "actions" }, h("button", { type: "button", click: open }, "比較並選擇")),
     );
   });
-  return ask(
+  return askGame(g,
     "選擇要處理的衝突",
     [
       h("p", {}, `這台電腦：${state.deviceName}（裝置 ID：${state.deviceId}）。以下是有未解決衝突的裝置版本，請選擇要比較的一筆：`),
@@ -553,6 +770,7 @@ async function pickConflict(candidates: Conflict[], localConflictId: string | nu
 
 async function showConflicts(g: Game, conflictId?: string) {
   const { localConflictId, conflicts } = await api.conflicts(g.id);
+  if (gameViews.get(g)?.aborted) return;
   if (!conflicts.length) {
     // 衝突可能已在其他裝置解決；同步一次以清除本機記錄的衝突狀態
     await api.sync(g.id);
@@ -562,7 +780,7 @@ async function showConflicts(g: Game, conflictId?: string) {
   let conflict = conflicts.find((c) => c.id === preferred);
   if (!conflict) {
     // 本機衝突未由 conflictId 命中時（通常為其他裝置的衝突），提供選擇清單
-    const picked = await pickConflict(conflicts, localConflictId);
+    const picked = await pickConflict(g, conflicts, localConflictId);
     if (!picked) return;
     conflict = conflicts.find((c) => c.id === picked);
     if (!conflict) return;
@@ -570,7 +788,7 @@ async function showConflicts(g: Game, conflictId?: string) {
   const { local, latest } = conflict;
   const isLocalConflict = local.deviceId === state.deviceId || conflict.id === localConflictId;
   const localLabel = local.deviceId === state.deviceId ? "使用這台電腦的版本" : `使用 ${local.deviceName} 的版本`;
-  const answer = await ask(
+  const answer = await askGame(g,
     "要繼續使用哪個版本？",
     [
       h(
@@ -584,8 +802,11 @@ async function showConflicts(g: Game, conflictId?: string) {
         slot(local, local.deviceId === state.deviceId ? `${local.deviceName}（這台電腦）` : local.deviceName, false),
         slot(latest, latest.deviceName, true),
       ),
-      h("p", {}, `${local.deviceName} 的版本涵蓋目標「${Object.keys(conflict.targets).join("」「")}」，與目前伺服器最新版相比：`),
-      diffView(conflict.targets),
+      h("p", {}, `${local.deviceName} 的版本涵蓋目標「${Object.keys(conflict.targets).join("」「")}」。選它時，伺服器最新版會有以下變動：`),
+      diffView(conflict.targets, removedRemotely),
+      h("p", {}, `選伺服器最新版時，${local.deviceName} 會有以下變動，替換前會先備份：`),
+      isLocalConflict && await backupLocationHint(),
+      diffView(reverseDiffs(conflict.targets)),
       h("p", {}, `選「${local.deviceName} 的版本」時，目前的伺服器最新版仍會保留在「版本歷史」中。`),
       h(
         "p",
@@ -595,10 +816,14 @@ async function showConflicts(g: Game, conflictId?: string) {
     ],
     [
       { value: "local", label: localLabel },
-      { value: "latest", label: "使用伺服器最新版" },
+      { value: "latest", label: "使用伺服器最新版", swaps: true },
     ],
+    () => api.setDeferred(g.id, true),
   );
-  if (answer) await api.resolve(g.id, conflict.id, answer === "local", latest.id);
+  if (!answer) return;
+  const status = await api.resolve(g.id, conflict.id, answer === "local", latest.id);
+  // 衝突已解決，新版還在暫存區；接著列出這台電腦實際的變動供確認套用
+  if (answer === "latest" && status.state === "staged") await chooseSide(g, status.keys, true, latest);
 }
 
 // ── 同步位置 ──────────────────────────────────
@@ -618,7 +843,7 @@ function addTarget(g: Game, targets: Target[]) {
   const kind = h("select", { name: "kind" }, h("option", { value: "directory" }, "資料夾"), h("option", { value: "file" }, "單一檔案"));
   const used = targets.some((t) => t.key === "save");
   return edit(
-    "加入存檔位置",
+    "新增另一個同步目標",
     [
       h("label", {}, "類型", kind),
       pathField(() => kind.value as Kind),
@@ -628,7 +853,7 @@ function addTarget(g: Game, targets: Target[]) {
         "名稱",
         h("input", { name: "key", required: true, pattern: "[a-z0-9][a-z0-9_\\-]{0,63}", value: used ? "" : "save", "aria-describedby": "key-hint" }),
       ),
-      h("p", { id: "key-hint", class: "hint" }, "其他裝置以這個名稱辨識同一份存檔。只能用小寫英文、數字、- 與 _，之後不能更改。"),
+      h("p", { id: "key-hint", class: "hint" }, "這會建立所有裝置共用的新目標。若已有相同目標，請取消並選擇「設定位置」。只能用小寫英文、數字、- 與 _，之後不能更改。"),
     ],
     g.status?.state === "awaitingStart" ? "加入" : "加入並開始同步",
     (data) => api.addTarget(g.id, String(data.get("key")), kind.value as Kind, String(data.get("path"))),
@@ -653,7 +878,7 @@ function editRules(g: Game, target: Target) {
 }
 
 async function removeTarget(g: Game, target: Target) {
-  const answer = await ask(
+  const answer = await askGame(g,
     `停止同步「${target.key}」？`,
     [h("p", {}, "各裝置上的檔案與歷史版本都會保留。只停這台電腦時，其他裝置會繼續同步。")],
     [
@@ -678,13 +903,13 @@ function renderTargets(g: Game, targets: Target[]) {
     );
   const archived = isArchived(g);
   targetBox.replaceChildren(
-    h("header", {}, h("h2", {}, "存檔位置"), !archived && button("加入位置", () => addTarget(g, targets))),
+    h("header", {}, h("h2", {}, "存檔位置")),
     ...(archived ? [h("p", { class: "hint" }, "封存期間只能設定這台電腦的位置，供還原使用。")] : []),
     targets.length
       ? h(
           "ul",
           { class: "targets" },
-          ...targets.map((t) =>
+          ...setupTargets(targets).map((t) =>
             h(
               "li",
               {},
@@ -701,6 +926,7 @@ function renderTargets(g: Game, targets: Target[]) {
           ),
         )
       : h("p", {}, "還沒有存檔位置。"),
+    ...(!archived ? [button(targets.length ? "新增另一個同步目標" : "新增同步目標", () => addTarget(g, targets))] : []),
   );
 }
 
@@ -786,10 +1012,10 @@ async function renderHistory(g: Game) {
         !archived && pin,
         !archived && button("備註", () => editNote(s), { "aria-label": `編輯 ${when} 版本的備註` }),
         button("匯出", () => exportVersion(g, s), { "aria-label": `匯出 ${when} 的版本` }),
-        g.status?.state !== "interrupted" &&
+        canUseVersions(g) &&
           button("還原單一檔案", () => restoreFile(g, s, when), { "aria-label": `從 ${when} 的版本還原單一檔案` }),
-        button("還原", () => restore(g, { type: "snapshot", id: s.id }, when), { "aria-label": `還原 ${when} 的版本` }),
-        !archived && !latest && s.status !== "conflicted" && button("發布為最新版", () => publish(g, s)),
+        canRestore(g) && button("還原", () => restore(g, { type: "snapshot", id: s.id }, when), { "aria-label": `還原 ${when} 的版本` }),
+        canUseVersions(g) && !archived && !latest && s.status !== "conflicted" && button("發布為最新版", () => publish(g, s)),
       ),
     );
   };
@@ -870,10 +1096,44 @@ async function renderHistory(g: Game) {
   return [h("h2", {}, "版本歷史"), tabs, desc, note, exportBox, content, more];
 }
 
+const reasons = { download: "下載新版前", restore: "還原前", play: "遊玩進度" };
+
+async function confirmRetention(g: Game, keep: number) {
+  const shown = retentionCandidates(await api.backups(g.id), keep);
+  if (!shown.length) return true;
+  const pins = shown.map(() => h("input", { type: "checkbox" }));
+  const answer = await askGame(g, `將「${g.name}」的本機備份調低為 ${keep} 份？`, [
+    h("p", {}, "以下備份會超出保留份數。勾選要釘選的備份，釘選不占份數。"),
+    h("ul", { class: "slots" }, ...shown.map((backup, i) =>
+      h("li", {}, h("label", { class: "check" }, pins[i], `釘選 ${time(backup.createdAt)} · ${reasons[backup.reason]}`)))),
+    h("p", { class: "hint" }, "現在不會刪除備份。後續清理時，無法證明另有完整副本或仍需復原的備份都會保留。"),
+  ], [{ value: "save", label: "套用釘選並調低份數" }]);
+  if (answer !== "save") return false;
+  checkRetentionPreview(await api.backups(g.id), keep, shown);
+  for (const [index, backup] of shown.entries()) {
+    if (pins[index].checked) await api.pin({ type: "backup", id: backup.id }, true);
+  }
+  detailShown = "";
+  return true;
+}
+
 function renderBackups(g: Game, backups: Backup[]) {
-  const reasons = { download: "下載新版前", restore: "還原前" };
+  const labels = new Map(backups.map(b => [b.id, h("span", { class: "tag" }, backupMatchLabel(undefined))]));
+  const compare = button("核對伺服器最新版", async () => {
+    for (const label of labels.values()) label.textContent = "核對中…";
+    let results: Record<string, boolean | null> = {};
+    try {
+      results = await api.compareBackups(g.id);
+    } finally {
+      for (const [id, label] of labels) label.textContent = backupMatchLabel(results[id] ?? null);
+    }
+  });
   backupBox.replaceChildren(
     h("h2", {}, "這台電腦的備份"),
+    h("p", { class: "hint" }, `保留最近 ${g.backupKeep} 份，以及已釘選、復原中或無法驗證另有副本的備份。`),
+    ...(backups.length && !g.remoteMissing && g.status?.state !== "playing"
+      ? [compare, h("p", { class: "hint" }, "只核對當下的最新版清單。相符不代表伺服器檔案可還原，核對結果不會用來清理備份。")]
+      : []),
     backups.length
       ? h(
           "ul",
@@ -885,15 +1145,23 @@ function renderBackups(g: Game, backups: Backup[]) {
               { class: "slot" },
               h("strong", {}, time(b.createdAt)),
               h("span", { class: "quiet" }, reasons[b.reason]),
+              labels.get(b.id)!,
               b.pinned && h("span", { class: "tag" }, "已釘選"),
               h(
                 "span",
                 { class: "actions" },
-                button(b.pinned ? "取消釘選" : "釘選", async () => {
+                g.remoteMissing ? button("匯出本機備份", async () => {
+                  const answer = await askGame(g, "匯出這份本機備份？", [
+                    h("p", {}, `將 ${time(b.createdAt)} 的備份複製到所選位置的新資料夾。內容未加密，可能含有私人資料。`),
+                  ], [{ value: "export", label: "選擇匯出位置", primary: true }]);
+                  if (answer === "export" && await api.exportPlayBackup(g.id, b.id)) {
+                    labels.get(b.id)!.textContent = "已匯出並驗證";
+                  }
+                }) : button(b.pinned ? "取消釘選" : "釘選", async () => {
                   await api.pin(source, !b.pinned);
-                  detailShown = "";
+                  detailRevision++;
                 }),
-                button("還原", () => restore(g, source, time(b.createdAt)), { "aria-label": `還原 ${time(b.createdAt)} 的備份` }),
+                !g.remoteMissing && canRestore(g) && button("還原", () => restore(g, source, time(b.createdAt)), { "aria-label": `還原 ${time(b.createdAt)} 的備份` }),
               ),
             );
           }),
@@ -913,6 +1181,7 @@ async function renderOptions(g: Game) {
     h("label", {}, label, h("input", { type: "number", name, value, min, max, required: true }));
   const nameDone = h("span", { role: "status" });
   let currentName = g.name;
+  let currentKeep = g.backupKeep;
   const nameInput = h("input", { name: "name", value: g.name, maxlength: 128, required: true, disabled: archived });
   const nameForm = h(
     "form",
@@ -940,7 +1209,7 @@ async function renderOptions(g: Game) {
       nameInput.value = updated.name;
       nameDone.textContent = "已更新名稱";
     } catch (e) {
-      alertBox.textContent = String(e);
+      if (!gameViews.get(g)?.aborted) alertBox.textContent = String(e);
     }
     await refresh();
   });
@@ -950,6 +1219,7 @@ async function renderOptions(g: Game) {
     { class: "options" },
     h("label", { class: "check" }, h("input", { type: "checkbox", name: "auto", checked: g.autoSync }), "自動同步這款遊戲"),
     number("這台電腦保留的備份份數", "backups", g.backupKeep, 1, 100),
+    h("p", { class: "hint" }, "超過份數時刪除較舊的備份。已釘選，或還不能確認伺服器或其他備份有相同內容的，會一直保留。"),
     retention && number("伺服器保留的版本數", "max", retention.maxSnapshots, 1, 1000),
     retention && number("另外保留最近幾天的每日版本", "days", retention.keepDailyDays, 0, 365),
     retention && h("p", { class: "hint" }, "調低保留版數後，超出的舊版本會立即移入「寬限期版本」，預設 7 天內可釘選救回。"),
@@ -961,14 +1231,17 @@ async function renderOptions(g: Game) {
     done.textContent = "";
     alertBox.textContent = "";
     try {
-      await api.setOptions(g.id, data.has("auto"), Number(data.get("backups")));
+      const keep = Number(data.get("backups"));
+      if (keep < currentKeep && !(await confirmRetention(g, keep))) return;
+      await api.setOptions(g.id, data.has("auto"), keep);
+      currentKeep = keep;
       if (retention) {
         await api.setRetention(g.id, { maxSnapshots: Number(data.get("max")), keepDailyDays: Number(data.get("days")) });
         detailRevision++;
       }
       done.textContent = "已儲存";
     } catch (e) {
-      alertBox.textContent = String(e);
+      if (!gameViews.get(g)?.aborted) alertBox.textContent = String(e);
     }
     await refresh();
   });
@@ -989,7 +1262,7 @@ async function renderOptions(g: Game) {
 }
 
 async function deleteGame(g: Game) {
-  const answer = await ask(
+  const answer = await askGame(g,
     `刪除「${g.name}」？`,
     [
       h("p", {}, "所有裝置都會停止同步這款遊戲。各裝置上的存檔與備份都會保留。"),
@@ -1078,7 +1351,9 @@ function renderDeleted(games: DeletedGame[]) {
               { class: "slot" },
               h("strong", {}, g.name),
               h("span", { class: "quiet" }, `刪除於 ${time(g.deletedAt)}`),
-              h("span", { class: "actions" }, button("救回", () => restoreGame(g), { "aria-label": `救回 ${g.name}` })),
+              state.games.some(item => item.id === g.id && item.status?.state === "playing")
+                ? h("span", { class: "quiet" }, "請先結束本機遊玩")
+                : h("span", { class: "actions" }, button("救回", () => restoreGame(g), { "aria-label": `救回 ${g.name}` })),
             ),
           ),
         )
@@ -1117,7 +1392,7 @@ function renderApp(autostart: boolean) {
       await api.setAutostart(start.checked);
     } catch (e) {
       start.checked = !start.checked;
-      alertBox.textContent = String(e);
+      if (start.isConnected) alertBox.textContent = String(e);
     } finally {
       start.disabled = false;
     }
@@ -1126,8 +1401,17 @@ function renderApp(autostart: boolean) {
     done.textContent = "";
     if (await api.exportDiagnostics()) done.textContent = "診斷資料已匯出";
   };
+  const rate = h("input", { type: "number", min: 0, step: 1, value: state.backgroundKib });
+  const saveRate = async () => {
+    const kib = backgroundLimit(rate.value);
+    await api.setBackgroundLimit(kib);
+    done.textContent = kib ? `背景上下載合計上限為 ${kib} KiB/s` : "背景傳輸不限速";
+  };
   appBox.replaceChildren(
     h("h2", {}, "這台電腦與帳號"),
+    h("label", {}, "背景上下載合計上限（KiB/s）", rate),
+    h("p", { class: "hint" }, "0 表示不限速。下一款遊戲開始背景同步時套用，手動同步不受影響。"),
+    button("儲存限速", saveRate),
     h("label", { class: "check" }, start, "開機時自動啟動，並留在通知區同步"),
     h("div", { class: "actions start" }, button("修改密碼", () => changePassword(done)), button("匯出診斷資料", diagnose), done),
     h("p", { class: "hint" }, "診斷資料用於回報問題，不含密碼、登入狀態、遊戲名稱與存檔內容。"),
@@ -1135,6 +1419,7 @@ function renderApp(autostart: boolean) {
 }
 
 async function renderSettings() {
+  const { signal } = gameView;
   // 各區塊分開載入，離線時仍可使用這台電腦的設定
   const load = async <T>(box: HTMLElement, title: string, work: () => Promise<T>, show: (value: T) => void) => {
     try {
@@ -1145,8 +1430,9 @@ async function renderSettings() {
   };
   await Promise.all([
     load(appBox, "這台電腦與帳號", api.autostart, renderApp),
+    renderBackupLocation(backupLocationBox, button),
     renderUpdater(updaterBox, (message) => {
-      alertBox.textContent = message;
+      if (!signal.aborted) alertBox.textContent = message;
     }),
     load(deviceBox, "裝置", api.devices, ({ devices }) => renderDevices(devices)),
     load(storageBox, "伺服器空間", api.storage, renderStorage),
@@ -1156,20 +1442,30 @@ async function renderSettings() {
 
 // ── 畫面 ──────────────────────────────────────
 
-function renderSidebar() {
+function renderSidebar(games: Game[]) {
   const newGame = () =>
     edit("新增遊戲", [h("label", {}, "遊戲名稱", h("input", { name: "name", required: true, maxlength: 128 }))], "新增遊戲", async (data) => {
       const created = await api.createGame(String(data.get("name")).trim());
       selected = created.id;
+      libraryFilter = "all";
       settings = false;
       catalogOpen = false;
       await refresh();
     });
+  const filters: Record<LibraryFilter, string> = { all: "全部遊戲", recent: "最近遊玩", attention: "需要處理", archived: "已封存" };
+  const select = h("select", { "aria-label": "篩選遊戲" },
+    ...Object.entries(filters).map(([value, label]) => h("option", { value, selected: value === libraryFilter }, label)));
+  select.addEventListener("change", () => {
+    libraryFilter = select.value as LibraryFilter;
+    render();
+  });
   sidebar.replaceChildren(
+    select,
+    ...(!games.length ? [h("p", { class: "hint" }, "目前沒有符合條件的遊戲。")] : []),
     h(
       "ul",
       {},
-      ...[...state.games].sort((a, b) => Number(isArchived(a)) - Number(isArchived(b))).map((g) =>
+      ...games.map((g) =>
         h(
           "li",
           {},
@@ -1189,6 +1485,8 @@ function renderSidebar() {
             },
             h("strong", {}, g.name),
             h("span", {}, statusText(g)),
+            h("small", {}, `${g.boundTargets} 個位置 · ${g.backupCount} 份備份`),
+            libraryFilter === "recent" && h("small", {}, time(g.lastPlayed)),
           ),
         ),
       ),
@@ -1236,15 +1534,17 @@ function renderSidebar() {
 }
 
 let detailTurn = 0;
+let optionsTurn = 0;
 let detailRevision = 0;
 
 async function renderDetails(g: Game, first: boolean) {
   const turn = ++detailTurn;
   const options = first || optionsArchived !== isArchived(g);
+  if (options) optionsTurn = turn;
   optionsArchived = isArchived(g);
   const load = async <T>(box: HTMLElement, work: () => Promise<T>, show: (value: T) => void) => {
     // 較早開始的載入可能較晚完成，不可蓋掉新的；設定只在切換遊戲、封存或解封時載入一次
-    const current = () => (box === optionBox ? selected === g.id : turn === detailTurn);
+    const current = () => !gameViews.get(g)?.aborted && turn === (box === optionBox ? optionsTurn : detailTurn);
     try {
       const value = await work();
       if (current()) show(value);
@@ -1253,19 +1553,35 @@ async function renderDetails(g: Game, first: boolean) {
     }
   };
   await Promise.all([
-    load(targetBox, () => api.targets(g.id), (targets) => renderTargets(g, targets)),
-    load(historyBox, () => renderHistory(g), (nodes) => historyBox.replaceChildren(...nodes)),
+    !g.remoteMissing && load(targetBox, () => api.targets(g.id), (targets) => renderTargets(g, targets)),
+    !g.remoteMissing && load(historyBox, () => renderHistory(g), (nodes) => historyBox.replaceChildren(...nodes)),
     load(backupBox, () => api.backups(g.id), (backups) => renderBackups(g, backups)),
-    options && load(optionBox, () => renderOptions(g), (nodes) => optionBox.replaceChildren(...nodes)),
+    !g.remoteMissing && options && load(optionBox, () => renderOptions(g), (nodes) => optionBox.replaceChildren(...nodes)),
   ]);
 }
 
 function render() {
-  const view = JSON.stringify([state, selected, settings, detailRevision]);
+  // 篩選切換、背景同步和問題解除都有可能讓原本選取的遊戲離開清單。
+  const games = filterGames(state.games, libraryFilter);
+  if (!games.some(g => g.id === selected)) selected = games[0]?.id ?? null;
+  const view = JSON.stringify([state, selected, settings, libraryFilter, detailRevision]);
   if (view === shown) return;
+  const visible = state.loggedIn && !settings && !catalogOpen ? game() : undefined;
+  const active = visible ? JSON.stringify([visible.id, !!visible.remoteMissing]) : null;
+  if (activeGame !== active) {
+    gameView.abort();
+    gameView = new AbortController();
+    activeGame = active;
+    detailShown = "";
+  }
+  // 側欄切換時 state 可能沿用同一個物件。每次繪製都保留自己的畫面信號，
+  // 以免切回同款遊戲後，先前的預覽或衝突查詢重新取得操作權。
+  const g = visible && { ...visible };
+  if (g) gameViews.set(g, gameView.signal);
   const before: AppState | undefined = shown ? JSON.parse(shown)[0] : undefined;
   shown = view;
   if (!state.loggedIn) {
+    libraryFilter = "all";
     settings = false;
     catalogOpen = false;
     catalogView.reset();
@@ -1273,14 +1589,13 @@ function render() {
     return;
   }
   if (!before?.loggedIn) document.body.replaceChildren(sidebar, main);
-  if (!game()) selected = state.games[0]?.id ?? null;
-  renderSidebar();
+  renderSidebar(games);
   if (settings) {
     // 只在進入時載入一次，狀態更新時不重建，以免失去焦點
     detailShown = "";
     if (!deviceBox.isConnected) {
       alertBox.textContent = "";
-      const boxes = [appBox, updaterBox, deviceBox, storageBox, deletedBox];
+      const boxes = [appBox, backupLocationBox, updaterBox, deviceBox, storageBox, deletedBox];
       for (const box of boxes) box.replaceChildren();
       main.replaceChildren(h("h1", {}, "SaveHub 設定"), alertBox, ...boxes);
       void renderSettings();
@@ -1292,21 +1607,34 @@ function render() {
     catalogView.mount(main);
     return;
   }
-  const g = game();
   if (!g) {
     detailShown = "";
-    main.replaceChildren(h("h1", {}, "還沒有遊戲"), h("p", {}, "按「新增遊戲」，再選擇它的存檔位置。"));
+    ++detailTurn;
+    if (state.games.length) main.replaceChildren(h("h1", {}, "目前沒有符合條件的遊戲。"));
+    else main.replaceChildren(h("h1", {}, "還沒有遊戲"), h("p", {}, "按「新增遊戲」，再選擇它的存檔位置。"));
     return;
   }
   const panel = statusPanel(g, g.status);
   statusBox.dataset.state = showsArchived(g) ? "archived" : (g.status?.state ?? "");
   statusBox.replaceChildren(...panel);
-  if (state.watcherError) {
+  if (g.progressBackupFailed) {
+    statusBox.append(h("p", { class: "error" }, "本機備份未完成。請確認存檔與備份位置可讀寫，並檢查剩餘空間。"));
+  }
+  if (!g.remoteMissing && (g.lastCompared || g.latest)) {
+    const source = g.latest ? ` · 最新存檔 ${time(g.latest.latestFileModifiedAt)}（${g.latest.deviceName}）` : "";
+    const base = !g.baseId ? "尚未建立同步基準" : g.baseId === g.latest?.id ? "基準為伺服器最新版" : "基準與伺服器最新版不同";
+    statusBox.append(h("p", { class: "hint" }, `${base} · 上次成功比對 ${time(g.lastCompared)}${source}`));
+  }
+  if (!g.remoteMissing && !isArchived(g) && !["playing", "syncing", "recoveryRequired", "interrupted", "conflict", "awaitingStart", "noTargets"].includes(g.status?.state ?? "")) {
+    statusBox.append(button("開始遊玩", () => startPlay(g)));
+    if (!g.fixed) statusBox.append(button("固定本機版本", () => api.setFixed(g.id, true)));
+  }
+  if (!g.remoteMissing && state.watcherError) {
     statusBox.append(h("p", { class: "hint" }, `檔案即時監看提示：${state.watcherError}（自動同步與定期掃描仍會運作）`));
   }
   if (
-    !isArchived(g) &&
-    g.openConflictCount > 0 &&
+    !g.remoteMissing && !isArchived(g) &&
+    g.openConflictCount > 0 && canUseVersions(g) &&
     g.status?.state !== "conflict" &&
     g.status?.state !== "confirmEmpty" &&
     g.status?.state !== "syncing"
@@ -1318,13 +1646,16 @@ function render() {
     g.id,
     g.latest?.id,
     g.configVersion,
+    g.backupCount,
+    g.backupKeep,
+    g.fixed,
     g.status,
     isArchived(g),
     g.openConflictCount,
     g.revision,
     detailRevision,
   ]);
-  if (!detailShown.includes(g.id)) {
+  if (!detailShown || JSON.parse(detailShown)[0] !== g.id) {
     alertBox.textContent = "";
     for (const box of [targetBox, historyBox, backupBox, optionBox]) box.replaceChildren();
     main.replaceChildren(h("h1", {}, g.name), alertBox, statusBox, targetBox, historyBox, backupBox, optionBox);
@@ -1334,6 +1665,11 @@ function render() {
     const heading = main.querySelector("h1");
     if (heading) heading.textContent = g.name;
     if (settled && detail !== detailShown) {
+      // 保護狀態切換後，讀取歷史時也不可留下前一次畫面的換檔按鈕。
+      if (!canUseVersions(g)) {
+        historyBox.replaceChildren();
+        backupBox.replaceChildren();
+      }
       detailShown = detail;
       void renderDetails(g, false);
     }
@@ -1359,5 +1695,15 @@ function refresh(): Promise<void> {
   return refreshing;
 }
 
+void listen<string>("open-game", async ({ payload }) => {
+  await refresh();
+  if (!state.loggedIn || !state.games.some(g => g.id === payload)) return;
+  selected = payload;
+  settings = false;
+  catalogOpen = false;
+  libraryFilter = "all";
+  shown = "";
+  render();
+});
 void listen("changed", () => void refresh());
 void refresh();

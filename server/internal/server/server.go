@@ -24,7 +24,7 @@ import (
 )
 
 const (
-	Version = "0.0.1"
+	Version = "0.0.2"
 
 	ioTimeout      = 60 * time.Second // 每次讀寫的閒置上限，不限制總傳輸時間
 	maxBody        = 1 << 20
@@ -107,6 +107,8 @@ func (s *Server) routes() []route {
 		{"POST /api/v1/games/{gameId}/restore", false, s.restoreGame},
 		{"POST /api/v1/games/{gameId}/archive", false, s.archiveGame},
 		{"POST /api/v1/games/{gameId}/unarchive", false, s.unarchiveGame},
+		{"GET /api/v1/games/{gameId}/play-session", false, s.getPlaySession},
+		{"PUT /api/v1/games/{gameId}/play-session", false, s.updatePlaySession},
 		{"POST /api/v1/games/{gameId}/sync-targets", false, s.createTarget},
 		{"GET /api/v1/games/{gameId}/sync-targets", false, s.listTargets},
 		{"PUT /api/v1/sync-targets/{targetId}", false, s.updateTarget},

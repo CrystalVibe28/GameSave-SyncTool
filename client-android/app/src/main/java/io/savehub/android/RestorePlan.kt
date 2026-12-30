@@ -48,17 +48,24 @@ data class RestorePlan(
   val selected: List<ScannedTarget>,
   val changes: List<Change>,
   val advanceBase: Boolean,
-  val filePick: FilePick? = null
+  val filePick: FilePick? = null,
+  val historyWarning: String? = null,
+  val rescueId: String? = null
 )
 
-internal fun remoteFiles(target: Target, items: List<JSONObject>): Map<String, Blob> {
+internal fun remoteFiles(target: Target, items: List<JSONObject>) =
+  manifestFiles(target.key, target.directory, items, TargetRules(target))
+
+// 還原時套用目前的規則。核對備份時須保留完整清單，包括後來才排除的檔案。
+internal fun manifestFiles(
+  key: String, isDirectory: Boolean, items: List<JSONObject>, rules: TargetRules? = null
+): Map<String, Blob> {
   val files = mutableMapOf<String, Blob>()
-  val rules = TargetRules(target)
   val names = mutableMapOf<String, Pair<String, Boolean>>()
   for (item in items) {
     val path = item.getString("path")
-    if (!target.directory) {
-      require(path == "." && items.size == 1) { "單檔目標「${target.key}」的清單無效" }
+    if (!isDirectory) {
+      require(path == "." && items.size == 1) { "單檔目標「$key」的清單無效" }
     } else {
       require(path.codePointCount(0, path.length) in 1..1024) { "無效的存檔路徑" }
       val parts = path.split('/')
@@ -72,13 +79,20 @@ internal fun remoteFiles(target: Target, items: List<JSONObject>): Map<String, B
         require(previous == null || (directory && previous.first == prefix && previous.second)) {
           "版本內有重複、僅大小寫不同或類型衝突的路徑「$prefix」"
         }
-        if (!rules.allows(prefix, directory)) allowed = false
+        if (rules?.allows(prefix, directory) == false) allowed = false
       }
       if (!allowed) continue
     }
     files[path] = Blob(item.getString("hash"), item.getLong("size"))
   }
   return files
+}
+
+// 大小寫不同仍是同一個存檔。已有檔案和目錄沿用本機寫法，避免在 SAF 產生刪除再新增。
+internal fun Map<String, Blob>.forLocalPaths(local: Collection<String>): Map<String, Blob> {
+  val names = local.associateBy(::fold)
+  val paths = alignDirectories(local + keys).drop(local.size)
+  return entries.zip(paths).associate { (entry, path) -> (names[fold(path)] ?: path) to entry.value }
 }
 
 internal fun JSONObject.manifestFor(gameId: String, allowConflicted: Boolean = false): Map<String, List<JSONObject>> {
@@ -107,8 +121,8 @@ fun planRestore(scan: Scan, source: Source, data: JSONObject, review: Review? = 
   require(selected.isNotEmpty()) { "此版本未包含這台裝置的任何同步目標" }
   val changes = mutableListOf<Change>()
   for (part in selected) {
-    val remote = remoteFiles(part.target, byKey[part.target.key].orEmpty())
     val local = part.entries.associateBy { it.path }
+    val remote = remoteFiles(part.target, byKey[part.target.key].orEmpty()).forLocalPaths(local.keys)
     require(part.target.directory || remote.isNotEmpty()) {
       "版本要求刪除單檔目標「${part.target.key}」，為保留綁定已停止還原"
     }

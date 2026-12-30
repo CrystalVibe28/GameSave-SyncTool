@@ -1,6 +1,6 @@
 # 發行與封裝
 
-早期使用單一版本號，目前原始碼標示為 `0.0.1`。推送 `v*` tag 後，GitHub Actions 會自動測試、建置並發布 Release。
+早期使用單一版本號，目前原始碼標示為 `0.0.2`。推送 `v*` tag 後，GitHub Actions 會自動測試、建置並發布 Release。
 
 ## 發布 GitHub Release
 
@@ -9,9 +9,9 @@
 3. 建立並推送與 `VERSION` 一致的 tag：
 
    ```bash
-   git tag -a v0.0.1 -m 'SaveHub v0.0.1'
-   git push origin v0.0.1   # Forgejo 主倉庫
-   git push github v0.0.1   # 觸發 GitHub Release
+   git tag -a v0.0.2 -m 'SaveHub v0.0.2'
+   git push origin v0.0.2   # Forgejo 主倉庫
+   git push github v0.0.2   # 觸發 GitHub Release
    ```
 
 任一測試或建置失敗、或 tag 與 `VERSION` 不一致時，都不會發布。發行說明由 [`release-notes.sh`](../.github/scripts/release-notes.sh) 依前一個 tag 之後的 `feat`、`fix`、`perf` commit 標題產生。
@@ -30,7 +30,7 @@ Forgejo 目前沒有 runner，下列 Forgejo 流程尚未驗證。
 
 ## 版本
 
-根目錄 [`VERSION`](../VERSION) 是早期單一版本號的基準來源（不含 `v` 前綴），目前為 `0.0.1`。所有元件版本都必須與 `VERSION` 一致：
+根目錄 [`VERSION`](../VERSION) 是早期單一版本號的基準來源（不含 `v` 前綴），目前為 `0.0.2`。所有元件版本都必須與 `VERSION` 一致：
 
 | 元件 | 版本來源 |
 | --- | --- |
@@ -48,7 +48,7 @@ Forgejo 目前沒有 runner，下列 Forgejo 流程尚未驗證。
 ```bash
 node .forgejo/scripts/check-version.mjs
 # 選填：同時比對預計發行版本號
-EXPECTED_VERSION=0.0.1 node .forgejo/scripts/check-version.mjs
+EXPECTED_VERSION=0.0.2 node .forgejo/scripts/check-version.mjs
 ```
 
 GitHub 的 `ci.yml` 與 `release.yml`，以及 Forgejo 除只跑測試的 `e2e.yml`、只檢查設定的 `compose.yml` 外的 workflow，都會執行同一份核對腳本。GitHub 的 `desktop.yml` 與 `android.yml` 不單獨核對版本（由 `release.yml` 的 `version` job 先核對），見 [CI 維護](ci.md)。

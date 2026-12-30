@@ -11,6 +11,7 @@ use std::time::{Duration, SystemTime};
 
 use jiff::Timestamp;
 use savehub_core::Error;
+use savehub_core::backup_location;
 use savehub_core::api::{Api, TokenStore};
 use savehub_core::backup_restore::{self as restore, Change};
 use savehub_core::confirmation::{ApplyStage, ConfirmationDraft, ConfirmedPlan, DraftTarget};
@@ -22,6 +23,9 @@ use savehub_core::scanner::{Cached, HashCache, Kind, Rules, Target, scan};
 use savehub_core::store::{Backup, BackupTarget, Pending, Store};
 use serde_json::json;
 use uuid::Uuid;
+
+#[path = "../../../tests/save-safety/measure.rs"]
+mod measurement;
 
 #[derive(Default)]
 struct Memory(Mutex<Option<String>>);
@@ -115,8 +119,34 @@ impl Device {
         self.dir.path().join("save").to_str().unwrap().into()
     }
 
+    // 舊有跨端案例預期兩端套用完成，測試裝置在收到暫存狀態後明確檢視並確認。
+    // 測試無人操作、背景或重啟的情境直接呼叫 engine.sync，不經此方法。
     fn sync(&self) -> Status {
-        self.engine.sync(&self.game).unwrap()
+        self.confirm_download(self.engine.sync(&self.game).unwrap())
+    }
+
+    fn confirm_download(&self, mut status: Status) -> Status {
+        while let Status::Staged { keys } = status {
+            let id = self.latest();
+            let preview = self.engine.preview(&self.game, &Source::Snapshot { id: id.clone() }).unwrap();
+            status = self.engine.choose(&self.game, &keys, true, &id, &preview.token).unwrap();
+        }
+        status
+    }
+
+    fn choose_after_filter_change(&self, use_remote: bool) {
+        let keys = vec!["save".to_owned()];
+        let latest = self.latest();
+        let source = Source::Snapshot { id: latest.clone() };
+        let preview = self.engine.preview(&self.game, &source).unwrap();
+        for _ in 0..2 {
+            assert_eq!(self.sync(), Status::Choose { keys: keys.clone() });
+            assert_eq!(self.latest(), latest);
+        }
+        assert_eq!(
+            self.engine.choose(&self.game, &keys, use_remote, &latest, &preview.token).unwrap(),
+            Status::Synced
+        );
     }
 
     /// 同步後應詢問是否清空 `keys`，回傳確認用的 token。
@@ -206,7 +236,7 @@ impl Device {
 fn open(dir: &Path) -> Engine {
     let store = Store::open(&dir.join("client.db")).unwrap();
     let api = Api::new(String::new(), Box::<Memory>::default());
-    Engine::new(store, api, Box::new(|| {}))
+    Engine::new(store, api, Box::new(|| {})).with_wait(|_| {})
 }
 
 /// 轉送到真正的 server，可丟掉指定請求的回應：server 已處理，client 卻沒收到。
@@ -220,6 +250,19 @@ struct Lossy {
     missing: Arc<AtomicBool>,
     /// 收到的 HEAD 次數，也就是檢查 blob 的次數。
     heads: Arc<AtomicUsize>,
+    latest_reads: Arc<AtomicUsize>,
+    /// 僅記錄 blob 下載要求的位元組範圍及回應是否為 206。
+    downloads: Arc<Mutex<Vec<(Option<String>, bool)>>>,
+    list_hook: Arc<Mutex<Option<Box<dyn FnOnce() + Send>>>>,
+    gets: Arc<AtomicUsize>,
+    rollback: Arc<AtomicBool>,
+    bad_generation: Arc<AtomicBool>,
+    legacy_rescue: Arc<AtomicBool>,
+    rollback_on_snapshot: Arc<AtomicBool>,
+    rollback_on_put: Arc<AtomicBool>,
+    puts: Arc<AtomicUsize>,
+    advanced_list: Arc<AtomicBool>,
+    missing_file: Arc<AtomicBool>,
 }
 
 /// 把缺檔旗標改為真。用空格補齊長度，不必改動 Content-Length。
@@ -243,8 +286,32 @@ impl Lossy {
             posts: Arc::default(),
             missing: Arc::default(),
             heads: Arc::default(),
+            latest_reads: Arc::default(),
+            downloads: Arc::default(),
+            list_hook: Arc::default(),
+            gets: Arc::default(),
+            rollback: Arc::default(),
+            bad_generation: Arc::default(),
+            legacy_rescue: Arc::default(),
+            rollback_on_snapshot: Arc::default(),
+            rollback_on_put: Arc::default(),
+            puts: Arc::default(),
+            advanced_list: Arc::default(),
+            missing_file: Arc::default(),
         };
         let (lose, posts) = (proxy.lose.clone(), proxy.posts.clone());
+        let latest_reads = proxy.latest_reads.clone();
+        let downloads = proxy.downloads.clone();
+        let list_hook = proxy.list_hook.clone();
+        let gets = proxy.gets.clone();
+        let rollback = proxy.rollback.clone();
+        let bad_generation = proxy.bad_generation.clone();
+        let legacy_rescue = proxy.legacy_rescue.clone();
+        let rollback_on_snapshot = proxy.rollback_on_snapshot.clone();
+        let rollback_on_put = proxy.rollback_on_put.clone();
+        let puts = proxy.puts.clone();
+        let advanced_list = proxy.advanced_list.clone();
+        let missing_file = proxy.missing_file.clone();
         let (missing, heads) = (proxy.missing.clone(), proxy.heads.clone());
         thread::spawn(move || {
             for client in listener.incoming() {
@@ -256,6 +323,8 @@ impl Lossy {
                 }
                 let mut head = format!("{first}Connection: close\r\n");
                 let mut length = 0;
+                let mut chunked = false;
+                let mut range = None;
                 loop {
                     let mut line = String::new();
                     reader.read_line(&mut line).unwrap();
@@ -263,6 +332,10 @@ impl Lossy {
                     if let Some(value) = lower.strip_prefix("content-length:") {
                         length = value.trim().parse().unwrap();
                     }
+                    if let Some(value) = lower.strip_prefix("range:") {
+                        range = Some(value.trim().to_owned());
+                    }
+                    chunked |= lower.trim() == "transfer-encoding: chunked";
                     if !lower.starts_with("connection:") {
                         head.push_str(&line);
                     }
@@ -275,10 +348,72 @@ impl Lossy {
                 let mut server = TcpStream::connect(&upstream).unwrap();
                 server.write_all(head.as_bytes()).unwrap();
                 server.write_all(&body).unwrap();
+                // ureq 可能用 chunked 傳空的 complete／fail。漏掉結尾會讓 Go 等待尚未抵達的 body。
+                if chunked {
+                    let mut end = [0; 5];
+                    reader.read_exact(&mut end).unwrap();
+                    assert_eq!(&end, b"0\r\n\r\n");
+                    server.write_all(&end).unwrap();
+                }
                 let mut reply = Vec::new();
                 server.read_to_end(&mut reply).unwrap();
                 if missing.load(Ordering::SeqCst) {
                     flag_missing(&mut reply);
+                }
+                if first.contains("/games?") && advanced_list.load(Ordering::SeqCst) {
+                    let key = br#""latestRevision":2"#;
+                    let pos = reply.windows(key.len()).position(|w| w == key).unwrap();
+                    reply[pos + key.len() - 1] = b'3';
+                }
+                // 模擬先讀到原遊戲，查詢或完成快照時才接到還原後的 NAS。
+                if first.contains("/snapshots/") && rollback_on_snapshot.swap(false, Ordering::SeqCst) {
+                    rollback.store(true, Ordering::SeqCst);
+                    let body = r#"{"error":{"code":"snapshot_not_found","message":"missing"}}"#;
+                    reply = format!("HTTP/1.1 404 Not Found\r\nContent-Length: {}\r\n\r\n{body}", body.len()).into_bytes();
+                }
+                if first.starts_with("PUT ") && first.contains("/blobs/") {
+                    puts.fetch_add(1, Ordering::SeqCst);
+                    if rollback_on_put.swap(false, Ordering::SeqCst) {
+                        rollback.store(true, Ordering::SeqCst);
+                    }
+                }
+                if legacy_rescue.load(Ordering::SeqCst) {
+                    // 舊伺服器不回傳 rescueId。只換鍵名，避免改變內容長度。
+                    for pos in 0..reply.len().saturating_sub(10) {
+                        if &reply[pos..pos + 10] == br#""rescueId""# {
+                            reply[pos + 1] = b'x';
+                        }
+                    }
+                }
+                if bad_generation.load(Ordering::SeqCst) {
+                    let key = br#""serverGeneration":"#;
+                    if let Some(pos) = reply.windows(key.len()).position(|w| w == key) {
+                        let start = pos + key.len();
+                        reply[start..start+38].fill(b' ');
+                        reply[start..start+5].copy_from_slice(b"false");
+                    }
+                }
+                if rollback.load(Ordering::SeqCst) {
+                    let key = br#""serverGeneration":""#;
+                    if let Some(pos) = reply.windows(key.len()).position(|w| w == key) {
+                        let start = pos + key.len();
+                        reply[start..start+36].copy_from_slice(b"22222222-2222-4222-8222-222222222222");
+                    }
+                }
+                if missing_file.load(Ordering::SeqCst) && first.contains("/blobs/") {
+                    reply = b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_vec();
+                }
+                if first.starts_with("GET ") {
+                    gets.fetch_add(1, Ordering::SeqCst);
+                    if first.contains("/blobs/") {
+                        downloads.lock().unwrap().push((range, reply.starts_with(b"HTTP/1.1 206 ")));
+                    }
+                    if first.contains("/games?") && let Some(hook) = list_hook.lock().unwrap().take() {
+                        hook();
+                    }
+                }
+                if first.starts_with("GET ") && first.contains("/latest ") {
+                    latest_reads.fetch_add(1, Ordering::SeqCst);
                 }
                 if first.starts_with("HEAD ") {
                     heads.fetch_add(1, Ordering::SeqCst);
@@ -325,7 +460,7 @@ fn offline(dir: &Path) -> Engine {
     let store = Store::open(&dir.join("client.db")).unwrap();
     let tokens = Memory(Mutex::new(Some("x".into())));
     let api = Api::new("http://127.0.0.1:9".into(), Box::new(tokens));
-    Engine::new(store, api, Box::new(|| {}))
+    Engine::new(store, api, Box::new(|| {})).with_wait(|_| {})
 }
 
 /// 模擬把 `save` 換成 `new` 之後、記錄完成之前當機。替換前的備份 ID 為 crash。
@@ -368,6 +503,66 @@ fn crash_after_swap(store: &Store, game: &str, save: &Path, new: &[(&str, &str)]
         .begin_apply(game, Some(&backup), &restore::journal(&staged, "crash"))
         .unwrap();
     restore::swap(&staged).unwrap();
+}
+
+#[test]
+fn upload_restarts_quiet_period_if_a_second_file_changes() {
+    let Some((mut one, two)) = pair() else { return };
+    one.write("a", "intermediate");
+    let second = one.path("b");
+    let elapsed = Arc::new(Mutex::new(Vec::new()));
+    let clock = elapsed.clone();
+    one.engine = one.engine.with_wait(move |delay| {
+        let mut calls = clock.lock().unwrap();
+        calls.push(delay.as_secs());
+        if calls.len() == 2 {
+            fs::write(&second, "final").unwrap();
+        }
+    });
+    assert_eq!(one.sync(), Status::Synced);
+    assert!(elapsed.lock().unwrap().starts_with(&[10, 2, 10, 2]));
+    assert_eq!(one.versions(), 2);
+    assert_eq!(two.sync(), Status::Synced);
+    assert_eq!(two.read("b"), "final");
+}
+
+#[test]
+fn confirmed_download_stops_if_game_writes_during_wait() {
+    let Some((one, mut two)) = pair() else { return };
+    one.write("a", "updated");
+    assert_eq!(one.sync(), Status::Synced);
+    let id = one.latest();
+    let seen = two.engine.preview(&two.game, &Source::Snapshot { id: id.clone() }).unwrap();
+    let file = two.path("a");
+    let writes = AtomicBool::new(false);
+    two.engine = two.engine.with_wait(move |_| {
+        if !writes.swap(true, Ordering::Relaxed) {
+            fs::write(&file, "progress").unwrap();
+        }
+    });
+    assert!(matches!(two.engine.choose(&two.game, &["save".into()], true, &id, &seen.token), Err(Error::LocalChanged)));
+    assert_eq!(two.read("a"), "progress");
+}
+
+#[test]
+fn downloads_wait_for_confirmation_and_recheck_after_preview() {
+    let Some((one, two)) = pair() else { return };
+    let before = two.latest();
+    one.write("a", "new-version");
+    assert_eq!(one.sync(), Status::Synced);
+    let id = one.latest();
+    for _ in 0..2 {
+        let status = two.engine.sync(&two.game).unwrap();
+        assert_eq!(serde_json::to_value(status).unwrap(), json!({"state":"staged", "keys":["save"]}));
+        assert_eq!(two.read("a"), "1");
+        assert_eq!(two.engine.store.game(&two.game).unwrap().base_id.as_ref(), Some(&before));
+        assert_eq!(fs::read(two.path(".savehub/staging/target-save").join(hash_bytes(b"new-version"))).unwrap(), b"new-version");
+    }
+    let preview = two.engine.preview(&two.game, &Source::Snapshot { id: id.clone() }).unwrap();
+    two.write("a", "played");
+    assert!(matches!(two.engine.choose(&two.game, &["save".into()], true, &id, &preview.token), Err(Error::LocalChanged)));
+    assert_eq!(two.read("a"), "played");
+    assert!(matches!(two.engine.sync(&two.game).unwrap(), Status::Conflict { .. }));
 }
 
 /// 兩台已同步的裝置，檔案 `a` 的內容為 1。
@@ -435,8 +630,57 @@ fn changes_and_deletions_reach_the_other_device() {
 }
 
 #[test]
+fn progress_distinguishes_upload_staging_and_confirmed_swap() {
+    let Some(user) = user() else { return };
+    let (one, two) = pair_of(&user, &user);
+    let events = Arc::new(Mutex::new(Vec::new()));
+    let engine = Arc::new_cyclic(|weak: &std::sync::Weak<Engine>| {
+        let weak = weak.clone();
+        let id = one.game.clone();
+        let events = events.clone();
+        let changed = move || {
+            if let Some(status @ Status::Syncing { .. }) = weak.upgrade().unwrap().status(&id) {
+                events.lock().unwrap().push(serde_json::to_value(status).unwrap());
+            }
+        };
+        Engine::new(Store::open(&one.dir.path().join("client.db")).unwrap(),
+            Api::new(String::new(), Box::<Memory>::default()), Box::new(changed)).with_wait(|_| {})
+    });
+    engine.login(&user.0, &user.1, PASSWORD, "one").unwrap();
+    let seen = |phase, total| events.lock().unwrap().iter().any(|event| {
+        event["phase"] == json!(phase) && event["total"] == json!(total)
+    });
+    let completed = |phase| events.lock().unwrap().iter().any(|event| {
+        event["phase"] == json!(phase) && event["done"] == 1 && event["total"] == 1
+    });
+    let id = &one.game;
+    one.write("a", "local");
+    assert_eq!(engine.sync(id).unwrap(), Status::Synced);
+    assert!(completed("upload"), "最後一項上傳成功後仍停在 0/1");
+    assert_eq!(two.sync(), Status::Synced);
+    two.write("a", "remote");
+    two.write("b", "remote");
+    assert_eq!(two.sync(), Status::Synced);
+    events.lock().unwrap().clear();
+    assert!(matches!(engine.sync_background(id).unwrap(), Status::Staged { .. }));
+    assert!(completed("download"), "相同內容只下載一次，完成時應顯示 1/1");
+    assert!(!seen("applying", 0));
+    assert_eq!(one.read("a"), "local");
+    events.lock().unwrap().clear();
+    let latest = two.latest();
+    let preview = engine.preview(id, &Source::Snapshot { id: latest.clone() }).unwrap();
+    engine.choose(id, &["save".into()], true, &latest, &preview.token).unwrap();
+    assert!(!seen("download", 1), "核對暫存內容不算網路下載");
+    assert!(seen("applying", 0));
+    assert_eq!(one.read("a"), "remote");
+}
+
+#[test]
 fn large_file_is_chunked_and_resumed() {
-    let Some((one, two)) = pair() else { return };
+    let Some(user) = user() else { return };
+    let proxy = Lossy::new(&user.0);
+    let (one, two) = pair_of(&user, &(proxy.url.clone(), user.1.clone()));
+    proxy.downloads.lock().unwrap().clear();
     // 測試 server 的 MAX_UPLOAD_BYTES 應設為 1 MiB
     let data: Vec<u8> = (0..3_500_000u32).map(|i| (i ^ (i >> 7)) as u8).collect();
     fs::write(one.path("big"), &data).unwrap();
@@ -446,7 +690,9 @@ fn large_file_is_chunked_and_resumed() {
     let staging = two.path(".savehub/staging/target-save");
     fs::create_dir_all(&staging).unwrap();
     fs::write(staging.join(hash), &data[..1_234_567]).unwrap();
-    assert_eq!(two.sync(), Status::Synced);
+    let status = measurement::measure("resume", || two.sync());
+    assert_eq!(status, Status::Synced);
+    assert_eq!(*proxy.downloads.lock().unwrap(), [(Some("bytes=1234567-".into()), true)]);
     assert!(fs::read(two.path("big")).unwrap() == data);
     assert!(!staging.exists());
 }
@@ -483,7 +729,7 @@ fn conflict_keeps_both_and_either_side_can_win() {
             .engine
             .resolve(&two.game, &conflict_id, keep_local, &view.latest.id)
             .unwrap();
-        assert_eq!(status, Status::Synced);
+        assert_eq!(two.confirm_download(status), Status::Synced);
         assert_eq!(one.sync(), Status::Synced);
         let winner = if keep_local { "from two" } else { "from one" };
         assert_eq!((one.read("a").as_str(), two.read("a").as_str()), (winner, winner));
@@ -585,7 +831,7 @@ fn history_restore_stays_local_until_changed() {
 
     // 發布歷史版本，兩台都跟進
     let latest = one.latest();
-    assert_eq!(one.engine.publish(&one.game, &first, &latest).unwrap(), Status::Synced);
+    assert_eq!(one.confirm_download(one.engine.publish(&one.game, &first, &latest).unwrap()), Status::Synced);
     two.sync();
     assert_eq!((one.read("a").as_str(), two.read("a").as_str()), ("1", "1"));
 }
@@ -748,7 +994,7 @@ fn one_file_restore_does_not_resume_interrupted_sync() {
     let paused = Status::Interrupted {
         backup_id: Some("crash".into()),
     };
-    assert_eq!(two.sync(), paused);
+    assert_eq!(two.engine.recover_confirmed(&two.game).unwrap(), paused);
     let source = pick(&one.latest(), "save", "a");
     assert!(two.engine.preview_file(&two.game, &source).is_err());
     assert!(two.engine.restore_file(&two.game, &source, "").is_err());
@@ -827,9 +1073,23 @@ fn local_change_conflicts_with_files_added_to_an_empty_target() {
     };
     let latest = two.latest();
     let status = two.engine.resolve(&two.game, &conflict_id, false, &latest).unwrap();
-    assert_eq!(status, Status::Synced);
+    assert_eq!(two.confirm_download(status), Status::Synced);
     assert_eq!(two.read("a"), "3");
     assert_eq!(fs::read_to_string(two.dir.path().join("extra/new")).unwrap(), "remote");
+}
+
+#[test]
+fn purged_base_cannot_be_advanced_while_waiting_for_confirmation() {
+    let Some((one, _two)) = pair() else { return };
+    let gone = Uuid::new_v4().to_string();
+    one.engine.store.set_base_id(&one.game, &gone).unwrap();
+    one.write("a", "new");
+    let latest = one.latest();
+    for _ in 0..2 {
+        assert!(matches!(one.sync(), Status::Choose { .. }));
+        assert_eq!(one.engine.store.game(&one.game).unwrap().base_id.as_deref(), Some(gone.as_str()));
+        assert_eq!(one.latest(), latest);
+    }
 }
 
 #[test]
@@ -844,8 +1104,8 @@ fn new_exclude_rule_never_deletes_files() {
         .unwrap();
     two.write("log.txt", "two");
     one.write("a", "2");
-    one.sync();
-    assert_eq!(two.sync(), Status::Synced);
+    one.choose_after_filter_change(false);
+    two.choose_after_filter_change(true);
     assert_eq!(
         (
             two.read("a").as_str(),
@@ -923,7 +1183,7 @@ fn excluded_files_in_a_conflict_are_not_taken_as_local_deletions() {
     one.exclude(&[]);
     let latest = two.latest();
     let status = two.engine.resolve(&two.game, &conflict_id, true, &latest).unwrap();
-    assert_eq!(status, Status::Synced);
+    assert_eq!(two.confirm_download(status), Status::Synced);
     assert_eq!((two.read("a").as_str(), two.read("log.txt").as_str()), ("3", "one"));
     assert_eq!(two.remote_paths(), ["a", "log.txt"]);
 }
@@ -1008,7 +1268,7 @@ fn restoring_after_a_rule_is_relaxed_needs_a_new_preview() {
     one.exclude(&["*.txt"]);
     one.write("log.txt", "one");
     one.write("a", "2");
-    assert_eq!(one.sync(), Status::Synced);
+    one.choose_after_filter_change(false);
     let newest = Source::Snapshot { id: one.latest() };
     let token = one.engine.preview(&one.game, &source).unwrap().token;
     assert_eq!(one.engine.restore(&one.game, &source, &token).unwrap(), Status::Held);
@@ -1080,6 +1340,123 @@ fn file_target_uses_a_different_name_on_each_device() {
     two.engine.bind(&two.game, &target, &file(&two, "two.cfg")).unwrap();
     two.sync();
     assert_eq!(fs::read_to_string(file(&two, "two.cfg")).unwrap(), "cfg");
+}
+
+#[test]
+fn shared_offline_replay() {
+    let cases: serde_json::Value = serde_json::from_str(include_str!("../../../tests/save-safety/sync.json")).unwrap();
+    for case in cases["replay"].as_array().unwrap() {
+        let Some((mut one, two, proxy, user)) = lossy_pair() else {
+            return;
+        };
+        let base = one.latest();
+        one.write("a", case["local"].as_str().unwrap());
+        let lost = match case["lost"].as_str().unwrap() {
+            "/complete" => "/complete",
+            "/snapshots" => "/snapshots",
+            other => panic!("{other}"),
+        };
+        proxy.lose(lost);
+        assert!(matches!(one.sync(), Status::Offline { .. }));
+        let row = one.engine.store.game(&one.game).unwrap();
+        assert_eq!(row.base_id, Some(base));
+        assert!(row.pending.is_some());
+        if let Some(text) = case["remote"].as_str() {
+            if lost == "/complete" {
+                assert_eq!(two.sync(), Status::Synced);
+                assert_eq!(two.read("a"), case["local"].as_str().unwrap());
+            }
+            two.write("a", text);
+            assert_eq!(two.sync(), Status::Synced);
+        }
+        let latest = one.latest();
+        let sent = proxy.posts(lost);
+        let paths = || proxy.posts.lock().unwrap().iter()
+            .filter(|(path, _)| path.ends_with(lost)).map(|(path, _)| path.clone()).collect::<Vec<_>>();
+        let before = paths();
+        let after = case["after"].as_str().unwrap();
+        one.write("a", after);
+        one.restart(&user);
+        let actual = match one.sync() {
+            Status::Conflict { .. } => {
+                assert_eq!(one.latest(), latest);
+                "conflict"
+            }
+            Status::Synced => {
+                assert_eq!(one.versions(), 3);
+                assert_eq!(two.sync(), Status::Synced);
+                assert_eq!(two.read("a"), after);
+                "upload"
+            }
+            status => panic!("{status:?}"),
+        };
+        assert_eq!(case["expect"], actual);
+        assert_eq!(proxy.posts(lost)[sent.len()], *sent.last().unwrap());
+        assert_eq!(paths()[before.len()], *before.last().unwrap());
+        assert_eq!(one.pending(), None);
+        assert_eq!(one.read("a"), after);
+    }
+}
+
+#[test]
+fn missing_snapshot_after_nas_switch_keeps_pending_complete() {
+    let Some((mut one, _, proxy, user)) = lossy_pair() else { return };
+    let base = one.latest();
+    one.write("a", "mine");
+    proxy.lose("/complete");
+    assert!(matches!(one.sync(), Status::Offline { .. }));
+    let pending = one.pending().unwrap();
+    proxy.rollback_on_snapshot.store(true, Ordering::SeqCst);
+    assert_eq!(one.engine.sync(&one.game).unwrap(), Status::HistoryChanged);
+    assert!(proxy.posts("/fail").is_empty());
+    assert_eq!(one.pending().as_ref(), Some(&pending));
+    let sent = proxy.posts("/complete");
+    proxy.rollback.store(false, Ordering::SeqCst);
+    one.restart(&user);
+    assert_eq!(one.engine.sync(&one.game).unwrap(), Status::HistoryChanged);
+    assert_eq!(proxy.posts("/complete"), sent);
+    assert_eq!(one.pending(), Some(pending));
+    assert_eq!(one.engine.store.game(&one.game).unwrap().base_id, Some(base));
+}
+
+#[test]
+fn missing_snapshot_after_nas_switch_keeps_pending_publish() {
+    let Some((mut one, _, proxy, user)) = lossy_pair() else { return };
+    let source = one.latest();
+    one.write("a", "mine");
+    assert_eq!(one.sync(), Status::Synced);
+    let base = one.latest();
+    proxy.lose("/publish");
+    assert!(one.engine.publish(&one.game, &source, &base).is_err());
+    let sent = proxy.posts("/publish");
+    proxy.rollback_on_snapshot.store(true, Ordering::SeqCst);
+    assert!(matches!(one.engine.publish(&one.game, &source, &base), Err(Error::HistoryChanged)));
+    proxy.rollback.store(false, Ordering::SeqCst);
+    one.restart(&user);
+    assert_eq!(one.engine.sync(&one.game).unwrap(), Status::HistoryChanged);
+    assert_eq!(proxy.posts("/publish"), sent);
+    assert!(one.engine.publish_unsettled(&one.game, &source));
+    assert_eq!(one.engine.store.game(&one.game).unwrap().base_id, Some(base));
+}
+
+#[test]
+fn soft_deleted_game_keeps_unanswered_upload_until_restored() {
+    for lost in ["/complete", "/snapshots"] {
+        let Some((one, two, proxy, _)) = lossy_pair() else { return };
+        one.write("a", "2");
+        proxy.lose(lost);
+        assert!(matches!(one.sync(), Status::Offline { .. }));
+        let before = one.pending().unwrap();
+        two.engine.api.delete_game(&two.game).unwrap();
+        assert!(matches!(one.sync(), Status::Error { .. }));
+        assert_eq!(one.pending(), Some(before), "{lost}");
+        two.engine.api.restore_game(&two.game).unwrap();
+        one.write("a", "3");
+        assert_eq!(one.sync(), Status::Synced);
+        assert!(one.pending().is_none());
+        assert_eq!(two.sync(), Status::Synced);
+        assert_eq!(two.read("a"), "3");
+    }
 }
 
 #[test]
@@ -1218,6 +1595,10 @@ fn retried_publish_keeps_the_latest_seen_the_first_time() {
         one.engine.publish(&one.game, &first, &latest),
         Err(Error::Network(_))
     ));
+    two.engine.api.delete_game(&two.game).unwrap();
+    assert!(one.engine.publish(&one.game, &first, &latest).is_err());
+    assert!(one.engine.publish_unsettled(&one.game, &first));
+    two.engine.api.restore_game(&two.game).unwrap();
     assert_eq!((two.sync(), two.read("a").as_str()), (Status::Synced, "1"));
     two.write("a", "newer");
     assert_eq!(two.sync(), Status::Synced);
@@ -1242,7 +1623,7 @@ fn retried_publish_keeps_the_latest_seen_the_first_time() {
     let refused = two.engine.publish(&two.game, &first, &newest).unwrap_err();
     assert_eq!((refused.code(), two.latest()), ("latest_changed", newest.clone()));
     assert_eq!(publishing(&two), None);
-    assert_eq!(two.engine.publish(&two.game, &first, &newest).unwrap(), Status::Synced);
+    assert_eq!(two.confirm_download(two.engine.publish(&two.game, &first, &newest).unwrap()), Status::Synced);
     assert_eq!((two.versions(), two.read("a").as_str()), (5, "1"));
 }
 
@@ -1425,18 +1806,24 @@ fn publish_refused_while_archived_keeps_an_earlier_unanswered_one() {
     assert!(one.engine.publish(&one.game, &first, &latest).is_err());
     two.engine.set_archived(&two.game, true).unwrap();
     let published = two.latest();
+    let before = proxy.posts("/publish");
     let refused = one.engine.publish(&one.game, &first, &published).unwrap_err();
     assert_eq!(refused.code(), "game_archived");
+    assert_eq!(proxy.posts("/publish").len(), before.len(), "已知封存不能送出重試");
     let kept = one.engine.store.game(&one.game).unwrap().publishing;
     assert_eq!(kept, Some((first.clone(), latest)));
 
     two.engine.set_archived(&two.game, false).unwrap();
-    assert_eq!(one.engine.publish(&one.game, &first, &published).unwrap(), Status::Synced);
+    assert_eq!(one.confirm_download(one.engine.publish(&one.game, &first, &published).unwrap()), Status::Synced);
     assert_eq!((one.latest(), one.read("a").as_str()), (published, "1"));
 }
 
-/// 只供補傳使用的假 server：最新版缺少所有 blob，收到第一個上傳後遊戲就被封存。回傳網址與收到的上傳次數。
-fn archived_after_first_upload(save: &Path, entries: &[FileEntry]) -> (String, Arc<Mutex<usize>>) {
+/// 最新版缺少所有 blob，收到第一段後改變遊戲狀態。
+fn repair_server(
+    save: &Path,
+    entries: &[FileEntry],
+    after_first_put: fn(&mut serde_json::Value),
+) -> (String, Arc<Mutex<usize>>) {
     let now = Timestamp::now();
     let mut latest = json!({
         "id": "s", "deviceId": "d", "deviceName": "one", "status": "completed", "pinned": false,
@@ -1444,6 +1831,7 @@ fn archived_after_first_upload(save: &Path, entries: &[FileEntry]) -> (String, A
     });
     let game = json!({
         "id": "g", "name": "game", "configVersion": 1, "latest": latest,
+        "serverGeneration": "55555555-5555-4555-8555-555555555555", "latestRevision": 1,
         "openConflictCount": 0, "hasMissingBlobs": true,
     });
     let files = entries.iter().map(|e| {
@@ -1492,20 +1880,27 @@ fn archived_after_first_upload(save: &Path, entries: &[FileEntry]) -> (String, A
                 ),
                 "GET /games/g" => {
                     let mut game = game.clone();
-                    game["archivedAt"] = json!((*uploads > 0).then_some(now));
+                    if *uploads > 0 {
+                        after_first_put(&mut game);
+                    }
                     ("200 OK", game.to_string())
                 }
                 "GET /games/g/sync-targets" => ("200 OK", targets.to_string()),
                 "GET /snapshots/s" => ("200 OK", latest.to_string()),
                 put if put.starts_with("PUT /blobs/") => {
                     *uploads += 1;
-                    ("204 No Content", String::new())
+                    if *uploads == 1 && length == 1 << 20 {
+                        ("202 Accepted", String::new())
+                    } else {
+                        ("204 No Content", String::new())
+                    }
                 }
                 _ => ("404 Not Found", String::new()),
             };
             // 204 不可帶 Content-Length
             let length = match status {
                 "204 No Content" => String::new(),
+                "202 Accepted" => format!("Upload-Offset: {length}\r\nContent-Length: 0\r\n"),
                 _ => format!("Content-Length: {}\r\n", body.len()),
             };
             let head = format!("HTTP/1.1 {status}\r\nConnection: close\r\nContent-Type: application/json\r\n{length}\r\n");
@@ -1515,13 +1910,12 @@ fn archived_after_first_upload(save: &Path, entries: &[FileEntry]) -> (String, A
     (url, uploads)
 }
 
-#[test]
-fn repairing_missing_blobs_stops_once_archived() {
+fn interrupted_repair(files: &[&[u8]], after_first_put: fn(&mut serde_json::Value)) -> Status {
     let dir = tempfile::tempdir().unwrap();
     let save = dir.path().join("save");
     fs::create_dir(&save).unwrap();
-    for name in ["a", "b", "c"] {
-        fs::write(save.join(name), name).unwrap();
+    for (i, data) in files.iter().enumerate() {
+        fs::write(save.join(i.to_string()), data).unwrap();
     }
     let target = Target {
         id: "t".into(),
@@ -1531,18 +1925,62 @@ fn repairing_missing_blobs_stops_once_archived() {
         rules: Rules::new(&[], &[]).unwrap(),
     };
     let entries = scan(&target, &mut HashCache::new()).unwrap();
-    let (url, uploads) = archived_after_first_upload(&save, &entries);
+    let (url, uploads) = repair_server(&save, &entries, after_first_put);
 
     let store = Store::open(&dir.path().join("client.db")).unwrap();
     store.set_setting("device_id", "d").unwrap();
     store.set_path("g", "t", save.to_str().unwrap(), "{}").unwrap();
-    store.set_target("t", "{}", Some(&entries)).unwrap();
+    let config = json!({
+        "id": "t", "key": "save", "kind": "directory", "includePatterns": [], "excludePatterns": [],
+    });
+    store.set_target("t", &config.to_string(), Some(&entries)).unwrap();
     store.set_base_id("g", "s").unwrap();
     store.set_config_version("g", 1).unwrap();
     let tokens = Memory(Mutex::new(Some("x".into())));
-    let engine = Engine::new(store, Api::new(url, Box::new(tokens)), Box::new(|| {}));
-    assert_eq!(engine.sync("g").unwrap(), Status::Archived { pending: false });
+    let engine = Engine::new(store, Api::new(url, Box::new(tokens)), Box::new(|| {})).with_wait(|_| {});
+    let status = engine.sync("g").unwrap();
     assert_eq!(*uploads.lock().unwrap(), 1);
+    assert_eq!(engine.store.game("g").unwrap().base_id.as_deref(), Some("s"));
+    assert_eq!(scan(&target, &mut HashCache::new()).unwrap(), entries);
+    status
+}
+
+#[test]
+fn repairing_missing_blobs_stops_once_archived() {
+    let status = interrupted_repair(&[b"a", b"b", b"c"], |game| game["archivedAt"] = json!(Timestamp::now()));
+    assert_eq!(status, Status::Archived { pending: false });
+}
+
+#[test]
+fn repairing_missing_blobs_does_not_report_success_for_a_different_generation() {
+    let status = interrupted_repair(&[b"a"], |game| {
+        game["serverGeneration"] = json!("22222222-2222-4222-8222-222222222222");
+        game["hasMissingBlobs"] = json!(false);
+    });
+    assert_eq!(status, Status::HistoryChanged);
+}
+
+#[test]
+fn repairing_missing_blobs_stops_between_chunks_if_archived() {
+    let status = interrupted_repair(&[&vec![42; (1 << 20) + 1]], |game| game["archivedAt"] = json!(Timestamp::now()));
+    assert_eq!(status, Status::Archived { pending: false });
+}
+
+#[test]
+fn repairing_missing_blobs_stops_between_chunks_if_generation_changes() {
+    let status = interrupted_repair(&[&vec![42; (1 << 20) + 1]], |game| {
+        game["serverGeneration"] = json!("22222222-2222-4222-8222-222222222222");
+    });
+    assert_eq!(status, Status::HistoryChanged);
+}
+
+#[test]
+fn repairing_missing_blobs_stops_between_chunks_if_latest_changes() {
+    let status = interrupted_repair(&[&vec![42; (1 << 20) + 1]], |game| {
+        game["latestRevision"] = json!(2);
+        game["latest"]["id"] = json!("new");
+    });
+    assert!(matches!(status, Status::Error { .. }));
 }
 
 #[test]
@@ -1642,6 +2080,7 @@ fn crash_during_swap_is_rolled_back_before_sync() {
     let local = scan(&target, &mut HashCache::new()).unwrap();
     let mut remote = local.clone();
     remote[0].hash = savehub_core::hashing::hash_bytes(b"half");
+    remote[0].size = 4;
     remote.pop();
     let change = [Change { target, local, remote }];
     let staged = restore::stage(&change, &mut |_, _, to| {
@@ -1655,10 +2094,30 @@ fn crash_during_swap_is_rolled_back_before_sync() {
         .unwrap();
     restore::swap(&staged).unwrap();
     assert_eq!(one.read("a"), "half");
-    assert_eq!((one.sync(), one.versions()), (Status::Synced, 2));
+    for _ in 0..2 {
+        assert_eq!(one.engine.status(&one.game), Some(Status::RecoveryRequired));
+        assert_eq!(one.engine.sync(&one.game).unwrap(), Status::RecoveryRequired);
+        assert_eq!(one.read("a"), "half", "未確認關閉遊戲，不得自動復原");
+        assert!(one.engine.store.game(&one.game).unwrap().journal.is_some());
+    }
+    assert_eq!((one.engine.recover_confirmed(&one.game).unwrap(), one.versions()), (Status::Synced, 2));
     assert_eq!((one.read("a").as_str(), one.read("b").as_str()), ("1", "keep"));
     two.sync();
     assert_eq!(two.read("a"), "1");
+}
+
+#[test]
+fn recovery_requires_original_binding_before_touching_files() {
+    let dir = tempfile::tempdir().unwrap();
+    let engine = offline(dir.path());
+    let save = dir.path().join("save");
+    fs::create_dir(&save).unwrap();
+    fs::write(save.join("a"), "original").unwrap();
+    engine.store.set_path("game", "moved", "another", "{}").unwrap();
+    crash_after_swap(&engine.store, "game", &save, &[("a", "new")]);
+    assert!(engine.recover_confirmed("game").is_err());
+    assert_eq!(fs::read_to_string(save.join("a")).unwrap(), "new");
+    assert!(engine.store.game("game").unwrap().journal.is_some());
 }
 
 #[test]
@@ -1680,7 +2139,8 @@ fn changes_during_an_interrupted_swap_pause_sync() {
             .unwrap();
         crash_after_swap(&engine.store, "game", &save, &[("a", "new"), ("c", "new"), ("same", "same")]);
         let Some(changed) = changed else {
-            assert!(matches!(engine.sync("game").unwrap(), Status::Offline { .. }));
+            assert_eq!(offline(dir.path()).status("game"), Some(Status::RecoveryRequired));
+            assert!(matches!(engine.recover_confirmed("game").unwrap(), Status::Offline { .. }));
             assert_eq!(fs::read_to_string(save.join("a")).unwrap(), "a");
             assert!(save.join("b").exists() && !save.join("c").exists());
             continue;
@@ -1689,7 +2149,7 @@ fn changes_during_an_interrupted_swap_pause_sync() {
         let paused = Status::Interrupted {
             backup_id: Some("crash".into()),
         };
-        assert_eq!(engine.sync("game").unwrap(), paused, "{changed}");
+        assert_eq!(engine.recover_confirmed("game").unwrap(), paused, "{changed}");
         assert_eq!(fs::read_to_string(save.join(changed)).unwrap(), "played");
         // 重新啟動、檔案再變動都不會解除，也不再更動檔案
         fs::remove_file(save.join("b")).unwrap();
@@ -1711,7 +2171,7 @@ fn interrupted_content_is_uploaded_only_after_the_user_decides() {
         let paused = Status::Interrupted {
             backup_id: Some("crash".into()),
         };
-        assert_eq!((two.sync(), one.versions()), (paused.clone(), 2));
+        assert_eq!((two.engine.recover_confirmed(&two.game).unwrap(), one.versions()), (paused.clone(), 2));
         let source = Source::Backup { id: "crash".into() };
         let token = two.engine.preview(&two.game, &source).unwrap().token;
         let latest = two.latest();
@@ -1732,8 +2192,12 @@ fn interrupted_content_is_uploaded_only_after_the_user_decides() {
             assert!(matches!(status, Status::Conflict { .. }));
             assert_eq!(two.read("a"), "played on");
         } else {
-            // 改回中斷前的內容等於 base，接著就能正常下載
-            assert_eq!(two.engine.restore(&two.game, &source, &token).unwrap(), Status::Synced);
+            // 刻意還原舊基準也須保留。改回最新版是另一次明確的選擇。
+            assert_eq!(two.engine.restore(&two.game, &source, &token).unwrap(), Status::Held);
+            assert_eq!(two.read("a"), "1");
+            let id = two.latest();
+            let preview = two.engine.preview(&two.game, &Source::Snapshot { id: id.clone() }).unwrap();
+            assert_eq!(two.engine.choose(&two.game, &["save".into()], true, &id, &preview.token).unwrap(), Status::Synced);
             assert_eq!((two.read("a").as_str(), two.read("b").as_str()), ("2", "2"));
             assert_eq!(one.versions(), 2);
         }
@@ -1757,7 +2221,7 @@ fn old_journal_without_any_other_version_can_be_resolved() {
     old["targets"][0].as_object_mut().unwrap().remove("before");
     let old = serde_json::from_value(old).unwrap();
     store.set_journal(&one.game, Some(&old)).unwrap();
-    assert_eq!(one.sync(), Status::Interrupted { backup_id: None });
+    assert_eq!(one.engine.recover_confirmed(&one.game).unwrap(), Status::Interrupted { backup_id: None });
     assert!(one.engine.api.game(&one.game).unwrap().latest.is_none());
     let preview = one.engine.preview_current(&one.game).unwrap();
     assert_eq!(preview.targets["save"].added[0].path, "a");
@@ -2060,6 +2524,20 @@ fn first_sync_reports_conflict_when_existing_target_is_behind_and_new_target_upl
 }
 
 #[test]
+fn switching_account_cannot_discard_recovery_after_bindings_are_lost() {
+    let (Some((one, _two)), Some((url, other))) = (pair(), user()) else {
+        return;
+    };
+    let store = &one.engine.store;
+    store.game("detached").unwrap();
+    let journal = restore::Journal { targets: vec![], backup_id: "original".into(), paused: None };
+    store.set_journal("detached", Some(&journal)).unwrap();
+    assert!(one.engine.login(&url, &other, PASSWORD, "one").is_err());
+    assert_eq!(store.game("detached").unwrap().journal.unwrap().backup_id, "original");
+    assert!(!store.all_paths().unwrap().is_empty());
+}
+
+#[test]
 fn switching_account_forgets_bindings_but_not_files() {
     let (Some((one, _two)), Some((url, other))) = (pair(), user()) else {
         return;
@@ -2156,4 +2634,1283 @@ fn password_change_and_device_removal_log_out_the_other_device() {
     one.engine.api.revoke_device(&id).unwrap();
     assert!(matches!(two.engine.api.games(), Err(Error::LoggedOut)));
     assert_eq!(one.engine.api.storage().unwrap()["status"], "ok");
+}
+
+#[test]
+fn restart_with_an_active_local_session_blocks_upload_and_restore() {
+    let Some(user) = user() else { return };
+    let (mut one, _two) = pair_of(&user, &user);
+    let id = one.latest();
+    one.engine.store.set_setting(&format!("play:{}", one.game), &json!({
+        "sessionId": Uuid::new_v4().to_string(), "baseId": id, "sourceId": id,
+        "revision": null, "startedAt": Timestamp::now()
+    }).to_string()).unwrap();
+    one.write("a", "playing");
+    one.restart(&user);
+    let status = one.engine.sync(&one.game).unwrap();
+    assert_eq!(one.versions(), 1);
+    assert_eq!(serde_json::to_value(status).unwrap()["state"], "playing");
+    let source = Source::Snapshot { id };
+    let preview = one.engine.preview(&one.game, &source).unwrap();
+    assert!(one.engine.restore(&one.game, &source, &preview.token).is_err());
+    assert_eq!(one.read("a"), "playing");
+}
+
+#[test]
+fn restoring_outdated_base_always_holds_with_auto_sync_disabled() {
+    let Some((one, two)) = pair() else { return };
+    let source = Source::Snapshot { id: two.latest() };
+    two.engine.store.set_options(&two.game, false, 5).unwrap();
+    one.write("a", "new");
+    assert_eq!(one.sync(), Status::Synced);
+    two.write("a", "played");
+    let preview = two.engine.preview(&two.game, &source).unwrap();
+    assert_eq!(two.engine.restore(&two.game, &source, &preview.token).unwrap(), Status::Held);
+    assert_eq!(two.engine.sync(&two.game).unwrap(), Status::Held);
+    assert_eq!(two.read("a"), "1");
+}
+
+#[test]
+fn play_session_survives_restart_and_allows_other_devices_to_publish() {
+    let Some(user) = user() else { return };
+    let (mut one, two) = pair_of(&user, &user);
+    let base = one.latest();
+    let preview = one.engine.preview_play(&one.game).unwrap();
+    let playing = one.engine.start_play(&one.game, &preview.token, false).unwrap();
+    assert_eq!(playing.base_id.as_ref(), Some(&base));
+    assert!(playing.revision.is_some());
+    one.write("a", "playing");
+    one.restart(&user);
+    assert!(one.engine.playing(&one.game).unwrap().is_some());
+    assert!(matches!(one.engine.sync(&one.game).unwrap(), Status::Playing { .. }));
+    let source = Source::Snapshot { id: base.clone() };
+    let seen = one.engine.preview(&one.game, &source).unwrap();
+    assert!(one.engine.restore(&one.game, &source, &seen.token).is_err());
+    assert_eq!(one.versions(), 1);
+    let other = two.engine.preview_play(&two.game).unwrap();
+    assert!(other.occupant.is_some());
+    assert!(two.engine.start_play(&two.game, &other.token, false).is_err());
+    two.engine.start_play(&two.game, &other.token, true).unwrap();
+    two.write("a", "elsewhere");
+    assert_eq!(two.engine.end_play(&two.game).unwrap(), Status::Synced);
+    assert_eq!(one.versions(), 2);
+    one.engine.renew_play(&one.game).unwrap();
+    assert!(one.engine.playing(&one.game).unwrap().is_some());
+    assert_eq!(one.engine.store.game(&one.game).unwrap().base_id.as_ref(), Some(&base));
+    assert_eq!(one.read("a"), "playing");
+    assert!(matches!(one.engine.end_play(&one.game).unwrap(), Status::Conflict { .. }));
+    assert_eq!(two.read("a"), "elsewhere");
+    assert_eq!(one.read("a"), "playing");
+}
+
+#[test]
+fn offline_play_does_not_advance_the_base() {
+    let Some(user) = user() else { return };
+    let (mut one, two) = pair_of(&user, &user);
+    let base = one.latest();
+    one.engine = offline(one.dir.path());
+    let before = one.engine.preview_play(&one.game).unwrap();
+    assert!(before.offline);
+    one.engine.start_play(&one.game, &before.token, false).unwrap();
+    one.write("a", "mine");
+    two.write("a", "theirs");
+    assert_eq!(two.sync(), Status::Synced);
+    one.restart(&user);
+    assert!(matches!(one.engine.sync(&one.game).unwrap(), Status::Playing { .. }));
+    assert_eq!(one.engine.store.game(&one.game).unwrap().base_id, Some(base));
+    assert!(matches!(one.engine.end_play(&one.game).unwrap(), Status::Conflict { .. }));
+}
+
+#[test]
+fn server_rollback_does_not_publish_or_accept_the_old_timeline() {
+    let Some((one, two)) = pair() else { return };
+    let id = one.latest();
+    let history = json!({"generation": Uuid::new_v4().to_string(), "revision": 50, "latest": id});
+    let key = format!("history:{}", one.game);
+    one.engine.store.set_setting(&key, &history.to_string()).unwrap();
+    one.write("a", "mine");
+    for _ in 0..2 {
+        let status = one.engine.sync(&one.game).unwrap();
+        assert_eq!(one.versions(), 1);
+        assert_eq!(serde_json::to_value(status).unwrap()["state"], "historyChanged");
+        assert_eq!(one.engine.store.setting(&key).unwrap().as_deref(), Some(history.to_string().as_str()));
+        assert_eq!(one.read("a"), "mine");
+        assert_eq!(two.read("a"), "1");
+    }
+}
+
+#[test]
+fn fixed_local_progress_is_backed_up_instead_of_uploaded() {
+    let Some((one, two)) = pair() else { return };
+    one.engine.store.set_setting(&format!("fixed:{}", one.game), "true").unwrap();
+    one.write("a", "offline");
+    let status = one.engine.sync(&one.game).unwrap();
+    assert_eq!(one.versions(), 1);
+    assert_eq!(status, Status::Held);
+    assert_eq!(one.read("a"), "offline");
+    assert_eq!(two.read("a"), "1");
+    let backups = one.engine.store.backups(&one.game).unwrap();
+    assert_eq!(fs::read_to_string(backups[0].targets[0].dir.join("a")).unwrap(), "offline");
+}
+
+#[test]
+fn changed_generation_keeps_the_original_request_without_replaying_it() {
+    let Some((one, _two, proxy, _)) = lossy_pair() else { return };
+    one.write("a", "mine");
+    proxy.lose("/snapshots");
+    assert!(matches!(one.sync(), Status::Offline { .. }));
+    let request = one.pending().unwrap();
+    let before = proxy.posts("/snapshots");
+    let key = format!("history:{}", one.game);
+    let original = one.engine.store.setting(&key).unwrap().unwrap();
+    let history = json!({"generation":Uuid::new_v4().to_string(), "revision":1, "latest":one.latest()});
+    one.engine.store.set_setting(&key, &history.to_string()).unwrap();
+    assert_eq!(one.engine.sync(&one.game).unwrap(), Status::HistoryChanged);
+    assert_eq!(one.pending(), Some(request));
+    assert_eq!(proxy.posts("/snapshots"), before);
+    // 恢復連線到舊 NAS 也不能自動解鎖曾經分岔的請求。
+    one.engine.store.set_setting(&key, &original).unwrap();
+    assert_eq!(one.engine.sync(&one.game).unwrap(), Status::HistoryChanged);
+    assert_eq!(proxy.posts("/snapshots"), before);
+    let plan = one.engine.preview_history(&one.game).unwrap();
+    assert_eq!(one.engine.choose_history(&one.game, &plan.token, false).unwrap(), Status::Synced);
+    assert_eq!(one.versions(), 2);
+}
+
+#[test]
+fn confirmed_swap_rearms_the_warning_after_a_verified_full_backup() {
+    let Some((one, two)) = pair() else { return };
+    let disk = tempfile::tempdir().unwrap();
+    let root = backup_location::folder_for(disk.path());
+    let offline = disk.path().join("unplugged");
+    backup_location::set_root(&two.engine.store, &root).unwrap();
+    let game = &two.game;
+    two.engine.set_deferred(game, true).unwrap();
+    fs::rename(&root, &offline).unwrap();
+    two.write("a", "local progress");
+    assert!(two.engine.sync_background(game).is_err());
+    assert!(two.engine.take_backup_reminder(game).unwrap());
+
+    one.write("a", "remote progress");
+    assert_eq!(one.sync(), Status::Synced);
+    fs::rename(&offline, &root).unwrap();
+    two.engine.set_deferred(game, false).unwrap();
+    assert!(two.engine.progress_backup_failed(game).unwrap(), "解除暫停不代表備份成功");
+    let id = one.latest();
+    let preview = two.engine.preview(game, &Source::Snapshot { id: id.clone() }).unwrap();
+    two.engine.choose(game, &["save".into()], true, &id, &preview.token).unwrap();
+    let copy = two.engine.store.backups(game).unwrap().remove(0);
+    backup_location::verify(&copy).unwrap();
+    assert_eq!(fs::read(copy.targets[0].dir.join("a")).unwrap(), b"local progress");
+    assert!(!two.engine.progress_backup_failed(game).unwrap());
+
+    two.engine.set_deferred(game, true).unwrap();
+    fs::rename(&root, &offline).unwrap();
+    two.write("a", "new progress");
+    assert!(two.engine.sync_background(game).is_err());
+    assert!(two.engine.take_backup_reminder(game).unwrap());
+}
+
+#[test]
+fn external_backups_are_used_for_downloads_and_block_on_disconnect() {
+    let Some((one, two)) = pair() else { return };
+    let disk = tempfile::tempdir().unwrap();
+    let root = backup_location::folder_for(disk.path());
+    backup_location::set_root(&two.engine.store, &root).unwrap();
+    one.write("a", "two");
+    assert_eq!(one.sync(), Status::Synced);
+    assert_eq!(two.sync(), Status::Synced);
+    let backup = two.engine.store.backups(&two.game).unwrap().remove(0);
+    assert!(backup.targets[0].dir.starts_with(&root));
+    backup_location::verify(&backup).unwrap();
+    fs::rename(&root, disk.path().join("unplugged")).unwrap();
+    one.write("a", "three");
+    assert_eq!(one.sync(), Status::Synced);
+    let id = one.latest();
+    let preview = two.engine.preview(&two.game, &Source::Snapshot { id: id.clone() }).unwrap();
+    assert!(two.engine.choose(&two.game, &["save".into()], true, &id, &preview.token).is_err());
+    assert_eq!(two.read("a"), "two");
+    assert!(!root.exists());
+}
+
+#[test]
+fn generation_changed_while_waiting_stops_upload_and_swap() {
+    for upload in [true, false] {
+        let Some((mut one, two, proxy, _)) = lossy_pair() else { return };
+        let rollback = proxy.rollback.clone();
+        one.engine = one.engine.with_wait(move |_| rollback.store(true, Ordering::SeqCst));
+        if upload {
+            one.write("a", "mine");
+            assert_eq!(one.engine.sync(&one.game).unwrap(), Status::HistoryChanged);
+            assert_eq!(two.versions(), 1);
+        } else {
+            two.write("a", "theirs");
+            assert_eq!(two.sync(), Status::Synced);
+            let id = two.latest();
+            let seen = one.engine.preview(&one.game, &Source::Snapshot { id: id.clone() }).unwrap();
+            assert!(one.engine.choose(&one.game, &["save".into()], true, &id, &seen.token).is_err());
+            assert_eq!(one.read("a"), "1");
+        }
+    }
+}
+
+#[test]
+fn completed_snapshot_with_missing_blob_is_not_a_recoverable_copy() {
+    let Some((one, two, proxy, _)) = lossy_pair() else { return };
+    for value in ["v2", "v3"] {
+        two.write("a", value);
+        assert_eq!(two.sync(), Status::Synced);
+        assert_eq!(one.sync(), Status::Synced);
+    }
+    one.engine.store.set_options(&one.game, true, 1).unwrap();
+    let candidates = || savehub_core::backup_location::expired(&one.engine.store, &one.engine.api, &one.game).unwrap();
+    assert_eq!(candidates().len(), 1);
+    proxy.missing_file.store(true, Ordering::SeqCst);
+    assert!(candidates().is_empty());
+}
+
+#[test]
+fn backups_follow_the_configured_location_and_stop_downloads_when_offline() {
+    let Some((one, two)) = pair() else { return };
+    let (root, away) = (two.dir.path().join("disk"), two.dir.path().join("unplugged"));
+    backup_location::set_root(&two.engine.store, &root).unwrap();
+    one.write("a", "v2");
+    one.sync();
+    assert_eq!(two.sync(), Status::Synced);
+    let backup = two.engine.store.backups(&two.game).unwrap().remove(0);
+    assert_eq!(backup.targets[0].dir, root.join(&backup.id).join("target-save"));
+    assert!(!two.path(".savehub/backups").exists());
+
+    // 磁碟離線：不下載、不換檔，但仍可上傳
+    fs::rename(&root, &away).unwrap();
+    one.write("a", "v3");
+    one.sync();
+    assert!(matches!(two.engine.sync(&two.game).unwrap(), Status::Error { .. }));
+    assert_eq!(two.read("a"), "v2");
+    assert!(!two.path(".savehub/staging/target-save").exists(), "應在下載前停止");
+    fs::rename(&away, &root).unwrap();
+    assert_eq!(two.sync(), Status::Synced);
+    assert_eq!(two.read("a"), "v3");
+    fs::rename(&root, &away).unwrap();
+    two.write("a", "v4");
+    assert_eq!(two.sync(), Status::Synced);
+    fs::rename(&away, &root).unwrap();
+
+    let source = Source::Backup { id: backup.id };
+    let token = two.engine.preview(&two.game, &source).unwrap().token;
+    two.engine.restore(&two.game, &source, &token).unwrap();
+    assert_eq!(two.read("a"), "1");
+    let inner = root.join("inner");
+    fs::create_dir(&inner).unwrap();
+    let added = two.engine.add_target(&two.game, "other", Kind::Directory, inner.to_str().unwrap());
+    assert!(added.is_err(), "同步目標不可放進備份位置");
+}
+
+#[test]
+fn unsynced_progress_outlives_the_backup_limit() {
+    let Some((one, _two)) = pair() else { return };
+    one.engine.store.set_options(&one.game, true, 1).unwrap();
+    let first = Source::Snapshot { id: one.latest() };
+    one.write("a", "only here");
+    let restore = || {
+        let token = one.engine.preview(&one.game, &first).unwrap().token;
+        one.engine.restore(&one.game, &first, &token).unwrap();
+    };
+    restore();
+    let unique = one.engine.store.backups(&one.game).unwrap().remove(0);
+    for text in ["x", "y"] {
+        one.write("a", text);
+        restore();
+    }
+    let kept = one.engine.store.backups(&one.game).unwrap();
+    assert!(kept.iter().any(|b| b.id == unique.id));
+    assert_eq!(fs::read_to_string(unique.targets[0].dir.join("a")).unwrap(), "only here");
+}
+
+#[test]
+fn history_choice_never_silently_clears_remote_or_discards_unresolved_request() {
+    let Some((one, _two, proxy, _)) = lossy_pair() else { return };
+    one.write("a", "mine");
+    proxy.lose("/snapshots");
+    assert!(matches!(one.sync(), Status::Offline { .. }));
+    let request = one.pending();
+    fs::remove_file(one.path("a")).unwrap();
+    let key = format!("history:{}", one.game);
+    let marker = json!({"generation":Uuid::new_v4().to_string(), "revision":1, "latest":one.latest()});
+    one.engine.store.set_setting(&key, &marker.to_string()).unwrap();
+    assert_eq!(one.engine.sync(&one.game).unwrap(), Status::HistoryChanged);
+    let plan = one.engine.preview_history(&one.game).unwrap();
+    let Status::ConfirmEmpty { token, .. } = one.engine.choose_history(&one.game, &plan.token, false).unwrap() else {
+        panic!("清空遠端前應要求另行確認")
+    };
+    assert_eq!(one.versions(), 1);
+    assert_eq!(one.pending(), request);
+    assert_eq!(one.engine.sync_confirm_empty(&one.game, &token).unwrap(), Status::Synced);
+    assert_eq!(one.versions(), 2);
+}
+
+#[test]
+fn temporary_write_during_scan_does_not_release_restored_progress() {
+    let Some((mut one, _two)) = pair() else { return };
+    let source = Source::Snapshot { id: one.latest() };
+    one.write("a", "latest");
+    assert_eq!(one.sync(), Status::Synced);
+    let seen = one.engine.preview(&one.game, &source).unwrap();
+    assert_eq!(one.engine.restore(&one.game, &source, &seen.token).unwrap(), Status::Held);
+    one.write("temp", "writing");
+    let temp = one.path("temp");
+    one.engine = one.engine.with_wait(move |_| { let _ = fs::remove_file(&temp); });
+    assert_eq!(one.engine.sync(&one.game).unwrap(), Status::Held);
+    assert_eq!(one.versions(), 2);
+    assert_eq!(one.read("a"), "1");
+}
+
+#[test]
+fn deferred_choice_survives_restart_without_replaying_pending_uploads() {
+    let Some((mut one, _two, proxy, through)) = lossy_pair() else { return };
+    one.write("a", "unconfirmed");
+    proxy.lose("/snapshots");
+    assert!(matches!(one.sync(), Status::Offline { .. }));
+    let pending = one.pending().unwrap();
+    let before = proxy.posts("/snapshots");
+    one.engine.set_deferred(&one.game, true).unwrap();
+    one.restart(&through);
+    one.write("a", "later");
+    assert_eq!(one.engine.sync(&one.game).unwrap(), Status::Held);
+    assert_eq!(one.engine.sync_repair(&one.game).unwrap(), Status::Held);
+    assert_eq!(one.pending(), Some(pending));
+    assert_eq!(proxy.posts("/snapshots"), before);
+    assert_eq!(one.read("a"), "later");
+    assert!(!one.engine.store.backups(&one.game).unwrap().is_empty());
+}
+
+#[test]
+fn deferred_choice_requires_fresh_comparison_and_keeps_remote_changes_staged() {
+    let Some((one, two)) = pair() else { return };
+    let key = format!("deferred:{}", one.game);
+    one.engine.set_deferred(&one.game, true).unwrap();
+    two.write("a", "remote");
+    assert_eq!(two.sync(), Status::Synced);
+    let base = one.engine.store.game(&one.game).unwrap().base_id;
+    assert_eq!(one.engine.sync(&one.game).unwrap(), Status::Held);
+    let id = two.latest();
+    let compare = || one.engine.preview(&one.game, &Source::Snapshot { id: id.clone() }).unwrap();
+    let stale = compare();
+    one.write("a", "local");
+    let select = |seen: &str| one.engine.choose(&one.game, &["save".into()], true, &id, seen);
+    assert!(select(&stale.token).is_err());
+    assert_eq!(one.engine.store.setting(&key).unwrap().as_deref(), Some("true"));
+    assert_eq!(one.engine.store.game(&one.game).unwrap().base_id, base);
+    assert_eq!(one.read("a"), "local");
+    assert_eq!(select(&compare().token).unwrap(), Status::Synced);
+    assert_eq!(one.read("a"), "remote");
+    assert_eq!(one.engine.store.setting(&key).unwrap().as_deref(), Some("false"));
+}
+
+#[test]
+fn library_activity_counts_manual_play_only_and_keeps_last_success_after_restart() {
+    let Some(user) = user() else { return };
+    let (mut one, two) = pair_of(&user, &user);
+    let time = |d: &Device, key: &str| d.engine.store.setting(&format!("{key}:{}", d.game)).unwrap();
+    let compared = time(&one, "last-compared");
+    assert_eq!(one.engine.store.library_counts(&one.game).unwrap(), (1, 0));
+    assert!(compared.is_some());
+    let plan = one.engine.preview_play(&one.game).unwrap();
+    assert_eq!(time(&one, "last-played"), None);
+    let session = one.engine.start_play(&one.game, &plan.token, false).unwrap();
+    one.restart(&user);
+    assert!(matches!(one.engine.sync(&one.game).unwrap(), Status::Playing { .. }));
+    assert_eq!(time(&one, "last-compared"), compared);
+    assert_eq!(time(&one, "last-played"), Some(session.started_at.to_string()));
+    assert_eq!(time(&two, "last-played"), None);
+    one.engine.end_play(&one.game).unwrap();
+    assert_eq!(time(&one, "last-played"), Some(session.started_at.to_string()));
+}
+
+#[test]
+fn resolving_a_conflict_does_not_resume_deferred_downloads_before_confirmation() {
+    let Some((one, two)) = pair() else { return };
+    one.write("a", "from one");
+    two.write("a", "from two");
+    assert_eq!(one.sync(), Status::Synced);
+    let Status::Conflict { conflict_id } = two.sync() else { panic!("應為衝突") };
+    let id = one.latest();
+    let base = two.engine.store.game(&two.game).unwrap().base_id;
+    two.engine.set_deferred(&two.game, true).unwrap();
+    one.engine.set_deferred(&one.game, true).unwrap();
+    two.engine.resolve(&two.game, &conflict_id, false, &id).unwrap();
+    assert!(two.engine.deferred(&two.game).unwrap());
+    assert_eq!(two.engine.sync(&two.game).unwrap(), Status::Held);
+    assert_eq!(two.read("a"), "from two");
+    assert_eq!(two.engine.store.game(&two.game).unwrap().base_id, base);
+    let preview = two.engine.preview(&two.game, &Source::Snapshot { id: id.clone() }).unwrap();
+    two.engine.choose(&two.game, &["save".into()], true, &id, &preview.token).unwrap();
+    assert_eq!(two.read("a"), "from one");
+    assert!(!two.engine.deferred(&two.game).unwrap());
+    assert!(one.engine.deferred(&one.game).unwrap());
+}
+
+#[test]
+#[ignore = "隔離 API 遊玩續租量測，包含實際的 10 秒和 2 秒穩定性等待"]
+fn play_backup_workload() {
+    let (mut one, two) = pair().expect("須設定 SAVEHUB_TEST_URL");
+    let base = one.latest();
+    let preview = one.engine.preview_play(&one.game).unwrap();
+    let active = one.engine.start_play(&one.game, &preview.token, false).unwrap();
+    assert!(active.revision.is_some());
+    let slot = one.path("a");
+    let write = |value| fs::write(&slot, vec![value; 1024 * 1024]).unwrap();
+    let writing = Arc::new(AtomicBool::new(false));
+    let change = writing.clone();
+    let path = slot.clone();
+    one.engine = one.engine.with_wait(move |delay| {
+        if change.swap(false, Ordering::SeqCst) {
+            fs::write(&path, vec![3; 1024 * 1024]).unwrap();
+        }
+        thread::sleep(delay);
+    });
+    let renew = || one.engine.renew_play(&one.game);
+    write(1);
+    measurement::measure("first play backup", renew).unwrap();
+    measurement::measure("unchanged play backup", renew).unwrap();
+    write(2);
+    writing.store(true, Ordering::SeqCst);
+    assert!(matches!(measurement::measure("game still writing", renew), Err(Error::LocalChanged)));
+    assert_eq!(one.engine.store.backups(&one.game).unwrap().len(), 1);
+    measurement::measure("next stable play backup", renew).unwrap();
+    let copies = one.engine.store.backups(&one.game).unwrap();
+    assert_eq!(copies.len(), 2);
+    for (copy, value) in copies.iter().zip([3, 1]) {
+        backup_location::verify(copy).unwrap();
+        assert!(fs::read(copy.targets[0].dir.join("a")).unwrap() == vec![value; 1024 * 1024]);
+    }
+    assert!(fs::read(slot).unwrap() == vec![3; 1024 * 1024]);
+    assert!(one.engine.playing(&one.game).unwrap().is_some());
+    assert_eq!(two.latest(), base);
+    assert_eq!(one.engine.store.game(&one.game).unwrap().base_id, Some(base));
+}
+
+#[test]
+fn play_backup_retention_does_not_fetch_or_rely_on_the_nas() {
+    let Some((one, _two)) = pair() else { return };
+    one.engine.store.set_options(&one.game, true, 1).unwrap();
+    let preview = one.engine.preview_play(&one.game).unwrap();
+    one.engine.start_play(&one.game, &preview.token, false).unwrap();
+    one.engine.renew_play(&one.game).unwrap();
+    let first = one.engine.store.backups(&one.game).unwrap().remove(0);
+    one.write("a", "during play");
+    one.engine.renew_play(&one.game).unwrap();
+    let backups = one.engine.store.backups(&one.game).unwrap();
+    assert!(backups.iter().any(|b| b.id == first.id), "遊玩中只依本機副本輪替，不應連 NAS 下載驗證");
+    assert_eq!(one.read("a"), "during play");
+}
+
+/// 走真正的 API 與 blob 串流，測試裝置只略過存檔穩定性等待。
+#[test]
+fn background_limit_paces_upload_and_staging_without_replacing_the_save() {
+    let Some((one, two)) = pair() else { return };
+    for device in [&one, &two] {
+        device.engine.store.set_setting("background_kib", "128").unwrap();
+    }
+    let payload = Uuid::new_v4().simple().to_string().repeat(8192);
+    one.write("a", &payload);
+    let start = std::time::Instant::now();
+    assert_eq!(one.engine.sync_background(&one.game).unwrap(), Status::Synced);
+    let upload = start.elapsed();
+    let start = std::time::Instant::now();
+    assert!(matches!(two.engine.sync_background(&two.game).unwrap(), Status::Staged { .. }));
+    let download = start.elapsed();
+    eprintln!("256 KiB at 128 KiB/s: upload {upload:?}, staging {download:?}");
+    assert!(upload >= Duration::from_secs(2));
+    assert!(download >= Duration::from_secs(2));
+    assert_eq!(two.read("a"), "1");
+    let staged = two.path(".savehub/staging/target-save").join(hash_bytes(payload.as_bytes()));
+    assert_eq!(fs::read_to_string(staged).unwrap(), payload);
+}
+
+#[test]
+fn stale_preview_cannot_replace_a_rebound_directory_with_identical_content() {
+    let Some((one, two)) = pair() else { return };
+    one.write("a", "2");
+    assert_eq!(one.sync(), Status::Synced);
+    let latest = one.latest();
+    let source = Source::Snapshot { id: latest.clone() };
+    let preview = two.engine.preview(&two.game, &source).unwrap();
+    let moved = two.dir.path().join("moved");
+    fs::create_dir(&moved).unwrap();
+    fs::write(moved.join("a"), "1").unwrap();
+    let target = two.engine.api.targets(&two.game).unwrap().remove(0);
+    two.engine.bind(&two.game, &target, moved.to_str().unwrap()).unwrap();
+    let result = two.engine.choose(&two.game, &["save".into()], true, &latest, &preview.token);
+    assert_eq!(fs::read_to_string(moved.join("a")).unwrap(), "1");
+    assert!(matches!(result, Err(Error::LocalChanged)));
+    assert!(matches!(two.engine.restore(&two.game, &source, &preview.token), Err(Error::LocalChanged)));
+    assert_eq!(two.read("a"), "1");
+}
+
+#[test]
+fn stale_preview_does_not_restore_an_unseen_remote_file_after_rules_change() {
+    let Some((one, two)) = pair() else { return };
+    one.write("hidden.txt", "remote");
+    assert_eq!(one.sync(), Status::Synced);
+    let source = Source::Snapshot { id: one.latest() };
+    one.exclude(&["*.txt"]);
+    let preview = two.engine.preview(&two.game, &source).unwrap();
+    assert!(preview.targets["save"].added.is_empty());
+    one.exclude(&[]);
+    let result = two.engine.restore(&two.game, &source, &preview.token);
+    assert!(!two.path("hidden.txt").exists());
+    assert!(matches!(result, Err(Error::LocalChanged)));
+}
+
+#[test]
+fn stale_preview_cannot_approve_a_new_empty_target() {
+    let Some((one, _)) = pair() else { return };
+    let before = one.engine.preview_current(&one.game).unwrap();
+    let empty = one.dir.path().join("empty");
+    fs::create_dir(&empty).unwrap();
+    one.engine.add_target(&one.game, "other", Kind::Directory, empty.to_str().unwrap()).unwrap();
+    let after = one.engine.preview_current(&one.game).unwrap();
+    assert_ne!(before.token, after.token);
+}
+
+#[test]
+fn stale_preview_cannot_be_reused_for_a_different_snapshot() {
+    let Some((one, _)) = pair() else { return };
+    let first = Source::Snapshot { id: one.latest() };
+    one.write("a", "2");
+    assert_eq!(one.sync(), Status::Synced);
+    let second = Source::Snapshot { id: one.latest() };
+    let seen = one.engine.preview(&one.game, &second).unwrap();
+    let result = one.engine.restore(&one.game, &first, &seen.token);
+    assert_eq!(one.read("a"), "2");
+    assert!(matches!(result, Err(Error::LocalChanged)));
+}
+
+#[test]
+fn archived_generation_change_stays_blocked_after_switching_back() {
+    let Some((one, two, proxy, _)) = lossy_pair() else { return };
+    let first = one.latest();
+    one.write("a", "2");
+    assert_eq!(one.sync(), Status::Synced);
+    let latest = one.latest();
+    proxy.lose("/publish");
+    assert!(one.engine.publish(&one.game, &first, &latest).is_err());
+    let before = proxy.posts("/publish");
+    let key = format!("history:{}", one.game);
+    let original = one.engine.store.setting(&key).unwrap().unwrap();
+    let changed = json!({"generation":Uuid::new_v4().to_string(), "revision":1, "latest":latest});
+    one.engine.store.set_setting(&key, &changed.to_string()).unwrap();
+    two.engine.set_archived(&two.game, true).unwrap();
+    assert!(matches!(one.sync(), Status::Archived { .. }));
+    assert!(one.engine.publish(&one.game, &first, &latest).is_err());
+    assert_eq!(proxy.posts("/publish").len(), before.len());
+    one.engine.store.set_setting(&key, &original).unwrap();
+    two.engine.set_archived(&two.game, false).unwrap();
+    assert_eq!(one.sync(), Status::HistoryChanged);
+    assert_eq!(one.engine.store.game(&one.game).unwrap().publishing, Some((first, latest)));
+    assert_eq!(one.read("a"), "2");
+}
+
+#[test]
+fn archived_conflict_is_rejected_before_sending_a_resolution() {
+    let Some((one, two, proxy, _)) = lossy_pair() else { return };
+    one.write("a", "one");
+    two.write("a", "two");
+    assert_eq!(one.sync(), Status::Synced);
+    let Status::Conflict { conflict_id } = two.sync() else { panic!("應為衝突") };
+    let latest = one.latest();
+    two.engine.set_archived(&two.game, true).unwrap();
+    assert_eq!(one.engine.resolve(&one.game, &conflict_id, false, &latest).unwrap_err().code(), "game_archived");
+    assert!(proxy.posts("/resolve").is_empty());
+}
+
+#[test]
+fn comparing_backups_only_reads_latest_once_and_never_replays_or_advances() {
+    let Some((one, _, proxy, _)) = lossy_pair() else { return };
+    one.engine.set_deferred(&one.game, true).unwrap();
+    for text in ["1", "2", "3"] {
+        one.write("a", text);
+        assert_eq!(one.engine.sync(&one.game).unwrap(), Status::Held);
+    }
+    let backups = one.engine.store.backups(&one.game).unwrap();
+    assert_eq!(backups.len(), 3);
+    fs::write(backups[0].targets[0].dir.join("a"), "x").unwrap();
+    let base = one.engine.store.game(&one.game).unwrap().base_id.unwrap();
+    let (request, files) = one.create_request(&base);
+    let pending = Pending::Create { request, files };
+    one.engine.store.set_pending(&one.game, Some(&pending)).unwrap();
+    let posts = proxy.posts("/snapshots");
+    let reads = proxy.latest_reads.load(Ordering::SeqCst);
+    let comparison = one.engine.compare_backups(&one.game).unwrap();
+    assert_eq!(comparison[&backups[0].id], None);
+    assert_eq!(comparison[&backups[1].id], Some(false));
+    assert_eq!(comparison[&backups[2].id], Some(true));
+    assert_eq!(proxy.latest_reads.load(Ordering::SeqCst), reads + 1);
+    assert_eq!(one.pending(), Some(pending));
+    assert_eq!(one.engine.store.game(&one.game).unwrap().base_id, Some(base));
+    assert_eq!(proxy.posts("/snapshots"), posts);
+    assert!(one.engine.deferred(&one.game).unwrap());
+    assert_eq!(one.read("a"), "3");
+    assert_eq!(one.engine.store.backups(&one.game).unwrap().len(), 3);
+}
+
+#[test]
+fn comparing_backups_while_playing_makes_no_remote_request() {
+    let Some((one, _, proxy, _)) = lossy_pair() else { return };
+    let plan = one.engine.preview_play(&one.game).unwrap();
+    one.engine.start_play(&one.game, &plan.token, false).unwrap();
+    let reads = proxy.latest_reads.load(Ordering::SeqCst);
+    assert!(one.engine.compare_backups(&one.game).is_err());
+    assert_eq!(proxy.latest_reads.load(Ordering::SeqCst), reads);
+}
+
+#[test]
+fn polling_archived_game_keeps_an_unanswered_request_blocked_after_switching_back() {
+    let Some((mut one, two, proxy, user)) = lossy_pair() else { return };
+    one.write("a", "mine");
+    proxy.lose("/snapshots");
+    assert!(matches!(one.sync(), Status::Offline { .. }));
+    let pending = one.pending().unwrap();
+    let posts = proxy.posts("/snapshots");
+    two.engine.set_archived(&two.game, true).unwrap();
+    proxy.rollback.store(true, Ordering::SeqCst);
+    let gets = proxy.gets.load(Ordering::SeqCst);
+    assert!(one.engine.poll_games().unwrap()[0].is_archived());
+    assert_eq!(proxy.gets.load(Ordering::SeqCst), gets + 1);
+    proxy.rollback.store(false, Ordering::SeqCst);
+    two.engine.set_archived(&two.game, false).unwrap();
+    one.restart(&user);
+    assert_eq!(one.engine.sync(&one.game).unwrap(), Status::HistoryChanged);
+    assert_eq!(proxy.posts("/snapshots"), posts);
+    assert_eq!(one.pending(), Some(pending));
+    assert_eq!(one.read("a"), "mine");
+    let plan = one.engine.preview_history(&one.game).unwrap();
+    assert_eq!(one.engine.choose_history(&one.game, &plan.token, false).unwrap(), Status::Synced);
+}
+
+#[test]
+fn polling_revision_rollback_stays_blocked_even_after_the_revision_recovers() {
+    let Some((one, _)) = pair() else { return };
+    let key = format!("history:{}", one.game);
+    let original = one.engine.store.setting(&key).unwrap().unwrap();
+    let mut marker: serde_json::Value = serde_json::from_str(&original).unwrap();
+    marker["revision"] = json!(2);
+    one.engine.store.set_setting(&key, &marker.to_string()).unwrap();
+    one.engine.poll_games().unwrap();
+    one.engine.store.set_setting(&key, &original).unwrap();
+    assert_eq!(one.engine.sync(&one.game).unwrap(), Status::HistoryChanged);
+}
+
+fn poll_while_revision_advances(rollback: bool, expected: Status) {
+    let Some((one, _, proxy, _)) = lossy_pair() else { return };
+    let key = format!("history:{}", one.game);
+    let original = one.engine.store.setting(&key).unwrap().unwrap();
+    let mut advanced: serde_json::Value = serde_json::from_str(&original).unwrap();
+    advanced["revision"] = json!(2);
+    let store = Store::open(&one.dir.path().join("client.db")).unwrap();
+    let new = advanced.to_string();
+    let update_key = key.clone();
+    *proxy.list_hook.lock().unwrap() = Some(Box::new(move || {
+        store.set_setting(&update_key, &new).unwrap();
+    }));
+    proxy.rollback.store(rollback, Ordering::SeqCst);
+    one.engine.poll_games().unwrap();
+    proxy.rollback.store(false, Ordering::SeqCst);
+    assert_eq!(one.engine.store.setting(&key).unwrap().unwrap(), advanced.to_string());
+    one.engine.store.set_setting(&key, &original).unwrap();
+    assert_eq!(one.engine.sync(&one.game).unwrap(), expected);
+}
+
+#[test]
+fn polling_a_slow_list_does_not_flag_a_revision_advanced_while_waiting() {
+    poll_while_revision_advances(false, Status::Synced);
+}
+
+#[test]
+fn polling_a_different_generation_is_still_unsafe_if_revision_advanced_while_waiting() {
+    poll_while_revision_advances(true, Status::HistoryChanged);
+}
+
+#[test]
+fn protected_path_survives_remote_deletion_while_playing() {
+    let Some((one, two)) = pair() else { return };
+    let preview = one.engine.preview_play(&one.game).unwrap();
+    one.engine.start_play(&one.game, &preview.token, false).unwrap();
+    two.engine.api.delete_game(&two.game).unwrap();
+    let other = one.engine.api.create_game("other").unwrap().id;
+    one.write("a", "unsaved");
+    assert!(one.engine.add_target(&other, "save", Kind::Directory, &one.save_dir()).is_err());
+    assert_eq!(one.engine.store.paths(&one.game).unwrap().len(), 1);
+    one.engine.renew_play(&one.game).unwrap();
+    assert_eq!(one.engine.store.backups(&one.game).unwrap().len(), 1);
+    assert_eq!(one.read("a"), "unsaved");
+}
+
+#[test]
+fn protected_path_survives_remote_deletion_while_waiting_for_recovery_choice() {
+    let Some((one, two)) = pair() else { return };
+    let journal = restore::Journal {
+        targets: vec![],
+        backup_id: "original".into(),
+        paused: Some("original".into()),
+    };
+    one.engine.store.set_journal(&one.game, Some(&journal)).unwrap();
+    two.engine.api.delete_game(&two.game).unwrap();
+    let other = one.engine.api.create_game("other").unwrap().id;
+    assert!(one.engine.add_target(&other, "save", Kind::Directory, &one.save_dir()).is_err());
+    assert_eq!(one.engine.store.paths(&one.game).unwrap().len(), 1);
+    assert!(one.engine.store.game(&one.game).unwrap().journal.is_some());
+}
+
+#[cfg(unix)]
+#[test]
+fn alias_path_cannot_be_bound_to_a_second_game() {
+    let Some((one, _)) = pair() else { return };
+    let other = one.engine.api.create_game("other").unwrap().id;
+    let alias = one.dir.path().join("alias");
+    std::os::unix::fs::symlink(one.dir.path(), &alias).unwrap();
+    let save = alias.join("save");
+    for (kind, path) in [(Kind::Directory, save.clone()), (Kind::File, save.join("missing"))] {
+        assert!(one.engine.add_target(&other, "second", kind, path.to_str().unwrap()).is_err());
+    }
+    assert!(one.engine.api.targets(&other).unwrap().is_empty());
+}
+
+#[cfg(unix)]
+#[test]
+fn alias_path_from_an_older_binding_must_not_be_restored_during_play() {
+    let Some((one, _)) = pair() else { return };
+    let alias = one.dir.path().join("alias");
+    std::os::unix::fs::symlink(one.dir.path(), &alias).unwrap();
+    let preview = one.engine.preview_play(&one.game).unwrap();
+    one.engine.start_play(&one.game, &preview.token, false).unwrap();
+    let path = alias.join("save");
+    let target = json!({
+        "id": "target", "key": "save", "kind": "directory", "includePatterns": [], "excludePatterns": [],
+    });
+    one.engine.store.set_path("other", "target", path.to_str().unwrap(), &target.to_string()).unwrap();
+    crash_after_swap(&one.engine.store, "other", &path, &[("a", "playing")]);
+    assert!(one.engine.recover_confirmed("other").is_err());
+    assert_eq!(one.read("a"), "playing");
+    assert!(one.engine.store.game("other").unwrap().journal.is_some());
+}
+
+#[cfg(unix)]
+#[test]
+fn alias_path_switched_after_binding_must_not_upload_another_games_progress() {
+    let Some((one, _)) = pair() else { return };
+    let other = one.engine.api.create_game("other").unwrap().id;
+    let alias = one.dir.path().join("alias");
+    let save = alias.join("save");
+    fs::create_dir_all(&save).unwrap();
+    fs::write(save.join("a"), "other").unwrap();
+    one.engine.add_target(&other, "second", Kind::Directory, save.to_str().unwrap()).unwrap();
+    assert_eq!(one.engine.sync(&other).unwrap(), Status::Synced);
+    let old = one.engine.api.game(&other).unwrap().latest.unwrap().id;
+    let preview = one.engine.preview_play(&one.game).unwrap();
+    one.engine.start_play(&one.game, &preview.token, false).unwrap();
+    fs::rename(&alias, one.dir.path().join("previous")).unwrap();
+    std::os::unix::fs::symlink(one.dir.path(), &alias).unwrap();
+    one.write("a", "private progress");
+    let status = one.engine.sync_background(&other).unwrap();
+    assert_eq!(one.engine.api.game(&other).unwrap().latest.unwrap().id, old);
+    assert!(matches!(status, Status::Error { .. }));
+    assert_eq!(one.read("a"), "private progress");
+    one.engine.set_deferred(&other, true).unwrap();
+    let held = one.engine.sync_background(&other);
+    assert!(one.engine.store.backups(&other).unwrap().is_empty());
+    assert!(held.is_err());
+    assert!(one.engine.preview_play(&other).is_err());
+}
+
+#[test]
+fn polling_remembers_the_highest_revision_without_advancing_the_base() {
+    for same_revision in [false, true] {
+        let Some((mut one, two, proxy, user)) = lossy_pair() else { return };
+        let base = one.latest();
+        one.write("a", "unsent");
+        proxy.lose("/snapshots");
+        assert!(matches!(one.sync(), Status::Offline { .. }));
+        let pending = one.pending().unwrap();
+        let posts = proxy.posts("/snapshots");
+        two.write("a", "other");
+        assert_eq!(two.sync(), Status::Synced);
+        proxy.advanced_list.store(true, Ordering::SeqCst);
+        one.engine.poll_games().unwrap();
+        assert_eq!(one.engine.store.game(&one.game).unwrap().base_id, Some(base.clone()));
+        assert_ne!(one.engine.status(&one.game), Some(Status::HistoryChanged));
+        one.restart(&user);
+        proxy.advanced_list.store(false, Ordering::SeqCst);
+        if same_revision {
+            two.write("a", "different version at revision 3");
+            assert_eq!(two.sync(), Status::Synced);
+        }
+        one.engine.poll_games().unwrap();
+        assert_eq!(one.engine.status(&one.game), Some(Status::HistoryChanged));
+        assert_eq!(one.engine.sync(&one.game).unwrap(), Status::HistoryChanged);
+        assert_eq!(one.engine.store.game(&one.game).unwrap().base_id, Some(base));
+        assert_eq!(one.pending(), Some(pending));
+        assert_eq!(proxy.posts("/snapshots"), posts);
+    }
+}
+
+#[test]
+fn polling_alarm_during_stability_wait_stops_the_in_flight_write() {
+    for upload in [true, false] {
+        let Some((mut one, two)) = pair() else { return };
+        let store = Store::open(&one.dir.path().join("client.db")).unwrap();
+        let key = format!("review-history:{}", one.game);
+        let base = one.latest();
+        // 模擬輪詢從另一個請求看到 NAS 回退。寫入前重查時連回原伺服器。
+        one.engine = one.engine.with_wait(move |_| store.set_setting(&key, "true").unwrap());
+        if upload {
+            one.write("a", "mine");
+            let status = one.engine.sync(&one.game).unwrap();
+            assert_eq!(two.latest(), base);
+            assert_eq!(status, Status::HistoryChanged);
+            assert_eq!(one.read("a"), "mine");
+        } else {
+            two.write("a", "theirs");
+            assert_eq!(two.sync(), Status::Synced);
+            let id = two.latest();
+            let seen = one.engine.preview(&one.game, &Source::Snapshot { id: id.clone() }).unwrap();
+            let result = one.engine.choose(&one.game, &["save".into()], true, &id, &seen.token);
+            assert_eq!(one.read("a"), "1");
+            assert!(result.is_err() || result.unwrap() == Status::HistoryChanged);
+        }
+        assert_eq!(one.engine.store.game(&one.game).unwrap().base_id, Some(base));
+    }
+}
+
+#[test]
+fn ordinary_upload_stops_between_chunks_if_generation_changes() {
+    let Some((one, _, proxy, _)) = lossy_pair() else { return };
+    let base = one.latest();
+    let before = proxy.puts.load(Ordering::SeqCst);
+    let completed = proxy.posts("/complete");
+    // 超過整合測試的單段上限，使用每輪不同的內容以免伺服器去重。
+    let data = one.game.repeat((1 << 20) / one.game.len() + 1);
+    one.write("a", &data);
+    proxy.rollback_on_put.store(true, Ordering::SeqCst);
+    assert_eq!(one.engine.sync(&one.game).unwrap(), Status::HistoryChanged);
+    assert_eq!(proxy.puts.load(Ordering::SeqCst), before + 1);
+    assert_eq!(proxy.posts("/complete"), completed);
+    assert_eq!(one.engine.store.game(&one.game).unwrap().base_id, Some(base));
+    assert_eq!(one.read("a"), data);
+}
+
+#[test]
+fn local_play_actions_after_remote_deletion_never_contact_the_server() {
+    let Some((mut one, two, proxy, user)) = lossy_pair() else { return };
+    let base = one.latest();
+    let preview = one.engine.preview_play(&one.game).unwrap();
+    one.engine.start_play(&one.game, &preview.token, false).unwrap();
+    two.engine.api.delete_game(&two.game).unwrap();
+    let posts = proxy.posts("");
+    let reads = proxy.gets.load(Ordering::SeqCst);
+    one.write("a", "in progress");
+    one.engine.backup_play_local(&one.game).unwrap();
+    assert!(one.engine.playing(&one.game).unwrap().is_some());
+    one.write("a", "last save");
+    one.engine.end_play_local(&one.game).unwrap();
+    assert!(one.engine.playing(&one.game).unwrap().is_none());
+    assert_eq!(one.engine.store.backups(&one.game).unwrap().len(), 2);
+    assert_eq!(one.engine.store.game(&one.game).unwrap().base_id, Some(base));
+    assert_eq!(one.read("a"), "last save");
+    assert!(one.engine.end_play_local(&one.game).is_err());
+    assert!(one.engine.backup_play_local(&one.game).is_err());
+    assert_eq!(proxy.posts(""), posts);
+    assert_eq!(proxy.gets.load(Ordering::SeqCst), reads);
+    two.engine.api.restore_game(&two.game).unwrap();
+    one.restart(&user);
+    assert!(one.engine.deferred(&one.game).unwrap());
+    assert_eq!(one.engine.sync_background(&one.game).unwrap(), Status::Held);
+    assert_eq!(one.latest(), two.latest());
+    assert_eq!(one.versions(), 1);
+    assert_eq!(one.read("a"), "last save");
+}
+
+#[test]
+fn nas_history_seen_in_play_preview_stays_blocked_when_original_returns() {
+    let Some((one, _, proxy, _)) = lossy_pair() else { return };
+    let sent = proxy.posts("/snapshots");
+    proxy.rollback.store(true, Ordering::SeqCst);
+    let plan = one.engine.preview_play(&one.game).unwrap();
+    one.engine.start_play(&one.game, &plan.token, false).unwrap();
+    one.write("a", "unsent");
+    proxy.rollback.store(false, Ordering::SeqCst);
+    assert_eq!(one.engine.end_play(&one.game).unwrap(), Status::HistoryChanged);
+    assert_eq!(proxy.posts("/snapshots"), sent);
+    assert_eq!(one.read("a"), "unsent");
+}
+
+#[test]
+fn nas_history_invalid_type_in_poll_blocks_replay_after_restart() {
+    let Some((mut one, _, proxy, user)) = lossy_pair() else { return };
+    one.write("a", "unsent");
+    proxy.lose("/snapshots");
+    assert!(matches!(one.sync(), Status::Offline { .. }));
+    let pending = one.pending().unwrap();
+    let sent = proxy.posts("/snapshots");
+    proxy.bad_generation.store(true, Ordering::SeqCst);
+    let _ = one.engine.poll_games();
+    proxy.bad_generation.store(false, Ordering::SeqCst);
+    one.restart(&user);
+    assert_eq!(one.engine.sync(&one.game).unwrap(), Status::HistoryChanged);
+    assert_eq!(one.pending(), Some(pending));
+    assert_eq!(proxy.posts("/snapshots"), sent);
+}
+
+#[cfg(unix)]
+#[test]
+fn alias_switch_during_confirmation_does_not_install_into_an_unbound_folder() {
+    for during_wait in [false, true] {
+        let Some((one, mut two)) = pair() else { return };
+        let latest = one.latest();
+        let alias = two.dir.path().join("alias");
+        let new = two.dir.path().join("other");
+        fs::create_dir_all(new.join("save")).unwrap();
+        fs::remove_file(two.path("a")).unwrap();
+        std::os::unix::fs::symlink(two.dir.path(), &alias).unwrap();
+        let target = two.engine.api.targets(&two.game).unwrap().remove(0);
+        two.engine.bind(&two.game, &target, alias.join("save").to_str().unwrap()).unwrap();
+        let path = new.join("save/a");
+        let redirect = move || {
+            fs::remove_file(&alias).unwrap();
+            std::os::unix::fs::symlink(&new, &alias).unwrap();
+        };
+        let result = if during_wait {
+            let source = Source::Snapshot { id: latest.clone() };
+            let preview = two.engine.preview(&two.game, &source).unwrap();
+            two.engine = two.engine.with_wait(move |_| redirect());
+            two.engine.choose(&two.game, &["save".into()], true, &latest, &preview.token)
+        } else {
+            let preview = two.engine.preview_history(&two.game).unwrap();
+            redirect();
+            two.engine.choose_history(&two.game, &preview.token, true)
+        };
+        assert!(!path.exists(), "未綁定的目錄被替換，during_wait={during_wait}");
+        assert!(matches!(result, Err(Error::LocalChanged)), "{result:?}");
+    }
+}
+
+#[test]
+fn held_upload_preview_requires_online_recheck_and_keeps_the_original_base() {
+    let Some((one, two)) = pair() else { return };
+    let original = one.latest();
+    one.write("a", "base");
+    assert_eq!(one.sync(), Status::Synced);
+    let base = one.latest();
+    assert_eq!(two.sync(), Status::Synced);
+    let source = Source::Snapshot { id: original };
+    let preview = one.engine.preview(&one.game, &source).unwrap();
+    assert_eq!(one.engine.restore(&one.game, &source, &preview.token).unwrap(), Status::Held);
+    let plan = one.engine.preview_held(&one.game).unwrap();
+    assert_eq!(plan.latest_id.as_ref(), Some(&base));
+    assert_eq!(plan.targets["save"].changed.len(), 1);
+    let disconnected = offline(one.dir.path());
+    assert!(disconnected.preview_held(&one.game).is_err());
+    assert!(disconnected.confirm_held_upload(&one.game, &plan.token).is_err());
+    assert!(one.engine.store.game(&one.game).unwrap().held.is_some());
+    one.write("a", "changed");
+    assert!(one.engine.confirm_held_upload(&one.game, &plan.token).is_err());
+    assert!(one.engine.store.game(&one.game).unwrap().held.is_some());
+    one.write("a", "1");
+    two.write("a", "remote");
+    assert_eq!(two.sync(), Status::Synced);
+    assert!(one.engine.confirm_held_upload(&one.game, &plan.token).is_err());
+    assert!(one.engine.store.game(&one.game).unwrap().held.is_some());
+    let again = one.engine.preview_held(&one.game).unwrap();
+    let confirmed = one.engine.confirm_held_upload(&one.game, &again.token).unwrap();
+    assert!(matches!(confirmed, Status::Conflict { .. }), "{confirmed:?}");
+    assert_eq!(one.read("a"), "1");
+    assert_eq!(two.read("a"), "remote");
+    assert_eq!(one.engine.store.game(&one.game).unwrap().base_id, Some(base));
+}
+
+#[test]
+fn transfer_cancel_stops_before_completion_or_swap_and_does_not_pause_the_next_run() {
+    use savehub_core::engine::SyncPhase;
+
+    let Some(user) = user() else { return };
+    let (one, two) = pair_of(&user, &user);
+    let id = &one.game;
+    let stop = Arc::new(AtomicBool::new(true));
+    let engine = Arc::new_cyclic(|weak: &std::sync::Weak<Engine>| {
+        let weak = weak.clone();
+        let id = one.game.clone();
+        let stop = stop.clone();
+        let mut previous = None;
+        let changed = Mutex::new(move || {
+            let engine = weak.upgrade().unwrap();
+            let Some(Status::Syncing { phase, done, total }) = engine.status(&id) else { return };
+            if phase == SyncPhase::Applying {
+                assert!(engine.transfer_id(&id).is_none());
+            }
+            if !matches!(phase, SyncPhase::Upload | SyncPhase::Download) || total == 0 || done != total {
+                return;
+            }
+            let current = engine.transfer_id(&id).unwrap();
+            if let Some(old) = previous.as_deref() {
+                assert!(!engine.cancel_transfer(&id, old));
+            }
+            if stop.swap(false, Ordering::SeqCst) {
+                assert!(engine.cancel_transfer(&id, &current));
+            }
+            previous = Some(current);
+        });
+        Engine::new(Store::open(&one.dir.path().join("client.db")).unwrap(),
+            Api::new(String::new(), Box::<Memory>::default()), Box::new(move || changed.lock().unwrap()()))
+            .with_wait(|_| {})
+    });
+    engine.login(&user.0, &user.1, PASSWORD, "one").unwrap();
+    let base = two.latest();
+    one.write("a", "offline progress");
+    assert!(matches!(engine.sync_background(id), Err(Error::Cancelled)));
+    assert_eq!(two.latest(), base);
+    assert_eq!(one.read("a"), "offline progress");
+    assert!(one.pending().is_none());
+    assert!(!engine.deferred(id).unwrap());
+    assert!(engine.transfer_id(id).is_none());
+    assert_eq!(engine.sync_background(id).unwrap(), Status::Synced);
+    assert_eq!(two.sync(), Status::Synced);
+    two.write("a", "another device");
+    assert_eq!(two.sync(), Status::Synced);
+    let latest = two.latest();
+    let preview = engine.preview(id, &Source::Snapshot { id: latest.clone() }).unwrap();
+    stop.store(true, Ordering::SeqCst);
+    let apply = || engine.choose(id, &["save".into()], true, &latest, &preview.token);
+    assert!(matches!(apply(), Err(Error::Cancelled)));
+    assert_eq!(one.read("a"), "offline progress");
+    assert!(engine.store.game(id).unwrap().journal.is_none());
+    assert!(!engine.deferred(id).unwrap());
+    assert_eq!(apply().unwrap(), Status::Synced);
+    assert_eq!(one.read("a"), "another device");
+}
+
+#[test]
+fn reviewed_cancellation_keeps_deferred_and_releases_history_progress() {
+    use savehub_core::engine::SyncPhase;
+    let Some(user) = user() else { return };
+    let (one, two) = pair_of(&user, &user);
+    let engine = Arc::new_cyclic(|weak: &std::sync::Weak<Engine>| {
+        let weak = weak.clone();
+        let id = one.game.clone();
+        let changed = move || {
+            let engine = weak.upgrade().unwrap();
+            if let Some(Status::Syncing { phase: SyncPhase::Upload | SyncPhase::Download, .. }) = engine.status(&id)
+                && let Some(transfer) = engine.transfer_id(&id)
+            {
+                assert!(engine.cancel_transfer(&id, &transfer));
+            }
+        };
+        Engine::new(Store::open(&one.dir.path().join("client.db")).unwrap(),
+            Api::new(String::new(), Box::<Memory>::default()), Box::new(changed)).with_wait(|_| {})
+    });
+    engine.login(&user.0, &user.1, PASSWORD, "one").unwrap();
+    let id = &one.game;
+    one.write("a", "new-local");
+    let latest = two.latest();
+    engine.set_deferred(id, true).unwrap();
+    let preview = engine.preview(id, &Source::Snapshot { id: latest.clone() }).unwrap();
+    assert!(matches!(engine.choose(id, &["save".into()], false, &latest, &preview.token), Err(Error::Cancelled)));
+    assert!(engine.deferred(id).unwrap());
+    assert_eq!(engine.sync_background(id).unwrap(), Status::Held);
+    assert_eq!(two.latest(), latest);
+    engine.store.set_setting(&format!("review-history:{id}"), "true").unwrap();
+    for remote in [true, false] {
+        let preview = engine.preview_history(id).unwrap();
+        assert!(matches!(engine.choose_history(id, &preview.token, remote), Err(Error::Cancelled)));
+        assert_eq!(engine.status(id), Some(Status::HistoryChanged));
+        assert!(engine.deferred(id).unwrap());
+        assert_eq!(one.read("a"), "new-local");
+        assert_eq!(two.latest(), latest);
+    }
+}
+
+#[test]
+fn remote_deletion_before_the_next_poll_also_pauses_a_normal_play_end() {
+    let Some((one, two)) = pair() else { return };
+    let plan = one.engine.preview_play(&one.game).unwrap();
+    one.engine.start_play(&one.game, &plan.token, false).unwrap();
+    one.write("a", "newest");
+    two.engine.api.delete_game(&two.game).unwrap();
+    assert_eq!(one.engine.end_play(&one.game).unwrap(), Status::Held);
+    assert!(one.engine.deferred(&one.game).unwrap());
+    two.engine.api.restore_game(&two.game).unwrap();
+    assert_eq!(one.engine.sync_background(&one.game).unwrap(), Status::Held);
+    assert_eq!(two.versions(), 1);
+    assert_eq!(one.read("a"), "newest");
+}
+
+#[test]
+fn rescue_during_play_is_detected_even_if_deletion_was_never_observed() {
+    for offline_end in [false, true] {
+        let Some(user) = user() else { return };
+        let (mut one, two) = pair_of(&user, &user);
+        let before = one.latest();
+        let id = one.game.clone();
+        let preview = one.engine.preview_play(&id).unwrap();
+        one.engine.start_play(&id, &preview.token, false).unwrap();
+        one.write("a", "private progress");
+        if offline_end {
+            one.engine = offline(one.dir.path());
+            one.engine.end_play(&id).unwrap();
+        }
+        two.engine.api.delete_game(&id).unwrap();
+        two.engine.api.restore_game(&id).unwrap();
+        one.restart(&user);
+        // 新清單不能把遊玩開始時或離線結束留下的紀錄蓋掉。
+        one.engine.poll_games().unwrap();
+        if !offline_end {
+            one.engine.end_play(&id).unwrap();
+        }
+        assert_eq!(one.engine.sync_background(&id).unwrap(), Status::Held);
+        assert!(one.engine.deferred(&id).unwrap());
+        one.restart(&user);
+        assert_eq!(one.engine.sync(&id).unwrap(), Status::Held);
+        assert_eq!(one.read("a"), "private progress");
+        assert_eq!(one.latest(), before);
+        assert_eq!(one.engine.store.game(&id).unwrap().base_id, Some(before.clone()));
+        let review = one.engine.review_resume(&id, None).unwrap().unwrap();
+        assert!(one.engine.review_resume(&id, Some(&review.token)).unwrap().is_none());
+        assert_eq!(one.sync(), Status::Synced);
+        assert_ne!(one.latest(), before);
+    }
+}
+
+#[test]
+fn legacy_rescue_marker_missing_at_offline_end_keeps_progress_paused() {
+    let Some((mut one, _, proxy, user)) = lossy_pair() else { return };
+    proxy.legacy_rescue.store(true, Ordering::SeqCst);
+    let before = one.latest();
+    let id = one.game.clone();
+    let plan = one.engine.preview_play(&id).unwrap();
+    one.engine.start_play(&id, &plan.token, false).unwrap();
+    one.write("a", "offline");
+    one.engine = offline(one.dir.path());
+    one.engine.end_play(&id).unwrap();
+    assert!(one.engine.deferred(&id).unwrap());
+    one.restart(&user);
+    assert_eq!(one.engine.sync_background(&id).unwrap(), Status::Held);
+    assert_eq!(one.latest(), before);
+    assert_eq!(one.read("a"), "offline");
+}
+
+#[test]
+fn offline_rescue_check_survives_repeated_play_and_explicit_resume_works_once() {
+    for poll in [false, true] {
+        let Some(user) = user() else { return };
+        let (mut one, two) = pair_of(&user, &user);
+        let id = one.game.clone();
+        let before = one.latest();
+        for value in ["offline", "played again"] {
+            one.engine = offline(one.dir.path());
+            let preview = one.engine.preview_play(&id).unwrap();
+            one.engine.start_play(&id, &preview.token, false).unwrap();
+            one.write("a", value);
+            assert!(matches!(one.engine.end_play(&id).unwrap(), Status::Offline { .. }));
+            if value == "offline" {
+                two.engine.api.delete_game(&id).unwrap();
+                two.engine.api.restore_game(&id).unwrap();
+            }
+        }
+        one.restart(&user);
+        if poll {
+            one.engine.poll_games().unwrap();
+            assert!(one.engine.deferred(&id).unwrap());
+        }
+        assert_eq!(one.engine.sync_background(&id).unwrap(), Status::Held);
+        assert!(one.engine.deferred(&id).unwrap());
+        assert_eq!(one.latest(), before);
+        assert_eq!(one.read("a"), "played again");
+        // Windows 使用者已明確選擇「恢復同步」，不應再次被同一次救回攔下。
+        one.engine.set_deferred(&id, false).unwrap();
+        assert_eq!(one.sync(), Status::Synced);
+        assert_ne!(one.latest(), before);
+    }
+}
+
+#[test]
+fn rescue_invalidates_an_earlier_resume_token_even_with_identical_content() {
+    let Some((one, two)) = pair() else { return };
+    let id = &one.game;
+    one.engine.set_deferred(id, true).unwrap();
+    let seen = one.engine.review_resume(id, None).unwrap().unwrap();
+    two.engine.api.delete_game(id).unwrap();
+    two.engine.api.restore_game(id).unwrap();
+    assert!(one.engine.review_resume(id, Some(&seen.token)).unwrap().is_some());
+    assert!(one.engine.deferred(id).unwrap());
+}
+
+fn unseen_rescue(held: bool) -> Option<(Device, String)> {
+    let user = user()?;
+    let (mut one, two) = pair_of(&user, &user);
+    let id = one.game.clone();
+    one.write("a", "unsent");
+    if held {
+        one.engine.set_fixed(&id, true).unwrap();
+        one.engine.set_fixed(&id, false).unwrap();
+    }
+    let plan = one.engine.preview_play(&id).unwrap();
+    one.engine.start_play(&id, &plan.token, false).unwrap();
+    one.engine = offline(one.dir.path());
+    one.engine.end_play(&id).unwrap();
+    two.engine.api.delete_game(&id).unwrap();
+    two.engine.api.restore_game(&id).unwrap();
+    one.restart(&user);
+    Some((one, id))
+}
+
+#[test]
+fn rescue_found_while_previewing_held_upload_blocks_the_action() {
+    let Some((one, id)) = unseen_rescue(true) else { return };
+    assert!(one.engine.preview_held(&id).is_err());
+    assert!(one.engine.deferred(&id).unwrap());
+    assert!(one.engine.store.game(&id).unwrap().held.is_some());
+    assert_eq!(one.read("a"), "unsent");
+}
+
+#[test]
+fn rescue_discovered_during_choice_cannot_install_a_stale_preview() {
+    let Some((one, id)) = unseen_rescue(false) else { return };
+    let latest = one.latest();
+    let source = Source::Snapshot { id: latest.clone() };
+    let seen = one.engine.preview(&id, &source).unwrap();
+    let choose = |token: &str| one.engine.choose(&id, &["save".into()], true, &latest, token);
+    assert!(choose(&seen.token).is_err());
+    assert_eq!(one.read("a"), "unsent");
+    assert!(one.engine.deferred(&id).unwrap());
+    assert!(choose(&seen.token).is_err());
+    let fresh = one.engine.preview(&id, &source).unwrap();
+    assert_ne!(fresh.token, seen.token);
+    assert_eq!(choose(&fresh.token).unwrap(), Status::Synced);
+    assert_eq!(one.read("a"), "1");
+}
+
+#[test]
+fn rescue_discovered_by_history_review_does_not_pause_again_after_selection() {
+    let Some((one, id)) = unseen_rescue(false) else { return };
+    one.engine.store.set_setting(&format!("review-history:{id}"), "true").unwrap();
+    let seen = one.engine.preview_history(&id).unwrap();
+    assert!(one.engine.deferred(&id).unwrap());
+    assert_eq!(one.read("a"), "unsent");
+    assert_eq!(one.engine.choose_history(&id, &seen.token, true).unwrap(), Status::Synced);
+    assert!(!one.engine.deferred(&id).unwrap());
+}
+
+#[test]
+fn rescue_list_received_after_an_unrelated_play_start_does_not_pause_it() {
+    let Some((one, _, proxy, _)) = lossy_pair() else { return };
+    let store = Store::open(&one.dir.path().join("client.db")).unwrap();
+    let id = one.game.clone();
+    *proxy.list_hook.lock().unwrap() = Some(Box::new(move || {
+        let play = json!({"sessionId":Uuid::new_v4().to_string(), "startedAt":Timestamp::now(),
+            "rescueId":Uuid::new_v4().to_string()});
+        store.set_setting(&format!("play:{id}"), &play.to_string()).unwrap();
+    }));
+    one.engine.poll_games().unwrap();
+    assert!(one.engine.playing(&one.game).unwrap().is_some());
+    assert!(!one.engine.deferred(&one.game).unwrap());
 }

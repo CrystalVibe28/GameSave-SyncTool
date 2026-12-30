@@ -673,7 +673,7 @@ class SnapshotExporter(
     }
   }
 
-  private fun querySafMeta(resolver: ContentResolver, uri: Uri): Pair<String?, Long?> {
+  internal fun querySafMeta(resolver: ContentResolver, uri: Uri): Pair<String?, Long?> {
     val projection = arrayOf(OpenableColumns.DISPLAY_NAME, OpenableColumns.SIZE)
     return runCatching {
       resolver.query(uri, projection, null, null, null)?.use { cursor ->
@@ -688,12 +688,12 @@ class SnapshotExporter(
   }
 
   // null 代表無法讀取，不能確認是否為空。
-  private fun isEmpty(resolver: ContentResolver, uri: Uri, size: Long?): Boolean? =
+  internal fun isEmpty(resolver: ContentResolver, uri: Uri, size: Long?): Boolean? =
     if ((size ?: 0L) > 0L) false
     else runCatching { resolver.openInputStream(uri)?.use { it.read() == -1 } }.getOrNull()
 
   // 不同供應者可能指向同一個實體資料夾，但無法可靠辨識；這種情況只靠匯出對話框提醒。
-  private fun insideBinding(resolver: ContentResolver, uri: Uri, bindings: List<Binding>): Boolean {
+  internal fun insideBinding(resolver: ContentResolver, uri: Uri, bindings: List<Binding>): Boolean {
     val id = runCatching { DocumentsContract.getDocumentId(uri) }.getOrNull() ?: return false
     return bindings.any { binding ->
       val root = Uri.parse(binding.root)

@@ -1,7 +1,7 @@
 openapi: 3.1.0
 info:
   title: SaveHub API
-  version: 0.0.1
+  version: 0.0.2
   contact:
     name: SaveHub
   description: |
@@ -30,6 +30,17 @@ info:
 
     `GET /api/v1/events` 另以 WebSocket 提示有資料變更，讓 client 提早重讀。它只是加速，client 必須保留輪詢：
     連線可能被拒絕或中斷，部分變更（例如 blob 遺失狀態）也不會提示。
+
+    ## 伺服器回退
+
+    NAS 從備份還原後，最新版可能比 client 已確認的進度還舊，這不是其他裝置的更新，不可自動下載覆寫。
+    Client 應把 `Game.serverGeneration`、`latestRevision` 與 `latest.id` 和同步基準一起保存，每次比對前先檢查。
+    符合以下任一情況就保留本機、停止該遊戲的自動套用與發布，並讓使用者比較後選擇：
+
+    - `serverGeneration` 改變，或先前有值而現在缺少。
+    - 世代相同但 `latestRevision` 變小，或版號相同而 `latest.id` 不同。
+
+    首次取得這兩個欄位時，client 以當時的比對結果建立紀錄。較舊的 server 從未提供時，沿用既有的同步與衝突流程。
 
     ## 重試
 
@@ -504,7 +515,8 @@ paths:
       tags: [games]
       summary: 救回已刪除的遊戲
       description: |
-        僅限寬限期內。
+        僅限寬限期內。成功救回會在同一交易換發此遊戲的 `rescueId`（不影響 `serverGeneration` 與 `latestRevision`），
+        刪除前仍為 pending 的上傳會標記為 failed，請重新掃描並以新的 operationId 上傳。
       parameters:
         - $ref: "#/components/parameters/GameId"
       responses:
@@ -535,7 +547,7 @@ paths:
       description: |
         讓遊戲唯讀並停止清理，現存版本全部保留，包括寬限期內的版本。與刪除無關：已刪除的遊戲不能封存，封存的遊戲要先解封才能刪除。
         所有裝置上傳中的 snapshot 會標記為 failed，並在期限過後照常刪除；未解決的衝突維持原狀，解封後再處理。
-        解封後 client 必須重新掃描並使用新的 `operationId`，不可重送封存前未完成的請求。
+        解封後先以原始請求確認結果不明的上傳。若建立請求仍是 pending，放棄該上傳，再重新掃描並使用新的 `operationId`。
 
         可安全重送：已封存時回 200，`archivedAt` 不變。
       parameters:
@@ -586,6 +598,91 @@ paths:
                 $ref: "#/components/schemas/Error"
         "404":
           description: 遊戲不存在或已刪除
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+
+  /api/v1/games/{gameId}/play-session:
+    parameters:
+      - $ref: "#/components/parameters/GameId"
+    get:
+      operationId: getPlaySession
+      tags: [games]
+      summary: 查詢目前占用遊戲的裝置
+      description: |
+        依伺服器時間判斷，查詢不續期、不更動版本或同步基準。無有效占用時仍回傳目前版號。
+        舊伺服器回 404 `not_found` 時只啟用本機遊玩保護，並告知使用者無法協調其他裝置。
+      responses:
+        "200":
+          description: 遊玩租約狀態
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/PlaySessionState"
+        "401":
+          description: 未授權
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "404":
+          description: 遊戲不存在或已刪除（game_not_found）
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+    put:
+      operationId: updatePlaySession
+      tags: [games]
+      summary: 開始、接管、續期或結束遊玩階段
+      description: |
+        由已登入的裝置操作，使用最近讀到的 `revision`。同款遊戲同時只有一個有效占用。
+        租約只協調遊玩裝置，其他裝置仍能發布存檔。伺服器不會改動存檔、版本、綁定或同步基準。
+
+        - `start` 使用新的 `sessionId`，帶上比對時的最新版 ID。尚無版本時明確傳入 null。
+          若要接管，須先由使用者確認並帶上當時看到的 `expectedSessionId`。開始或接管會遞增版號。
+        - `renew` 每 5 分鐘用原本的階段 ID 和版號續期，不變更版號。每次開始或續期都從伺服器當下時間起算 15 分鐘。
+        - `end` 用原本的階段 ID 和版號結束占用，版號遞增。只有持有租約的裝置能續期或結束。
+        - 回應遺失後，若階段仍有效，原樣重送開始會回傳目前狀態。已結束且尚無下一個階段時，原樣重送結束也會成功。
+          已逾時的階段無法續期或藉重送重新取得租約。
+
+        離線、逾時、被接管或裝置撤銷都不能自動解除本機保護。使用者手動結束遊玩後，仍以遊玩開始時保存的基準比對。
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/PlaySessionRequest"
+      responses:
+        "200":
+          description: 操作後的遊玩租約狀態
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/PlaySessionState"
+        "400":
+          description: 請求欄位缺漏或無效
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "401":
+          description: 未授權
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "404":
+          description: 遊戲不存在或已刪除（game_not_found）
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "409":
+          description: |
+            已有裝置遊玩，須確認接管（play_session_active）。階段已變更、過期或持有者不符（play_session_changed）時重讀狀態。
+            最新版改變（latest_changed）時重新比對。封存期間（game_archived）暫停操作。
           content:
             application/json:
               schema:
@@ -904,7 +1001,8 @@ paths:
         **重試**：相同 `operationId` 與相同內容會回傳原本的 snapshot 與目前仍缺少的 blob；內容不同則回 409。
         「內容與最新版相同」的結果也會記住：即使最新版之後又推進，重送仍回當時的 `snapshotId`，client 應以它作為 base。
         因此 client 必須在送出前保存 `operationId`，未收到回應時原樣重送，不可換新 ID。
-        同一裝置在同一遊戲建立新的 snapshot 時，先前未完成的會標記為 failed。
+        同一裝置在同一遊戲以新 `operationId` 成功提交時，即使內容與最新版相同而回 200，先前未完成的上傳也會標記為 failed。
+        重送舊操作只查詢其結果，不會中止其他上傳。已失效的上傳無法再 complete。
 
         **遺失 blob 的相容行為與建議補傳方式**：server 仍保留對舊 client 或一般上傳流程的相容支援——內容與最新版相同、
         但所提交的目標在最新版中有遺失 blob 時回 201 建立修復版本，並以目前最新版作為其 `baseSnapshotId`，
@@ -1266,6 +1364,8 @@ paths:
       description: |
         以指定 snapshot 的內容建立新的最新版，其他裝置會跟進。不需重傳 blob，原 snapshot 不變。
         該 snapshot 當時還沒有的同步目標沿用目前最新版的內容；已從遊戲移除的目標不會恢復。
+        來源若含空目標，server 必須能確認該目標的 ID 和目前一致。舊版缺少 ID、已移除或同名重建時，
+        回 409 `empty_target_identity_unknown`，原版本仍可預覽與取回，client 應重新比對後讓使用者選版。
 
         以相同參數重送時，若前一次發布的結果仍是最新版，任何裝置都會得到同一個結果。
         最新版之後又推進時，只有原本發布的裝置會得到原結果，其他裝置回 `latest_changed`。
@@ -1304,7 +1404,7 @@ paths:
               schema:
                 $ref: "#/components/schemas/Error"
         "409":
-          description: 最新版已改變（latest_changed）、snapshot 尚未完成（snapshot_not_completed），或遊戲已封存（game_archived）
+          description: 最新版已改變（latest_changed）、空目標身分不明（empty_target_identity_unknown）、snapshot 尚未完成（snapshot_not_completed），或遊戲已封存（game_archived）
           content:
             application/json:
               schema:
@@ -1693,7 +1793,7 @@ paths:
       description: |
         在單一 transaction 內完成：
 
-        - **keep_local**：把 localSnapshot 的內容發布為新的最新版，不需重傳 blob。
+        - **keep_local**：把 localSnapshot 的內容發布為新的最新版，不需重傳 blob。無法確認空目標身分時停止發布並保留衝突。
         - **keep_remote**：保留目前最新版。Client 接著下載並套用。
 
         未被選擇的版本仍在歷史或 trashed 中。`expectedLatestSnapshotId` 與目前最新版不符時回 `latest_changed`，
@@ -1732,7 +1832,7 @@ paths:
               schema:
                 $ref: "#/components/schemas/Error"
         "409":
-          description: 最新版已改變（latest_changed）、已用另一種方式解決（conflict_already_resolved），或遊戲已封存（game_archived）
+          description: 最新版已改變（latest_changed）、空目標身分不明（empty_target_identity_unknown）、已用另一種方式解決（conflict_already_resolved），或遊戲已封存（game_archived）
           content:
             application/json:
               schema:
@@ -2215,12 +2315,15 @@ components:
         # Game
         - game_not_found
         - game_archived
+        - play_session_active
+        - play_session_changed
         # Sync Target
         - sync_target_not_found
         - duplicate_sync_target
         - config_outdated
         - target_link_required
         - empty_target_unconfirmed
+        - empty_target_identity_unknown
         # Snapshot
         - snapshot_not_found
         - snapshot_conflict
@@ -2362,6 +2465,68 @@ components:
           type: string
           format: date-time
 
+    PlaySessionState:
+      type: object
+      required: [revision, session]
+      properties:
+        revision:
+          type: integer
+          format: int64
+          minimum: 0
+          description: 此遊戲的租約版號，初值為 0。逾時後仍保留，與存檔版本及同步設定版號無關。
+        session:
+          type: [object, "null"]
+          description: 若無占用、租約已結束、已逾時或裝置已撤銷，回傳 null。
+          required: [sessionId, deviceId, deviceName, expiresAt]
+          properties:
+            sessionId:
+              type: string
+              format: uuid
+            deviceId:
+              type: string
+              format: uuid
+            deviceName:
+              type: string
+            expiresAt:
+              type: string
+              format: date-time
+
+    PlaySessionRequest:
+      type: object
+      required: [action, sessionId, expectedRevision]
+      properties:
+        action:
+          type: string
+          enum: [start, renew, end]
+        sessionId:
+          type: string
+          format: uuid
+          description: 開始或接管時由用戶端為本次遊玩產生，續期與結束使用同一 ID。
+        expectedRevision:
+          type: integer
+          format: int64
+          minimum: 0
+          description: 上次查詢或成功操作傳回的租約版號。
+        expectedSessionId:
+          type: string
+          format: uuid
+          description: 僅在明確接管時指定，須與當前占用階段一致。
+        expectedLatestSnapshotId:
+          type: [string, "null"]
+          format: uuid
+          description: 開始前比對時看到的最新版，尚無版本時為 null。此值不會推進本機同步基準。
+      if:
+        properties:
+          action:
+            const: start
+      then:
+        required: [expectedLatestSnapshotId]
+      else:
+        not:
+          anyOf:
+            - required: [expectedSessionId]
+            - required: [expectedLatestSnapshotId]
+
     Game:
       type: object
       required:
@@ -2393,6 +2558,26 @@ components:
           oneOf:
             - $ref: "#/components/schemas/SnapshotSummary"
             - type: "null"
+        serverGeneration:
+          type: string
+          format: uuid
+          description: |
+            伺服器資料的世代，所有遊戲相同；管理員還原備份後會換發，一般重啟與升級不變。只比較是否相同。
+            較舊的 server 不提供此欄位，處理方式見「伺服器回退」
+        latestRevision:
+          type: integer
+          format: int64
+          minimum: 0
+          description: |
+            此遊戲最新版的版號，尚無版本時為 0。完成上傳、發布與解決衝突時保留本機都會使它加一；重送、內容未變與產生衝突則不變。
+            與同一回應的 `latest` 一致，只能在相同 `serverGeneration` 內比較。較舊的 server 不提供此欄位
+        rescueId:
+          type: string
+          format: uuid
+          description: |
+            此遊戲的救回識別碼。既有與新遊戲各自有初始 UUID，只在軟刪除的遊戲成功救回時於同一交易換發新值；
+            其他修改、一般快照還原、封存／解封、NAS 還原或失敗的救回皆不變，且獨立於 `serverGeneration` 與 `latestRevision`。
+            只比較是否相同，供 client 偵測離線期間錯過刪除又救回。較舊的 server 不提供此欄位
         openConflictCount:
           type: integer
           minimum: 0
@@ -3303,7 +3488,7 @@ components:
           type: string
           description: |
             - `resync`：可能漏掉提示，重讀所有資料；唯一沒有 `gameId` 的事件
-            - `game.changed`：`GET /games` 中的資料已改變，含建立、改名、刪除、救回、最新版、設定版本與保留設定
+            - `game.changed`：`GET /games` 中的資料已改變，含建立、改名、刪除、救回、最新版、設定版本與保留設定；遊玩階段開始、接管或結束時也會提示，續期與逾時不提示
             - `target.changed`：同步目標或任一裝置的綁定已改變
             - `snapshot.changed`：版本歷史已改變，含完成、發布、釘選、移入寬限期與清除
             - `conflict.changed`：衝突已建立、解決或清除

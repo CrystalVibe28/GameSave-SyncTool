@@ -759,7 +759,15 @@ BK=/volume1/savehub-backups/20261227-030015
    判讀結果：
    - 預期輸出類似 `已檢查 N 個 blob，0 個有問題`，且指令 exit code 為 `0`（可用 shell 的 `$?` 查看上一次指令狀態，例如 `echo $?` 應為 `0`）。
    - 若提示 `.savehub-storage` 或儲存區標記錯誤（`blob directory is not the expected storage` 類似訊息）：代表還原的 blob 目錄與 DB 的 `storage_id` 不符，或掛到了錯誤目錄／volume、漏還原了 `.savehub-storage` 隱藏檔。此時**不要**直接跳過檢查開機，先修正步驟 3 的掛載與標記檔。
-   - 若 `N 個有問題` 且 > 0（指令 exit code 非零）：表示 DB 記錄的某些 blob 在磁碟上遺失、大小不符或 SHA-256 不符。`verify` 已將這些 blob 標記為 `missing`。處理順序：先確認 blob 複製與擁有者／讀取權限（`PUID` 讀不到的檔案也會被視為有問題）→ 再考慮換另一份較早或另一個儲存媒介的備份重跑 → 或確認使用者 client 本機仍保有這些原始檔，開機讓 client 同步補傳後再重跑一次 `verify --checksum` 確認歸零。
+   - 若 `N 個有問題` 且 > 0（指令 exit code 非零）：表示 DB 記錄的某些 blob 在磁碟上遺失、大小不符或 SHA-256 不符。`verify` 已將這些 blob 標記為 `missing`。處理順序：先確認 blob 複製與擁有者／讀取權限（`PUID` 讀不到的檔案也會被視為有問題）→ 再考慮換另一份較早或另一個儲存媒介的備份重跑 → 或從其他可驗證的副本補齊後再執行 `verify --checksum` 確認歸零。驗證完成前不要開放同步。
+
+   確認沒有缺檔後，讓 API 與所有用戶端保持停止，在對外開放前執行一次以下指令。
+
+   ```bash
+   docker compose -f deploy/compose.yaml run --rm savehub-api savehub-api finish-restore
+   ```
+
+   確認指令成功並記下新世代識別碼。這會重新起算清理寬限期，讓管理員有時間救回接近逾期的資料。逐台比對並確認保留的版本後才恢復自動同步。回退到不支援換發的舊版時，保持手動比對。另須重做備份後的密碼變更與裝置撤銷，詳見[還原操作指南](../../docs/nas-operator-guide.md#還原)。
 
 7. **啟動 API 與 Caddy，並從 client 驗證**
 

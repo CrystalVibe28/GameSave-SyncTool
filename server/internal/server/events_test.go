@@ -201,6 +201,8 @@ func TestEventsFollowCommittedChanges(t *testing.T) {
 
 	a.do("PUT", "/games/"+game, obj{"name": "renamed"}).want(200)
 	wantEvents(t, conn, game, "game.changed")
+	a.do("PUT", "/games/"+game+"/play-session", startPlay(0, a.base)).want(200)
+	wantEvents(t, conn, game, "game.changed")
 	a.do("PUT", "/sync-targets/"+target, obj{"excludePatterns": []string{"*.tmp"}}).want(200)
 	wantEvents(t, conn, game, "target.changed", "game.changed")
 	a.sync(game, map[string]files{"save": {"f": "v2"}}).want(200)

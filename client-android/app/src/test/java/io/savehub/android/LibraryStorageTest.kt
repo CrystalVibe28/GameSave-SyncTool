@@ -6,6 +6,7 @@ import androidx.room.Room
 import org.json.JSONObject
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertThrows
 import org.junit.Assert.assertTrue
@@ -38,9 +39,12 @@ class LibraryStorageTest {
     val writes = mutableListOf<String>()
 
     override fun json(method: String, path: String, body: JSONObject?): JSONObject {
+      if (method == "GET" && path == "/games/g1") return JSONObject("""{"id":"g1","name":"Fake RPG","configVersion":1,"openConflictCount":0,"serverGeneration":"55555555-5555-4555-8555-555555555555","latestRevision":1,"latest":{"id":"v1"}}""")
       if (path == "/games/g1/unarchive") {
         closed = false
-        return JSONObject("""{"id":"g1","name":"Fake RPG","configVersion":1,"openConflictCount":0}""")
+        return json("GET", "/games/g1").put("latest", JSONObject("""
+          {"id":"v1","deviceName":"desktop","completedAt":"2026-01-01T00:00:00Z","fileCount":1}
+        """))
       }
       writes += "$path ${body?.optString("expectedLatestSnapshotId").orEmpty()}".trim()
       if (closed) throw ApiError(409, "game_archived", "遊戲已封存")
@@ -221,23 +225,41 @@ class LibraryStorageTest {
   }
 
   @Test
-  fun archivingDropsTheCreateRequestButKeepsUnconfirmedResults() = withLibrary {
-    it.dao.saveUpload(pending)
-    val request = File(it.gameDirectory("g1"), "pending-create.json")
-    it.savePendingCreate("g1", "{}")
-
-    it.saveGames(listOf(game))
-    assertEquals(pending, it.dao.upload("g1"))
-
-    // 由其他裝置封存再解封，也不可沿用封存前的 operationId。
+  fun archivingDropsResumableOperationButKeepsUnconfirmedComplete() = withLibrary {
+    val completing = pending.copy(pendingCreateDigest = null)
+    it.dao.saveUpload(completing)
     it.saveGames(listOf(archived))
     it.saveGames(listOf(game))
-    val expected = UploadState(
-      "g1", base = "v1", linkingIds = "t1", pendingSnapshot = "v2",
-      pendingPublishSource = "v0", pendingPublishExpected = "v1"
-    )
-    assertEquals(expected, it.dao.upload("g1"))
-    assertFalse(request.exists())
+    assertEquals(completing.copy(operation = null, digest = null), it.dao.upload("g1"))
+    it.dao.saveUpload(completing.copy(pendingSnapshot = null))
+    it.saveGames(listOf(archived))
+    assertEquals(completing.settled(linkingIds = "t1"), it.dao.upload("g1"))
+  }
+
+  @Test
+  fun archivedReplayKeepsUnknownCreateUntilUnarchived() {
+    for (status in listOf("completed", "pending")) {
+      val server = ArchivedServer { JSONObject("""{"snapshotId":"v2","status":"$status"}""") }
+      withLibrary(server) {
+        it.saveGames(listOf(game))
+        val digest = it.savePendingCreate("g1", """{"operationId":"op","baseSnapshotId":"v1"}""")
+        val creating = UploadState("g1", base = "v1", operation = "op", digest = "d", pendingCreateDigest = digest)
+        it.dao.saveUpload(creating)
+        it.reconcilePendingUpload("g1")
+        assertEquals(creating, it.dao.upload("g1"))
+        it.saveGames(listOf(archived))
+        it.reconcilePendingUpload("g1")
+        assertEquals(creating, it.dao.upload("g1"))
+        assertEquals(1, server.writes.size)
+        it.setArchived("g1", false)
+        it.reconcilePendingUpload("g1")
+        val completed = status == "completed"
+        assertEquals(UploadState("g1", base = if (completed) "v2" else "v1"), it.dao.upload("g1"))
+        assertEquals(2, server.writes.count { path -> path == "/games/g1/snapshots" })
+        assertEquals(!completed, "/snapshots/v2/fail" in server.writes)
+        assertFalse(File(it.gameDirectory("g1"), "pending-create.json").exists())
+      }
+    }
   }
 
   @Test
@@ -302,6 +324,370 @@ class LibraryStorageTest {
       assertEquals(503, assertThrows(ApiError::class.java) { it.create(state, body) }.status)
       assertEquals(state, it.dao.upload("g1"))
       assertTrue(request.isFile)
+    }
+  }
+
+  @Test
+  fun missingSnapshotOnRestoredNasKeepsUnconfirmedRequestsAcrossRestart() {
+    val original = "55555555-5555-4555-8555-555555555555"
+    var generation = original
+    var writes = 0
+    val server = object : Api(SessionStore(app)) {
+      override fun json(method: String, path: String, body: JSONObject?): JSONObject {
+        if (path.startsWith("/games/")) return JSONObject().put("id", path.substringAfterLast('/'))
+          .put("name", "Fake RPG").put("latest", JSONObject().put("id", "v1"))
+          .put("serverGeneration", generation).put("latestRevision", 1)
+        writes++
+        generation = "11111111-1111-4111-8111-111111111111"
+        throw ApiError(404, "snapshot_not_found", "找不到版本")
+      }
+    }
+    val complete = UploadState("g1", base = "v1", pendingSnapshot = "pending")
+    val publish = UploadState("g2", base = "v1", pendingPublishSource = "v0", pendingPublishExpected = "v1")
+    val source = Version("v0", "desktop", "2026-01-01T00:00:00Z", null, 1)
+    val selected = game.copy(id = "g2", latestId = "v1")
+    withLibrary(server) {
+      it.dao.saveUpload(complete)
+      assertThrows(ApiError::class.java) { it.reconcilePendingUpload("g1") }
+      generation = original
+      it.dao.saveUpload(publish)
+      assertThrows(ApiError::class.java) { it.publish(selected, source) }
+    }
+    generation = original
+    withLibrary(server) {
+      it.reconcilePendingUpload("g1")
+      assertThrows(IllegalStateException::class.java) { it.publish(selected, source) }
+      assertEquals(2, writes)
+      for (state in listOf(complete, publish)) {
+        assertEquals(state, it.dao.upload(state.gameId))
+        assertNotNull(it.historyWarning(state.gameId))
+        assertTrue(File(it.gameDirectory(state.gameId), "archived-requests").listFiles().orEmpty().isNotEmpty())
+      }
+    }
+  }
+
+  @Test
+  fun rejectedEmptyTargetPublishKeepsBaseWithoutPendingReplay() {
+    val server = ArchivedServer { throw ApiError(409, "empty_target_identity_unknown", "無法確認空目標身分") }
+    val source = Version("v0", "desktop", "2026-01-01T00:00:00Z", null, 0)
+    withLibrary(server) {
+      val current = it.setArchived("g1", false)
+      val state = UploadState("g1", base = "v1")
+      it.dao.saveUpload(state)
+      val error = assertThrows(ApiError::class.java) { it.publish(current, source) }
+      assertEquals("empty_target_identity_unknown", error.code)
+      assertEquals("無法確認空目標身分", error.message)
+      assertEquals(state, it.dao.upload("g1"))
+    }
+  }
+
+  @Test
+  fun freshArchiveStopsReplayAndPublishEvenWithAnActiveCachedGame() {
+    val writes = mutableListOf<String>()
+    val server = object : Api(SessionStore(app)) {
+      override fun json(method: String, path: String, body: JSONObject?): JSONObject {
+        if (method == "GET" && path == "/games/g1") return JSONObject("""
+          {"id":"g1","name":"Fake RPG","archivedAt":"2026-01-03T00:00:00Z",
+           "serverGeneration":"55555555-5555-4555-8555-555555555555","latestRevision":1,"latest":{"id":"v1"}}
+        """)
+        writes += path
+        throw ApiError(409, "game_archived", "遊戲已封存")
+      }
+    }
+    val old = UploadState("g1", base = "v1", pendingSnapshot = "v2",
+      pendingPublishSource = "v0", pendingPublishExpected = "v1")
+    withLibrary(server) {
+      it.saveGames(listOf(game))
+      it.dao.saveUpload(old)
+      it.reconcilePendingUpload("g1")
+      val source = Version("v0", "desktop", "2026-01-01T00:00:00Z", null, 1)
+      assertEquals("game_archived", assertThrows(ApiError::class.java) { it.publish(game, source) }.code)
+      val conflict = Conflict("c1", "g1", false, false, source, source.copy(id = "v1"), listOf("save"))
+      assertEquals("game_archived", assertThrows(ApiError::class.java) {
+        Conflicts(it, server).resolve(conflict, Resolution.LATEST)
+      }.code)
+      assertEquals(emptyList<String>(), writes)
+      assertEquals(old, it.dao.upload("g1"))
+    }
+  }
+
+  @Test
+  fun freshArchiveStillRecordsAnUntrustedGenerationBeforeUnarchive() {
+    val server = object : Api(SessionStore(app)) {
+      override fun json(method: String, path: String, body: JSONObject?): JSONObject {
+        if (path == "/games/g1/sync-targets") return JSONObject("""{"syncTargets":[]}""")
+        check(method == "GET" && path == "/games/g1")
+        return JSONObject("""
+          {"id":"g1","name":"Fake RPG","archivedAt":"2026-01-03T00:00:00Z","configVersion":1,"openConflictCount":0,
+           "serverGeneration":"55555555-5555-4555-8555-555555555555","latestRevision":1,
+           "latest":{"id":"v1","deviceName":"desktop","completedAt":"2026-01-01T00:00:00Z","fileCount":1}}
+        """)
+      }
+    }
+    withLibrary(server) {
+      val original = JSONObject("""{"id":"g1","serverGeneration":"11111111-1111-4111-8111-111111111111","latestRevision":1,"latest":{"id":"v1"}}""")
+      assertTrue(it.checkHistory("g1", original, server))
+      it.dao.saveUpload(UploadState("g1", base = "v1", pendingSnapshot = "v2"))
+      assertTrue(it.refreshGame("g1").isArchived)
+      assertFalse(it.checkHistory("g1", original, server))
+      assertEquals("v2", it.dao.upload("g1")?.pendingSnapshot)
+      assertTrue(File(it.gameDirectory("g1"), "archived-requests").listFiles().orEmpty().isNotEmpty())
+    }
+  }
+
+  @Test
+  fun comparingBackupsUsesOneLatestReadAndLeavesUploadsAndBackupsAlone() {
+    val calls = mutableListOf<String>()
+    val latest = JSONObject("""
+      {"id":"v1","gameId":"g1","status":"completed","fileCount":1,"totalBytes":1,
+       "targetKeys":["config","save"],"manifest":{"entries":[
+         {"targetKey":"save","path":"a","size":1,"hash":"${"1".sha256()}","modifiedAt":"2026-02-20T00:00:00Z"}
+       ]}}
+    """)
+    val server = object : Api(SessionStore(app)) {
+      override fun json(method: String, path: String, body: JSONObject?): JSONObject {
+        calls += "$method $path"
+        return latest
+      }
+    }
+    withLibrary(server) { library ->
+      library.saveGames(listOf(game))
+      library.setDeferred("g1", true)
+      val old = UploadState("g1", base = "v0", pendingSnapshot = "v2")
+      library.dao.saveUpload(old)
+      val backups = OfflineBackups(library)
+      val same = seedBackup(library, mapOf("a" to "1"))
+      val different = seedBackup(library, mapOf("a" to "2"))
+      val broken = seedBackup(library, mapOf("a" to "1"))
+      File(backups.directory("g1", broken.id), "1".sha256()).writeText("x")
+      val before = library.dao.backups("g1")
+      val result = backups.compareLatest("g1", server)
+      assertEquals(mapOf(same.id to true, different.id to false, broken.id to null), result)
+      assertEquals(listOf("GET /games/g1/latest"), calls)
+      latest.getJSONArray("targetKeys").remove(0)
+      assertEquals(false, backups.compareLatest("g1", server)[same.id])
+      latest.put("totalBytes", 0)
+      assertThrows(IllegalArgumentException::class.java) { backups.compareLatest("g1", server) }
+      assertEquals(old, library.dao.upload("g1"))
+      assertEquals(before, library.dao.backups("g1"))
+      assertTrue(library.deferred("g1"))
+      assertNull(library.historyWarning("g1"))
+      library.settings.edit().putString("play:g1", "{}").commit()
+      assertThrows(IllegalStateException::class.java) { backups.compareLatest("g1", server) }
+      assertEquals(List(3) { "GET /games/g1/latest" }, calls)
+    }
+  }
+
+  @Test
+  fun refreshingDuringPlayCannotReleaseAnActiveLocation() {
+    val calls = mutableListOf<String>()
+    val server = object : Api(SessionStore(app)) {
+      override fun json(method: String, path: String, body: JSONObject?): JSONObject {
+        calls += path
+        if (path == "/games/g1/sync-targets") return JSONObject("""{"syncTargets":[]}""")
+        check(method == "GET" && path == "/games/g1")
+        return JSONObject("""
+          {"id":"g1","name":"Fake RPG","configVersion":2,"openConflictCount":0,
+           "serverGeneration":"55555555-5555-4555-8555-555555555555","latestRevision":1,
+           "latest":{"id":"v1","deviceName":"desktop","completedAt":"2026-01-01T00:00:00Z","fileCount":1}}
+        """)
+      }
+    }
+    withLibrary(server) { library ->
+      val target = Target("t1", game.id, "save", true, "[]", "[]", "SAF/save")
+      val binding = Binding(target.id, "content://root", "save", "doc-1", "SAF/save")
+      library.dao.saveGames(listOf(game))
+      library.dao.saveTargets(listOf(target))
+      library.dao.bind(binding)
+      library.settings.edit().putString("play:g1", "{}").commit()
+      library.refreshGame(game.id)
+      assertEquals(listOf(target), library.dao.targets(game.id))
+      assertEquals(listOf(binding), library.dao.bindings())
+      assertTrue(calls.isEmpty())
+      assertThrows(IllegalStateException::class.java) { library.refreshConfig(game.id) }
+      library.settings.edit().remove("play:g1").commit()
+      library.refreshGame(game.id)
+      assertTrue(library.dao.targets(game.id).isEmpty())
+      assertTrue(library.dao.bindings().isEmpty())
+    }
+  }
+
+  @Test
+  fun pollingRejectsFractionalAndStringRevisionsWithoutReplaying() {
+    val server = object : Api(SessionStore(app)) {
+      override fun json(method: String, path: String, body: JSONObject?): JSONObject =
+        error("不可重送原請求")
+    }
+    withLibrary(server) { library ->
+      for ((index, invalid) in listOf(3.9, "3").withIndex()) {
+        val id = "game$index"
+        val game = JSONObject().put("id", id).put("serverGeneration", "55555555-5555-4555-8555-555555555555")
+          .put("latestRevision", 1).put("latest", JSONObject().put("id", "v1"))
+        assertTrue(library.checkHistory(id, game, server))
+        val pending = UploadState(id, base = "v1", pendingSnapshot = "unknown")
+        library.dao.saveUpload(pending)
+        library.observeHistory(id, game.put("latestRevision", invalid), server)
+        assertNotNull(library.historyWarning(id))
+        assertEquals(pending, library.dao.upload(id))
+      }
+    }
+  }
+
+  @Test
+  fun failedRequestArchiveCannotForgetTheRollbackOrDiscardThePendingOperation() {
+    withLibrary { library ->
+      val id = "g1"
+      val original = JSONObject("""{"id":"g1","serverGeneration":"55555555-5555-4555-8555-555555555555","latestRevision":2,"latest":{"id":"v2"}}""")
+      val older = JSONObject(original.toString()).put("latestRevision", 1).put("latest", JSONObject().put("id", "v1"))
+      val server = Api(SessionStore(app))
+      assertTrue(library.checkHistory(id, original, server))
+      val pending = UploadState(id, base = "v2", pendingSnapshot = "pending")
+      library.dao.saveUpload(pending)
+      val dir = File(library.gameDirectory(id), "archived-requests")
+      dir.parentFile!!.mkdirs()
+      dir.writeText("cannot create archive here")
+      assertThrows(IllegalStateException::class.java) { library.observeHistory(id, older, server) }
+      val warning = library.historyWarning(id)
+      assertNotNull(warning)
+      assertThrows(IllegalStateException::class.java) { library.acceptHistory(id, warning!!) }
+      assertEquals(pending, library.dao.upload(id))
+      assertTrue(dir.delete())
+      assertFalse(library.checkHistory(id, original, server))
+      assertTrue(dir.listFiles().orEmpty().isNotEmpty())
+      assertEquals(pending, library.dao.upload(id))
+      library.acceptHistory(id, library.historyWarning(id)!!)
+      assertEquals("v2", library.dao.upload(id)?.base)
+      assertNull(library.dao.upload(id)?.pendingSnapshot)
+    }
+  }
+
+  @Test
+  fun pollingRemembersTheHighestRevisionWithoutChangingTheBase() {
+    val server = object : Api(SessionStore(app)) {
+      override fun json(method: String, path: String, body: JSONObject?): JSONObject =
+        error("只觀察清單不可發出請求")
+    }
+    withLibrary(server) { library ->
+      for ((game, revision) in listOf("g1" to 2, "g2" to 3)) {
+        fun marker(n: Int, id: String) = JSONObject().put("id", game)
+          .put("serverGeneration", "55555555-5555-4555-8555-555555555555")
+          .put("latestRevision", n).put("latest", JSONObject().put("id", id))
+        assertTrue(library.checkHistory(game, marker(1, "v1"), server))
+        val pending = UploadState(game, base = "v1", pendingSnapshot = "pending")
+        library.dao.saveUpload(pending)
+        library.observeHistory(game, marker(3, "v3"), server)
+        assertNull(library.historyWarning(game))
+        assertEquals(pending, library.dao.upload(game))
+        library.observeHistory(game, marker(revision, "v2"), server)
+        assertNotNull(library.historyWarning(game))
+        assertEquals(pending, library.dao.upload(game))
+        assertTrue(File(library.gameDirectory(game), "archived-requests").listFiles().orEmpty().isNotEmpty())
+      }
+    }
+  }
+
+  @Test
+  fun pollingAnArchivedGameRemembersTheGenerationEvenIfTheOriginalServerReturns() {
+    val generation = "55555555-5555-4555-8555-555555555555"
+    val original = JSONObject("""{"id":"g1","serverGeneration":"$generation","latestRevision":1,"latest":{"id":"v1"}}""")
+    val server = object : Api(SessionStore(app)) {
+      override fun json(method: String, path: String, body: JSONObject?): JSONObject {
+        check(method == "GET" && path.startsWith("/games?"))
+        return JSONObject("""
+          {"games":[{"id":"g1","name":"Fake RPG","archivedAt":"2026-01-03T00:00:00Z","configVersion":1,
+           "openConflictCount":0,"serverGeneration":"11111111-1111-4111-8111-111111111111","latestRevision":1,
+           "latest":{"id":"v1","deviceName":"desktop","completedAt":"2026-01-01T00:00:00Z","fileCount":1}}],
+           "meta":{"totalPages":1}}
+        """)
+      }
+    }
+    withLibrary(server) {
+      assertTrue(it.checkHistory("g1", original, server))
+      it.dao.saveUpload(UploadState("g1", base = "v1", pendingSnapshot = "v2"))
+      it.refreshGames()
+      assertFalse(it.checkHistory("g1", original, server))
+      assertEquals("v2", it.dao.upload("g1")?.pendingSnapshot)
+      assertTrue(File(it.gameDirectory("g1"), "archived-requests").listFiles().orEmpty().isNotEmpty())
+    }
+  }
+
+  @Test
+  fun pollingAnArchivedGameAlsoChecksHistoryReturnedByUnarchive() {
+    val server = object : Api(SessionStore(app)) {
+      override fun json(method: String, path: String, body: JSONObject?): JSONObject {
+        check(method == "POST" && path == "/games/g1/unarchive")
+        return JSONObject("""
+          {"id":"g1","name":"Fake RPG","configVersion":1,"openConflictCount":0,
+           "serverGeneration":"11111111-1111-4111-8111-111111111111","latestRevision":1,
+           "latest":{"id":"v1","deviceName":"desktop","completedAt":"2026-01-01T00:00:00Z","fileCount":1}}
+        """)
+      }
+    }
+    withLibrary(server) {
+      val original = JSONObject("""{"id":"g1","serverGeneration":"55555555-5555-4555-8555-555555555555","latestRevision":1,"latest":{"id":"v1"}}""")
+      assertTrue(it.checkHistory("g1", original, server))
+      it.dao.saveUpload(UploadState("g1", base = "v1", pendingSnapshot = "v2"))
+      it.setArchived("g1", false)
+      assertFalse(it.checkHistory("g1", original, server))
+      assertEquals("v2", it.dao.upload("g1")?.pendingSnapshot)
+    }
+  }
+
+  @Test
+  fun comparingBackupsRequiresValidModificationTimesButComparesContentOnly() {
+    val latest = JSONObject("""
+      {"id":"v1","gameId":"g1","status":"completed","fileCount":1,"totalBytes":1,
+       "targetKeys":["save","config"],"manifest":{"entries":[
+         {"targetKey":"save","path":"a","size":1,"hash":"${"1".sha256()}"}
+       ]}}
+    """)
+    val server = object : Api(SessionStore(app)) {
+      override fun json(method: String, path: String, body: JSONObject?) = latest
+    }
+    withLibrary(server) { library ->
+      val backup = seedBackup(library, mapOf("a" to "1"))
+      val backups = OfflineBackups(library)
+      val entry = latest.getJSONObject("manifest").getJSONArray("entries").getJSONObject(0)
+      assertThrows(IllegalArgumentException::class.java) { backups.compareLatest("g1", server) }
+      entry.put("modifiedAt", "not-a-date")
+      assertThrows(IllegalArgumentException::class.java) { backups.compareLatest("g1", server) }
+      entry.put("modifiedAt", "2026-02-20T08:00:00+08:00")
+      // 清單摘要相符但缺少時間時，只有這份備份無法核對。
+      val broken = seedBackup(library, mapOf("a" to "1"), register = false)
+      val manifest = File(backups.directory("g1", broken.id), "manifest.json")
+      val data = JSONObject(manifest.readText())
+      data.getJSONObject("manifest").getJSONArray("entries").getJSONObject(0).remove("modifiedAt")
+      manifest.writeText(data.toString())
+      library.dao.saveBackup(broken.copy(digest = manifest.readText().sha256()))
+      assertEquals(mapOf(backup.id to true, broken.id to null), backups.compareLatest("g1", server))
+    }
+  }
+
+  @Test
+  fun comparisonRejectsFractionalNumbersInsteadOfRoundingToMatchingContent() {
+    val server = object : Api(SessionStore(app)) {
+      override fun json(method: String, path: String, body: JSONObject?) = JSONObject("""
+        {"id":"v1","gameId":"g1","status":"completed","fileCount":1.9,"totalBytes":1.9,
+         "targetKeys":["save","config"],"manifest":{"entries":[
+           {"targetKey":"save","path":"a","size":1.9,"hash":"${"1".sha256()}","modifiedAt":"2026-02-20T00:00:00Z"}
+         ]}}
+      """)
+    }
+    withLibrary(server) {
+      seedBackup(it, mapOf("a" to "1"))
+      assertThrows(IllegalArgumentException::class.java) { OfflineBackups(it).compareLatest("g1", server) }
+    }
+  }
+
+  @Test
+  fun passiveRefreshDiscardsComparisonWhenLatestChangesOrDisappears() {
+    val list = VersionList(Source.BACKUP, emptyList(), backupComparison = mapOf("b" to true))
+    val before = Screen(game = game, versions = list)
+    assertEquals(list, before.withGame(Screen(game = game)).versions)
+    assertNull(before.withGame(Screen(game = game), "warning").versions!!.backupComparison)
+    for (latest in listOf("another", null)) {
+      val after = before.withGame(Screen(game = game.copy(latestId = latest)))
+      assertNull(after.versions!!.backupComparison)
     }
   }
 
@@ -406,6 +792,24 @@ class LibraryStorageTest {
   }
 
   @Test
+  fun reducingBackupLimitRequiresTheCurrentPreviewAndPinsBeforeChangingRetention() {
+    withLibrary { library ->
+      val backups = (1..3).map { Backup("b$it", "g", 100L - it, 1, "digest") }
+      library.dao.saveBackups(backups)
+      val shown = backups.drop(1)
+      library.dao.pinBackup("b2", true)
+      assertThrows(IllegalStateException::class.java) {
+        library.confirmBackupLimit(1, shown, setOf("b3"))
+      }
+      assertEquals(DEFAULT_BACKUP_LIMIT, library.backupLimit)
+      assertFalse(library.dao.allBackups().last().pinned)
+      library.confirmBackupLimit(1, shown.takeLast(1), setOf("b3"))
+      assertEquals(1, library.backupLimit)
+      assertEquals(listOf(false, true, true), library.dao.allBackups().map { it.pinned })
+    }
+  }
+
+  @Test
   fun backupLimitIsValidatedAndRemembered() {
     withLibrary {
       assertEquals(DEFAULT_BACKUP_LIMIT, it.backupLimit)
@@ -453,6 +857,90 @@ class LibraryStorageTest {
     } finally {
       db.close()
     }
+  }
+
+  @Test
+  fun interruptedNewPeriodDoesNotReuseThePreviousFailedIds() {
+    val schedule = BackgroundSync(app, { _, _ -> }, {}, {}, {})
+    schedule.enable(account, false, false)
+    val old = schedule.batch(account.scope, false)
+    old.transient("a")
+    schedule.finish(account.scope, emptyList(), true, old)
+    schedule.batch(account.scope, false)
+    assertTrue(schedule.batch(account.scope, true).shouldRun("b"))
+    schedule.disable()
+  }
+
+  @Test
+  fun upgradingAnExistingScheduleStartsOnePersistentDeadline() {
+    val prefs = app.getSharedPreferences("background-sync", android.content.Context.MODE_PRIVATE)
+    prefs.edit().clear().putString("scope", account.scope).apply()
+    val schedule = BackgroundSync(app, { _, _ -> }, {}, {}, {})
+    val first = schedule.state().enabledAt
+    assertTrue(first > 0)
+    assertEquals(first, prefs.getLong("enabledAt", 0))
+    schedule.enable(account, true, true)
+    assertEquals(first, schedule.state().enabledAt)
+    schedule.disable()
+  }
+
+  @Test
+  fun foregroundComparisonOnlyClearsOverdueUntilTheVersionIsActuallyApplied() {
+    val notices = mutableListOf<List<String>>()
+    val schedule = BackgroundSync(app, { _, _ -> }, {}, { notices += it }, {})
+    schedule.enable(account, false, false)
+    val game = Game("a", "A", 1, 0, null, null, null, 0)
+    val batch = schedule.batch(account.scope, false)
+    batch.issues["a"] = "A：已暫存"
+    batch.issues["b"] = "B：衝突"
+    val all = batch.issues.values + "A：超過 24 小時未成功比對"
+    schedule.finish(account.scope, all, false, batch)
+    schedule.compared("other", game, synced = true)
+    assertEquals(all.joinToString("\n"), schedule.state().attention)
+    schedule.compared(account.scope, game, synced = false)
+    assertEquals("A：已暫存\nB：衝突", schedule.state().attention)
+    schedule.compared(account.scope, game, synced = true)
+    assertEquals("B：衝突", schedule.state().attention)
+    assertEquals(mapOf("b" to "B：衝突"), schedule.batch(account.scope, false).issues)
+    schedule.finish(account.scope, batch.issues.values.toList(), false, batch)
+    assertEquals(listOf("A：已暫存"), notices.last())
+    schedule.disable()
+  }
+
+  @Test
+  fun retriesSurviveWorkerRestartButNotAccountChanges() {
+    fun worker() = BackgroundSync(app, { _, _ -> }, {}, {}, {})
+    val schedule = worker()
+    schedule.enable(account, unmetered = false, charging = false)
+    val batch = schedule.batch(account.scope, false)
+    batch.transient("a")
+    batch.issues["b"] = "B：衝突"
+    schedule.finish(account.scope, batch.issues.values.toList(), true, batch)
+    val retry = worker().batch(account.scope, true)
+    assertTrue(retry.shouldRun("a"))
+    assertFalse(retry.shouldRun("b"))
+    assertEquals("B：衝突", retry.issues["b"])
+    assertTrue(worker().batch(account.scope, false).shouldRun("b"))
+    val other = account.copy(userId = "someone")
+    schedule.enable(other, false, false)
+    assertTrue(worker().batch(other.scope, true).issues.isEmpty())
+    schedule.disable()
+  }
+
+  @Test
+  fun backgroundNoticesIgnoreReorderingAndOnlyRepeatAfterRecovery() {
+    val notices = mutableListOf<List<String>>()
+    val schedule = BackgroundSync(app, { _, _ -> }, {}, { notices += it }, {})
+    schedule.enable(account, unmetered = false, charging = false)
+    fun finish(vararg items: String) = schedule.finish(account.scope, items.toList(), retrying = false)
+    finish("A：衝突", "B：缺檔")
+    finish("B：缺檔", "A：衝突")
+    finish("A：衝突")
+    assertEquals(1, notices.size)
+    finish("A：衝突", "B：缺檔")
+    assertEquals(listOf("B：缺檔"), notices.last())
+    assertTrue(schedule.state().attention.contains("A：衝突"))
+    schedule.disable()
   }
 
   @Test

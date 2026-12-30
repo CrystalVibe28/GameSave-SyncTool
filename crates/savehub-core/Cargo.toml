@@ -1,6 +1,6 @@
 [package]
 name = "savehub-core"
-version = "0.0.1"
+version = "0.0.2"
 edition = "2024"
 
 [lib]
@@ -23,3 +23,10 @@ tungstenite = { version = "0.30", features = ["rustls-tls-webpki-roots"] }
 ureq = { version = "3.6", features = ["json", "platform-verifier"] }
 uuid = { version = "1", features = ["v4"] }
 zip = { version = "9.10.1", default-features = false, features = ["deflate-flate2-zlib-rs"] }
+
+# 兩者都已由 tempfile 引入，只用來查詢可用空間
+[target.'cfg(unix)'.dependencies]
+rustix = { version = "1", features = ["fs"] }
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = ["Win32_Storage_FileSystem"] }

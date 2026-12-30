@@ -16,6 +16,7 @@ import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.RuntimeEnvironment
 import org.robolectric.annotation.Config
+import java.io.File
 import java.io.IOException
 import java.util.concurrent.Callable
 import java.util.concurrent.ExecutionException
@@ -30,7 +31,9 @@ private class FakeTarget(var linked: Boolean, var excludes: List<String>)
 // 只模擬判斷基準、衝突與重送所需的伺服器行為，規則與 server/internal/server/snapshots.go 相同。
 private class FakeServer(context: Context) : Api(SessionStore(context)) {
   var configVersion = 1
+  private var revision = 0L
   var latest: String? = null
+    set(value) { field = value; if (value != null) revision++ }
   var deleted = false
   var lose: String? = null
   var missing = emptyList<String>()
@@ -81,6 +84,7 @@ private class FakeServer(context: Context) : Api(SessionStore(context)) {
   }
 
   private fun game() = JSONObject().put("id", "g").put("name", "Fake RPG").put("configVersion", configVersion)
+    .put("serverGeneration", "55555555-5555-4555-8555-555555555555").put("latestRevision", revision)
     .put("openConflictCount", 0).put("latest", latest?.let(::snapshot) ?: JSONObject.NULL)
 
   private fun targetList() = JSONArray().also { list ->
@@ -155,14 +159,18 @@ private class FakeServer(context: Context) : Api(SessionStore(context)) {
 class UploadFlowTest {
   private val app: Application = RuntimeEnvironment.getApplication()
   private val account = Account("https://save.example.com", "tester", "u1", "d1")
-  private val server = FakeServer(app)
+  private var server = FakeServer(app)
   private var local = emptyMap<String, Map<String, String>>()
+
+  private var scans = 0
+  private var onScan: () -> Unit = {}
 
   // 沿用正式的比對與上傳流程，只把 SAF 掃描換成 local 的內容。
   private inner class LocalUpload(private val source: Library) : Upload(
     source, server, Documents(app.contentResolver, DocumentsContract.buildTreeDocumentUri("io.savehub.test", "root"))
   ) {
-    override fun scan(game: Game) = Scan(game, source.dao.targets(game.id).filter { it.hint != null }.map { target ->
+    override fun pause(millis: Long) = Unit
+    override fun scan(game: Game) = Scan(game.also { scans++; onScan() }, source.dao.targets(game.id).filter { it.hint != null }.map { target ->
       val rules = TargetRules(target)
       val binding = Binding(target.id, "content://root", target.key, "doc-${target.key}", checkNotNull(target.hint))
       val entries = local[target.key].orEmpty().filterKeys { rules.allows(it, false) }
@@ -207,6 +215,14 @@ class UploadFlowTest {
   private fun Library.send(review: Review, settleConfig: Boolean = true) =
     LocalUpload(this).submit(review, settleConfig)
 
+  // 內容相同時不寫入檔案，只檢查保護與基準的變化。
+  private fun Library.applyUnchanged(source: Source, id: String, advance: Boolean = true) {
+    val scan = LocalUpload(this).scan(refreshGame("g"))
+    val plan = RestorePlan(scan, source, versionOf(server.snapshot(id)), scan.targets, emptyList(), advance)
+    val documents = Documents(app.contentResolver, DocumentsContract.buildTreeDocumentUri("io.savehub.test", "root"))
+    Backups(this, documents, "g").apply(plan, id.takeIf { advance }) {}
+  }
+
   private fun needs(expected: Attention, review: Review) {
     assertEquals(expected, assertThrows(NeedsUser::class.java) { autoStep(review) }.attention)
   }
@@ -214,6 +230,453 @@ class UploadFlowTest {
   private fun assertBase(expected: String?) {
     val body = server.creates.last()
     assertEquals(expected, if (body.isNull("baseSnapshotId")) null else body.getString("baseSnapshotId"))
+  }
+
+  private fun sharedCases(group: String): List<JSONObject> =
+    checkNotNull(javaClass.getResourceAsStream("/sync.json")).bufferedReader().use {
+      JSONObject(it.readText()).getJSONArray(group).objects()
+    }
+
+  private fun protection() = app.getSharedPreferences("library-${account.scope}", Context.MODE_PRIVATE)
+
+  @Test
+  fun activePlayPreventsManualAndBackgroundUploadEvenAfterRestart() {
+    target("save")
+    local = mapOf("save" to files("a" to "mine"))
+    server.publish("s1", "save" to files("a" to "old"))
+    withLibrary { it.start("s1", 1) }
+    val session = JSONObject().put("sessionId", "local").put("baseId", "s1").put("startedAt", TIME)
+    protection().edit().putString("play:g", session.toString()).commit()
+    withLibrary { library ->
+      for (manual in listOf(false, true)) {
+        assertThrows(IllegalStateException::class.java) { library.send(library.compare(manual), manual) }
+        assertEquals("s1", library.dao.upload("g")?.base)
+        assertTrue(server.creates.isEmpty())
+      }
+    }
+  }
+
+  @Test
+  fun fixedLocalGameDoesNotPublishAfterNewProgress() = withLibrary { library ->
+    target("save")
+    local = mapOf("save" to files("a" to "new"))
+    server.publish("s1", "save" to files("a" to "old"))
+    library.start("s1", 1)
+    protection().edit().putBoolean("fixed:g", true).commit()
+    assertThrows(IllegalStateException::class.java) { library.send(library.compare(false), false) }
+    assertTrue(server.creates.isEmpty())
+    assertEquals("s1", library.dao.upload("g")?.base)
+  }
+
+  // 「保留兩份，稍後決定」記在這個鍵，與固定版本一樣依帳號與裝置隔離。
+  private fun postpone() = protection().edit().putBoolean("deferred:g", true).commit()
+  private fun postponed() = protection().getBoolean("deferred:g", false)
+
+  @Test
+  fun cancelledBeforeLinkDoesNotOfferAnUploadThatNeverStarted() = withLibrary { library ->
+    target("save", linked = false)
+    local = mapOf("save" to files("a" to "mine"))
+    server.publish("s1", "save" to files("a" to "old"))
+    library.start("s1", 1)
+    val review = library.compare()
+    val transfer = Transfer("上傳", stopped = { server.calls.last() == "GET /games/g" })
+    assertThrows(TransferCancelled::class.java) {
+      server.track(transfer) { library.send(review) }
+    }
+    assertFalse(server.targets.getValue("save").linked)
+    assertTrue(server.creates.isEmpty())
+    assertEquals(UploadState("g", base = "s1"), library.dao.upload("g"))
+  }
+
+  @Test
+  fun cancelledBeforeCreateDoesNotReplayAnUnsentRequest() {
+    target("save", linked = false)
+    local = mapOf("save" to files("a" to "mine"))
+    server.publish("s1", "save" to files("a" to "old"))
+    withLibrary { library ->
+      library.start("s1", 1)
+      postpone()
+      val review = library.compare()
+      val transfer = Transfer("上傳", stopped = { "PUT /sync-targets/t-save/binding" in server.calls })
+      assertThrows(TransferCancelled::class.java) {
+        server.track(transfer) { library.send(review) }
+      }
+      assertTrue(server.creates.isEmpty())
+    }
+    withLibrary { library ->
+      val review = library.compare()
+      assertTrue("重新比對不可送出已取消的 create", server.creates.isEmpty())
+      assertTrue(postponed())
+      assertEquals(setOf("save"), review.first)
+      assertEquals(UploadState("g", base = "s1", linkingIds = "t-save"), library.dao.upload("g"))
+    }
+  }
+
+  @Test
+  fun cancelledBeforeCompleteDoesNotPublishOnNextComparison() {
+    target("save")
+    local = mapOf("save" to files("a" to "mine"))
+    server.publish("s1", "save" to files("a" to "old"))
+    withLibrary { library ->
+      library.start("s1", 1)
+      val review = library.compare()
+      // 最後一次檢查遠端歷史時收到取消。create 已成功，complete 尚未送出。
+      val transfer = Transfer("上傳", stopped = {
+        server.creates.isNotEmpty() && server.calls.last() == "GET /games/g"
+      })
+      assertThrows(TransferCancelled::class.java) {
+        server.track(transfer) { library.send(review) }
+      }
+      assertEquals(1, server.creates.size)
+      assertEquals("s1", server.latest)
+    }
+    withLibrary { library ->
+      library.compare()
+      assertFalse("重新比對不可送出已取消的 complete", server.calls.any { it.endsWith("/complete") })
+      assertTrue(checkNotNull(library.dao.upload("g")).resumableUpload())
+      assertEquals("s1", library.dao.upload("g")?.base)
+      assertEquals("s1", server.latest)
+    }
+  }
+
+  @Test
+  fun postponedChoiceKeepsThePendingRequestAcrossRestartUntilResumed() {
+    target("save")
+    local = mapOf("save" to files("a" to "mine"))
+    server.publish("s1", "save" to files("a" to "old"))
+    var pending: UploadState? = null
+    withLibrary { library ->
+      library.start("s1", 1)
+      server.lose = "/snapshots"
+      assertThrows(IOException::class.java) { library.send(library.compare()) }
+      pending = library.dao.upload("g")
+      assertTrue(checkNotNull(pending).awaitingConfirm())
+    }
+    postpone()
+    withLibrary { library ->
+      library.reconcilePendingUpload("g")
+      for (manual in listOf(false, true)) {
+        assertThrows(IllegalStateException::class.java) { library.send(library.compare(manual), manual) }
+      }
+      // 改綁會讓舊請求標記到新位置，套用遠端則會清掉待確認紀錄。
+      val target = library.dao.targets("g").single()
+      assertThrows(IllegalStateException::class.java) {
+        library.bind(target, Binding(target.id, "content://root", "save", "doc-save", "SAF/save"))
+      }
+      assertThrows(IllegalStateException::class.java) { library.applyUnchanged(Source.LATEST, "s1") }
+      server.conflicted += "new-1"
+      assertThrows(IllegalStateException::class.java) { library.resolve(Resolution.LATEST) }
+      assertEquals(1, server.creates.size)
+      assertTrue(server.calls.none { it.startsWith("PUT") || it.endsWith("/resolve") })
+      assertEquals(pending, library.dao.upload("g"))
+      assertTrue(postponed())
+    }
+    protection().edit().remove("deferred:g").commit()
+    withLibrary { library ->
+      library.reconcilePendingUpload("g")
+      assertEquals(2, server.creates.size)
+      assertEquals(server.creates.first().toString(), server.creates.last().toString())
+      assertFalse(checkNotNull(library.dao.upload("g")).awaitingConfirm())
+    }
+  }
+
+  @Test
+  fun comparingDoesNotEndThePostponedChoiceOrConfirmConfig() = withLibrary { library ->
+    server.configVersion = 2
+    target("save")
+    local = mapOf("save" to files("a" to "same"))
+    server.publish("s1", "save" to files("a" to "same"))
+    library.start("s1", 1)
+    postpone()
+    library.compare()
+    assertEquals(1, library.confirmedConfigVersion("g"))
+    assertThrows(IllegalStateException::class.java) { library.applyUnchanged(Source.HISTORY, "s1") }
+    assertThrows(IllegalStateException::class.java) {
+      library.publish(library.refreshGame("g"), versionOf(server.snapshot("s1")))
+    }
+    assertTrue(postponed())
+    assertEquals(UploadState("g", base = "s1"), library.dao.upload("g"))
+  }
+
+  @Test
+  fun uploadingAfterAFreshComparisonEndsThePostponedChoice() = withLibrary { library ->
+    target("save")
+    local = mapOf("save" to files("a" to "mine"))
+    server.publish("s1", "save" to files("a" to "old"))
+    server.publish("s2", "save" to files("a" to "other"))
+    library.start("s1", 1)
+    postpone()
+    assertThrows(IllegalStateException::class.java) { library.send(library.compare(false), false) }
+    // 固定與遊玩保護各自獨立，選版不能代為解除。
+    protection().edit().putBoolean("fixed:g", true).commit()
+    assertThrows(IllegalStateException::class.java) { library.send(library.compare()) }
+    assertTrue(postponed() && library.fixed("g"))
+    protection().edit().remove("fixed:g").commit()
+    // 本機在比對後又變更就不算選定，仍維持暫停。
+    val stale = library.compare()
+    local = mapOf("save" to files("a" to "newer"))
+    assertThrows(IllegalStateException::class.java) { library.send(stale) }
+    assertTrue(postponed())
+    assertTrue(server.creates.isEmpty())
+    assertEquals("s1", library.dao.upload("g")?.base)
+
+    val error = assertThrows(ApiError::class.java) { library.send(library.compare()) }
+    assertEquals("snapshot_conflict", error.code)
+    assertFalse(postponed())
+    assertEquals("s2", server.latest)
+  }
+
+  @Test
+  fun lostResponseAfterChoosingLocalKeepsDeferredUntilExplicitlyResumed() = withLibrary { library ->
+    target("save")
+    local = mapOf("save" to files("a" to "mine"))
+    server.publish("s1", "save" to files("a" to "old"))
+    library.start("s1", 1)
+    postpone()
+    server.lose = "/complete"
+    assertThrows(IOException::class.java) { library.send(library.compare()) }
+    // 回應遺失尚未確認成功或衝突，須維持暫停，不可自動重送。
+    assertTrue(postponed())
+    library.reconcilePendingUpload("g")
+    assertTrue(checkNotNull(library.dao.upload("g")).awaitingConfirm())
+    // 使用者明確恢復同步後，可完成原待確認請求的協調。
+    library.setDeferred("g", false)
+    library.reconcilePendingUpload("g")
+    assertEquals(UploadState("g", base = "new-1"), library.dao.upload("g"))
+  }
+
+  @Test
+  fun lostCreateResponseAfterChoosingLocalKeepsDeferredUntilExplicitlyResumed() = withLibrary { library ->
+    target("save")
+    local = mapOf("save" to files("a" to "mine"))
+    server.publish("s1", "save" to files("a" to "old"))
+    library.start("s1", 1)
+    postpone()
+    server.lose = "/snapshots"
+    assertThrows(IOException::class.java) { library.send(library.compare()) }
+    assertTrue(postponed())
+    library.reconcilePendingUpload("g")
+    assertTrue(checkNotNull(library.dao.upload("g")).awaitingConfirm())
+    library.setDeferred("g", false)
+    library.reconcilePendingUpload("g")
+    assertFalse(checkNotNull(library.dao.upload("g")).awaitingConfirm())
+  }
+
+  @Test
+  fun downloadingLatestEndsThePostponedChoiceOnlyWhenTheBaseAdvances() = withLibrary { library ->
+    target("save")
+    local = mapOf("save" to files("a" to "same"))
+    server.publish("s1", "save" to files("a" to "old"))
+    server.publish("s2", "save" to files("a" to "same"))
+    library.start("s1", 1)
+    postpone()
+    library.applyUnchanged(Source.LATEST, "s2", advance = false)
+    assertTrue(postponed())
+    assertEquals("s1", library.dao.upload("g")?.base)
+    library.applyUnchanged(Source.LATEST, "s2")
+    assertFalse(postponed())
+    assertEquals("s2", library.dao.upload("g")?.base)
+  }
+
+  @Test
+  fun resolvingAConflictEndsThePostponedChoiceOnlyForTheAdoptedLocalVersion() {
+    for (choice in Resolution.entries) {
+      server = FakeServer(app)
+      target("save")
+      server.publish("s1", "save" to files("a" to "old"))
+      server.publish("s2", "save" to files("a" to "other"))
+      local = mapOf("save" to files("a" to "mine"))
+      withLibrary { library ->
+        library.start("s1", 1)
+        assertThrows(ApiError::class.java) { library.send(library.compare()) }
+        postpone()
+        library.resolve(choice)
+        // 選遠端後還要確認套用到本機，取消預覽時兩邊仍應保留。
+        assertEquals(choice == Resolution.LATEST, postponed())
+      }
+      protection().edit().clear().commit()
+    }
+  }
+
+  @Test
+  fun unverifiedServerCannotAutomaticallyAcceptLocalChanges() = withLibrary { library ->
+    target("save")
+    local = mapOf("save" to files("a" to "new"))
+    server.publish("s1", "save" to files("a" to "old"))
+    library.start("s1", 1)
+    val old = JSONObject().put("generation", "previous").put("revision", 8).put("latest", "s1")
+    protection().edit().putString("history:g", old.toString()).commit()
+    assertThrows(IllegalStateException::class.java) { library.send(library.compare(false), false) }
+    assertTrue(server.creates.isEmpty())
+    assertEquals("s1", library.dao.upload("g")?.base)
+  }
+
+  @Test
+  fun changedGenerationBlocksReplayEvenIfTheOriginalServerReturns() = withLibrary { library ->
+    target("save")
+    server.publish("s1", "save" to files("a" to "old"))
+    local = mapOf("save" to files("a" to "mine"))
+    library.start("s1", 1)
+    server.lose = "/snapshots"
+    assertThrows(IOException::class.java) { library.send(library.compare()) }
+    val first = server.creates.single().getString("operationId")
+    val settings = protection()
+    val old = checkNotNull(settings.getString("history:g", null))
+    settings.edit().putString("history:g", JSONObject(old).put("generation", "other").toString()).commit()
+    library.reconcilePendingUpload("g")
+    assertEquals(1, server.creates.size)
+    settings.edit().putString("history:g", old).commit()
+    val review = library.compare(false)
+    assertEquals(1, server.creates.size)
+    assertTrue(review.historyWarning != null)
+    val archive = File(library.gameDirectory("g"), "archived-requests").listFiles().orEmpty()
+    assertTrue(archive.any { it.readText().contains(first) })
+    library.send(review)
+    assertEquals(2, server.creates.size)
+    assertTrue(first != server.creates.last().getString("operationId"))
+  }
+
+  @Test
+  fun changedPreviewStopsUploadWithoutWaitingForContinuousWrites() = withLibrary { library ->
+    target("save")
+    local = mapOf("save" to files("a" to "new"))
+    library.start(null, 1)
+    val review = library.compare()
+    val before = scans
+    onScan = { if (scans < before + 5) local = mapOf("save" to files("a" to "v$scans")) }
+    assertThrows(IllegalStateException::class.java) { library.send(review) }
+    assertEquals(1, scans - before)
+    assertTrue(server.creates.isEmpty())
+  }
+
+  @Test
+  fun temporaryProgressOrUnboundTargetDoesNotReleaseHeldSave() = withLibrary { library ->
+    target("save")
+    target("other")
+    server.publish("s1", "save" to files("a" to "live"), "other" to files("b" to "live"))
+    library.start("s1", 1)
+    val original = mapOf("save" to files("a" to "held"), "other" to files("b" to "held"))
+    local = original
+    library.hold(library.compare().scan)
+    local = original + ("save" to files("a" to "temp"))
+    assertFalse(library.compare(false).held)
+    local = original
+    assertTrue(library.compare(false).held)
+    server.targets.remove("other")
+    assertTrue(library.compare(false).held)
+  }
+
+  @Test
+  fun failedPublicationDoesNotReleaseRestoredProgress() = withLibrary { library ->
+    target("save")
+    local = mapOf("save" to files("a" to "new"))
+    library.start(null, 1)
+    library.hold(library.compare().scan)
+    server.lose = "/snapshots"
+    assertThrows(IOException::class.java) { library.send(library.compare()) }
+    assertTrue(library.compare(false).held)
+  }
+
+  @Test
+  fun rehashesAfterQuietPeriodBeforeCreatingVersion() = withLibrary { library ->
+    target("save")
+    local = mapOf("save" to files("a" to "new"))
+    library.start(null, 1)
+    val review = library.compare()
+    val before = scans
+    library.send(review)
+    assertTrue("等待後須重掃兩次，另在 complete 前驗證", scans - before >= 3)
+  }
+
+  @Test
+  fun sharedSyncDecisions() = withLibrary { library ->
+    for (case in sharedCases("compare")) {
+      fun contents(field: String) = case.getJSONObject(field).run {
+        keys().asSequence().associateWith { getString(it).sha256() }
+      }
+      val name = case.getString("name")
+      target("save", case.optBoolean("linked", true), listOfNotNull(case.optString("exclude").ifEmpty { null }))
+      val base = if (case.has("base")) "s1" else null
+      if (base != null) server.publish(base, "save" to contents("base"))
+      val remote = contents("remote")
+      if (base == null || contents("base") != remote) server.publish("s2", "save" to remote)
+      local = mapOf("save" to contents("local"))
+      library.start(base, if (case.optBoolean("configChanged")) 0 else 1)
+      val review = library.compare(settleConfig = false)
+      assertEquals(name, base, library.dao.upload("g")?.base)
+      assertTrue(name, server.creates.isEmpty())
+      val direction = with(review) {
+        when {
+          downloadOnly -> "download"
+          first.isNotEmpty() || (configChanged && willConflict) -> "choose"
+          emptied.isNotEmpty() -> "confirmEmpty"
+          willConflict -> "conflict"
+          changed > 0 || removed.isNotEmpty() -> "upload"
+          unlinked.isNotEmpty() || base != server.latest -> "adopt"
+          else -> "synced"
+        }
+      }
+      assertEquals(name, case.getString("expect"), direction)
+      if (direction in setOf("choose", "conflict", "confirmEmpty")) {
+        assertThrows(NeedsUser::class.java) { autoStep(review) }
+      }
+      if (name == "case-first") {
+        val before = server.latest
+        library.send(review)
+        assertEquals(name, before, server.latest)
+        assertEquals(name, before, library.dao.upload("g")?.base)
+      }
+      if (direction == "download") {
+        val plan = planRestore(review.scan, Source.LATEST, server.snapshot(checkNotNull(server.latest)), review)
+        assertEquals(name, 1, plan.changes.size)
+        if (name == "remote-deletion") {
+          assertEquals(listOf("save/b"), review.downloadRemoved)
+          assertNull(plan.changes.single().new)
+          assertEquals(AutoStep.STAGE, autoStep(review))
+        } else if (review.first.isEmpty()) {
+          assertEquals(name, contents("local").keys.single(), plan.changes.single().location.path)
+        }
+      }
+    }
+  }
+
+  @Test
+  fun sharedOfflineReplay() {
+    for (case in sharedCases("replay")) {
+      val lost = case.getString("lost")
+      server = FakeServer(app)
+      protection().edit().remove("history:g").remove("review-history:g").commit()
+      target("save")
+      server.publish("s1", "save" to files("a" to "1"))
+      local = mapOf("save" to files("a" to case.getString("local")))
+      withLibrary { library ->
+        library.start("s1", 1)
+        server.lose = lost
+        assertThrows(IOException::class.java) { library.send(library.compare()) }
+        assertEquals("s1", library.dao.upload("g")?.base)
+        assertTrue(checkNotNull(library.dao.upload("g")).awaitingConfirm())
+      }
+      if (case.has("remote")) server.publish("s2", "save" to files("a" to case.getString("remote")))
+      local = mapOf("save" to files("a" to case.getString("after")))
+      withLibrary { library ->
+        val review = library.compare()
+        if (lost == "/snapshots") assertEquals(server.creates.first().toString(), server.creates.last().toString())
+        else assertEquals(2, server.calls.count { it == "POST /snapshots/new-1/complete" })
+        assertEquals(case.getString("expect"), if (review.willConflict) "conflict" else "upload")
+        if (review.willConflict) {
+          assertThrows(ApiError::class.java) { library.send(review) }
+          assertBase(if (lost == "/complete") "new-1" else "s1")
+          assertEquals("s2", server.latest)
+          assertEquals(1, server.conflicted.size)
+        } else {
+          library.send(review)
+          assertBase("new-1")
+          assertEquals(local, server.snapshots[server.latest])
+        }
+        assertEquals(2, server.creates.map { it.getString("operationId") }.distinct().size)
+        assertFalse(checkNotNull(library.dao.upload("g")).awaitingConfirm())
+      }
+    }
   }
 
   // cfg.sav 在 v2 被排除，遠端與本機內容不同。
@@ -491,7 +954,7 @@ class UploadFlowTest {
       local = mapOf("save" to files("a.sav" to "a1"))
       library.start(base = "gone", confirmed = 1)
 
-      needs(Attention.CONFIG, library.compare(settleConfig = false))
+      needs(Attention.PROTECTED, library.compare(settleConfig = false))
       val review = library.compare()
       assertNull(review.latest)
       assertFalse(canPreviewRemote(review))
@@ -562,6 +1025,7 @@ class UploadFlowTest {
   fun missingSnapshotOfALiveGameClearsPendingButKeepsBase() {
     withLibrary { library ->
       target("save")
+      server.publish("s1", "save" to files("a" to "old"))
       library.dao.saveUpload(UploadState("g", base = "s1", pendingSnapshot = "purged"))
       library.reconcilePendingUpload("g")
       assertEquals(UploadState("g", base = "s1"), library.dao.upload("g"))

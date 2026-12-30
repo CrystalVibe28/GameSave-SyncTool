@@ -3,6 +3,7 @@ package io.savehub.android
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
+import java.io.InputStream
 import java.time.Instant
 import java.util.UUID
 
@@ -62,19 +63,25 @@ class Backups(private val library: Library, private val documents: Documents, pr
     check(stage.isDirectory || stage.mkdirs()) { "無法建立下載暫存目錄" }
     val hashes = needed.map { it.hash }.toSet()
     stage.listFiles()?.filterNot { it.name in hashes }?.forEach { it.delete() }
-    // 上次備份於建立 journal 前中斷，不會有任何本機存檔被修改。
-    val keep = dao.backups(gameId).map { it.id }.toSet()
-    copies.listFiles()?.filterNot { it.name in keep }?.forEach { it.deleteRecursively() }
+    // 索引遺失時，未登記的備份也可能是唯一副本。暫存清理不能碰 backups。
   }
 
-  fun stageBackup(backup: Backup, blob: Blob) {
+  private fun copy(source: InputStream, file: File, size: Long, checkCancel: () -> Unit) = source.use { input ->
+    file.outputStream().use { output ->
+      input.copyExactly(output, size) { checkCancel() }
+      output.fd.sync()
+    }
+  }
+
+  fun stageBackup(backup: Backup, blob: Blob, checkCancel: () -> Unit = {}) {
     val source = File(File(copies, backup.id), blob.hash)
-    check(blob.matches(source)) { "本機備份驗證失敗" }
-    source.copyTo(File(stage, blob.hash), overwrite = true)
-    check(blob.matches(File(stage, blob.hash))) { "暫存檔驗證失敗" }
+    check(blob.matches(source) { checkCancel() }) { "本機備份驗證失敗" }
+    val staged = File(stage, blob.hash)
+    copy(source.inputStream(), staged, blob.size, checkCancel)
+    check(blob.matches(staged) { checkCancel() }) { "暫存檔驗證失敗" }
   }
 
-  private fun save(plan: RestorePlan, dir: File): Backup {
+  private fun save(plan: RestorePlan, dir: File, checkCancel: () -> Unit): Backup {
     check(dir.mkdirs()) { "無法建立備份目錄" }
     val keys = JSONArray()
     val entries = JSONArray()
@@ -87,13 +94,8 @@ class Backups(private val library: Library, private val documents: Documents, pr
         val blob = Blob(entry.hash, entry.size)
         val file = File(dir, blob.hash)
         if (!file.exists()) {
-          documents.open(entry.documentId).use { input ->
-            file.outputStream().use { output ->
-              input.copyExactly(output, blob.size)
-              output.fd.sync()
-            }
-          }
-          check(blob.matches(file)) { "「${entry.path}」備份驗證失敗，已停止還原" }
+          copy(documents.open(entry.documentId), file, blob.size, checkCancel)
+          check(blob.matches(file) { checkCancel() }) { "「${entry.path}」備份驗證失敗，已停止還原" }
         }
         val time = Instant.parse(entry.modifiedAt)
         if (lastModified == null || time > lastModified) lastModified = time
@@ -117,7 +119,45 @@ class Backups(private val library: Library, private val documents: Documents, pr
     return backup
   }
 
-  fun apply(plan: RestorePlan, latest: String?, verify: () -> Unit) {
+  fun saveProgress(scan: Scan, verify: () -> Unit) {
+    val fingerprint = scan.targets.flatMap { part ->
+      // 空目標也表示當時沒有存檔，不可和未收錄該目標的備份視為同一份。
+      val target = part.target.id + "\u0000" + part.target.key
+      listOf(target) + part.entries.map { listOf(target, it.path, it.hash, it.size.toString()).joinToString("\u0000") }
+    }.sorted().joinToString("\n").sha256()
+    val key = "progress:$gameId"
+    val previous = library.settings.getString(key, null)
+    if (previous != null && previous.startsWith("$fingerprint:")) {
+      val last = dao.backups(gameId).find { it.id == previous.substringAfter(':') }
+      if (last != null && runCatching {
+          manifest(last)
+          scan.targets.all { part -> part.entries.all { e ->
+            Blob(e.hash, e.size).matches(File(File(copies, last.id), e.hash))
+          } }
+        }.getOrDefault(false)) return
+    }
+    val dir = File(copies, UUID.randomUUID().toString())
+    val bytes = scan.targets.flatMap { it.entries }.distinctBy { it.hash }.sumOf { it.size }
+    check((copies.isDirectory || copies.mkdirs()) && bytes >= 0 && copies.usableSpace > bytes) {
+      "本機空間不足，請先匯出或整理備份"
+    }
+    val version = Version(dir.name, "遊玩備份", Instant.now().toString(), null, 0)
+    val plan = RestorePlan(scan, Source.BACKUP, version, scan.targets, emptyList(), false)
+    val backup = try {
+      save(plan, dir) {}.also { verify() }
+    } catch (e: Exception) {
+      dir.deleteRecursively()
+      throw e
+    }
+    dao.saveBackup(backup)
+    library.settings.edit().putString(key, "$fingerprint:${backup.id}").apply()
+    // 遊玩期間只輪替已有副本的備份，保留預先下載的版本。
+    if (dao.pending() == null) pruneBackups()
+  }
+
+  // checkCancel 只在備份期間呼叫。verify 通過後開始換檔，不再中斷。
+  fun apply(plan: RestorePlan, latest: String?, checkCancel: () -> Unit = {}, verify: () -> Unit) {
+    library.requireWritable(gameId, choosing = plan.source == Source.LATEST)
     if (plan.changes.isEmpty()) {
       verify()
       library.finishRestore(gameId, latest, null)
@@ -125,7 +165,7 @@ class Backups(private val library: Library, private val documents: Documents, pr
     }
     val dir = File(copies, UUID.randomUUID().toString())
     val backup = try {
-      val copy = save(plan, dir)
+      val copy = save(plan, dir, checkCancel)
       verify()
       copy
     } catch (e: Exception) {
@@ -135,16 +175,17 @@ class Backups(private val library: Library, private val documents: Documents, pr
     dao.begin(RestoreJob(gameId = gameId, backupId = backup.id, root = documents.root.toString(), digest = backup.digest))
     try {
       for ((index, change) in plan.changes.withIndex()) {
-        val current = documents.locate(change.location)
-        check(current?.id == change.oldId && documents.content(current) == change.old) {
-          "「${change.location.display}」已變更，停止套用"
-        }
         // writing 的正值代表套用中，負值代表回復中，0 代表已驗證。
-        check(dao.progress(backup.id, index + 1, index + 1) == 1)
-        documents.replace(change.location, current, change.new, stage)
+        documents.replace(change, stage) {
+          check(dao.progress(backup.id, index + 1, index + 1) == 1)
+        }
         check(dao.progress(backup.id, index + 1, 0) == 1)
       }
-      verifyResult(plan)
+      val restored = verifyResult(plan)
+      val partial = plan.selected.size < plan.scan.targets.size
+      if (plan.source != Source.LATEST || (partial && library.settings.contains("held:$gameId"))) {
+        library.hold(Scan(plan.scan.game, restored))
+      }
       library.finishRestore(gameId, latest, backup)
     } catch (failure: Exception) {
       val pending = dao.pending()
@@ -160,7 +201,7 @@ class Backups(private val library: Library, private val documents: Documents, pr
     cleanup()
   }
 
-  private fun verifyResult(plan: RestorePlan) {
+  private fun verifyResult(plan: RestorePlan): List<ScannedTarget> {
     val expected = plan.scan.targets.associate { part ->
       part.binding.documentId to part.entries.associate { it.path to Blob(it.hash, it.size) }.toMutableMap()
     }
@@ -174,6 +215,7 @@ class Backups(private val library: Library, private val documents: Documents, pr
         "套用後的存檔清單與預期不符"
       }
     }
+    return actual
   }
 
   // 僅回復已開始寫入的檔案。當機後其他程式產生的新內容不得被自動覆蓋。
@@ -200,9 +242,13 @@ class Backups(private val library: Library, private val documents: Documents, pr
           matchesOldPrefix = { actual != null && partial(actual, change.old, dir) }
         )
         if (recoverable) {
-          check(dao.progress(job.backupId, index + 1, -(index + 1)) == 1)
-          documents.replace(change.location, current, change.old, dir)
+          val rollback = Change(change.location, actual, change.old, current?.id)
+          documents.replace(rollback, dir) {
+            check(dao.progress(job.backupId, index + 1, -(index + 1)) == 1)
+          }
         } else if (keepUnknown) {
+          // 先記錄須選版，再推進復原進度。中途重啟或後續寫入不能解鎖混合內容。
+          check(library.settings.edit().putBoolean("mixed:$gameId", true).commit())
           preserved++
         } else {
           error("「${change.location.display}」已被其他程式修改")
@@ -210,9 +256,14 @@ class Backups(private val library: Library, private val documents: Documents, pr
       }
       check(dao.progress(job.backupId, index, 0) == 1)
     }
-    if (keepUnknown) {
-      val backup = Backup(job.backupId, gameId, Instant.parse(data.getString("completedAt")).toEpochMilli(),
-        data.getInt("fileCount"), job.digest)
+    val backup = Backup(job.backupId, gameId, Instant.parse(data.getString("completedAt")).toEpochMilli(),
+      data.getInt("fileCount"), job.digest)
+    // 遊戲可能在換檔中斷後改寫另一個檔案，甚至新增不在 changes 內的檔案。
+    // 必須在結束 journal 前比對完整目標。撤銷後沒有原綁定時也不能假設內容完整。
+    if (!matchesOriginal(backup)) {
+      check(library.settings.edit().putBoolean("mixed:$gameId", true).commit()) { "無法保存復原狀態" }
+    }
+    if (keepUnknown || library.needsRecoveryChoice(gameId)) {
       library.finishRestore(gameId, null, backup)
       cleanup()
     } else {
@@ -221,6 +272,19 @@ class Backups(private val library: Library, private val documents: Documents, pr
       stage.deleteRecursively()
     }
     return preserved
+  }
+
+  private fun matchesOriginal(backup: Backup): Boolean = try {
+    val original = OfflineBackups(library).read(backup)
+    val targets = dao.targets(gameId).filter { original.targets[it.key] == it.id }
+    val actual = Scanner(documents).scan(targets, dao.bindings())
+    val entries = actual.flatMap { part ->
+      part.entries.map { Triple(part.target.key, it.path, Blob(it.hash, it.size)) }
+    }
+    actual.size == original.targets.size && entries.size == original.files.size &&
+      entries.toSet() == original.files.map { Triple(it.targetKey, it.path, it.blob) }.toSet()
+  } catch (_: Exception) {
+    false
   }
 
   // SAF 截斷後若中斷，檔案可能只是新內容或復原資料的前綴。
@@ -242,10 +306,40 @@ class Backups(private val library: Library, private val documents: Documents, pr
     return digest.digest().hex() == actual.hash
   }
 
+  // 目標重建、改名或只剩部分檔案時，不能拿來證明另一份備份可復原。
+  private fun OfflineBackup.contentKey() = targets to files.map { Triple(it.targetKey, it.path, it.blob) }.toSet()
+
   private fun cleanup() {
+    if (dao.pending() != null) return
     stage.deleteRecursively()
-    for (old in backupsToPrune(dao.backups(gameId), library.backupLimit)) {
-      if (File(copies, old.id).deleteRecursively()) dao.forgetBackup(old.id)
+    pruneBackups()
+  }
+
+  private fun pruneBackups() {
+    val rows = dao.backups(gameId)
+    val expired = backupsToPrune(rows, library.backupLimit).toSet()
+    if (expired.isEmpty()) return
+    val offline = OfflineBackups(library)
+    fun readCopy(row: Backup) = try {
+      offline.read(row).takeIf { it.files.size == row.files }
+    } catch (_: Exception) { null }
+
+    // 只用這一輪確定會保留的副本作證，避免兩份互相作證後一起消失。
+    val kept = rows.filterNot { it in expired }.mapNotNull(::readCopy).groupBy { it.contentKey() }
+    fun intact(copy: OfflineBackup): Boolean = try {
+      val dir = File(copies, copy.id)
+      copy.files.map { it.blob }.toSet().all { it.matches(File(dir, it.hash)) }
+    } catch (_: Exception) { false }
+
+    for (row in expired) {
+      val old = readCopy(row) ?: continue
+      val matches = kept[old.contentKey()] ?: continue
+      // 只靠索引不能證明待清理的檔案仍與副本相同。
+      if (!matches.any(::intact) || !intact(old)) continue
+      val dir = File(copies, row.id)
+      val names = old.files.map { it.blob.hash }.toSet() + "manifest.json"
+      if (dir.listFiles()?.all { it.isFile && it.name in names } != true) continue
+      if (dir.deleteRecursively()) dao.forgetBackup(row.id)
     }
   }
 }

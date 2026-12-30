@@ -48,13 +48,40 @@ export function size(bytes: number): string {
   return `${i && bytes < 10 ? bytes.toFixed(1) : Math.round(bytes)} ${units[i]}`;
 }
 
-/** 顯示對話框，回傳按下的按鈕；按 Esc 為空字串。 */
-export function ask(title: string, body: Child[], actions: { value: string; label: string; primary?: boolean }[]) {
-  const buttons = actions.map((a) =>
-    h("button", { value: a.value, class: a.primary && "primary" }, a.label),
-  );
+/** 顯示對話框，回傳按下的按鈕；按 Esc 為空字串。`swaps` 的按鈕會替換存檔，確認遊戲已關閉前不能按。 */
+export function ask(
+  title: string,
+  body: Child[],
+  actions: { value: string; label: string; primary?: boolean; swaps?: boolean }[],
+  signal?: AbortSignal,
+) {
+  const closed = h("input", { type: "checkbox" });
+  const buttons = actions.map((a) => {
+    const el = h("button", { value: a.value, class: a.primary && "primary", disabled: a.swaps }, a.label);
+    if (a.swaps) closed.addEventListener("change", () => (el.disabled = !closed.checked));
+    return el;
+  });
+  const swaps = actions.filter((a) => a.swaps).map((a) => a.label);
   const cancel = h("button", { value: "", autofocus: true }, "取消");
-  return open(title, [...body, h("form", { method: "dialog", class: "actions" }, cancel, ...buttons)]);
+  return open(title, [
+    ...body,
+    swaps.length > 0 && h("label", { class: "check" }, closed, `我已完全關閉這款遊戲，可以替換存檔（勾選後才能按「${swaps.join("」「")}」）`),
+    h("form", { method: "dialog", class: "actions" }, cancel, ...buttons),
+  ], signal);
+}
+
+/** 取消不改排程。「稍後決定」不能當作選取任何一方的回傳值。 */
+export async function askVersion(
+  title: string,
+  body: Child[],
+  actions: Parameters<typeof ask>[2],
+  defer: () => Promise<void>,
+  signal?: AbortSignal,
+) {
+  const answer = await ask(title, body, [...actions, { value: "defer", label: "保留兩份，稍後決定" }], signal);
+  if (answer !== "defer") return answer;
+  await defer();
+  return "";
 }
 
 /** 顯示含表單的對話框；`submit` 失敗時留在原畫面並顯示錯誤。 */
@@ -80,14 +107,18 @@ export function edit(title: string, fields: Child[], label: string, submit: (dat
   return open(title, [form]);
 }
 
-function open(title: string, body: Child[]): Promise<string> {
+function open(title: string, body: Child[], signal?: AbortSignal): Promise<string> {
+  if (signal?.aborted) return Promise.resolve("");
   const dialog = h("dialog", { "aria-labelledby": "dialog-title" }, h("h1", { id: "dialog-title" }, title), ...body);
   document.body.append(dialog);
   dialog.showModal();
   return new Promise((resolve) => {
+    const cancel = () => dialog.close("");
+    signal?.addEventListener("abort", cancel, { once: true });
     dialog.addEventListener("close", () => {
+      signal?.removeEventListener("abort", cancel);
       dialog.remove();
-      resolve(dialog.returnValue);
+      resolve(signal?.aborted ? "" : dialog.returnValue);
     });
   });
 }

@@ -31,6 +31,9 @@ type game struct {
 	UpdatedAt         time.Time  `json:"updatedAt"`
 	DeletedAt         *time.Time `json:"deletedAt"`
 	LatestID          *string    `json:"-"`
+	LatestRevision    int64      `json:"latestRevision"`
+	ServerGeneration  string     `json:"serverGeneration"`
+	RescueID          string     `json:"rescueId"`
 
 	Latest *summary `json:"latest" db:"-"`
 }
@@ -39,7 +42,7 @@ const gameSelect = `SELECT g.id, g.name, g.archived_at, g.config_version,
 	(SELECT count(*) FROM conflicts c WHERE c.game_id = g.id AND c.resolved_at IS NULL)::int,
 	EXISTS (SELECT 1 FROM snapshot_files f LEFT JOIN blobs b ON b.user_id = g.user_id AND b.hash = f.hash AND NOT b.missing
 		WHERE f.snapshot_id = g.latest_snapshot_id AND b.hash IS NULL),
-	g.created_at, g.updated_at, g.deleted_at, g.latest_snapshot_id FROM games g `
+	g.created_at, g.updated_at, g.deleted_at, g.latest_snapshot_id, g.latest_revision, (SELECT generation FROM instance), g.rescue_id FROM games g `
 
 func (s *Server) games(ctx context.Context, where string, args ...any) ([]game, error) {
 	list, err := collect[game](ctx, s.db, gameSelect+where, args...)
@@ -177,12 +180,20 @@ func (s *Server) restoreGame(w http.ResponseWriter, r *request) error {
 	if err != nil {
 		return err
 	}
-	tag, err := s.db.Exec(r.Context(), `UPDATE games SET deleted_at = NULL WHERE id = $1 AND user_id = $2 AND deleted_at IS NOT NULL`, id, r.userID)
+	ctx := r.Context()
+	err = s.tx(ctx, func(tx pgx.Tx) error {
+		tag, err := tx.Exec(ctx, `UPDATE games SET deleted_at = NULL, rescue_id = gen_random_uuid() WHERE id = $1 AND user_id = $2 AND deleted_at IS NOT NULL`, id, r.userID)
+		if err != nil {
+			return err
+		}
+		if tag.RowsAffected() == 0 {
+			return errGameNotFound
+		}
+		_, err = tx.Exec(ctx, failGameUploads, id)
+		return err
+	})
 	if err != nil {
 		return err
-	}
-	if tag.RowsAffected() == 0 {
-		return errGameNotFound
 	}
 	return s.writeGame(w, r, 200, id)
 }

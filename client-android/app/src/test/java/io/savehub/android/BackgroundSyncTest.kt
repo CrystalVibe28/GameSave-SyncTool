@@ -42,11 +42,11 @@ class BackgroundSyncTest {
   }
 
   @Test
-  fun onlyRemoteChangesBecomeADownload() {
+  fun remoteChangesAreOnlyStagedEvenWhenAddingTheFirstLocalFile() {
     val review = normal.copy(previousBase = "v0", remoteChanges = setOf("save"), downloadOnly = true)
-    assertEquals(AutoStep.DOWNLOAD, autoStep(review))
+    assertEquals(AutoStep.STAGE, autoStep(review))
     // 本機原本就沒有檔案時不算清空遠端，仍可下載新增的檔案。
-    assertEquals(AutoStep.DOWNLOAD, autoStep(review.copy(changed = 0, emptied = setOf("save"), removed = listOf("save/a"))))
+    assertEquals(AutoStep.STAGE, autoStep(review.copy(changed = 0, emptied = setOf("save"), removed = listOf("save/a"))))
   }
 
   @Test
@@ -87,7 +87,7 @@ class BackgroundSyncTest {
     assertEquals(Attention.ARCHIVED.text, attentionText(ApiError(409, "game_archived", "archived")))
     assertEquals(Attention.CONFLICT.text, attentionText(ApiError(409, "snapshot_conflict", "conflict")))
     assertEquals(Attention.ACCESS.text, attentionText(SecurityException()))
-    assertEquals(Attention.OVERWRITES.text, attentionText(NeedsUser(Attention.OVERWRITES)))
+    assertTrue(attentionText(NeedsUser(Attention.STAGED)).contains("關閉遊戲"))
     assertEquals(Attention.QUOTA.text, attentionText(ApiError(403, "quota_exceeded", "超過配額")))
   }
 

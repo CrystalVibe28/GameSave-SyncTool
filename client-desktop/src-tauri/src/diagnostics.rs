@@ -2,7 +2,7 @@
 
 use std::sync::Mutex;
 
-use savehub_core::Result;
+use savehub_core::{Result, backup_location};
 use savehub_core::engine::{Engine, Status};
 use serde_json::{Value, json};
 
@@ -19,6 +19,9 @@ pub fn report(engine: &Engine, remote: &Mutex<Remote>, version: &str) -> Result<
     let mut private = Vec::new();
     for (_, row) in store.all_paths()? {
         private.push((row.path.to_string_lossy().into_owned(), "<存檔位置>"));
+    }
+    if let Some(root) = backup_location::root(store)? {
+        private.push((root.to_string_lossy().into_owned(), "<備份位置>"));
     }
     // 較長的路徑先換，否則上層目錄會先被換掉而留下其餘部分
     private.sort_by_key(|(path, _)| std::cmp::Reverse(path.len()));

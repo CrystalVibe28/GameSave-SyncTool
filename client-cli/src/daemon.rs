@@ -3,23 +3,20 @@
 //! 每個連線傳送一行 JSON 要求並收到一行 JSON 回應。socket 只提供狀態、要求同步與停止，
 //! 不傳送憑證，也不提供會選擇版本的操作；衝突等選擇仍由 `savehub` 在 daemon 停止後處理。
 
-use std::collections::HashSet;
 use std::fs;
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::os::fd::AsRawFd;
 use std::os::unix::fs::{FileTypeExt, PermissionsExt};
 use std::os::unix::net::{UnixListener, UnixStream};
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant};
 
-use savehub_core::Error as CoreError;
-use savehub_core::api::Game;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
-use crate::app::{AppContext, resolve_game_from_list};
+use crate::app::{AppContext, bound_games, resolve_game_from_list};
 use crate::cli::{CliError, DaemonCommand, GlobalOptions};
 use crate::inotify::Inotify;
 use crate::paths::{DataPaths, InstanceLock, ensure_private_dir};
@@ -78,26 +75,32 @@ pub fn run(global: GlobalOptions, mut config: WatchConfig) -> Result<(), CliErro
         let control = control.clone();
         thread::spawn(move || {
             loop {
-                if let Err(e) = inotify.wait() {
-                    eprintln!("savehubd：inotify 讀取失敗，只保留定期掃描：{e}");
-                    return;
+                match inotify.wait() {
+                    Ok(true) => control.local_changed(),
+                    Ok(false) => {}
+                    Err(e) => {
+                        eprintln!("savehubd：inotify 讀取失敗，只保留定期掃描：{e}");
+                        // 立即重新掃描，並改用較短的掃描間隔
+                        control.local_changed();
+                        return;
+                    }
                 }
-                control.local_changed();
                 thread::sleep(WAKE_GAP);
             }
         });
     }
-    let watch_dir = |dir: &Path| inotify.as_ref().is_some_and(|i| i.watch(dir));
 
     let mut sink = TerminalSink { json: ctx.global.json };
     let realtime = watch::start_realtime(ctx.engine.clone(), control.clone(), config.once);
+    let renewal = watch::start_play_renewal(ctx.engine.clone(), watch::PLAY_RENEWAL);
     let result = watch::run_with_sink(
         &ctx,
         config,
         &mut sink,
         &control,
-        inotify.is_some().then_some(&watch_dir as watch::WatchDir),
+        inotify.as_deref().map(|i| i as &dyn watch::DirWatcher),
     );
+    watch::stop_play_renewal(renewal);
     watch::stop_realtime(realtime);
     watch::finish(&mut sink, result, control.stopping())
 }
@@ -231,18 +234,6 @@ fn respond(line: &str, ctx: &AppContext, control: &WatchControl) -> Result<Value
     }
 }
 
-/// 最近一次取得的遊戲清單中，已在這台裝置綁定路徑的遊戲。
-fn bound_games(ctx: &AppContext) -> Result<Vec<Game>, CliError> {
-    let store = &ctx.engine.store;
-    let mut games: Vec<Game> = match store.setting("games")? {
-        Some(text) => serde_json::from_str(&text).map_err(CoreError::from)?,
-        None => Vec::new(),
-    };
-    let bound: HashSet<String> = store.all_paths()?.into_iter().map(|(id, _)| id).collect();
-    games.retain(|g| bound.contains(&g.id));
-    Ok(games)
-}
-
 fn status(ctx: &AppContext, control: &WatchControl) -> Result<Value, CliError> {
     let (online, realtime) = control.health();
     let games = bound_games(ctx)?
@@ -253,6 +244,7 @@ fn status(ctx: &AppContext, control: &WatchControl) -> Result<Value, CliError> {
                 "name": g.name,
                 "autoSync": ctx.engine.store.game(&g.id)?.auto_sync,
                 "archived": g.is_archived(),
+                "fixed": ctx.engine.fixed(&g.id)?,
                 "status": ctx.engine.status(&g.id),
             }))
         })
@@ -358,6 +350,8 @@ fn print_status(result: &Value) {
             game["id"].as_str().unwrap_or_default(),
             if game["archived"] == true {
                 "已封存，暫停同步".into()
+            } else if game["fixed"] == true && game["status"]["state"] == "held" {
+                "已固定本機版本，只備份不上下傳".into()
             } else {
                 describe(&game["status"])
             },
@@ -375,12 +369,19 @@ fn describe(status: &Value) -> String {
         Some("synced") => ui::ok_badge("已同步"),
         Some("syncing") => "同步中".into(),
         Some("noTargets") => "尚未綁定本機路徑".into(),
+        Some("recoveryRequired") => choose("上次換檔中斷，需關閉遊戲後確認復原"),
+        Some("historyChanged") => choose("請先核對 NAS 版本歷史"),
+        Some("playing") => format!(
+            "遊玩保護中，已暫停同步{}；關閉遊戲後先 `savehub daemon stop`，再執行 `savehub play end <遊戲>`",
+            if status["localOnly"] == true { "（伺服器尚未確認占用）" } else { "" }
+        ),
         Some("awaitingStart") => choose("等待確認後才開始首次同步"),
         Some("offline") if status["pending"] == true => "離線，有變更等待上傳".into(),
         Some("offline") => "離線".into(),
-        Some("held") => "保留本機還原的內容，檔案改變後才上傳".into(),
+        Some("held") => "保留本機進度。若已選擇稍後決定，請先停止 daemon 再執行 savehub sync <遊戲> 比對".into(),
         Some("conflict") => choose("版本衝突"),
-        Some("choose") => choose("首次連結需選擇版本"),
+        Some("staged") => choose("伺服器新版已下載到暫存區，待確認套用"),
+        Some("choose") => choose("兩邊存檔不同，需選擇版本"),
         Some("confirmEmpty") => choose("本機目標為空，需確認"),
         Some("interrupted") => choose("上次更新存檔中斷，需選擇內容"),
         Some("missingBlobs" | "error") => ui::warn_badge(status["message"].as_str().unwrap_or("同步失敗")),
@@ -392,6 +393,8 @@ fn describe(status: &Value) -> String {
 
 #[cfg(test)]
 mod tests {
+    use std::path::Path;
+
     use super::*;
     use crate::credentials::TokenBackend;
 
@@ -472,6 +475,18 @@ mod tests {
         };
         assert_eq!(ask(own.clone(), known).unwrap()["queued"], true);
         assert_eq!(ask(own, DaemonCommand::Stop).unwrap()["stopping"], true);
+    }
+
+    #[test]
+    fn held_status_does_not_promise_an_automatic_upload() {
+        let text = describe(&json!({ "state": "held" }));
+        assert!(text.contains("稍後決定") && text.contains("sync") && !text.contains("檔案改變後才上傳"), "{text}");
+    }
+
+    #[test]
+    fn staged_status_tells_the_user_to_confirm() {
+        let text = describe(&json!({ "state": "staged", "keys": ["save"] }));
+        assert!(text.contains("待確認套用") && text.contains("daemon stop"), "{text}");
     }
 
     #[test]

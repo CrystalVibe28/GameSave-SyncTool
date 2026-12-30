@@ -42,7 +42,7 @@ pub fn diff(from: &[FileEntry], to: &[FileEntry]) -> Diff {
     for entry in to {
         match old.get(&fold(&entry.path)) {
             None => out.added.push(entry.clone()),
-            Some(o) if o.hash != entry.hash => out.changed.push(entry.clone()),
+            Some(o) if o.hash != entry.hash || o.size != entry.size => out.changed.push(entry.clone()),
             Some(_) => {}
         }
     }
@@ -66,7 +66,7 @@ pub fn token(files: &Files) -> String {
     for (key, entries) in files {
         let mut lines: Vec<_> = entries
             .iter()
-            .map(|e| format!("{key}\0{}\0{}\n", e.path, e.hash))
+            .map(|e| format!("{key}\0{}\0{}\0{}\n", e.path, e.size, e.hash))
             .collect();
         lines.sort();
         text.extend(lines);
@@ -153,6 +153,15 @@ pub(crate) fn entry(path: &str, content: &str) -> FileEntry {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn size_is_part_of_comparison_and_confirmation() {
+        let first = vec![entry("slot", "save")];
+        let mut changed = first.clone();
+        changed[0].size += 1;
+        assert!(!same(&first, &changed));
+        assert_ne!(token(&[("save".into(), first)].into()), token(&[("save".into(), changed)].into()));
+    }
 
     #[test]
     fn rejects_unsafe_paths() {
