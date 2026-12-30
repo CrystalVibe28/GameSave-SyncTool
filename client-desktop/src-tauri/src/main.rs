@@ -4,6 +4,7 @@ mod auto_sync;
 mod backups;
 mod catalog_ui;
 mod diagnostics;
+mod play_export;
 mod secrets;
 mod updater;
 
@@ -457,6 +458,16 @@ async fn backup_play_local(app: State<'_, App>, game_id: String) -> Reply<()> {
 async fn end_play_local(app: State<'_, App>, game_id: String) -> Reply<()> {
     require_missing(&app, &game_id)?;
     run_blocking(&app, move |e| e.end_play_local(&game_id)).await.map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn export_play_backup(
+    handle: AppHandle, app: State<'_, App>, game_id: String, backup_id: String,
+) -> Reply<bool> {
+    let Some(path) = pick_path(handle, Kind::Directory).await? else { return Ok(false) };
+    require_missing(&app, &game_id)?;
+    run_blocking(&app, move |e| play_export::export_play(e, &game_id, &backup_id, path.as_ref()))
+        .await.map(|_| true).map_err(|e| e.to_string())
 }
 
 #[tauri::command]
@@ -949,6 +960,7 @@ fn main() {
             end_play,
             backup_play_local,
             end_play_local,
+            export_play_backup,
             repair,
             recover_confirmed,
             keep_interrupted,
