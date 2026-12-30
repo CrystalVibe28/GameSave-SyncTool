@@ -208,13 +208,13 @@ pub fn classify(result: &savehub_core::Result<Status>) -> Outcome {
             writing: true,
             quota_paused: false,
         },
-        Ok(Status::Error { .. }) | Err(_) => Outcome {
-            failed: true,
+        Ok(Status::AwaitingStart) | Err(Error::Cancelled) => Outcome {
+            failed: false,
             writing: false,
             quota_paused: false,
         },
-        Ok(Status::AwaitingStart) => Outcome {
-            failed: false,
+        Ok(Status::Error { .. }) | Err(_) => Outcome {
+            failed: true,
             writing: false,
             quota_paused: false,
         },
@@ -1337,6 +1337,12 @@ mod tests {
             next_retry: now,
         };
         assert!(!due_game(None, Some(&last), true, &current, now));
+    }
+
+    #[test]
+    fn cancellation_does_not_schedule_a_failure_retry() {
+        let outcome = classify(&Err(Error::Cancelled));
+        assert!(!outcome.failed && !outcome.writing && !outcome.quota_paused);
     }
 
     #[test]

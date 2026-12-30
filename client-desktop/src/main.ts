@@ -214,15 +214,19 @@ function statusPanel(g: Game, s: Status | null): (Node | string)[] {
   if (s?.state === "syncing") {
     const title = statusText(g);
     if (s.phase === "applying") {
-      return line(title, "正在替換這台電腦的存檔。請等候換檔完成，保持遊戲關閉，並讓 SaveHub 繼續執行。");
+      return line(title, "正在換檔，請稍候。請等候換檔完成，保持遊戲關閉，並讓 SaveHub 繼續執行。");
     }
     if (s.phase === "checking") return line(title, "正在檢查存檔與同步狀態，完成後會自動更新。");
     if (s.phase === "upload" || s.phase === "download") {
+      const transferId = g.transferId;
       const direction = s.phase === "upload" ? "從這台電腦上傳至伺服器" : "從伺服器下載至這台電腦";
       return [
         h("div", {}, h("h2", {}, title),
           s.total > 0 && h("progress", { "aria-label": title, value: s.done, max: s.total }),
           h("p", {}, `${direction}。進度以已傳輸的項目計算，相同內容的檔案可能合併為一項。`)),
+        ...(transferId ? [h("div", { class: "actions" },
+          button("取消傳輸", () => api.cancelTransfer(g.id, transferId)),
+          h("small", {}, "只停止本次傳輸。已送出的部分會先完成，原同步排程不變。"))] : []),
       ];
     }
     return line(title, "完成後會自動更新。");

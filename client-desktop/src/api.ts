@@ -49,6 +49,7 @@ export interface Game {
   status: Status | null;
   /** 遠端清單已沒有這款遊戲，保留本機遊玩入口直到手動結束。 */
   remoteMissing?: boolean;
+  transferId?: string | null;
   autoSync: boolean;
   backupKeep: number;
   /** 封存時間；未封存或伺服器較舊時為 null。 */
@@ -266,6 +267,7 @@ export const api = {
     invoke<void>("update_target", { gameId, targetId, include, exclude }),
   deleteTarget: (gameId: string, targetId: string) => invoke<void>("delete_target", { gameId, targetId }),
   /** `confirmEmpty` 是畫面上 `confirmEmpty` 狀態的 token。 */
+  cancelTransfer: (gameId: string, transferId: string) => invoke<boolean>("cancel_transfer", { gameId, transferId }),
   sync: (gameId: string, confirmEmpty?: string) => invoke<Status>("sync", { gameId, confirmEmpty }),
   repair: (gameId: string) => invoke<Status>("repair", { gameId }),
   recoverConfirmed: (gameId: string) => invoke<Status>("recover_confirmed", { gameId }),

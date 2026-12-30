@@ -106,6 +106,7 @@ struct GameView {
     game: Game,
     remote_missing: bool,
     status: Option<Status>,
+    transfer_id: Option<String>,
     auto_sync: bool,
     backup_keep: u32,
     /// 目前是只還原到本機的內容；封存或離線時狀態不會顯示 `held`，因此另外提供。
@@ -157,6 +158,7 @@ fn state(app: State<'_, App>) -> Reply<AppView> {
             base_id: row.base_id,
             bound_targets,
             backup_count,
+            transfer_id: app.engine.transfer_id(&game.id),
             status: if remote_missing { Some(Status::Playing { local_only: true }) } else { app.engine.status(&game.id) },
             game: game.clone(),
             auto_sync: row.auto_sync,
@@ -500,6 +502,11 @@ async fn recover_confirmed(app: State<'_, App>, game_id: String) -> Reply<Status
 async fn keep_interrupted(app: State<'_, App>, game_id: String, token: String) -> Reply<Status> {
     let id = game_id.clone();
     sync_blocking(&app, game_id, move |e| e.keep_interrupted(&id, &token)).await
+}
+
+#[tauri::command]
+fn cancel_transfer(app: State<'_, App>, game_id: String, transfer_id: String) -> bool {
+    app.engine.cancel_transfer(&game_id, &transfer_id)
 }
 
 #[tauri::command]
@@ -973,6 +980,7 @@ fn main() {
             repair,
             recover_confirmed,
             keep_interrupted,
+            cancel_transfer,
             preview_held,
             upload_held,
             set_options,

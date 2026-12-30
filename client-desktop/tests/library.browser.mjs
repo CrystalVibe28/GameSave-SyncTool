@@ -569,3 +569,23 @@ browser("規則頁開啟後遊戲才消失，舊的選單也不可查詢那款�
   await next();
   check(!calls.some(c => c.cmd === "targets" && c.args.gameId === "a1"), "失效選單仍查詢已消失的遊戲");
 });
+
+browser("取消只針對當次傳輸，進入換檔後只顯示等待提示", async ({
+  games, calls, refresh, next, find, check,
+}) => {
+  const game = games[0];
+  for (const phase of ["upload", "download"]) {
+    game.status = { state: "syncing", phase, done: 0, total: 1 };
+    game.transferId = phase + "-id";
+    await refresh();
+    find("取消傳輸").click();
+    await next();
+    const cancel = calls.filter(c => c.cmd === "cancel_transfer").at(-1);
+    check(cancel?.args.gameId === game.id && cancel.args.transferId === game.transferId, "未指定當次傳輸");
+  }
+  check(!calls.some(c => ["sync", "set_deferred", "set_options"].includes(c.cmd)), "取消改變了排程");
+  game.status.phase = "applying";
+  await refresh();
+  const panel = document.querySelector("main .status");
+  check(!panel.textContent.includes("取消傳輸") && panel.textContent.includes("正在換檔，請稍候"), "換檔時仍可取消");
+});
