@@ -276,14 +276,19 @@ impl Engine {
                 return Err(Error::Invalid("遊玩基準已變更，保留本機並暫停同步".into()));
             }
             self.backup_progress(id)?;
-            if release_lease && let Some(rev) = session.revision {
-                let _ = self.lease(
+            // 清單輪詢可能還沒看見其他裝置的刪除。只把明確的遊戲不存在當成刪除。
+            let local_only = if !release_lease {
+                true
+            } else if let Some(rev) = session.revision {
+                self.lease(
                     id,
                     Some(json!({"action":"end", "sessionId": session.session_id,
                     "expectedRevision":rev})),
-                );
-            }
-            if !release_lease {
+                ).is_err_and(|e| e.code() == "game_not_found")
+            } else {
+                self.observe_game(id, true).is_err_and(|e| e.code() == "game_not_found")
+            };
+            if local_only {
                 // 先持久化暫停，再結束本機保護。即使此時當機，救回後仍需使用者選版。
                 self.store.set_setting(&format!("deferred:{id}"), "true")?;
             }
