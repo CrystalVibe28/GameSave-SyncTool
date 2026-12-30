@@ -176,8 +176,10 @@ node --test src/*.test.mjs tests/library.browser.mjs
 ## 選用簽章更新
 
 - 預設停用：`src-tauri/tauri.conf.json` 不含更新端點或公鑰，未於建置期注入受信任 `https://` 端點與 minisign 公鑰時，不會啟用官方 `tauri-plugin-updater`。
-- 啟用方式：僅在 Windows NSIS 建置期以 Tauri `--config` 覆寫注入 `bundle.createUpdaterArtifacts` 與 `plugins.updater`（詳見 [發行與封裝](../docs/release.md)），禁止任何 `http://` fallback 或內建佔位金鑰。
+- 啟用方式：僅在 Windows NSIS 建置期以 Tauri `--config` 覆寫注入 `bundle.createUpdaterArtifacts` 與 `plugins.updater`（詳見 [發行與封裝](../docs/release.md)）。覆寫內容須與 `.forgejo/scripts/windows-updater.mjs` 產生的設定一致：受信任 `https://` 端點、minisign 公鑰、`requireSignedVersion: true`，以及 Windows `installMode: "passive"`。禁止任何 `http://` fallback 或內建佔位金鑰。
 - 危險設定：任何 `dangerous*` 選項（包含略過 TLS 憑證或主機名稱驗證）、`allowDowngrades`，或缺少 `requireSignedVersion: true`，都會讓更新功能停用並在設定頁顯示原因。更新 plugin 無法載入時也一樣只停用更新，不影響開啟與同步。
-- 使用行為：在「SaveHub 設定」由使用者手動檢查更新並二次確認才下載安裝。正在同步、還原、匯出或變更同步設定時不能安裝；安裝時會先暫停同步到程序結束，不會中斷存檔寫入。
+- 官方行為：Tauri v2 updater 以 `check` 讀取 `latest.json`，以 `download` 下載安裝檔並驗證 minisign 簽章，再以 `install` 啟動已驗證的安裝檔。簽章驗證不能關閉。`requireSignedVersion` 會核對簽章內的版本與公告版本，避免舊安裝檔冒充新版。Windows 在安裝程式成功啟動後會立即結束 SaveHub，以便覆寫執行檔；`passive` 模式會顯示小型進度視窗且不必再操作安裝精靈。這與 Windows Authenticode 憑證簽章無關。
+- 使用行為：在「SaveHub 設定」可手動檢查更新。另可選擇「啟動時自動檢查更新」與「發現更新後自動下載」，兩項預設關閉，偏好寫入本機 `client.db`，重新啟動後仍有效。自動下載只會把通過簽章驗證的安裝檔留在這次執行的記憶體，不會安裝或重啟。安裝一律跳出確認；取消不會安裝。正在同步、還原、匯出或變更同步設定時不能安裝；安裝時會先暫停同步到程序結束，不會中斷存檔寫入。
+- 進度與通知：下載期間設定頁顯示已下載大小與進度。啟動檢查若發現新版本，會發出系統通知，提醒到設定下載或確認安裝。關閉 SaveHub 後需重新下載。
 - 連線限制：檢查與下載（包含轉址）只使用 HTTPS。連線 15 秒、等待資料 30 秒沒有回應就中止，可以直接重試；持續有進度的大型下載不受總時間限制。
 - 鎖檔：變更 Rust 相依後的更新方式見 [發行與封裝](../docs/release.md#鎖檔更新)。
