@@ -23,6 +23,10 @@ internal fun Library.deferred(id: String) = settings.getBoolean("deferred:$id", 
 // 「稍後決定」只暫停傳輸，不改變基準、待確認請求或其他保護。
 internal fun Library.setDeferred(id: String, deferred: Boolean) {
   check(deferred || !remoteMissing(id)) { "$REMOTE_MISSING，目前只能備份、匯出與結束遊玩" }
+  if (!deferred) {
+    requireStopped(id)
+    check(!settings.contains(rescueCheckKey(id))) { "請連線核對遊玩後的遠端進度，再恢復同步" }
+  }
   check(settings.edit().putBoolean("deferred:$id", deferred).commit()) { "無法保存稍後選版狀態" }
 }
 

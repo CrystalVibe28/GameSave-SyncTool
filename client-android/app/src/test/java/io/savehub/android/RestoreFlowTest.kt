@@ -175,6 +175,58 @@ class RestoreFlowTest {
   }
 
   @Test
+  fun resumeCannotClearPauseWhilePlayingOrBeforeCheckingAnOfflineEnd() = background {
+    val game = game()
+    library.setDeferred("g", true)
+    offline = true
+    val play = PlayProtection(library, api, documents)
+    play.start(play.preview(game), takeOver = false)
+    assertThrows(IllegalStateException::class.java) { library.setDeferred("g", false) }
+    play.end(game)
+    assertThrows(IllegalStateException::class.java) { library.setDeferred("g", false) }
+    reopen()
+    assertTrue(library.deferred("g"))
+    assertEquals("v1", library.dao.upload("g")?.base)
+    assertEquals("1111", save())
+  }
+
+  @Test
+  fun resumeRequiresTheSameFilesAndRescueRecordAndPreservesTheBase() = background {
+    val game = game()
+    val upload = Upload(library, api, documents)
+    library.setDeferred("g", true)
+    val before = library.previewResume(game, upload)
+    assertTrue(library.deferred("g"))
+    offline = true
+    assertThrows(IOException::class.java) { library.confirmResume(before, upload) }
+    offline = false
+    tree.write(SAVE, "3333".toByteArray())
+    assertThrows(IllegalStateException::class.java) { library.confirmResume(before, upload) }
+    val after = library.previewResume(game, upload)
+    rescueId = "88888888-8888-4888-8888-888888888888"
+    assertThrows(IllegalStateException::class.java) { library.confirmResume(after, upload) }
+    assertTrue(library.deferred("g"))
+    library.confirmResume(library.previewResume(game, upload), upload)
+    assertFalse(library.deferred("g"))
+    assertEquals(UploadState("g", base = "v1"), library.dao.upload("g"))
+    assertEquals("3333", save())
+    assertEquals(0, puts)
+  }
+
+  @Test
+  fun resumeCannotAcknowledgeANasRollback() = background {
+    val game = game()
+    val upload = Upload(library, api, documents)
+    library.setDeferred("g", true)
+    val before = library.previewResume(game, upload)
+    generation = "66666666-6666-4666-8666-666666666666"
+    assertThrows(IllegalStateException::class.java) { library.confirmResume(before, upload) }
+    assertThrows(IllegalStateException::class.java) { library.previewResume(game, upload) }
+    assertTrue(library.deferred("g"))
+    assertEquals("v1", library.dao.upload("g")?.base)
+  }
+
+  @Test
   fun emulatorRestartAndFailedRenewalKeepTheOriginalBaseAndLocalProtection() = background {
     val game = game()
     lease = { body ->

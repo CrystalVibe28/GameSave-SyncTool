@@ -191,6 +191,7 @@ private fun SaveHub(model: SaveHubModel) {
     )
   }
   state.review?.let { ConfirmUpload(model, it) }
+  state.resumePreview?.let { ConfirmResume(model, it) }
   state.restore?.let { ConfirmRestore(model, it) }
   if (state.busy == null) {
     if (state.game != null && state.noteEdit != null) {
@@ -514,9 +515,12 @@ private fun GameDetail(model: SaveHubModel, state: Screen, game: Game, pickRoot:
           }
         }
         if (state.deferred) {
-          Hint("已暫停同步，重新開啟後仍有效。可重新掃描並比對後選版，或恢復同步。")
+          Hint("已暫停同步，重新開啟後仍有效。可比對後選版，或先核對兩端再恢復原排程。")
           Row(horizontalArrangement = spacing) {
-            OutlinedButton(onClick = { model.defer(false) }) { Text("恢復同步") }
+            OutlinedButton(
+              onClick = model::previewResume,
+              enabled = writable && state.root != null && state.targets.any { it.hint != null }
+            ) { Text("恢復同步") }
             TextButton(
               onClick = model::backupNow, enabled = state.root != null && state.targets.any { it.hint != null }
             ) { Text("備份本機進度") }
@@ -989,7 +993,7 @@ private fun Browser(model: SaveHubModel, state: Screen, folder: Folder) {
 
 @Composable
 private fun DeferChoice(model: SaveHubModel) {
-  TextButton(onClick = { model.defer(true) }, modifier = Modifier.fillMaxWidth()) { Text("保留兩份，稍後決定") }
+  TextButton(onClick = model::defer, modifier = Modifier.fillMaxWidth()) { Text("保留兩份，稍後決定") }
   Hint("不更動任何一邊，並暫停這款遊戲的同步。")
 }
 
@@ -1064,6 +1068,32 @@ private fun ChooseDirection(model: SaveHubModel, review: Review, chooseLocal: ()
       }
     },
     confirmButton = { TextButton(onClick = model::back) { Text("取消") } }
+  )
+}
+
+@Composable
+private fun ConfirmResume(model: SaveHubModel, plan: ResumePreview) {
+  val review = plan.review
+  AlertDialog(
+    onDismissRequest = model::back,
+    title = { Text("恢復「${review.scan.game.name}」的同步？") },
+    text = {
+      Column(Modifier.verticalScroll(rememberScrollState()), verticalArrangement = spacing) {
+        Latest(review.scan.game)
+        Text("恢復後沿用原基準。若已啟用背景同步，本機新進度可能上傳到其他裝置。換檔前仍須確認遊戲已關閉。")
+        if (plan.pending?.awaitingConfirm() == true) Hint("恢復後會先查證上次上傳的結果。")
+        if (review.held) Hint("本機還原保護仍然有效。")
+        Text("本機新增或變更 ${review.changed} 個檔案，僅伺服器有 ${review.removed.size} 個檔案。")
+        if (review.changedPaths.isNotEmpty() || review.removed.isNotEmpty()) {
+          LazyColumn(Modifier.heightIn(max = 200.dp)) {
+            items(review.changedPaths) { Hint("新增或變更　$it") }
+            items(review.removed) { Hint("僅伺服器有　$it") }
+          }
+        }
+      }
+    },
+    confirmButton = { Button(onClick = { model.confirmResume(plan) }) { Text("確認恢復同步") } },
+    dismissButton = { TextButton(onClick = model::back) { Text("取消") } }
   )
 }
 

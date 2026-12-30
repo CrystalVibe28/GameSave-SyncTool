@@ -45,6 +45,7 @@ data class Screen(
   val folder: Folder? = null,
   val scan: Scan? = null,
   val review: Review? = null,
+  val resumePreview: ResumePreview? = null,
   val versions: VersionList? = null,
   val noteEdit: NoteEdit? = null,
   val stagedExport: StagedExport? = null,
@@ -142,7 +143,7 @@ class SaveHubModel(application: Application) : AndroidViewModel(application) {
     work: (Screen) -> Screen
   ) {
     if (screen.busy != null) return
-    val before = screen.copy(message = null, review = null, restore = null, sessionExpired = false)
+    val before = screen.copy(message = null, review = null, resumePreview = null, restore = null, sessionExpired = false)
     screen = before.copy(busy = label)
     viewModelScope.launch {
       screen = withContext(Dispatchers.IO) {
@@ -497,6 +498,7 @@ class SaveHubModel(application: Application) : AndroidViewModel(application) {
       screen.historyFiles != null -> screen = screen.copy(historyFiles = null, message = null)
       screen.conflicts != null -> screen = screen.copy(conflicts = null, message = null)
       screen.versions != null -> screen = screen.copy(versions = null, message = null)
+      screen.resumePreview != null -> screen = screen.copy(resumePreview = null)
       screen.review != null -> screen = screen.copy(review = null)
       screen.gameSettings != null -> screen = screen.copy(gameSettings = null, message = null)
       screen.serverSettings != null -> screen = screen.copy(serverSettings = null, message = null)
@@ -555,11 +557,24 @@ class SaveHubModel(application: Application) : AndroidViewModel(application) {
   }
 
   // 只有這個選項會暫停。取消對話框走 back()，不改變任何狀態。
-  fun defer(deferred: Boolean) = action(if (deferred) "保留兩份並暫停同步" else "恢復同步") {
+  fun defer() = action("保留兩份並暫停同步") {
     val id = checkNotNull(it.game).id
-    current.setDeferred(id, deferred)
-    cached(id).copy(message = if (deferred) "已保留兩份並暫停這款遊戲的同步。本機與伺服器都未變更。"
-      else "已恢復同步。請重新掃描並比對進度。")
+    current.setDeferred(id, true)
+    cached(id).copy(message = "已保留兩份並暫停這款遊戲的同步。本機與伺服器都未變更。")
+  }
+
+  fun previewResume() = action("備份並比對兩端進度") {
+    val game = checkNotNull(it.game)
+    PlayProtection(current, api, documents()).backup(game)
+    val plan = current.previewResume(game, uploader())
+    cached(game.id).copy(resumePreview = plan)
+  }
+
+  fun confirmResume(plan: ResumePreview) = action("重新核對兩端進度") {
+    val game = checkNotNull(it.game)
+    check(game.id == plan.review.scan.game.id)
+    current.confirmResume(plan, uploader())
+    cached(game.id).copy(message = "已恢復原同步設定。遊戲檔案與同步基準都未變更。")
   }
 
   fun backupNow() = action("備份本機進度") {
@@ -1209,6 +1224,9 @@ internal fun Screen.withGame(fresh: Screen, historyWarning: String? = null): Scr
       } else it
     },
     scan = scan.takeIf { same }, review = review.takeIf { same },
+    resumePreview = resumePreview?.takeIf {
+      same && fresh.deferred && fresh.game == it.review.scan.game && historyWarning == null
+    },
     games = fresh.games, activity = fresh.activity, rootAccess = fresh.rootAccess, game = fresh.game, targets = fresh.targets, bindings = fresh.bindings,
     deferred = fresh.deferred
   )
