@@ -1363,6 +1363,8 @@ paths:
       description: |
         以指定 snapshot 的內容建立新的最新版，其他裝置會跟進。不需重傳 blob，原 snapshot 不變。
         該 snapshot 當時還沒有的同步目標沿用目前最新版的內容；已從遊戲移除的目標不會恢復。
+        來源若含空目標，server 必須能確認該目標的 ID 和目前一致。舊版缺少 ID、已移除或同名重建時，
+        回 409 `empty_target_identity_unknown`，原版本仍可預覽與取回，client 應重新比對後讓使用者選版。
 
         以相同參數重送時，若前一次發布的結果仍是最新版，任何裝置都會得到同一個結果。
         最新版之後又推進時，只有原本發布的裝置會得到原結果，其他裝置回 `latest_changed`。
@@ -1401,7 +1403,7 @@ paths:
               schema:
                 $ref: "#/components/schemas/Error"
         "409":
-          description: 最新版已改變（latest_changed）、snapshot 尚未完成（snapshot_not_completed），或遊戲已封存（game_archived）
+          description: 最新版已改變（latest_changed）、空目標身分不明（empty_target_identity_unknown）、snapshot 尚未完成（snapshot_not_completed），或遊戲已封存（game_archived）
           content:
             application/json:
               schema:
@@ -1790,7 +1792,7 @@ paths:
       description: |
         在單一 transaction 內完成：
 
-        - **keep_local**：把 localSnapshot 的內容發布為新的最新版，不需重傳 blob。
+        - **keep_local**：把 localSnapshot 的內容發布為新的最新版，不需重傳 blob。無法確認空目標身分時停止發布並保留衝突。
         - **keep_remote**：保留目前最新版。Client 接著下載並套用。
 
         未被選擇的版本仍在歷史或 trashed 中。`expectedLatestSnapshotId` 與目前最新版不符時回 `latest_changed`，
@@ -1829,7 +1831,7 @@ paths:
               schema:
                 $ref: "#/components/schemas/Error"
         "409":
-          description: 最新版已改變（latest_changed）、已用另一種方式解決（conflict_already_resolved），或遊戲已封存（game_archived）
+          description: 最新版已改變（latest_changed）、空目標身分不明（empty_target_identity_unknown）、已用另一種方式解決（conflict_already_resolved），或遊戲已封存（game_archived）
           content:
             application/json:
               schema:
@@ -2320,6 +2322,7 @@ components:
         - config_outdated
         - target_link_required
         - empty_target_unconfirmed
+        - empty_target_identity_unknown
         # Snapshot
         - snapshot_not_found
         - snapshot_conflict

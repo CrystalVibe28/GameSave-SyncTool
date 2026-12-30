@@ -353,9 +353,9 @@ func (s *Server) createSnapshot(w http.ResponseWriter, r *request) error {
 			keys = append(keys, t.Key)
 		}
 		status, out.Status = 201, "pending"
-		err = tx.QueryRow(ctx, `INSERT INTO snapshots (user_id, game_id, device_id, base_snapshot_id, operation_id, request_hash, status, target_keys, expires_at, binding_revisions)
-			VALUES ($1, $2, $3, $4, $5, $6, 'pending', $7, $8, (SELECT array_agg(b.revision) FROM target_bindings b
-				JOIN sync_targets t ON t.id = b.target_id WHERE t.game_id = $2 AND b.device_id = $3)) RETURNING id`,
+		err = tx.QueryRow(ctx, `INSERT INTO snapshots (user_id, game_id, device_id, base_snapshot_id, operation_id, request_hash, status, target_keys, expires_at, binding_revisions, target_ids)
+			SELECT $1, $2, $3, $4, $5, $6, 'pending', $7, $8, array_agg(b.revision), array_agg(t.id)
+			FROM target_bindings b JOIN sync_targets t ON t.id = b.target_id WHERE t.game_id = $2 AND b.device_id = $3 RETURNING id`,
 			r.userID, gameID, r.deviceID, base, in.OperationID, digest[:], keys, time.Now().Add(pendingTTL)).Scan(&out.SnapshotID)
 		if err != nil {
 			return err
@@ -597,9 +597,12 @@ func makeLatest(ctx context.Context, tx pgx.Tx, gameID, id string, latest *strin
 		WHERE f.snapshot_id = $3 AND f.target_key <> ALL($4)`, id, gameID, latest, own); err != nil {
 		return err
 	}
-	if _, err := tx.Exec(ctx, `UPDATE snapshots SET status = 'completed', completed_at = now(), seq = nextval('snapshot_seq'), expires_at = NULL,
-		target_keys = (SELECT coalesce(array_agg(t.key ORDER BY t.key), '{}') FROM sync_targets t WHERE t.game_id = $2
-			AND (t.key = ANY($4) OR t.key = ANY(SELECT unnest(l.target_keys) FROM snapshots l WHERE l.id = $3)))
+	// 身分隨內容取自本次提交或舊最新版。同名重建時不可把新 ID 補到舊內容上。
+	if _, err := tx.Exec(ctx, `UPDATE snapshots s SET status = 'completed', completed_at = now(), seq = nextval('snapshot_seq'), expires_at = NULL,
+		(target_keys, target_ids) = (SELECT coalesce(array_agg(t.key ORDER BY t.key), '{}'),
+			coalesce(array_agg(t.id) FILTER (WHERE t.id = ANY(CASE WHEN t.key = ANY($4) THEN s.target_ids ELSE l.target_ids END)), '{}')
+			FROM sync_targets t LEFT JOIN snapshots l ON l.id = $3
+			WHERE t.game_id = $2 AND (t.key = ANY($4) OR t.key = ANY(l.target_keys)))
 		WHERE id = $1`, id, gameID, latest, own); err != nil {
 		return err
 	}
@@ -697,6 +700,16 @@ func publish(ctx context.Context, tx pgx.Tx, r *request, gameID, source, latest 
 	if status != "completed" && status != "conflicted" {
 		return "", fail(409, "snapshot_not_completed", "只能發布已完成的版本")
 	}
+	// 空清單會清空同名目標。只有來源能證明它仍是原目標，才可直接發布或使用衝突的本機版。
+	var unknownEmpty bool
+	if err := tx.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM snapshots s, unnest(s.target_keys) AS k(key)
+		WHERE s.id = $1 AND NOT EXISTS (SELECT 1 FROM snapshot_files f WHERE f.snapshot_id = s.id AND f.target_key = k.key)
+		AND NOT EXISTS (SELECT 1 FROM sync_targets t WHERE t.game_id = s.game_id AND t.key = k.key AND t.id = ANY(s.target_ids)))`, source).Scan(&unknownEmpty); err != nil {
+		return "", err
+	}
+	if unknownEmpty {
+		return "", fail(409, "empty_target_identity_unknown", "無法確認空目標仍是原來的存檔位置，已停止發布。歷史版本仍可取回，請重新比對後選版")
+	}
 	if err := tx.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM snapshot_files f LEFT JOIN blobs b ON b.user_id = $2 AND b.hash = f.hash AND NOT b.missing
 		WHERE f.snapshot_id = $1 AND b.hash IS NULL)`, source, r.userID).Scan(&missing); err != nil {
 		return "", err
@@ -704,8 +717,8 @@ func publish(ctx context.Context, tx pgx.Tx, r *request, gameID, source, latest 
 	if missing {
 		return "", errBlobsMissing
 	}
-	err = tx.QueryRow(ctx, `INSERT INTO snapshots (user_id, game_id, device_id, base_snapshot_id, source_snapshot_id, status, target_keys)
-		SELECT user_id, game_id, $2, $3, id, 'completed', target_keys FROM snapshots WHERE id = $1 RETURNING id`, source, r.deviceID, latest).Scan(&id)
+	err = tx.QueryRow(ctx, `INSERT INTO snapshots (user_id, game_id, device_id, base_snapshot_id, source_snapshot_id, status, target_keys, target_ids)
+		SELECT user_id, game_id, $2, $3, id, 'completed', target_keys, target_ids FROM snapshots WHERE id = $1 RETURNING id`, source, r.deviceID, latest).Scan(&id)
 	if err != nil {
 		return "", err
 	}

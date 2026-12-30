@@ -563,6 +563,86 @@ func TestPublishHistory(t *testing.T) {
 	wantFiles(t, got, map[string]string{"save/.": "single", "config/.": "c"})
 }
 
+func TestPublishRejectsUnknownEmptyTarget(t *testing.T) {
+	for _, kind := range []string{"file", "directory", "legacy"} {
+		t.Run(kind, func(t *testing.T) {
+			e := newEnv(t)
+			a, _, game, _ := pair(e)
+			target := a.target(game, "extra", "directory")
+			a.bind(target)
+			a.sync(game, map[string]files{"save": {"f": "v2"}, "extra": {}}).want(200)
+			empty := a.base.(string)
+			if kind == "legacy" {
+				// 模擬舊版資料庫僅有 key、沒有目標身分的快照。
+				if err := e.db.QueryRow(context.Background(), `INSERT INTO snapshots (user_id, game_id, device_id, status, target_keys, completed_at)
+					SELECT user_id, game_id, device_id, 'completed', ARRAY['extra'], now() FROM snapshots WHERE id = $1 RETURNING id`, empty).Scan(&empty); err != nil {
+					t.Fatal(err)
+				}
+			} else {
+				a.do("DELETE", "/sync-targets/"+target, nil).want(204)
+				a.bind(a.target(game, "extra", kind))
+			}
+			path := "save.dat"
+			if kind == "file" {
+				path = "."
+			}
+			a.sync(game, map[string]files{"save": {"f": "v3"}, "extra": {path: "keep"}}).want(200)
+			a.do("POST", "/snapshots/"+empty+"/publish", obj{"expectedLatestSnapshotId": a.base}).want(409, "empty_target_identity_unknown")
+			a.do("GET", "/snapshots/"+empty, nil).want(200)
+			id, got := a.latest(game)
+			if id != a.base {
+				t.Fatal("rejected publish moved latest")
+			}
+			wantFiles(t, got, map[string]string{"save/f": "v3", "extra/" + path: "keep"})
+		})
+	}
+}
+
+func TestPublishEmptyTargetPreservesProvenance(t *testing.T) {
+	e := newEnv(t)
+	a, b, game, _ := pair(e)
+	target := a.target(game, "extra", "directory")
+	a.bind(target)
+	a.sync(game, map[string]files{"save": {"f": "v2"}, "extra": {}}).want(200)
+	// b 未綁定 extra，補齊與再次發布都要保留原來的目標身分。
+	b.base = a.base
+	b.sync(game, map[string]files{"save": {"f": "v3"}}).want(200)
+	a.base = b.base
+	a.sync(game, map[string]files{"save": {"f": "v4"}, "extra": {"f": "superseded"}}).want(200)
+	empty := b.base.(string)
+	for range 2 {
+		empty = a.do("POST", "/snapshots/"+empty+"/publish", obj{"expectedLatestSnapshotId": a.base}).want(200).str("id")
+		a.base = empty
+		_, got := a.latest(game)
+		wantFiles(t, got, map[string]string{"save/f": "v3"})
+	}
+	// 同名重建後，即使從最新版補齊也不可把舊的空目標當成新目標。
+	a.do("DELETE", "/sync-targets/"+target, nil).want(204)
+	a.bind(a.target(game, "extra", "directory"))
+	b.base = a.base
+	b.sync(game, map[string]files{"save": {"f": "v5"}}).want(200)
+	a.base = b.base
+	a.sync(game, map[string]files{"save": {"f": "v6"}, "extra": {"f": "keep"}}).want(200)
+	a.do("POST", "/snapshots/"+b.base.(string)+"/publish", obj{"expectedLatestSnapshotId": a.base}).want(409, "empty_target_identity_unknown")
+}
+
+func TestConflictRejectsUnknownEmptyTarget(t *testing.T) {
+	e := newEnv(t)
+	a, b, game, _ := pair(e)
+	target := b.target(game, "extra", "directory")
+	b.bind(target)
+	pending := b.begin(game, map[string]files{"save": {"f": "b"}, "extra": {}})
+	a.do("DELETE", "/sync-targets/"+target, nil).want(204)
+	a.bind(a.target(game, "extra", "file"))
+	a.sync(game, map[string]files{"save": {"f": "a"}, "extra": {".": "keep"}}).want(200)
+	conflict := b.do("POST", "/snapshots/"+pending+"/complete", nil).want(409, "snapshot_conflict").str("error.conflictId")
+	url := "/conflicts/" + conflict + "/resolve"
+	b.do("POST", url, obj{"resolution": "keep_local", "expectedLatestSnapshotId": a.base}).want(409, "empty_target_identity_unknown")
+	b.do("POST", url, obj{"resolution": "keep_remote", "expectedLatestSnapshotId": a.base}).want(200)
+	_, got := a.latest(game)
+	wantFiles(t, got, map[string]string{"save/f": "a", "extra/.": "keep"})
+}
+
 func TestRetentionAndTrash(t *testing.T) {
 	e := newEnv(t)
 	a, _, game, _ := pair(e)
