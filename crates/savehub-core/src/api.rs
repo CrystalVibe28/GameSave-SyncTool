@@ -895,6 +895,15 @@ impl Api {
 
     /// 下載到 `to`，已有的部分內容會續傳；完成後必定通過 hash 驗證。
     pub fn download(&self, entry: &FileEntry, to: &Path) -> Result<()> {
+        self.download_checked(entry, to, || Ok(()))
+    }
+
+    pub(crate) fn download_checked(
+        &self,
+        entry: &FileEntry,
+        to: &Path,
+        check_transfer: impl Fn() -> Result<()>,
+    ) -> Result<()> {
         let mut offset = fs::metadata(to).map(|m| m.len()).unwrap_or(0);
         ensure(to, entry.size.saturating_sub(offset))?;
         if offset > entry.size {
@@ -905,6 +914,7 @@ impl Api {
             let mut auth_retried = false;
 
             loop {
+                check_transfer()?;
                 let requested_range = offset > 0;
                 let (server, token) = self.access(None)?;
                 let mut request = Request::builder()
@@ -999,6 +1009,8 @@ impl Api {
                 let mut buf = vec![0; 256 * 1024];
                 let mut written = 0u64;
                 loop {
+                    // 每次寫完一段後都可停止，保留已落盤的部分供下次 Range 續傳。
+                    check_transfer()?;
                     let n = body.read(&mut buf).map_err(|e| Error::Network(e.to_string()))?;
                     if n == 0 {
                         break;
@@ -1566,6 +1578,39 @@ mod tests {
         TEST_AVAILABLE.set(Some(8));
         api_for(url).upload(&hash_bytes(b"11112222"), &file, 8, 8).unwrap();
         assert_eq!(handle.join().unwrap()[1].body, b"2222");
+    }
+
+    #[test]
+    fn cancelled_download_stops_inside_one_file_and_resumes_from_the_saved_bytes() {
+        let dir = tempfile::tempdir().unwrap();
+        let dst = dir.path().join("partial");
+        let data = vec![42; 4096];
+        let entry = FileEntry {
+            path: "save.bin".into(),
+            hash: hash_bytes(&data),
+            size: data.len() as u64,
+            modified_at: Timestamp::UNIX_EPOCH,
+        };
+        let (url, handle) = spawn_mock(vec![http_reply("200 OK", &[], &data)]);
+        let result = crate::bandwidth::background(4, || {
+            api_for(url).download_checked(&entry, &dst, || {
+                if dst.metadata().is_ok_and(|m| m.len() > 0) {
+                    return Err(Error::Cancelled);
+                }
+                Ok(())
+            })
+        });
+        assert!(matches!(result, Err(Error::Cancelled)));
+        handle.join().unwrap();
+        let saved = fs::read(&dst).unwrap();
+        let offset = saved.len();
+        assert!((1..=1024).contains(&offset));
+        assert_eq!(saved, data[..offset]);
+        let range = format!("bytes {offset}-4095/4096");
+        let (url, handle) = spawn_mock(vec![http_reply("206 Partial Content", &[("Content-Range", &range)], &data[offset..])]);
+        api_for(url).download(&entry, &dst).unwrap();
+        assert_eq!(fs::read(&dst).unwrap(), data);
+        handle.join().unwrap();
     }
 
     #[test]

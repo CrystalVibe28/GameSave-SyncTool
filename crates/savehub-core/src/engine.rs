@@ -1320,7 +1320,7 @@ impl Engine {
                 self.require_separate_paths(changes.iter().map(|change| &change.target))?;
                 let backup_root = backup_location::required(&self.store, &changes)?;
                 self.stage_changes(game_id, &changes, backup_root.as_deref(), true, &mut |_, entry, to| {
-                    self.api.download(entry, to)
+                    self.api.download_checked(entry, to, || self.check_transfer(game_id))
                 })?;
                 Ok(Some(Status::Staged { keys }))
             }
@@ -1427,7 +1427,7 @@ impl Engine {
             Some((local, expected)) => {
                 self.verify_stable(bound, local)?;
                 let changes = download_changes(bound, keys, remote, local);
-                self.apply(game_id, changes, "download", Some(&expected), true, &mut |_, e, to| self.api.download(e, to))?;
+                self.apply(game_id, changes, "download", Some(&expected), true, &mut |_, e, to| self.api.download_checked(e, to, || self.check_transfer(game_id)))?;
                 self.store.finish(game_id, &bases, base_id, None)?;
                 self.prune(game_id)?;
             }
@@ -2006,7 +2006,7 @@ impl Engine {
                 .collect();
             self.verify_stable(&bound, &local)?;
             self.apply(game_id, changes, "restore", None, backup.is_none(), &mut |target, entry, to| match &backup {
-                None => self.api.download(entry, to),
+                None => self.api.download_checked(entry, to, || self.check_transfer(game_id)),
                 Some(backup) => {
                     let saved = backup
                         .targets
@@ -2115,7 +2115,7 @@ impl Engine {
             self.verify_stable(&bound, &local)?;
             local.insert(change.target.key.clone(), change.remote.clone());
             self.apply(game_id, vec![change], "restore", None, true, &mut |_, entry, to| {
-                self.api.download(entry, to)
+                self.api.download_checked(entry, to, || self.check_transfer(game_id))
             })?;
             self.hold(game_id, &bound, &local)
         })
