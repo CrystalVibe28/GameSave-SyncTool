@@ -1186,3 +1186,24 @@ fn deferred_unarchive_does_not_resume_sync() {
     assert_eq!(one.latest(game), before);
     assert_eq!(one.json(&["sync", game]).0, ACTION);
 }
+
+#[test]
+fn rescue_first_seen_during_pull_must_stop_before_the_requested_swap() {
+    let Some((one, two, game)) = two_devices() else { return };
+    let game = game.as_str();
+    let server = std::env::var("SAVEHUB_TEST_URL").unwrap();
+    let before = one.latest(game);
+    assert_eq!(one.json(&["play", "start", game, "--yes"]).0, 0);
+    one.write("a", "offline");
+    set_setting(&one, "server", "http://127.0.0.1:1");
+    assert_eq!(one.json(&["play", "end", game, "--game-closed"]).1["ended"], true);
+    assert_eq!(two.json(&["game", "delete", game, "--yes"]).0, 0);
+    assert_eq!(two.json(&["game", "restore", game]).0, 0);
+    set_setting(&one, "server", &server);
+    let (code, out) = one.json(&["pull", game, "--use-remote", "--yes", "--game-closed"]);
+    assert_eq!(one.read("a").as_deref(), Some("offline"), "{out}");
+    assert_eq!(code, ACTION, "{out}");
+    assert!(out["results"][0]["preview"]["token"].is_string(), "{out}");
+    assert_eq!(one.json(&["status", game]).1["games"][0]["deferred"], true);
+    assert_eq!(one.latest(game), before);
+}

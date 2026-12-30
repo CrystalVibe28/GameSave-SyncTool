@@ -1810,23 +1810,8 @@ fn sync_single_game(
         && !ctx.engine.fixed(&game.id)?
         && ctx.engine.store.game(&game.id)?.journal.is_none())
     {
-        match ctx.engine.review_resume(&game.id, resume) {
-            Ok(None) => {} // 已核對並解除暫停，接著沿用原基準走一般同步。
-            Ok(Some(plan)) => {
-                if !ctx.global.json {
-                    println!("[{}] 稍後決定，仍暫停同步。伺服器最新版為 {}", game.name, plan.latest_id.as_deref().unwrap_or("無"));
-                    print_both_sides(&plan.targets, None);
-                }
-                let reason = if resume.is_some() { "確認碼已失效，請重新比對。" } else { "" };
-                let mut outcome = SyncOutcome::with_err(Status::Held, CliError::action_required(format!(
-                    "{reason}已保留兩邊進度。確認差異後可恢復同步，沿用原基準判斷分岔。\nsavehub sync {} --resume-token {}",
-                    game.id, plan.token
-                )));
-                outcome.preview = Some(Preview { token: plan.token, targets: plan.targets });
-                return Ok(outcome);
-            }
-            Err(CoreError::HistoryChanged) => return handle_history(ctx, game, None, None),
-            Err(e) => return Err(game_error(game, e)),
+        if let Some(outcome) = review_deferred(ctx, game, resume)? {
+            return Ok(outcome);
         }
     }
     let start_token = match intent {
@@ -1863,6 +1848,32 @@ fn sync_single_game(
     };
 
     handle_sync_status(ctx, game, initial, intent, was_confirm_empty, allow_start_prompt)
+}
+
+/// 只有使用者確認過當下的兩端內容時才回傳 None，讓呼叫端繼續同步。
+fn review_deferred(
+    ctx: &AppContext,
+    game: &Game,
+    resume: Option<&str>,
+) -> Result<Option<SyncOutcome>, CliError> {
+    match ctx.engine.review_resume(&game.id, resume) {
+        Ok(None) => Ok(None),
+        Ok(Some(plan)) => {
+            if !ctx.global.json {
+                println!("[{}] 稍後決定，仍暫停同步。伺服器最新版為 {}", game.name, plan.latest_id.as_deref().unwrap_or("無"));
+                print_both_sides(&plan.targets, None);
+            }
+            let reason = if resume.is_some() { "確認碼已失效，請重新比對。" } else { "" };
+            let mut outcome = SyncOutcome::with_err(Status::Held, CliError::action_required(format!(
+                "{reason}已保留兩邊進度。確認差異後可恢復同步，沿用原基準判斷分岔。\nsavehub sync {} --resume-token {}",
+                game.id, plan.token
+            )));
+            outcome.preview = Some(Preview { token: plan.token, targets: plan.targets });
+            Ok(Some(outcome))
+        }
+        Err(CoreError::HistoryChanged) => handle_history(ctx, game, None, None).map(Some),
+        Err(e) => Err(game_error(game, e)),
+    }
 }
 
 fn handle_sync_status(
@@ -1922,6 +1933,9 @@ fn handle_sync_status(
                 game.name, game.id
             )),
         )),
+        // 核心可能在這次同步才發現遊戲已救回。先前的 pull 選項不能授權替換。
+        Status::Held if ctx.engine.deferred(&game.id)? => review_deferred(ctx, game, None)?
+            .ok_or_else(|| CliError::action_required("同步狀態已變更，請重新比對")),
         Status::Held => {
             if matches!(intent, SyncIntent::Pull { use_remote: true, .. }) {
                 let st = back_to_latest(ctx, game, None)?;
