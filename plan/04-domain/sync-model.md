@@ -93,6 +93,12 @@ hash_cache
 backups
 ```
 
+### 遊玩期間的救回紀錄
+
+`rescueId` 是每款遊戲各自的 UUID，僅用於核對是否曾經救回，不能用來排序快照或替代 NAS 世代、最新版號及同步基準。一般發布歷史快照不會換發此值。
+
+離線結束遊玩時，保留待核對的識別碼至下次連線。重啟或再次離線遊玩時沿用最早尚未核對的紀錄。清單輪詢可提早發現救回，不可用遲到的清單解除保護。若無法證明遊玩期間未曾救回，進入「稍後決定」，比對後選版或明確恢復同步才能繼續。
+
 ## 跨端決策與重送案例（存檔安全 01）
 
 [共用案例](../../tests/save-safety/sync.json)由 Rust 的 `shared_sync_decisions`、`shared_offline_replay` 和 Android 的 `sharedSyncDecisions`、`sharedOfflineReplay` 讀取。案例使用同一帳號和遊戲、目標 `save`，以相對路徑對應合成內容。省略 `base` 表示沒有已確認的基準，空物件表示已確認的空清單。`linked` 預設為真。排除項不參與比對，但首次連結仍檢查完整遠端清單。

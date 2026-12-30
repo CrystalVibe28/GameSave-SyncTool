@@ -111,6 +111,7 @@ savehub watch ["Hollow Knight"...] [--interval 5] [--debounce 10] [--poll 60] [-
   - `play status` 列出本機遊玩中的遊戲與完整 ID。JSON 的 `remoteMissing` 在離線時為 `null`。遠端已找不到的遊戲只能用 `play end <完整 ID> --game-closed` 在本機結束。會先備份，救回後仍維持「稍後決定」。
   - 救回後執行 `savehub sync <遊戲>` 先看差異。以 `savehub sync <遊戲> --resume-token <確認碼>` 恢復同步（JSON 取 `results[0].preview.token`）。確認碼限單一遊戲，兩端內容、最新版或綁定改變時須重新比對。`--yes` 不會解除暫停。恢復後沿用原同步基準判斷分岔，套用下載仍須確認已關閉遊戲。
   - 「稍後決定」期間手動比對會先在本機保存新進度，離線也能備份。解除封存、處理換檔中斷或選擇保留中斷後的寫入，都不會自動恢復同步。若偵測到 NAS 回退，需重新比對選版，原本的恢復確認碼會失效。
+  - 離線結束後，程式會在下次同步前核對遊玩前後的救回識別碼。即使錯過刪除事件，也能辨識已救回的遊戲。舊伺服器或舊遊玩紀錄缺少識別碼時，結束後會先暫停，須重新比對。
   - `play end` 須確認遊戲已關閉（`--game-closed`）。會先備份本機，再依開始遊玩時的基準比對並同步。JSON 的 `ended: true` 表示遊玩已結束；若同時有 `error`，代表後續同步離線或需要處理。
 - **固定本機版本**：`game fix` 後不上傳也不下載，`sync`、`watch` 與 `savehubd` 只備份本機進度。`game unfix` 解除固定並列出與伺服器最新版的差異，之後以 `upload --from-held` 或 `pull --use-remote` 選擇；選擇前若又有新的存檔寫入，會照一般同步依原基準比對。
 - **NAS 版本歷史改變（`HistoryChanged`）**：NAS 還原過備份、換發世代、最新版消失，或伺服器太舊而沒有版號時，停止自動寫入並保留本機。`sync <遊戲>` 會列出兩個方向的變動與 token，比對後以 `--choose local|remote --history-token <TOKEN>` 選版；沒有 token 的 `--choose` 不會執行，內容再變動時 token 失效。
