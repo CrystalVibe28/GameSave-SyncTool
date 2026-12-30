@@ -5,7 +5,7 @@
 ## 發布 GitHub Release
 
 1. 依下方「版本」更新 `VERSION`、所有元件版本與兩份鎖檔，並遞增 Android `versionCode`，合併回 `master`。
-2. 選用：在 GitHub 手動觸發 `release.yml` 演練。它會完整測試、建置並在執行摘要顯示發行說明，但不發布。
+2. 在 GitHub 對 `master` 手動觸發 `release.yml` 演練，確認測試、建置與 Android 簽章均通過。演練只產生附件與執行摘要。
 3. 建立並推送與 `VERSION` 一致的 tag：
 
    ```bash
@@ -16,11 +16,9 @@
 
 任一測試或建置失敗、或 tag 與 `VERSION` 不一致時，都不會發布。發行說明由 [`release-notes.sh`](../.github/scripts/release-notes.sh) 依前一個 tag 之後的 `feat`、`fix`、`perf` commit 標題產生。
 
-Release 附上未做 Authenticode 簽章的 Windows 安裝檔、debug 簽章的 Android APK、Linux CLI 壓縮檔與 server 執行檔，不推送容器映像，也不產生 Windows 簽章更新檔。
+Release 附上未做 Authenticode 簽章的 Windows 安裝檔、固定正式簽章的 `savehub-android.apk`、Linux CLI 壓縮檔與 server 執行檔，不推送容器映像，也不產生 Windows 簽章更新檔。
 
-Android 的 `applicationId` 固定為 `io.savehub.android`，未自訂 `signingConfigs`，各建置環境使用自己的 debug keystore 簽章：只要簽章相同且 `versionCode` 可相容升級，即可直接覆蓋安裝，不需解除安裝；只有不同 runner 或本機的 debug keystore 不一致（或版本不相容）時才無法直接覆蓋。解除安裝會一併刪除 app 私有資料、設定、已持久化的 SAF 授權、Room 內未完成的上傳／還原紀錄，以及存放於 app 內的本機備份，可能造成資料遺失與中斷後無法復原。非必要不要解除安裝；確需移除前，必須先確認重要存檔已同步到伺服器或複製到 app 私有目錄外的安全位置，並確認沒有未完成的上傳／還原操作。
-
-以下各節是本機與 Forgejo 手動封裝的說明。
+Android 沿用 `io.savehub.android`。正式版使用同一張簽章憑證並逐版遞增 `versionCode`，可直接覆蓋更新。**首次從舊版 debug APK 切換**時簽章不同，需先移除舊版。解除安裝會一併刪除 app 私有資料、設定、已持久化的 SAF 授權、Room 內未完成的上傳／還原紀錄，以及存放於 app 內的本機備份，可能造成資料遺失與中斷後無法復原。非必要不要解除安裝；確需移除前，必須先確認重要存檔已同步到伺服器或複製到 app 私有目錄外的安全位置，並確認沒有未完成的上傳／還原操作。
 
 GitHub Actions（`.github/workflows/`）涵蓋 PR、推送 `master` 與 `v*` tag。
 
@@ -158,24 +156,30 @@ npm run tauri build -- --config <暫存覆寫檔路徑>
 
 ## Android
 
-目前沒有 release keystore，也沒有 Play 上架設定。可重現的本機組裝目標是 **debug APK**：
+### GitHub Release 正式簽章
 
-```bash
-cd client-android
-./gradlew assembleDebug
+`release.yml` 以 `release: true` 呼叫 `android.yml`。測試通過後，`assembleRelease` 產生未簽章 APK，作為保留一天的中間產物 `android-unsigned`。獨立的 `sign-android` job 使用 [簽章腳本](../.github/scripts/sign-android.sh) 檢查對齊、簽署並驗證憑證。缺少金鑰、簽章失敗或指紋不符都會中止發行。Release 附件只收錄驗證過的 `savehub-android.apk`。
+
+在 GitHub 的 Settings → Environments → `android-release` 限制來源為分支 `master` 和標籤 `v*`。只讓受信任的維護者推送這些 ref，標籤須指向已演練的提交。把下列資料設為該環境的 Secrets，僅供簽署步驟使用。
+
+| 名稱 | 內容 |
+| --- | --- |
+| `ANDROID_KEYSTORE_BASE64` | JKS 金鑰庫的單行 Base64 編碼 |
+| `ANDROID_KEYSTORE_PASSWORD` | 金鑰庫密碼 |
+| `ANDROID_KEY_ALIAS` | 簽章金鑰別名 `savehub-release` |
+| `ANDROID_KEY_PASSWORD` | 私鑰密碼 |
+
+請在倉庫外保管原始金鑰庫，另做離線備份，密碼分開保存。Base64 可直接解碼，禁止寫入 git、日誌或附件。若重建 GitHub 環境，從原始備份還原同一把金鑰和兩組密碼。遺失金鑰會影響既有安裝的更新，切勿為排除指紋錯誤而重建金鑰或改掉驗證值。
+
+下載 APK 後，可用 Android SDK Build Tools 執行 `apksigner verify --print-certs savehub-android.apk`，核對簽章憑證 SHA-256 指紋。
+
+```text
+d70ff983bdd1deb0e1247b5ce2e5a96fdc6d54daac952654131e92e4ae50d807
 ```
 
-預期輸出：`client-android/app/build/outputs/apk/debug/app-debug.apk`。
+### 本機與一般 CI
 
-需要 JDK 17、Gradle Wrapper 8.11.1、Android SDK 35。debug APK 僅供自行側載測試，不是已簽章的正式發行檔。
-
-Forgejo 的 `android.yml` 與 `package.yml` 的 Android job 使用 Node 容器，並明確安裝 JDK 17 與 Android SDK 35，以配合 checkout 與 `jvmToolchain(17)`。有 Forgejo runner 時，debug APK 會上傳成 Forgejo 站內 artifact `savehub-android-debug`，沒有 runner 時不會產生 APK。GitHub 的 `android.yml` 則在 `ubuntu-latest` 以 JDK 17 組裝並測試 debug APK，上傳 GitHub Actions artifact `savehub-android-debug`；兩者都只有 debug 簽章，不是 release 簽章 APK。
-
-之後若要做 release 簽章：
-
-- keystore 與密碼只放在建置機或 Forgejo secrets，不進 git。
-- 先補 `signingConfigs`，再改 `assembleRelease`。
-- 在實際簽出 APK 或 AAB 之前，不要把 release 產物寫進發行說明。
+使用 JDK 17、Gradle Wrapper 8.11.1 和 Android SDK 35，在 `client-android/` 執行 `./gradlew assembleDebug` 可建立 `app/build/outputs/apk/debug/app-debug.apk`。一般 GitHub CI 和 Forgejo 備用工作流程保留 `savehub-android-debug` 供側載測試，無須正式金鑰。專案未設定 Play 上架。
 
 ## Linux CLI
 
@@ -211,7 +215,7 @@ cargo build --release -p savehub-cli --locked
 3. 沒有把 `.env`、私鑰、keystore、token 或真實存檔打進倉庫或產物。
 4. Server 仍以 Compose 部署，並已準備備份。
 5. 若啟用 Windows 簽章更新，已核對 `*-setup.exe`、`*-setup.exe.sig` 與 `latest.json` 的版本號、`https://` 下載連結與簽章內容，並確認未啟用任何 `dangerous*` 選項或 `allowDowngrades`。
-6. Android 若改為 release 簽章，簽章材料未進入倉庫。
+6. 確認 Android APK 的簽章憑證指紋與上方記錄相符，附件不含 debug APK、未簽章 APK 或金鑰。
 7. Linux CLI 產物檔名已由整合員確認。
 8. 發行說明只描述實際產出並核對過的檔案。
 9. 一般 Rust 測試通過，不能代替已設定 `SAVEHUB_TEST_URL` 的 E2E。
