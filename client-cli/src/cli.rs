@@ -253,6 +253,10 @@ pub enum Command {
         output: Option<String>,
         confirm: bool,
     },
+    /// 明確手動檢查或安裝 GitHub 最新穩定版。`--check` 只查詢、不下載。
+    Update {
+        check: bool,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -530,6 +534,7 @@ where
         "daemon" => Command::Daemon(parse_daemon(sub)?),
         "catalog" => Command::Catalog(parse_catalog(sub)?),
         "diagnostics" | "diag" => parse_diagnostics(sub)?,
+        "update" => parse_update(sub)?,
         other => {
             return Err(CliError::usage(format!(
                 "未知的命令「{other}」。請執行 `savehub --help` 查看可用命令。"
@@ -608,6 +613,7 @@ fn help_topic_for(cmd: &str, sub: &[String]) -> String {
         "backups" => "backup",
         "conflicts" => "conflict",
         "diag" => "diagnostics",
+        "update" => "update",
         other => other,
     };
     if matches!(canonical, "device" | "game" | "target" | "backup" | "conflict" | "catalog")
@@ -2288,6 +2294,26 @@ fn parse_diagnostics(args: &[String]) -> Result<Command, CliError> {
     Ok(Command::Diagnostics { output, confirm })
 }
 
+fn parse_update(args: &[String]) -> Result<Command, CliError> {
+    let mut check = false;
+    for arg in args {
+        match arg.as_str() {
+            "--check" => {
+                if check {
+                    return Err(CliError::usage("`savehub update` 只能指定一次 --check"));
+                }
+                check = true;
+            }
+            other => {
+                return Err(CliError::usage(format!(
+                    "`savehub update` 不認識參數「{other}」。請執行 `savehub update --help`。"
+                )));
+            }
+        }
+    }
+    Ok(Command::Update { check })
+}
+
 fn parse_daemon(args: &[String]) -> Result<DaemonCommand, CliError> {
     match args.split_first().map(|(sub, rest)| (sub.as_str(), rest)) {
         None | Some(("status", [])) => Ok(DaemonCommand::Status),
@@ -2404,6 +2430,7 @@ pub fn help_text(topic: Option<&str>) -> &'static str {
         | Some("catalog submission")
         | Some("catalog mine") => HELP_CATALOG,
         Some("diagnostics") | Some("diag") => HELP_DIAGNOSTICS,
+        Some("update") => HELP_UPDATE,
         _ => MAIN_HELP,
     }
 }
@@ -2458,6 +2485,7 @@ SaveHub Linux CLI — 個人自架遊戲存檔同步管理工具
   daemon status|sync|stop
                         查詢或控制常駐同步 savehubd（執行期間其他命令須先停止它）
   diagnostics           預覽並在確認後匯出去識別診斷檔（不含路徑、帳號、網址或金鑰）
+  update [--check]      檢查或安裝 GitHub 最新穩定版的 savehub 與 savehubd
 
 退出碼：
   0 成功 | 1 一般錯誤 | 2 參數錯誤 | 3 需使用者選擇或確認 | 4 離線/網路失敗 | 5 未登入或憑證失效
@@ -2810,6 +2838,23 @@ const HELP_DIAGNOSTICS: &str = "\
   絕不覆寫既有檔案，拒絕路徑上任一層符號連結，也不寫進資料目錄、資料庫或已綁定存檔。
   單檔目標只阻擋同一個檔名。新檔權限為 0600。唯讀預覽不必停止 savehubd。";
 
+const HELP_UPDATE: &str = "\
+用法：
+  savehub update --check
+  savehub update
+
+說明：
+  只在使用者明確執行時檢查或安裝更新，不會在背景自動下載或重啟。
+  向 https://api.github.com/repos/CrystalVibe28/GameSave-SyncTool/releases/latest
+  查詢最新穩定版，只接受 Linux x86_64 資產 savehub-cli-linux-amd64.tar.gz。
+  必須使用 GitHub Release API 提供的 digest（sha256），並以 HTTPS 下載；
+  缺少 digest、版本或平台不符、轉址離開 HTTPS 或校驗失敗時拒絕安裝。
+  --check 只回報目前版本、最新穩定版與 savehubd 是否正在運作，不下載也不替換檔案。
+  savehub update 會下載、校驗並替換目前 savehub 所在目錄的 savehub 與 savehubd。
+  替換在安裝目錄的私有暫存子目錄完成，並拒絕同時進行的另一次更新。
+  savehubd 正在運作時拒絕安裝，請先停止後再更新，完成後再重新啟動。
+  不登入、不讀取憑證。已是最新版或本機版本較新時不會降級。";
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3066,6 +3111,23 @@ mod tests {
         assert!(parse(&["options", "g1"]).is_err());
         assert!(help_text(Some("options")).contains("--background-kib"));
         assert!(help_text(None).contains("options"));
+    }
+
+    #[test]
+    fn update_accepts_only_optional_check_flag() {
+        assert_eq!(
+            parse(&["update"]).unwrap().command,
+            Command::Update { check: false }
+        );
+        assert_eq!(
+            parse(&["update", "--check"]).unwrap().command,
+            Command::Update { check: true }
+        );
+        assert!(parse(&["update", "--check=true"]).is_err());
+        assert!(parse(&["update", "--force"]).is_err());
+        assert!(parse(&["update", "--check", "--check"]).is_err());
+        assert!(help_text(Some("update")).contains("--check"));
+        assert!(help_text(None).contains("update"));
     }
 
     #[test]
