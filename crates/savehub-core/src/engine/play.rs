@@ -283,6 +283,10 @@ impl Engine {
                     "expectedRevision":rev})),
                 );
             }
+            if !release_lease {
+                // 先持久化暫停，再結束本機保護。即使此時當機，救回後仍需使用者選版。
+                self.store.set_setting(&format!("deferred:{id}"), "true")?;
+            }
             self.save_play(id, None)?;
             lock(&self.statuses).remove(id);
         }

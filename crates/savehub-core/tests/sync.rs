@@ -3491,7 +3491,7 @@ fn ordinary_upload_stops_between_chunks_if_generation_changes() {
 
 #[test]
 fn local_play_actions_after_remote_deletion_never_contact_the_server() {
-    let Some((one, two, proxy, _)) = lossy_pair() else { return };
+    let Some((mut one, two, proxy, user)) = lossy_pair() else { return };
     let base = one.latest();
     let preview = one.engine.preview_play(&one.game).unwrap();
     one.engine.start_play(&one.game, &preview.token, false).unwrap();
@@ -3511,6 +3511,13 @@ fn local_play_actions_after_remote_deletion_never_contact_the_server() {
     assert!(one.engine.backup_play_local(&one.game).is_err());
     assert_eq!(proxy.posts(""), posts);
     assert_eq!(proxy.gets.load(Ordering::SeqCst), reads);
+    two.engine.api.restore_game(&two.game).unwrap();
+    one.restart(&user);
+    assert!(one.engine.deferred(&one.game).unwrap());
+    assert_eq!(one.engine.sync_background(&one.game).unwrap(), Status::Held);
+    assert_eq!(one.latest(), two.latest());
+    assert_eq!(one.versions(), 1);
+    assert_eq!(one.read("a"), "last save");
 }
 
 #[test]

@@ -202,7 +202,7 @@ function statusPanel(g: Game, s: Status | null): (Node | string)[] {
       button("備份本機進度", async () => { await api.backupPlayLocal(g.id); detailRevision++; }),
       button("結束遊玩", async () => {
         const answer = await askGame(g, "確定已關閉遊戲？", [
-          h("p", {}, "會先備份本機存檔，再結束保護。這款遊戲會離開清單，不會自動重建或上傳。"),
+          h("p", {}, "會先備份本機存檔，再結束保護。這款遊戲會離開清單，不會自動重建或上傳。救回後仍會暫停同步，請重新比對再選版。"),
         ], [{ value: "end", label: "已關閉遊戲，僅結束本機保護", primary: true }]);
         if (answer === "end") await api.endPlayLocal(g.id);
       }));
