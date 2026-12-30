@@ -385,6 +385,47 @@ browser("側欄切回同款遊戲時，過期的衝突查詢不可觸發同步",
   check(!calls.some(c => c.cmd === "sync"), "已離開的衝突查詢觸發同步");
 });
 
+browser("遊玩中遠端遊戲消失時只允許本機備份、匯出及結束遊玩", async ({
+  games, calls, commands, refresh, next, find, check, filter,
+}) => {
+  const g = games[0];
+  g.status = { state: "playing", localOnly: true };
+  await refresh();
+  find("結束遊玩並同步").click();
+  await next();
+  g.remoteMissing = true;
+  g.backupCount = 1;
+  commands.backups = () => [{ id: "copy", createdAt: "2026-01-01T00:00:00Z", reason: "play" }];
+  calls.length = 0;
+  await refresh();
+  check(!document.querySelector("dialog[open]"), "刪除後仍可透過舊對話框上傳");
+  filter("attention");
+  const main = document.querySelector("main");
+  check(main.textContent.includes("遠端已找不到遊戲"), "遺失遠端的遊戲沒有保護提示");
+  check([...main.querySelectorAll("button")].map(b => b.textContent).sort().join() ===
+    ["備份本機進度", "結束遊玩", "匯出本機備份"].sort().join(), "仍可修改設定或操作遠端版本");
+  check(!calls.some(c => ["history", "targets", "retention", "compare_backups"].includes(c.cmd)), "本機模式仍查詢遠端遊戲");
+  find("備份本機進度").click();
+  await next();
+  find("匯出本機備份").click();
+  await next();
+  find("選擇匯出位置").click();
+  await next();
+  find("結束遊玩").click();
+  await next();
+  find("已關閉遊戲，僅結束本機保護").click();
+  await next();
+  for (const cmd of ["backup_play_local", "export_play_backup", "end_play_local"]) {
+    check(calls.some(c => c.cmd === cmd && c.args.gameId === g.id), "未操作本機進度 " + cmd);
+  }
+  check(!calls.some(c => ["sync", "end_play", "create_game"].includes(c.cmd)), "結束時不應上傳或自動重建");
+  filter("all");
+  g.remoteMissing = false;
+  await refresh();
+  await next();
+  check(find("結束遊玩並同步") && find("儲存設定"), "遊戲恢復後正常介面未重新載入");
+});
+
 browser("切換遊戲後，舊查詢的錯誤不會出現在另一款遊戲", async ({
   games, commands, refresh, find, next, check,
 }) => {

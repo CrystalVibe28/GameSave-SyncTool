@@ -132,6 +132,7 @@ function loginView() {
 // ── 狀態 ──────────────────────────────────────
 
 function statusText(g: Game): string {
+  if (g.remoteMissing) return "遠端已找不到遊戲";
   if (g.status?.state === "recoveryRequired") return "換檔中斷，等待復原";
   if (showsArchived(g)) return "已封存";
   const s = g.status;
@@ -196,6 +197,16 @@ function statusPanel(g: Game, s: Status | null): (Node | string)[] {
     h("div", {}, h("h2", {}, title), h("p", {}, text)),
     h("div", { class: "actions" }, ...actions),
   ];
+  if (g.remoteMissing) {
+    return line(statusText(g), "仍保護這台電腦的存檔。請在結束遊玩前匯出需要的備份，結束後這款遊戲會離開清單。",
+      button("備份本機進度", async () => { await api.backupPlayLocal(g.id); detailRevision++; }),
+      button("結束遊玩", async () => {
+        const answer = await askGame(g, "確定已關閉遊戲？", [
+          h("p", {}, "會先備份本機存檔，再結束保護。這款遊戲會離開清單，不會自動重建或上傳。"),
+        ], [{ value: "end", label: "已關閉遊戲，僅結束本機保護", primary: true }]);
+        if (answer === "end") await api.endPlayLocal(g.id);
+      }));
+  }
   const syncNow = button("立即同步", () => api.sync(g.id));
   const reconnect = g.autoSync
     ? "恢復連線後會自動重新比對，套用前仍需確認。"
@@ -1087,7 +1098,7 @@ function renderBackups(g: Game, backups: Backup[]) {
   backupBox.replaceChildren(
     h("h2", {}, "這台電腦的備份"),
     h("p", { class: "hint" }, `保留最近 ${g.backupKeep} 份，以及已釘選、復原中或無法驗證另有副本的備份。`),
-    ...(backups.length && g.status?.state !== "playing"
+    ...(backups.length && !g.remoteMissing && g.status?.state !== "playing"
       ? [compare, h("p", { class: "hint" }, "只核對當下的最新版清單。相符不代表伺服器檔案可還原，核對結果不會用來清理備份。")]
       : []),
     backups.length
@@ -1106,11 +1117,18 @@ function renderBackups(g: Game, backups: Backup[]) {
               h(
                 "span",
                 { class: "actions" },
-                button(b.pinned ? "取消釘選" : "釘選", async () => {
+                g.remoteMissing ? button("匯出本機備份", async () => {
+                  const answer = await askGame(g, "匯出這份本機備份？", [
+                    h("p", {}, `將 ${time(b.createdAt)} 的備份複製到所選位置的新資料夾。內容未加密，可能含有私人資料。`),
+                  ], [{ value: "export", label: "選擇匯出位置", primary: true }]);
+                  if (answer === "export" && await api.exportPlayBackup(g.id, b.id)) {
+                    labels.get(b.id)!.textContent = "已匯出並驗證";
+                  }
+                }) : button(b.pinned ? "取消釘選" : "釘選", async () => {
                   await api.pin(source, !b.pinned);
                   detailRevision++;
                 }),
-                canRestore(g) && button("還原", () => restore(g, source, time(b.createdAt)), { "aria-label": `還原 ${time(b.createdAt)} 的備份` }),
+                !g.remoteMissing && canRestore(g) && button("還原", () => restore(g, source, time(b.createdAt)), { "aria-label": `還原 ${time(b.createdAt)} 的備份` }),
               ),
             );
           }),
@@ -1500,10 +1518,10 @@ async function renderDetails(g: Game, first: boolean) {
     }
   };
   await Promise.all([
-    load(targetBox, () => api.targets(g.id), (targets) => renderTargets(g, targets)),
-    load(historyBox, () => renderHistory(g), (nodes) => historyBox.replaceChildren(...nodes)),
+    !g.remoteMissing && load(targetBox, () => api.targets(g.id), (targets) => renderTargets(g, targets)),
+    !g.remoteMissing && load(historyBox, () => renderHistory(g), (nodes) => historyBox.replaceChildren(...nodes)),
     load(backupBox, () => api.backups(g.id), (backups) => renderBackups(g, backups)),
-    options && load(optionBox, () => renderOptions(g), (nodes) => optionBox.replaceChildren(...nodes)),
+    !g.remoteMissing && options && load(optionBox, () => renderOptions(g), (nodes) => optionBox.replaceChildren(...nodes)),
   ]);
 }
 
@@ -1514,10 +1532,12 @@ function render() {
   const view = JSON.stringify([state, selected, settings, libraryFilter, detailRevision]);
   if (view === shown) return;
   const visible = state.loggedIn && !settings && !catalogOpen ? game() : undefined;
-  if (activeGame !== (visible?.id ?? null)) {
+  const active = visible ? JSON.stringify([visible.id, !!visible.remoteMissing]) : null;
+  if (activeGame !== active) {
     gameView.abort();
     gameView = new AbortController();
-    activeGame = visible?.id ?? null;
+    activeGame = active;
+    detailShown = "";
   }
   // 側欄切換時 state 可能沿用同一個物件。每次繪製都保留自己的畫面信號，
   // 以免切回同款遊戲後，先前的預覽或衝突查詢重新取得操作權。
@@ -1565,20 +1585,20 @@ function render() {
   if (g.progressBackupFailed) {
     statusBox.append(h("p", { class: "error" }, "本機備份未完成。請確認存檔與備份位置可讀寫，並檢查剩餘空間。"));
   }
-  if (g.lastCompared || g.latest) {
+  if (!g.remoteMissing && (g.lastCompared || g.latest)) {
     const source = g.latest ? ` · 最新存檔 ${time(g.latest.latestFileModifiedAt)}（${g.latest.deviceName}）` : "";
     const base = !g.baseId ? "尚未建立同步基準" : g.baseId === g.latest?.id ? "基準為伺服器最新版" : "基準與伺服器最新版不同";
     statusBox.append(h("p", { class: "hint" }, `${base} · 上次成功比對 ${time(g.lastCompared)}${source}`));
   }
-  if (!isArchived(g) && !["playing", "syncing", "recoveryRequired", "interrupted", "conflict", "awaitingStart", "noTargets"].includes(g.status?.state ?? "")) {
+  if (!g.remoteMissing && !isArchived(g) && !["playing", "syncing", "recoveryRequired", "interrupted", "conflict", "awaitingStart", "noTargets"].includes(g.status?.state ?? "")) {
     statusBox.append(button("開始遊玩", () => startPlay(g)));
     if (!g.fixed) statusBox.append(button("固定本機版本", () => api.setFixed(g.id, true)));
   }
-  if (state.watcherError) {
+  if (!g.remoteMissing && state.watcherError) {
     statusBox.append(h("p", { class: "hint" }, `檔案即時監看提示：${state.watcherError}（自動同步與定期掃描仍會運作）`));
   }
   if (
-    !isArchived(g) &&
+    !g.remoteMissing && !isArchived(g) &&
     g.openConflictCount > 0 && canUseVersions(g) &&
     g.status?.state !== "conflict" &&
     g.status?.state !== "confirmEmpty" &&

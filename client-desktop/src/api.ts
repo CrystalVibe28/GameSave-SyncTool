@@ -47,6 +47,8 @@ export interface Game {
   openConflictCount: number;
   hasMissingBlobs?: boolean;
   status: Status | null;
+  /** 遠端清單已沒有這款遊戲，保留本機遊玩入口直到手動結束。 */
+  remoteMissing?: boolean;
   autoSync: boolean;
   backupKeep: number;
   /** 封存時間；未封存或伺服器較舊時為 null。 */
@@ -80,7 +82,7 @@ export function filterGames(games: Game[], filter: LibraryFilter, now = Date.now
     .sort((a, b) => Date.parse(b.lastPlayed!) - Date.parse(a.lastPlayed!));
   if (filter === "attention") return games.filter(g => {
     const status = g.status?.state;
-    if (g.progressBackupFailed || status === "recoveryRequired" || status === "interrupted") return true;
+    if (g.remoteMissing || g.progressBackupFailed || status === "recoveryRequired" || status === "interrupted") return true;
     return !archived(g) && (g.deferred || g.boundTargets === 0 || g.openConflictCount > 0 ||
       g.hasMissingBlobs || overdue(g, now) || (g.status?.state === "offline" && g.status.pending) ||
       ["historyChanged", "conflict", "choose", "staged", "confirmEmpty", "missingBlobs", "error", "awaitingStart"].includes(status ?? ""));
@@ -296,6 +298,9 @@ export const api = {
   startPlay: (gameId: string, token: string, takeOver: boolean) =>
     invoke<void>("start_play", { gameId, token, takeOver }),
   endPlay: (gameId: string) => invoke<Status>("end_play", { gameId }),
+  backupPlayLocal: (gameId: string) => invoke<void>("backup_play_local", { gameId }),
+  endPlayLocal: (gameId: string) => invoke<void>("end_play_local", { gameId }),
+  exportPlayBackup: (gameId: string, backupId: string) => invoke<boolean>("export_play_backup", { gameId, backupId }),
   firstSync: (gameId: string) => invoke<FirstSync>("first_sync", { gameId }),
   startFirstSync: (gameId: string, token: string) => invoke<Status>("start_first_sync", { gameId, token }),
   choose: (gameId: string, keys: string[], useRemote: boolean, snapshotId: string, token: string) =>
