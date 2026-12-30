@@ -385,6 +385,36 @@ browser("側欄切回同款遊戲時，過期的衝突查詢不可觸發同步",
   check(!calls.some(c => c.cmd === "sync"), "已離開的衝突查詢觸發同步");
 });
 
+browser("切換遊戲後，舊查詢的錯誤不會出現在另一款遊戲", async ({
+  games, commands, refresh, find, next, check,
+}) => {
+  games[0].status = { state: "conflict", conflictId: "c1" };
+  let fail;
+  commands.conflicts = () => new Promise((_, reject) => { fail = reject; });
+  await refresh();
+  find("比較並選擇").click();
+  document.querySelectorAll("nav li button")[1].click();
+  fail("遊戲甲查詢失敗");
+  await next();
+  check(!document.querySelector("main [role=alert]").textContent, "遊戲乙顯示了遊戲甲的錯誤");
+});
+
+browser("切回同款遊戲時，離開前的保留設定不得覆蓋新輸入", async ({
+  commands, next, check,
+}) => {
+  let finish;
+  commands.retention = ({ gameId }) => gameId === "a1" && !finish
+    ? new Promise(resolve => { finish = resolve; })
+    : { maxSnapshots: 20, keepDailyDays: 5 };
+  for (const index of [1, 0, 1, 0]) document.querySelectorAll("nav li button")[index].click();
+  await next();
+  const input = () => document.querySelector("input[name=max]");
+  input().value = "30";
+  finish({ maxSnapshots: 2, keepDailyDays: 1 });
+  await next();
+  check(input().value === "30", "較早讀取的保留設定覆蓋了新輸入");
+});
+
 browser("釘選與解除後即時更新標記，下一次點擊送出相反操作", async ({
   games, commands, calls, refresh, find, next, check,
 }) => {

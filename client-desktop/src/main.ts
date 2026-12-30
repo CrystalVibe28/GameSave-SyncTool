@@ -75,13 +75,16 @@ const canUseVersions = (g: Game) => canRestore(g) && g.status?.state !== "interr
 function button(label: string, action: () => Promise<unknown>, props: { class?: string; "aria-label"?: string } = {}) {
   const el = h("button", { type: "button", ...props }, label);
   el.addEventListener("click", async () => {
+    const { signal } = gameView;
     el.disabled = true;
     alertBox.textContent = "";
     try {
       await action();
     } catch (e) {
-      alertBox.textContent = String(e);
-      alertBox.scrollIntoView({ block: "nearest" });
+      if (!signal.aborted) {
+        alertBox.textContent = String(e);
+        alertBox.scrollIntoView({ block: "nearest" });
+      }
     } finally {
       el.disabled = false;
       await refresh();
@@ -1155,7 +1158,7 @@ async function renderOptions(g: Game) {
       nameInput.value = updated.name;
       nameDone.textContent = "已更新名稱";
     } catch (e) {
-      alertBox.textContent = String(e);
+      if (!gameViews.get(g)?.aborted) alertBox.textContent = String(e);
     }
     await refresh();
   });
@@ -1187,7 +1190,7 @@ async function renderOptions(g: Game) {
       }
       done.textContent = "已儲存";
     } catch (e) {
-      alertBox.textContent = String(e);
+      if (!gameViews.get(g)?.aborted) alertBox.textContent = String(e);
     }
     await refresh();
   });
@@ -1336,7 +1339,7 @@ function renderApp(autostart: boolean) {
       await api.setAutostart(start.checked);
     } catch (e) {
       start.checked = !start.checked;
-      alertBox.textContent = String(e);
+      if (start.isConnected) alertBox.textContent = String(e);
     } finally {
       start.disabled = false;
     }
@@ -1363,6 +1366,7 @@ function renderApp(autostart: boolean) {
 }
 
 async function renderSettings() {
+  const { signal } = gameView;
   // 各區塊分開載入，離線時仍可使用這台電腦的設定
   const load = async <T>(box: HTMLElement, title: string, work: () => Promise<T>, show: (value: T) => void) => {
     try {
@@ -1375,7 +1379,7 @@ async function renderSettings() {
     load(appBox, "這台電腦與帳號", api.autostart, renderApp),
     renderBackupLocation(backupLocationBox, button),
     renderUpdater(updaterBox, (message) => {
-      alertBox.textContent = message;
+      if (!signal.aborted) alertBox.textContent = message;
     }),
     load(deviceBox, "裝置", api.devices, ({ devices }) => renderDevices(devices)),
     load(storageBox, "伺服器空間", api.storage, renderStorage),
@@ -1477,15 +1481,17 @@ function renderSidebar(games: Game[]) {
 }
 
 let detailTurn = 0;
+let optionsTurn = 0;
 let detailRevision = 0;
 
 async function renderDetails(g: Game, first: boolean) {
   const turn = ++detailTurn;
   const options = first || optionsArchived !== isArchived(g);
+  if (options) optionsTurn = turn;
   optionsArchived = isArchived(g);
   const load = async <T>(box: HTMLElement, work: () => Promise<T>, show: (value: T) => void) => {
     // 較早開始的載入可能較晚完成，不可蓋掉新的；設定只在切換遊戲、封存或解封時載入一次
-    const current = () => (box === optionBox ? selected === g.id : turn === detailTurn);
+    const current = () => !gameViews.get(g)?.aborted && turn === (box === optionBox ? optionsTurn : detailTurn);
     try {
       const value = await work();
       if (current()) show(value);
