@@ -110,6 +110,7 @@ savehub watch ["Hollow Knight"...] [--interval 5] [--debounce 10] [--poll 60] [-
   - 離線、伺服器不支援或回應遺失時，`localOnly` 為 `true`，表示伺服器尚未確認占用。
   - `play status` 列出本機遊玩中的遊戲與完整 ID。JSON 的 `remoteMissing` 在離線時為 `null`。遠端已找不到的遊戲只能用 `play end <完整 ID> --game-closed` 在本機結束。會先備份，救回後仍維持「稍後決定」。
   - 救回後執行 `savehub sync <遊戲>` 先看差異。以 `savehub sync <遊戲> --resume-token <確認碼>` 恢復同步（JSON 取 `results[0].preview.token`）。確認碼限單一遊戲，兩端內容、最新版或綁定改變時須重新比對。`--yes` 不會解除暫停。恢復後沿用原同步基準判斷分岔，套用下載仍須確認已關閉遊戲。
+  - 「稍後決定」期間手動比對會先在本機保存新進度，離線也能備份。解除封存、處理換檔中斷或選擇保留中斷後的寫入，都不會自動恢復同步。若偵測到 NAS 回退，需重新比對選版，原本的恢復確認碼會失效。
   - `play end` 須確認遊戲已關閉（`--game-closed`）。會先備份本機，再依開始遊玩時的基準比對並同步。JSON 的 `ended: true` 表示遊玩已結束；若同時有 `error`，代表後續同步離線或需要處理。
 - **固定本機版本**：`game fix` 後不上傳也不下載，`sync`、`watch` 與 `savehubd` 只備份本機進度。`game unfix` 解除固定並列出與伺服器最新版的差異，之後以 `upload --from-held` 或 `pull --use-remote` 選擇；選擇前若又有新的存檔寫入，會照一般同步依原基準比對。
 - **NAS 版本歷史改變（`HistoryChanged`）**：NAS 還原過備份、換發世代、最新版消失，或伺服器太舊而沒有版號時，停止自動寫入並保留本機。`sync <遊戲>` 會列出兩個方向的變動與 token，比對後以 `--choose local|remote --history-token <TOKEN>` 選版；沒有 token 的 `--choose` 不會執行，內容再變動時 token 失效。
@@ -157,7 +158,7 @@ SQLite 的 WAL 模式會記在資料庫檔頭。正常關閉後 `-wal`／`-shm` 
 - `sync`、`upload`、`pull` 的 `results` 逐款列出狀態；頂層的 `error` 與 `exitCode` 是其中最嚴重的一項，全部成功時為 `null` 與 `0`。
 - `sync`、`upload`、`pull` 未指定遊戲時，封存的遊戲以 `archived: true` 與 `exitCode: 0` 列出；明確指定時為錯誤與退出碼 `3`。
 - `game archive`／`game unarchive` 輸出遊戲欄位，另有 `status`：接著同步的結果，沒有同步時為 `null`。解封已生效但後續同步需要處理時，同時有 `error` 與 `exitCode`，並以 `archivedAt: null` 表示已解封。
-- `status` 的每款遊戲另有 `fixed` 與 `playing`（沒有遊玩時為 `null`）。`play start` 輸出 `playing`、`localOnly` 與比對結果 `preview`；`game unfix` 的 `preview` 是改用伺服器版本時的變動，無法比較時為 `null` 並附上 `previewError`。
+- `status` 的每款遊戲另有 `deferred`（稍後決定）、`fixed` 與 `playing`（沒有遊玩時為 `null`）。`play start` 輸出 `playing`、`localOnly` 與比對結果 `preview`；`game unfix` 的 `preview` 是改用伺服器版本時的變動，無法比較時為 `null` 並附上 `previewError`。
 - `options` 輸出 `backgroundKib`，`0` 為不限。
 - `restore` 的 `restored: true` 表示本機已換掉。若同時有 `error`，代表還原後的同步離線、失敗或需要處理。沒有執行還原時只有 `error` 與 `exitCode`。整版還原的 JSON 另有 `uncoveredTargetKeys`；預覽沒有可套用目標時以錯誤結束，不會回報 `restored: true`。
 - `publish`、`conflict resolve` 與 `restore --publish` 的 `published`／`resolved`：`true` 表示伺服器上的操作已生效，後續同步的問題另見 `status`、`error` 與 `exitCode`；`null` 表示結果不明，例如送出後斷線，或先前一次發布結果不明、封存期間再次發布被拒；`false` 表示確定沒有執行（取消、或伺服器明確拒絕）。`publish` 會先確認 snapshot 屬於指定遊戲。本機已還原但發布結果不明時，會是 `restored: true`、`published: null`。
