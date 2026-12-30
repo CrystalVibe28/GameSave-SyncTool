@@ -594,3 +594,48 @@ browser("取消只針對當次傳輸，進入換檔後只顯示等待提示", as
   const panel = document.querySelector("main .status");
   check(!panel.textContent.includes("取消傳輸") && panel.textContent.includes("正在換檔，請稍候"), "換檔時仍可取消");
 });
+
+browser("恢復同步前比對兩端，離線、取消及舊預覽都保留暫停", async ({
+  games, commands, calls, next, refresh, find, check,
+}) => {
+  games[0].deferred = true;
+  const preview = {
+    token: "before", latestId: "remote1",
+    targets: { save: { added: [], removed: [{ path: "local.sav" }], changed: [] } },
+  };
+  let offline = true;
+  let changed = true;
+  commands.review_resume = ({ token }) => {
+    if (offline) throw Error("連線中斷");
+    if (token === null) return preview;
+    check(token === "before", "確認碼未沿用畫面預覽");
+    return changed ? { ...preview, token: "after" } : null;
+  };
+  const writes = () => calls.filter(c => ["set_deferred", "sync"].includes(c.cmd));
+  const start = async () => {
+    find("恢復同步").click();
+    await next();
+  };
+  const respond = async label => {
+    const dialog = document.querySelector("dialog[open]");
+    check(dialog?.textContent.includes("save/local.sav") && dialog.textContent.includes("remote1"), "未顯示兩端差異");
+    const closed = new Promise(resolve => dialog.addEventListener("close", resolve, { once: true }));
+    find(label, dialog).click();
+    await closed;
+    await next();
+  };
+  await refresh();
+  await start();
+  check(!writes().length, "離線時仍解除暫停或啟動同步");
+  offline = false;
+  await start();
+  await respond("取消");
+  check(!calls.some(c => c.cmd === "review_resume" && c.args.token) && !writes().length, "取消誤觸恢復");
+  await start();
+  await respond("確認恢復同步");
+  check(!writes().length, "兩端已有變動，仍啟動同步");
+  changed = false;
+  await start();
+  await respond("確認恢復同步");
+  check(writes().length === 1 && writes()[0].cmd === "sync", "未在核對通過後同步一次");
+});

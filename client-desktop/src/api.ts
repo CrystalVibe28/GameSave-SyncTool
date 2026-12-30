@@ -292,7 +292,9 @@ export const api = {
     invoke<Preview & { latestId: string | null }>("preview_history", { gameId }),
   chooseHistory: (gameId: string, token: string, useRemote: boolean) =>
     invoke<Status>("choose_history", { gameId, token, useRemote }),
-  setDeferred: (gameId: string, deferred: boolean) => invoke<void>("set_deferred", { gameId, deferred }),
+  setDeferred: (gameId: string, deferred: true) => invoke<void>("set_deferred", { gameId, deferred }),
+  reviewResume: (gameId: string, token: string | null) =>
+    invoke<(Preview & { latestId: string | null }) | null>("review_resume", { gameId, token }),
   setFixed: (gameId: string, fixed: boolean) => invoke<void>("set_fixed", { gameId, fixed }),
   previewPlay: (gameId: string) => invoke<{
     token: string; offline: boolean; differs: boolean; revision: number | null;

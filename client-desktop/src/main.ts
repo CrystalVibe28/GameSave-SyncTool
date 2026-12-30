@@ -245,9 +245,9 @@ function statusPanel(g: Game, s: Status | null): (Node | string)[] {
     const compare = s?.state === "historyChanged" ? () => compareHistory(g)
       : g.openConflictCount || s?.state === "conflict" ? () => showConflicts(g)
       : g.latest ? () => chooseSide(g) : null;
-    return line("已保留兩邊，等待選版", "這款遊戲已暫停同步。恢復後會依原基準重新比對，套用前仍須確認關閉遊戲。",
+    return line("已保留兩邊，等待選版", "這款遊戲已暫停同步。恢復前會先比對兩端，套用前仍須確認關閉遊戲。",
       ...(compare ? [button("重新比對並選版", compare, { class: "primary" })] : []),
-      button("恢復同步", async () => { await api.setDeferred(g.id, false); await api.sync(g.id); }));
+      ...(s?.state === "historyChanged" ? [] : [button("恢復同步", () => resumeSync(g))]));
   }
   if (s?.state === "historyChanged") {
     return line("無法確認 NAS 版本歷史", "伺服器可能已還原備份或尚未支援版號。已停止自動寫入並保留原請求。",
@@ -504,6 +504,22 @@ async function exportVersion(g: Game, snapshot: Summary) {
   } finally {
     exportBox.textContent = result;
   }
+}
+
+async function resumeSync(g: Game) {
+  const plan = await api.reviewResume(g.id, null);
+  if (!plan?.token) throw new Error("無法確認比對結果，請重新整理。");
+  const answer = await askGame(g, "確認恢復同步？", [
+    h("p", {}, `伺服器最新版為 ${plan.latestId ?? "尚未建立"}。恢復後會依原基準同步，本機的新進度可能上傳到其他裝置。`),
+    h("p", {}, "兩邊都有改動時會保留兩份。套用伺服器版前仍會請你確認已關閉遊戲。"),
+    h("h3", {}, "伺服器版相對於本機的差異"),
+    diffView(plan.targets, "下列檔案只在本機，恢復同步時不會自動移除。"),
+  ], [{ value: "resume", label: "確認恢復同步", primary: true }]);
+  if (answer !== "resume") return;
+  if (await api.reviewResume(g.id, plan.token) !== null) {
+    throw new Error("比對結果已變更，仍暫停同步。請重新比對。");
+  }
+  await api.sync(g.id);
 }
 
 async function uploadHeld(g: Game) {

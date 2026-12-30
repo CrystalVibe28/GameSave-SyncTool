@@ -422,7 +422,19 @@ async fn choose_history(app: State<'_, App>, game_id: String, token: String, use
 
 #[tauri::command]
 async fn set_deferred(app: State<'_, App>, game_id: String, deferred: bool) -> Reply<()> {
-    blocking(&app, move |e| e.set_deferred(&game_id, deferred)).await
+    if !deferred {
+        return Err("請先重新比對兩端，再確認恢復同步".into());
+    }
+    blocking(&app, move |e| e.set_deferred(&game_id, true)).await
+}
+
+#[tauri::command]
+async fn review_resume(
+    app: State<'_, App>,
+    game_id: String,
+    token: Option<String>,
+) -> Reply<Option<savehub_core::engine::HistoryPreview>> {
+    blocking(&app, move |e| e.review_resume(&game_id, token.as_deref())).await
 }
 
 #[tauri::command]
@@ -971,6 +983,7 @@ fn main() {
             choose_history,
             set_fixed,
             set_deferred,
+            review_resume,
             preview_play,
             start_play,
             end_play,
