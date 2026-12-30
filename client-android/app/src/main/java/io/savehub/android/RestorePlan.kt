@@ -49,7 +49,8 @@ data class RestorePlan(
   val changes: List<Change>,
   val advanceBase: Boolean,
   val filePick: FilePick? = null,
-  val historyWarning: String? = null
+  val historyWarning: String? = null,
+  val rescueId: String? = null
 )
 
 internal fun remoteFiles(target: Target, items: List<JSONObject>) =

@@ -699,6 +699,93 @@ class RestoreFlowTest {
   }
 
   @Test
+  fun rescuedGameRejectsStaleUploadReviewAndRetriesUntilRefreshed() = background {
+    val upload = fastUpload()
+    val stale = upload.review(upload.scan(game()))
+    rescueId = "88888888-8888-4888-8888-888888888888"
+    repeat(2) {
+      assertThrows(IllegalStateException::class.java) { upload.submit(stale) }
+    }
+    assertEquals(0, puts)
+    // 建立版本後、首段送出前被救回。
+    val beforeFirstChunk = upload.review(upload.scan(game()))
+    onOffset = { rescueId = "99999999-9999-4999-8999-999999999999" }
+    assertThrows(IllegalStateException::class.java) { upload.submit(beforeFirstChunk) }
+    assertEquals(0, puts)
+    // 分段之間被救回。
+    onOffset = {}
+    val betweenChunks = upload.review(upload.scan(game()))
+    onPut = { rescueId = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa" }
+    assertThrows(IllegalStateException::class.java) { upload.submit(betweenChunks) }
+    assertEquals(1, puts)
+    // 重新預覽後允許上傳。
+    onPut = {}
+    allowComplete = true
+    upload.submit(upload.review(upload.scan(game())))
+    assertEquals("pending", library.dao.upload("g")?.base)
+  }
+
+  @Test
+  fun rescuedGameRejectsStaleRestorePlansAndRetriesUntilRefreshed() = background {
+    downloaded("2222")
+    tree.write(SAVE, "0000".toByteArray())
+    Backups(library, documents, "g").saveProgress(fastUpload().scan(game())) {}
+    val backupId = library.dao.backups("g").single().id
+    tree.write(SAVE, "1111".toByteArray())
+    val staleReview = fastUpload().review(fastUpload().scan(game()))
+    val staleLatest = restore.preview(game(), Source.LATEST)
+    val staleHistory = restore.preview(game(), Source.HISTORY, "v2")
+    val staleFile = restore.previewFile(game(), FilePick("v2", "saves", "slot1.sav"))
+    val backupPlan = restore.preview(game(), Source.BACKUP, backupId)
+
+    rescueId = "88888888-8888-4888-8888-888888888888"
+    repeat(2) {
+      assertThrows(IllegalStateException::class.java) {
+        restore.preview(game(), Source.LATEST, review = staleReview)
+      }
+      assertThrows(IllegalStateException::class.java) { restore.apply(staleLatest) }
+      assertThrows(IllegalStateException::class.java) { restore.apply(staleHistory) }
+      assertThrows(IllegalStateException::class.java) { restore.apply(staleFile) }
+    }
+    assertEquals("1111", save())
+    assertEquals("v1", library.dao.upload("g")?.base)
+
+    // 本機備份排除救回識別碼檢查，救回後仍可套用先前的備份預覽。
+    restore.apply(backupPlan)
+    assertEquals("0000", save())
+    // 重新預覽單檔、歷史與最新版皆允許。
+    downloaded("2222")
+    restore.apply(restore.previewFile(game(), FilePick("v2", "saves", "slot1.sav")))
+    assertEquals("2222", save())
+    tree.write(SAVE, "1111".toByteArray())
+    downloaded("2222")
+    restore.apply(restore.preview(game(), Source.HISTORY, "v2"))
+    assertEquals("2222", save())
+    tree.write(SAVE, "1111".toByteArray())
+    downloaded("2222")
+    val freshReview = fastUpload().review(fastUpload().scan(game()))
+    restore.apply(restore.preview(game(), Source.LATEST, review = freshReview))
+    assertEquals("2222", save())
+    assertEquals("v2", library.dao.upload("g")?.base)
+  }
+
+  @Test
+  fun checkRescueRejectsMismatchedGameIdWithoutClearingPendingCheck() = background {
+    val game = game()
+    offline = true
+    val play = PlayProtection(library, api, documents)
+    play.start(play.preview(game), takeOver = false)
+    play.end(game)
+    offline = false
+    assertThrows(IllegalStateException::class.java) {
+      library.checkRescue("g", JSONObject().put("id", "other").put("rescueId", rescueId))
+    }
+    rescueId = "88888888-8888-4888-8888-888888888888"
+    assertThrows(IllegalStateException::class.java) { library.refreshGame("g") }
+    assertPausedUntilResumed()
+  }
+
+  @Test
   fun regularUploadRechecksGenerationAfterOffsetAndBeforeFirstChunk() = background {
     onOffset = { generation = "33333333-3333-4333-8333-333333333333" }
     assertThrows(IllegalStateException::class.java) { submitLocal() }

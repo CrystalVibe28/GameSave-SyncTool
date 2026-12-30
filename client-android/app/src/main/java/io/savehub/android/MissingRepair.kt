@@ -52,13 +52,15 @@ class MissingRepair(private val library: Library, private val api: Api, private 
 
     // 按 hash 上傳時伺服器看不到遊戲 ID。每段送出前和回報結果前都必須重查。
     val expected = library.settings.getString("history:${game.id}", null)
+    val expectedRescue = library.knownRescue(game.id)
     fun recheck(): Game {
       val data = api.json("GET", "/games/${game.id}")
       library.requireNotRescued(game.id, data)
       val trusted = library.checkHistory(game.id, data, api)
       val current = parseGame(data)
       current.requireActive()
-      check(trusted && library.settings.getString("history:${game.id}", null) == expected &&
+      check(trusted && library.knownRescue(game.id) == expectedRescue &&
+        library.settings.getString("history:${game.id}", null) == expected &&
         current.latestId == freshGame.latestId && current.configVersion == freshGame.configVersion) {
         "NAS 或版本設定已變更，請重新比對"
       }

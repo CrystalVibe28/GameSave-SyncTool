@@ -25,7 +25,8 @@ data class Review(
   val remoteNames: Map<String, Map<String, String>> = emptyMap(),
   val historyWarning: String? = null,
   val held: Boolean = false,
-  val mixed: Boolean = false
+  val mixed: Boolean = false,
+  val rescueId: String = ""
 ) {
   val willConflict get() = remoteChanges.isNotEmpty() && !downloadOnly && historyWarning == null
 
@@ -71,6 +72,7 @@ open class Upload(private val library: Library, private val api: Api, private va
   fun review(scan: Scan, settleConfig: Boolean = true): Review {
     library.reconcilePendingUpload(scan.game.id)
     val (game, unlinked) = verify(scan)
+    val rescueId = library.knownRescue(game.id)
     val upload = dao.upload(game.id)
     val base = upload?.base
     val linking = upload?.linkingIds?.split(',').orEmpty().toSet()
@@ -147,7 +149,7 @@ open class Upload(private val library: Library, private val api: Api, private va
       (first.isEmpty() && remoteChanges.isNotEmpty() && !localChanges && !configChanged)
     val result = Review(scan.copy(game = game), removed.sorted(), changed, emptied, latest?.let(::versionOf),
       base, unlinked, first, remoteChanges, downloadOnly, remoteRemoved, excluded, changedPaths.sorted(),
-      configChanged, remoteNames, history, held, library.needsRecoveryChoice(game.id))
+      configChanged, remoteNames, history, held, library.needsRecoveryChoice(game.id), rescueId)
     library.settings.edit().putLong("last-compared:${game.id}", System.currentTimeMillis()).apply()
     return result
   }
@@ -158,6 +160,7 @@ open class Upload(private val library: Library, private val api: Api, private va
     val expected = review.scan
     library.requireWritable(expected.game.id, choosing = settleConfig)
     val (game, unlinked) = verify(expected)
+    check(library.knownRescue(game.id) == review.rescueId) { "遠端遊戲已變更或曾被救回，請重新比對" }
     check(game.latestId == expected.game.latestId && unlinked == review.unlinked) {
       "遠端版本或連結狀態已變更，請重新比對"
     }
@@ -170,6 +173,7 @@ open class Upload(private val library: Library, private val api: Api, private va
 
     val currentGame = api.json("GET", "/games/${game.id}")
     library.requireNotRescued(game.id, currentGame)
+    check(library.knownRescue(game.id) == review.rescueId) { "遠端遊戲已變更或曾被救回，請重新比對" }
     val verified = library.checkHistory(game.id, currentGame, api)
     check(parseGame(currentGame).let { it.latestId == game.latestId && it.configVersion == game.configVersion && !it.isArchived }) {
       "伺服器版本或設定已變更，請重新比對"
@@ -272,7 +276,8 @@ open class Upload(private val library: Library, private val api: Api, private va
       library.checkHistory(game.id, data, api)
       val fresh = parseGame(data)
       fresh.requireActive()
-      check(library.historyWarning(game.id) == review.historyWarning && fresh.configVersion == game.configVersion) {
+      check(library.knownRescue(game.id) == review.rescueId &&
+        library.historyWarning(game.id) == review.historyWarning && fresh.configVersion == game.configVersion) {
         "NAS 或同步設定已變更，已停止上傳"
       }
     }

@@ -51,13 +51,17 @@ class Restore(
     }
     if (review != null) {
       check(source == Source.LATEST && current.latestId == review.latest?.id &&
-        current.configVersion == review.scan.game.configVersion && local.targets == review.scan.targets) {
+        current.configVersion == review.scan.game.configVersion && local.targets == review.scan.targets &&
+        library.knownRescue(game.id) == review.rescueId) {
         "本機存檔、目標或遠端版本已變更，請重新比對"
       }
     }
     val warning = library.historyWarning(game.id)
     if (review != null) check(review.historyWarning == warning) { "NAS 版本歷史已變更，請重新比對" }
-    val plan = planRestore(local, source, data, review).copy(historyWarning = warning)
+    val plan = planRestore(local, source, data, review).copy(
+      historyWarning = warning,
+      rescueId = if (source == Source.BACKUP) null else library.knownRescue(game.id)
+    )
     if (source == Source.LATEST && warning != null) {
       check(!stageOnly && plan.advanceBase && plan.selected.size == local.targets.size) {
         "無法確認所有目標的版本，請保留兩邊並重新比對"
@@ -92,6 +96,7 @@ class Restore(
     val (version, files) = parseSnapshotFiles(data, current.id)
     check(version.id == pick.snapshotId) { "版本已變更，請重新比對" }
     val plan = planSingleFileRestore(local, version, data.getString("gameId"), pick, files)
+      .copy(rescueId = library.knownRescue(game.id))
     if (plan.changes.isNotEmpty()) {
       try {
         documents.verifyWrite()
@@ -114,6 +119,9 @@ class Restore(
     if (plan.source != Source.BACKUP) {
       val current = library.refreshGame(game.id)
       check(current.configVersion == game.configVersion) { "同步設定已變更，請重新比對" }
+      check(plan.rescueId == null || library.knownRescue(game.id) == plan.rescueId) {
+        "遠端遊戲已變更或曾被救回，請重新比對"
+      }
       if (plan.source == Source.LATEST) {
         check(plan.historyWarning == library.historyWarning(game.id)) { "NAS 版本歷史已變更，請重新比對" }
         check(current.latestId == plan.version.id) { "已有新的遠端版本，請重新比對" }

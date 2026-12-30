@@ -38,6 +38,7 @@ internal fun Library.knownRescue(id: String) =
 // 清單輪詢（fromList = true）可提早發現救回，但不可用遲到的清單解除待核對紀錄。
 // 只在發現的當下回傳 false，之後由持久的暫停狀態接手，直到使用者比對選版或恢復同步。
 internal fun Library.checkRescue(id: String, data: JSONObject, fromList: Boolean = false): Boolean {
+  check(data.getString("id") == id)
   val current = data.rescueUuid()
   val expected = settings.getString(rescueCheckKey(id), null)
   val active = playing(id) != null
