@@ -337,6 +337,11 @@ impl Engine {
             }
             let marker = view.marker();
             let expected = Expected { marker: view.marker(), config: view.game.config_version, reviewed: true };
+            // 此處不經過 run。傳輸失敗或取消後，不可讓進度遮住選版或復原入口。
+            let reset_progress = |_: &Error| {
+                lock(&self.statuses).remove(id);
+                (self.changed)();
+            };
             if use_remote {
                 let latest = marker
                     .latest
@@ -350,7 +355,8 @@ impl Engine {
                 if keys.len() != bound.len() {
                     return Err(Error::Invalid("遠端缺少部分目標，已保留兩邊存檔".into()));
                 }
-                self.take(id, &bound, &keys, &remote, Some(latest), Some((&local, expected)))?;
+                self.take(id, &bound, &keys, &remote, Some(latest), Some((&local, expected)))
+                    .inspect_err(reset_progress)?;
                 self.store.preserve_requests(id, true)?;
             } else {
                 let keys: Vec<_> = bound.iter().filter(|b| {
@@ -359,7 +365,8 @@ impl Engine {
                 if !keys.is_empty() && !clear {
                     return Ok(Status::ConfirmEmpty { keys, token: format!("history-{}", preview.token) });
                 }
-                self.upload(&view.game, &bound, &local, &remote, marker.latest.clone(), Some(expected))?;
+                self.upload(&view.game, &bound, &local, &remote, marker.latest.clone(), Some(expected))
+                    .inspect_err(reset_progress)?;
                 self.store.set_held(id, None)?;
             }
             if self.deferred(id)? {
