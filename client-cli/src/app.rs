@@ -540,6 +540,7 @@ fn cmd_status(ctx: &AppContext, game_query: Option<&str>) -> Result<(), CliError
                     "baseSnapshotId": row.base_id,
                     "held": row.held.is_some(),
                     "fixed": ctx.engine.fixed(&g.id)?,
+                    "deferred": ctx.engine.deferred(&g.id)?,
                     "playing": ctx.engine.playing(&g.id)?,
                     "conflictId": row.conflict_id,
                     "pendingUpload": row.pending.is_some(),
@@ -604,6 +605,9 @@ fn cmd_status(ctx: &AppContext, game_query: Option<&str>) -> Result<(), CliError
                 }
                 if ctx.engine.playing(&g.id)?.is_some() {
                     flags.push("遊玩保護中".into());
+                }
+                if ctx.engine.deferred(&g.id)? {
+                    flags.push(format!("稍後決定，請先執行 savehub sync {} 比對", g.id));
                 }
                 if ctx.engine.fixed(&g.id)? {
                     flags.push("已固定本機版本".into());
@@ -1481,7 +1485,7 @@ fn cmd_play(ctx: &AppContext, sub: PlayCommand) -> Result<(), CliError> {
                         "status": Status::Held, "error": null, "exitCode": 0,
                     }));
                 }
-                println!("[{id}] 已備份並在本機結束遊玩。救回後仍暫停同步，請重新比對。");
+                println!("[{id}] 已在本機結束遊玩。救回後仍暫停同步，請重新比對。");
                 return Ok(());
             };
             let status = ctx.engine.end_play(&game.id)?;

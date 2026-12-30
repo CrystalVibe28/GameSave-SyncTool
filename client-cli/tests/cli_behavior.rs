@@ -1016,6 +1016,7 @@ fn deleted_game_can_only_end_locally_by_full_id_and_stays_paused_after_rescue() 
     assert_eq!(out["status"]["state"], "held");
     assert_eq!(one.json(&["play", "status"]).1["games"], serde_json::json!([]));
     assert_eq!(two.json(&["game", "restore", game]).0, 0);
+    assert_eq!(one.json(&["status", game]).1["games"][0]["deferred"], true);
     assert_eq!(one.json(&["backup", "list", game]).1[0]["reason"], "play");
     assert_eq!(one.json(&["sync", game]).0, ACTION);
     assert_eq!(one.read("a").as_deref(), Some("unpublished"));

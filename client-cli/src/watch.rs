@@ -328,7 +328,7 @@ impl WatchEventSink for TerminalSink {
                 ),
                 Status::Held => {
                     println!(
-                        "[{game_name}] 目前保留本機版本（Held），已暫停自動同步。上傳請執行 `savehub upload {game_id} --from-held`；固定中的遊戲請先執行 `savehub game unfix {game_id}`。"
+                        "[{game_name}] 目前保留本機版本（Held）。若已選擇稍後決定，請停止 watch 後執行 `savehub sync {game_id}` 重新比對。"
                     );
                 }
                 Status::Interrupted { backup_id } => {

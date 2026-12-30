@@ -378,7 +378,7 @@ fn describe(status: &Value) -> String {
         Some("awaitingStart") => choose("等待確認後才開始首次同步"),
         Some("offline") if status["pending"] == true => "離線，有變更等待上傳".into(),
         Some("offline") => "離線".into(),
-        Some("held") => "保留本機還原的內容，檔案改變後才上傳".into(),
+        Some("held") => "保留本機進度。若已選擇稍後決定，請先停止 daemon 再執行 savehub sync <遊戲> 比對".into(),
         Some("conflict") => choose("版本衝突"),
         Some("staged") => choose("伺服器新版已下載到暫存區，待確認套用"),
         Some("choose") => choose("兩邊存檔不同，需選擇版本"),
@@ -475,6 +475,12 @@ mod tests {
         };
         assert_eq!(ask(own.clone(), known).unwrap()["queued"], true);
         assert_eq!(ask(own, DaemonCommand::Stop).unwrap()["stopping"], true);
+    }
+
+    #[test]
+    fn held_status_does_not_promise_an_automatic_upload() {
+        let text = describe(&json!({ "state": "held" }));
+        assert!(text.contains("稍後決定") && text.contains("sync") && !text.contains("檔案改變後才上傳"), "{text}");
     }
 
     #[test]
