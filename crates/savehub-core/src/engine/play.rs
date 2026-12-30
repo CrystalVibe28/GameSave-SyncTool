@@ -245,7 +245,27 @@ impl Engine {
         self.backup_progress(id)
     }
 
+    /// 遠端遊戲已消失時只處理這台裝置的進度，不嘗試續租或重建遊戲。
+    pub fn backup_play_local(&self, id: &str) -> Result<()> {
+        let _gate = self.running();
+        let game = self.game_lock(id);
+        let _guard = lock(&game);
+        if self.playing(id)?.is_none() {
+            return Err(Error::Invalid("尚未開始遊玩".into()));
+        }
+        self.backup_progress(id)
+    }
+
+    pub fn end_play_local(&self, id: &str) -> Result<()> {
+        self.finish_play(id, false)
+    }
+
     pub fn end_play(&self, id: &str) -> Result<Status> {
+        self.finish_play(id, true)?;
+        self.sync(id)
+    }
+
+    fn finish_play(&self, id: &str, release_lease: bool) -> Result<()> {
         {
             let _gate = self.running();
             let game = self.game_lock(id);
@@ -255,7 +275,7 @@ impl Engine {
                 return Err(Error::Invalid("遊玩基準已變更，保留本機並暫停同步".into()));
             }
             self.backup_progress(id)?;
-            if let Some(rev) = session.revision {
+            if release_lease && let Some(rev) = session.revision {
                 let _ = self.lease(
                     id,
                     Some(json!({"action":"end", "sessionId": session.session_id,
@@ -263,8 +283,10 @@ impl Engine {
                 );
             }
             self.save_play(id, None)?;
+            lock(&self.statuses).remove(id);
         }
-        self.sync(id)
+        (self.changed)();
+        Ok(())
     }
 
     /// 本機備份失敗與同步、遊玩或衝突狀態並存。通知只記錄狀態，不保存路徑或錯誤原文。

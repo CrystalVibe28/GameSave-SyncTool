@@ -3477,3 +3477,27 @@ fn ordinary_upload_stops_between_chunks_if_generation_changes() {
     assert_eq!(one.engine.store.game(&one.game).unwrap().base_id, Some(base));
     assert_eq!(one.read("a"), data);
 }
+
+#[test]
+fn local_play_actions_after_remote_deletion_never_contact_the_server() {
+    let Some((one, two, proxy, _)) = lossy_pair() else { return };
+    let base = one.latest();
+    let preview = one.engine.preview_play(&one.game).unwrap();
+    one.engine.start_play(&one.game, &preview.token, false).unwrap();
+    two.engine.api.delete_game(&two.game).unwrap();
+    let posts = proxy.posts("");
+    let reads = proxy.gets.load(Ordering::SeqCst);
+    one.write("a", "in progress");
+    one.engine.backup_play_local(&one.game).unwrap();
+    assert!(one.engine.playing(&one.game).unwrap().is_some());
+    one.write("a", "last save");
+    one.engine.end_play_local(&one.game).unwrap();
+    assert!(one.engine.playing(&one.game).unwrap().is_none());
+    assert_eq!(one.engine.store.backups(&one.game).unwrap().len(), 2);
+    assert_eq!(one.engine.store.game(&one.game).unwrap().base_id, Some(base));
+    assert_eq!(one.read("a"), "last save");
+    assert!(one.engine.end_play_local(&one.game).is_err());
+    assert!(one.engine.backup_play_local(&one.game).is_err());
+    assert_eq!(proxy.posts(""), posts);
+    assert_eq!(proxy.gets.load(Ordering::SeqCst), reads);
+}
