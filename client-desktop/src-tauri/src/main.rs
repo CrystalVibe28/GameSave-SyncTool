@@ -103,6 +103,7 @@ async fn configure(
 struct GameView {
     #[serde(flatten)]
     game: Game,
+    remote_missing: bool,
     status: Option<Status>,
     auto_sync: bool,
     backup_keep: u32,
@@ -140,17 +141,22 @@ fn state(app: State<'_, App>) -> Reply<AppView> {
     let setting = |key: &str| store.setting(key).ok().flatten().unwrap_or_default();
     let remote = app.remote.lock().unwrap_or_else(|e| e.into_inner());
     let mut games = Vec::new();
-    for game in &remote.games {
+    for game in remote.games.iter().chain(&remote.missing) {
+        let remote_missing = remote.is_missing(&game.id);
+        if remote_missing && app.engine.playing(&game.id).map_err(|e| e.to_string())?.is_none() {
+            continue;
+        }
         let row = store.game(&game.id).map_err(|e| e.to_string())?;
         let (bound_targets, backup_count) = store.library_counts(&game.id).map_err(|e| e.to_string())?;
         games.push(GameView {
+            remote_missing,
             last_played: store.setting(&format!("last-played:{}", game.id)).map_err(|e| e.to_string())?,
             last_compared: store.setting(&format!("last-compared:{}", game.id)).map_err(|e| e.to_string())?,
             first_offline: store.setting(&format!("first-offline:{}", game.id)).map_err(|e| e.to_string())?,
             base_id: row.base_id,
             bound_targets,
             backup_count,
-            status: app.engine.status(&game.id),
+            status: if remote_missing { Some(Status::Playing { local_only: true }) } else { app.engine.status(&game.id) },
             game: game.clone(),
             auto_sync: row.auto_sync,
             backup_keep: row.backup_keep,
@@ -428,7 +434,29 @@ async fn start_play(app: State<'_, App>, game_id: String, token: String, take_ov
 
 #[tauri::command]
 async fn end_play(app: State<'_, App>, game_id: String) -> Reply<Status> {
+    if app.remote.lock().unwrap_or_else(|e| e.into_inner()).is_missing(&game_id) {
+        return Err("遠端已找不到遊戲，請重新確認結束本機保護".into());
+    }
     sync_blocking(&app, game_id.clone(), move |e| e.end_play(&game_id)).await
+}
+
+fn require_missing(app: &App, game_id: &str) -> Reply<()> {
+    if !app.remote.lock().unwrap_or_else(|e| e.into_inner()).is_missing(game_id) {
+        return Err("遊戲清單已變更，請重新確認".into());
+    }
+    Ok(())
+}
+
+#[tauri::command]
+async fn backup_play_local(app: State<'_, App>, game_id: String) -> Reply<()> {
+    require_missing(&app, &game_id)?;
+    run_blocking(&app, move |e| e.backup_play_local(&game_id)).await.map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn end_play_local(app: State<'_, App>, game_id: String) -> Reply<()> {
+    require_missing(&app, &game_id)?;
+    run_blocking(&app, move |e| e.end_play_local(&game_id)).await.map_err(|e| e.to_string())
 }
 
 #[tauri::command]
@@ -773,7 +801,7 @@ fn setup(app: &mut tauri::App) -> Result<(), Box<dyn StdError>> {
     };
     let engine = Arc::new(Engine::new(store, api, Box::new(notify_ui.clone())));
     backups::init(app.handle(), engine.clone())?;
-    let remote = Arc::new(Mutex::new(Remote::default()));
+    let remote = Arc::new(Mutex::new(Remote::initial(&engine)));
     let (wake, messages) = channel();
     app.manage(App {
         engine: engine.clone(),
@@ -799,13 +827,24 @@ fn setup(app: &mut tauri::App) -> Result<(), Box<dyn StdError>> {
             if let Ok(paths) = engine.store.all_paths() {
                 let ids: std::collections::HashSet<_> = paths.into_iter().map(|(id, _)| id).collect();
                 for id in ids {
-                    if let Err(e) = engine.renew_play(&id) {
+                    let missing = library.lock().unwrap_or_else(|e| e.into_inner()).is_missing(&id);
+                    let result = if missing {
+                        if !engine.playing(&id).is_ok_and(|s| s.is_some()) {
+                            continue;
+                        }
+                        engine.backup_play_local(&id)
+                    } else {
+                        engine.renew_play(&id)
+                    };
+                    if let Err(e) = result {
                         eprintln!("遊玩備份未完成，仍保護本機存檔：{e}");
                     }
                     auto_sync::notify_reminders(&engine, &id, None, |reason| {
                         // 啟動時可能還沒取得清單，通知仍可依遊戲 ID 導引。
-                        let name = library.lock().unwrap_or_else(|e| e.into_inner())
-                            .games.iter().find(|game| game.id == id).map(|game| game.name.clone());
+                        let library = library.lock().unwrap_or_else(|e| e.into_inner());
+                        let name = library.games.iter().chain(&library.missing)
+                            .find(|game| game.id == id).map(|game| game.name.clone());
+                        drop(library);
                         show_attention(&handle, &id, name.as_deref(), reason);
                     });
                 }
@@ -908,6 +947,8 @@ fn main() {
             preview_play,
             start_play,
             end_play,
+            backup_play_local,
+            end_play_local,
             repair,
             recover_confirmed,
             keep_interrupted,

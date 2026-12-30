@@ -62,6 +62,8 @@ pub struct ManualSync {
 #[derive(Default)]
 pub struct Remote {
     pub games: Vec<Game>,
+    /// 只供遊玩中的本機操作。不得加入輪詢標記、同步排程或續租清單。
+    pub missing: Vec<Game>,
     pub error: Option<String>,
     pub watcher_error: Option<String>,
     /// 各遊戲的歷史版本或同步目標收到變更提示的次數，畫面據此重讀正在顯示的內容。
@@ -673,6 +675,49 @@ fn create_watcher(sender: &Sender<Message>) -> notify::Result<RecommendedWatcher
 
 fn poll(engine: &Engine, remote: &Mutex<Remote>) {
     let result = engine.poll_games();
+    update_games(engine, remote, result);
+}
+
+fn cached_games(engine: &Engine, key: &str) -> Vec<Game> {
+    engine.store.setting(key).ok().flatten()
+        .and_then(|text| serde_json::from_str(&text).ok()).unwrap_or_default()
+}
+
+impl Remote {
+    pub fn is_missing(&self, id: &str) -> bool {
+        self.missing.iter().any(|game| game.id == id)
+    }
+
+    pub fn initial(engine: &Engine) -> Self {
+        let mut missing = cached_games(engine, "missing-games");
+        missing.retain(|g| engine.playing(&g.id).is_ok_and(|s| s.is_some()));
+        Self { missing, ..Self::default() }
+    }
+}
+
+/// 啟動後第一次輪詢就可能少了遊戲。即使舊清單損壞，也從本機綁定找回未結束的遊玩。
+fn missing_plays(engine: &Engine, remote: &Remote, games: &[Game]) -> Vec<Game> {
+    let known = cached_games(engine, "games");
+    let old = cached_games(engine, "missing-games");
+    let mut seen: HashSet<_> = games.iter().map(|g| g.id.clone()).collect();
+    let mut missing = Vec::new();
+    for g in remote.games.iter().chain(&remote.missing).chain(&known).chain(&old) {
+        if seen.insert(g.id.clone()) && engine.playing(&g.id).is_ok_and(|s| s.is_some()) {
+            missing.push(g.clone());
+        }
+    }
+    for (id, _) in engine.store.all_paths().unwrap_or_default() {
+        if seen.insert(id.clone()) && engine.playing(&id).is_ok_and(|s| s.is_some()) {
+            missing.push(Game {
+                name: format!("遊玩中的遊戲（{id}）"), id, config_version: 0, latest: None,
+                open_conflict_count: 0, has_missing_blobs: false, deleted_at: None, archived_at: None,
+            });
+        }
+    }
+    missing
+}
+
+fn update_games(engine: &Engine, remote: &Mutex<Remote>, result: savehub_core::Result<Vec<Game>>) {
     // 關閉自動同步的遊戲不會自行同步，被解封後由這裡清除過期的封存狀態
     for game in result.iter().flatten().filter(|g| !g.is_archived()) {
         engine.clear_archived_status(&game.id);
@@ -680,6 +725,10 @@ fn poll(engine: &Engine, remote: &Mutex<Remote>) {
     let mut remote = remote.lock().unwrap_or_else(|e| e.into_inner());
     match result {
         Ok(games) => {
+            remote.missing = missing_plays(engine, &remote, &games);
+            if let Ok(text) = serde_json::to_string(&remote.missing) {
+                let _ = engine.store.set_setting("missing-games", &text);
+            }
             // 離線啟動時仍能列出遊戲
             if let Ok(text) = serde_json::to_string(&games) {
                 let _ = engine.store.set_setting("games", &text);
@@ -689,13 +738,17 @@ fn poll(engine: &Engine, remote: &Mutex<Remote>) {
         }
         Err(Error::LoggedOut) => {
             remote.games = Vec::new();
+            remote.missing.clear();
             remote.error = None;
         }
         Err(e) => {
-            if remote.games.is_empty()
-                && let Ok(Some(text)) = engine.store.setting("games")
-            {
-                remote.games = serde_json::from_str(&text).unwrap_or_default();
+            if remote.games.is_empty() {
+                let mut games = cached_games(engine, "games");
+                // 若上次在兩份清單寫入之間中斷，已知遺失的遊戲優先維持本機保護。
+                let missing = cached_games(engine, "missing-games");
+                games.retain(|g| !missing.iter().any(|old| old.id == g.id));
+                remote.missing = missing_plays(engine, &remote, &games);
+                remote.games = games;
             }
             remote.error = Some(e.to_string());
         }
@@ -864,6 +917,37 @@ mod tests {
         let engine = Engine::new(store, Api::new("http://127.0.0.1:1".into(), Box::new(Offline)), Box::new(|| {}));
         engine.set_deferred("g", true).unwrap();
         (engine.with_wait(|_| {}), dir, save)
+    }
+
+    #[test]
+    fn deleted_game_remains_local_while_playing_even_after_offline_restart() {
+        let (engine, dir, _) = offline_backup_fixture();
+        engine.store.set_setting("play:g", r#"{"sessionId":"session","startedAt":"2026-01-01T00:00:00Z"}"#).unwrap();
+        let remote = Mutex::new(Remote::default());
+        let mut original = game("g", false, false);
+        original.name = "已刪除遊戲".into();
+        update_games(&engine, &remote, Ok(vec![original.clone(), game("other", false, false)]));
+        // 重啟後的首次線上清單也可能已經沒有這款遊戲。
+        let remote = Mutex::new(Remote::default());
+        update_games(&engine, &remote, Ok(Vec::new()));
+        let cached = engine.store.setting("missing-games").unwrap().unwrap_or_default();
+        assert!(remote.lock().unwrap().games.is_empty(), "已刪除的項目不可再排入自動同步");
+        let restarted = Mutex::new(Remote::initial(&engine));
+        assert!(restarted.lock().unwrap().is_missing("g"));
+        update_games(&engine, &restarted, Err(Error::Invalid("offline".into())));
+        assert!(restarted.lock().unwrap().games.is_empty());
+        assert_eq!(restarted.lock().unwrap().missing[0].name, "已刪除遊戲");
+        update_games(&engine, &restarted, Ok(vec![original]));
+        assert!(restarted.lock().unwrap().missing.is_empty());
+        let restored = engine.store.setting("missing-games").unwrap();
+        engine.store.set_setting("play:g", "null").unwrap();
+        update_games(&engine, &restarted, Ok(Vec::new()));
+        let ended = engine.store.setting("missing-games").unwrap();
+        drop(engine);
+        std::fs::remove_dir_all(dir).unwrap();
+        assert!(cached.contains("已刪除遊戲") && !cached.contains("other"), "遊玩中遊戲與名稱已遺失");
+        assert_eq!(restored.as_deref(), Some("[]"));
+        assert_eq!(ended.as_deref(), Some("[]"));
     }
 
     #[test]
