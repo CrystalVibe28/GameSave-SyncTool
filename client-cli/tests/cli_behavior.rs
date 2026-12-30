@@ -46,6 +46,7 @@ fn covers_all_planned_cli_commands_and_help_topics() {
         Some("savehubd"),
         Some("catalog"),
         Some("diagnostics"),
+        Some("update"),
     ];
     for topic in topics {
         let text = help_text(topic);

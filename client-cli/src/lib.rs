@@ -11,4 +11,5 @@ pub mod daemon;
 pub mod inotify;
 pub mod paths;
 pub mod ui;
+pub mod update;
 pub mod watch;

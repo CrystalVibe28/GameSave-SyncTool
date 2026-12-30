@@ -17,9 +17,11 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.job
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
+import java.io.File
 import java.io.IOException
 import java.time.Instant
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.atomic.AtomicBoolean
 
 data class VersionList(
   val source: Source,
@@ -94,6 +96,22 @@ class SaveHubModel(application: Application) : AndroidViewModel(application) {
   var background by mutableStateOf(schedule.state())
     private set
   var attentionRequested by mutableStateOf(false)
+  private val updateStore = AppUpdateStore(application)
+  private val updateInstaller = AppUpdateInstaller(application)
+  private val updateClient = AppUpdateClient(
+    "SaveHub-Android/${runCatching { updateInstaller.installed().versionName }.getOrDefault("0")}",
+    updateStore
+  )
+  private val updateCancel = AtomicBoolean(false)
+  private var autoUpdateChecked = false
+  internal var update by mutableStateOf(
+    AppUpdateUiState(
+      settings = updateStore.settings(),
+      installedVersion = runCatching { updateInstaller.installed().versionName }.getOrDefault(""),
+      canInstallPackages = updateInstaller.canRequestInstalls()
+    )
+  )
+    private set
 
   fun showAttention() {
     background = schedule.state()
@@ -108,7 +126,23 @@ class SaveHubModel(application: Application) : AndroidViewModel(application) {
     viewModelScope.coroutineContext.job.invokeOnCompletion {
       snapshotExporter.cleanupAll()
       library?.close()
+      AppUpdateEvents.listener = null
     }
+    AppUpdateEvents.listener = { success, message ->
+      viewModelScope.launch {
+        val ready = !success && updateApkFile().isFile && update.release != null
+        update = update.copy(
+          phase = when {
+            success -> AppUpdatePhase.IDLE
+            ready -> AppUpdatePhase.READY
+            else -> AppUpdatePhase.FAILED
+          },
+          message = message,
+          canInstallPackages = updateInstaller.canRequestInstalls()
+        )
+      }
+    }
+    viewModelScope.launch(Dispatchers.IO) { updateInstaller.abandonUncommittedSessions() }
     viewModelScope.launch(Dispatchers.IO) {
       while (true) {
         delay(300_000L)
@@ -132,7 +166,176 @@ class SaveHubModel(application: Application) : AndroidViewModel(application) {
       snapshotExporter.cleanupAll()
       api.restore()?.let { connect(it) } ?: Screen()
     }
+    maybeAutoCheckUpdate()
   }
+
+  internal fun setUpdateSettings(settings: AppUpdateSettings) {
+    updateStore.save(settings)
+    update = update.copy(settings = settings)
+  }
+
+  internal fun refreshUpdatePermission() {
+    val allowed = updateInstaller.canRequestInstalls()
+    val downloaded = update.phase == AppUpdatePhase.READY || (update.release != null && updateApkFile().isFile)
+    update = update.copy(
+      canInstallPackages = allowed,
+      phase = if (downloaded && update.phase == AppUpdatePhase.FAILED) AppUpdatePhase.READY else update.phase,
+      message = if (allowed && update.message?.contains("安裝未知應用程式") == true) null else update.message
+    )
+  }
+
+  internal fun openUnknownSources() {
+    if (update.phase != AppUpdatePhase.READY && !(update.release != null && updateApkFile().isFile)) return
+    try {
+      getApplication<Application>().startActivity(updateInstaller.unknownSourcesIntent())
+    } catch (_: android.content.ActivityNotFoundException) {
+      update = update.copy(message = "請在系統設定中允許 SaveHub 安裝未知應用程式。")
+    }
+  }
+
+  internal fun updateInstallBlocked() =
+    screen.busy != null || screen.pending != null || operations.isLocked
+
+  internal fun checkUpdate() = runUpdateCheck(manual = true)
+
+  private fun maybeAutoCheckUpdate() {
+    if (autoUpdateChecked || !update.settings.autoCheck) return
+    autoUpdateChecked = true
+    runUpdateCheck(manual = false)
+  }
+
+  private fun runUpdateCheck(manual: Boolean) {
+    if (update.phase == AppUpdatePhase.CHECKING || update.phase == AppUpdatePhase.DOWNLOADING ||
+      update.phase == AppUpdatePhase.INSTALLING) return
+    update = update.copy(phase = AppUpdatePhase.CHECKING, message = if (manual) null else update.message)
+    viewModelScope.launch(Dispatchers.IO) {
+      try {
+        val installed = updateInstaller.installed()
+        val release = updateClient.fetchLatest()
+        val newer = newerRelease(installed.versionName, release)
+        if (newer == null) {
+          updateApkFile().delete()
+          withContext(Dispatchers.Main) {
+            update = update.copy(
+              installedVersion = installed.versionName,
+              phase = AppUpdatePhase.UP_TO_DATE,
+              release = null,
+              message = null,
+              canInstallPackages = updateInstaller.canRequestInstalls()
+            )
+          }
+          return@launch
+        }
+        val ready = updateApkFile().takeIf { file ->
+          runCatching {
+            verifyDownloadedApk(file, newer)
+            verifyApkIdentity(installed, updateInstaller.inspect(file), newer)
+          }.isSuccess
+        }
+        withContext(Dispatchers.Main) {
+          update = update.copy(
+            installedVersion = installed.versionName,
+            phase = if (ready != null) AppUpdatePhase.READY else AppUpdatePhase.AVAILABLE,
+            release = newer,
+            message = null,
+            canInstallPackages = updateInstaller.canRequestInstalls()
+          )
+        }
+        if (ready == null && update.settings.autoDownload) {
+          withContext(Dispatchers.Main) { downloadUpdate() }
+        }
+      } catch (e: CancellationException) {
+        throw e
+      } catch (e: Exception) {
+        withContext(Dispatchers.Main) {
+          update = update.copy(phase = AppUpdatePhase.FAILED, message = explainUpdateFailure(e))
+        }
+      }
+    }
+  }
+
+  internal fun downloadUpdate() {
+    val release = update.release ?: return
+    if (update.phase == AppUpdatePhase.DOWNLOADING || update.phase == AppUpdatePhase.INSTALLING) return
+    updateCancel.set(false)
+    update = update.copy(phase = AppUpdatePhase.DOWNLOADING, downloaded = 0, total = release.apkSize, message = null)
+    viewModelScope.launch(Dispatchers.IO) {
+      try {
+        val destination = updateApkFile()
+        updateClient.download(release, destination, updateCancel) { downloaded, total ->
+          viewModelScope.launch(Dispatchers.Main) {
+            if (update.phase == AppUpdatePhase.DOWNLOADING) {
+              update = update.copy(downloaded = downloaded, total = total)
+            }
+          }
+        }
+        val installed = updateInstaller.installed()
+        verifyApkIdentity(installed, updateInstaller.inspect(destination), release)
+        withContext(Dispatchers.Main) {
+          update = update.copy(
+            phase = AppUpdatePhase.READY,
+            downloaded = release.apkSize,
+            total = release.apkSize,
+            message = null,
+            canInstallPackages = updateInstaller.canRequestInstalls()
+          )
+        }
+      } catch (e: CancellationException) {
+        throw e
+      } catch (e: Exception) {
+        updateApkFile().delete()
+        withContext(Dispatchers.Main) {
+          update = update.copy(
+            phase = if (e.message == "已取消下載") AppUpdatePhase.AVAILABLE else AppUpdatePhase.FAILED,
+            message = explainUpdateFailure(e),
+            release = release
+          )
+        }
+      }
+    }
+  }
+
+  internal fun cancelUpdateDownload() {
+    updateCancel.set(true)
+  }
+
+  internal fun installUpdate() {
+    val release = update.release ?: return
+    if (update.phase != AppUpdatePhase.READY) return
+    if (updateInstallBlocked()) {
+      update = update.copy(message = "同步、還原、復原或背景作業進行中時不能安裝更新。")
+      return
+    }
+    refreshUpdatePermission()
+    if (!update.canInstallPackages) {
+      update = update.copy(phase = AppUpdatePhase.READY, message = "請先允許 SaveHub 安裝未知應用程式。")
+      return
+    }
+    update = update.copy(phase = AppUpdatePhase.INSTALLING, message = null)
+    viewModelScope.launch(Dispatchers.IO) {
+      if (!operations.tryLock()) {
+        withContext(Dispatchers.Main) {
+          update = update.copy(phase = AppUpdatePhase.READY, message = "背景作業進行中，請稍後重試。")
+        }
+        return@launch
+      }
+      try {
+        updateInstaller.install(updateApkFile(), release)
+      } catch (e: Exception) {
+        withContext(Dispatchers.Main) {
+          update = update.copy(
+            phase = if (updateApkFile().isFile) AppUpdatePhase.READY else AppUpdatePhase.FAILED,
+            message = explainUpdateFailure(e),
+            canInstallPackages = updateInstaller.canRequestInstalls()
+          )
+        }
+      } finally {
+        operations.unlock()
+      }
+    }
+  }
+
+  private fun updateApkFile() = File(getApplication<Application>().filesDir, "updates/$UPDATE_APK_NAME")
 
   private fun recoveryScreen(job: RestoreJob) =
     Screen(account = current.account, root = job.root, pending = job)
@@ -213,6 +416,7 @@ class SaveHubModel(application: Application) : AndroidViewModel(application) {
     foreground = active
     background = schedule.state()
     followAccount()
+    if (active) refreshUpdatePermission()
   }
 
   // 只在登入且 app 位於前景時連線與輪詢。

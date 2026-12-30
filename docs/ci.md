@@ -8,8 +8,9 @@ Forgejo 是主倉庫，GitHub 是鏡像站。自動 CI 與發行在 GitHub Actio
 | --- | --- | --- |
 | [`ci.yml`](../.github/workflows/ci.yml) | 版本對齊、OpenAPI lint、Go server 測試、Rust workspace 測試、同步 E2E、Compose 設定檢查與 server 映像建置 | 推送到 `master`、PR（只改 `docs/`、`plan/` 或 Markdown 時略過）、手動 |
 | [`desktop.yml`](../.github/workflows/desktop.yml) | 在 Windows 上測試桌面端並建置 NSIS 安裝檔 | 推送到 `master` 或 PR 且改到 `client-desktop/`、`crates/`，手動 |
-| [`android.yml`](../.github/workflows/android.yml) | Android JVM 單元測試、debug APK，並組裝（不執行）裝置測試 | 推送到 `master` 或 PR 且改到 `client-android/`，手動 |
-| [`release.yml`](../.github/workflows/release.yml) | 重跑以上三者，建置 server 與 Linux CLI，再發布 GitHub Release | 推送 `v*` tag；手動觸發只演練，不發布 |
+| [`android.yml`](../.github/workflows/android.yml) | Android JVM 單元測試、debug APK 與裝置測試 APK 組裝。發行時另建置未簽章 release APK | 推送到 `master` 或 PR 且改到 `client-android/`，手動 |
+| [`image.yml`](../.github/workflows/image.yml) | 建置 Linux amd64 API 映像，以 PostgreSQL 檢查實際版本、資料庫及 blob 儲存區。只有發行流程收到版本 tag 才推送 GHCR | 手動檢查或由 `release.yml` 呼叫 |
+| [`release.yml`](../.github/workflows/release.yml) | 重跑以上檢查，分別在 `android-release` 和 `windows-release` 環境簽署並驗證 APK 與 NSIS 更新檔，建置 server 與 Linux CLI，再發布 GitHub Release | 推送 `v*` tag；手動觸發只演練，不發布 |
 
 Linux CLI 的測試包含在 `ci.yml` 的 `rust` job，不另設 workflow。發行步驟見 [發行與封裝](release.md#發布-github-release)。
 
@@ -122,4 +123,4 @@ SaveHub 的 Forgejo Actions 定義放在 [`.forgejo/workflows/`](../.forgejo/wor
 - Linux 的 Cargo 套件名為 `savehub-cli`，執行檔為 `savehub` 與 `savehubd`（位於 `target/release/`）。
 - 不要把 secret、私鑰、keystore、`.env` 或真實存檔寫進 workflow 或倉庫。
 - `compose.yml` 只使用 `deploy/.env.example` 與檢查用佔位密碼；不要改成讀取 runner 或 NAS 上的真實 `deploy/.env`，也不要拿掉 `config -q`。
-- Windows Authenticode 程式碼簽章、非 Windows 自動更新不在目前範圍。
+- Windows Authenticode 程式碼簽章、無人確認的安裝不在目前範圍。

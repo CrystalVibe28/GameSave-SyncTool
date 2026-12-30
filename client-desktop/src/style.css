@@ -250,7 +250,8 @@ main > .status {
   grid-column: 1 / -1;
 }
 
-.status progress {
+.status progress,
+main progress {
   display: block;
   width: 100%;
   margin: 4px 0;

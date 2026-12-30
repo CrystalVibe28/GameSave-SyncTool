@@ -357,6 +357,7 @@ pub fn execute(inv: Invocation) -> Result<(), CliError> {
         Command::Diagnostics { output, confirm } => {
             cmd_diagnostics(&inv.global, output.as_deref(), confirm)
         }
+        Command::Update { check } => crate::update::run(&inv.global, check),
         Command::Watch {
             games,
             interval_secs,

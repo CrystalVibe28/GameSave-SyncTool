@@ -24,7 +24,7 @@ import (
 )
 
 const (
-	Version = "0.0.2"
+	Version = "0.0.3"
 
 	ioTimeout      = 60 * time.Second // 每次讀寫的閒置上限，不限制總傳輸時間
 	maxBody        = 1 << 20

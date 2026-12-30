@@ -18,12 +18,18 @@ cat <<'EOF'
 | 檔案 | 平台 |
 | --- | --- |
 | `SaveHub_*_x64-setup.exe` | Windows x64 安裝檔（未做程式碼簽章，SmartScreen 可能警告） |
-| `savehub-android-debug.apk` | Android 8.0 以上（debug 簽章；簽章與版本相容時可直接覆蓋升級，不相容時請先將重要資料與備份另存至 App 私有目錄外再考慮卸載；卸載可能永久遺失 App 私有資料、設定與 SAF 授權） |
+| `latest.json`、`*-setup.exe.sig` | Windows 內建更新器使用的清單與簽章 |
+| `savehub-android.apk` | Android 8.0 以上，使用固定正式簽章 |
 | `savehub-cli-linux-amd64.tar.gz` | Linux x86_64 的 `savehub`、`savehubd` 與 systemd user unit |
 | `savehub-api-linux-amd64` | Linux x86_64 server 執行檔；一般部署請用 Docker Compose |
 
-## 變更
+**Android 更新**：正式簽章版本可直接覆蓋升級。首次從舊版 debug APK 轉換時，簽章不同，需移除舊版才能安裝。移除會清除設定、資料夾授權和 App 內的本機備份。請先確認上傳與還原都已完成，將重要存檔與備份另存至 App 私有目錄外。
+
 EOF
+GITHUB_REPOSITORY_OWNER=${GITHUB_REPOSITORY_OWNER:-CrystalVibe28}
+printf '\n**Docker（Linux amd64）**　`ghcr.io/%s/savehub-api:%s` 或 `:latest`。\n' "${GITHUB_REPOSITORY_OWNER,,}" "$(cat VERSION)"
+printf '\n## 變更\n'
+
 section 新功能 feat
 section 修正 fix
 section 效能 perf

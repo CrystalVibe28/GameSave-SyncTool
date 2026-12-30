@@ -2,7 +2,8 @@
 //!
 //! 只有在建置時透過 Tauri `--config` 覆寫提供受信任 `https://` 更新端點與 minisign 公鑰，
 //! 且目標平台為 Windows 時才會啟用；未配置時預設停用，不註冊 updater plugin，不做任何不安全 fallback。
-//! 檢查與安裝均由使用者主動觸發並二次確認。安裝時暫停同步引擎直到程序結束，不會中斷存檔寫入。
+//! 手動檢查一律可用；啟動檢查與自動下載由使用者偏好決定，預設關閉。下載完成後仍須明確確認才安裝。
+//! 安裝時暫停同步引擎直到程序結束，不會中斷存檔寫入。官方 plugin 會在下載與安裝前驗證 minisign 簽章。
 
 use std::fmt::Display;
 use std::sync::{Arc, Mutex};
@@ -13,7 +14,8 @@ use base64::engine::general_purpose::STANDARD;
 use minisign_verify::PublicKey;
 use serde::Serialize;
 use serde_json::Value;
-use tauri::{AppHandle, Manager, State};
+use tauri::{AppHandle, Emitter, Manager, State};
+use tauri_plugin_notification::NotificationExt;
 use tauri_plugin_updater::{Update, UpdaterBuilder, UpdaterExt};
 
 use crate::App;
@@ -27,17 +29,51 @@ const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
 const READ_TIMEOUT: Duration = Duration::from_secs(30);
 /// 向一個端點檢查更新的總時間上限；plugin 不會把它套用到下載。
 const CHECK_TIMEOUT: Duration = Duration::from_secs(60);
+/// 下載進度事件最少間隔，避免每個資料塊都重繪畫面。
+const PROGRESS_EMIT_STEP: u64 = 256 * 1024;
+
+const PREF_CHECK_ON_START: &str = "updater.check_on_start";
+const PREF_AUTO_DOWNLOAD: &str = "updater.auto_download";
 
 const DISABLED_UNCONFIGURED: &str = "此建置未配置受信任 HTTPS 更新端點與簽章公鑰，已停用簽章更新。";
 const DISABLED_UNSUPPORTED_OS: &str = "目前僅在 Windows NSIS 建置提供選用簽章更新。";
 const SYNCING_BLOCK_MESSAGE: &str = "目前正在同步、匯出或變更同步設定，請等待完成後再安裝更新。";
-const SYNCING_ABORT_MESSAGE: &str = "下載期間開始了新的同步或匯出，已取消安裝與重啟。請等待完成後再試。";
+const SYNCING_ABORT_MESSAGE: &str = "安裝前開始了新的同步或匯出，已取消安裝與重啟。請等待完成後再試。";
+const NEED_DOWNLOAD_MESSAGE: &str = "請先下載並通過簽章驗證，再確認安裝。";
 
 #[derive(Debug, PartialEq, Eq)]
 enum ConfigState {
     Unconfigured,
     Configured,
     Invalid(String),
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum Phase {
+    #[default]
+    Idle,
+    Checking,
+    Downloading,
+    Ready,
+    Installing,
+}
+
+impl Phase {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Idle => "idle",
+            Self::Checking => "checking",
+            Self::Downloading => "downloading",
+            Self::Ready => "ready",
+            Self::Installing => "installing",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct Prefs {
+    check_on_start: bool,
+    auto_download: bool,
 }
 
 #[derive(Clone, Serialize)]
@@ -47,6 +83,14 @@ pub struct UpdateInfo {
     pub current_version: String,
     pub date: Option<String>,
     pub notes: Option<String>,
+}
+
+#[derive(Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DownloadProgress {
+    pub version: String,
+    pub downloaded: u64,
+    pub total: Option<u64>,
 }
 
 #[derive(Serialize)]
@@ -59,12 +103,24 @@ pub struct UpdaterStatus {
     pub syncing: bool,
     pub busy: bool,
     pub available: Option<UpdateInfo>,
+    pub check_on_start: bool,
+    pub auto_download: bool,
+    pub phase: String,
+    pub downloaded: u64,
+    pub total: Option<u64>,
+    pub ready_to_install: bool,
+    pub last_error: Option<String>,
 }
 
 #[derive(Default)]
 struct Pending {
     update: Option<Update>,
+    bytes: Option<Vec<u8>>,
     busy: bool,
+    phase: Phase,
+    downloaded: u64,
+    total: Option<u64>,
+    last_error: Option<String>,
 }
 
 pub struct UpdaterState {
@@ -79,7 +135,11 @@ struct BusyGuard {
 
 impl Drop for BusyGuard {
     fn drop(&mut self) {
-        self.pending.lock().unwrap_or_else(|e| e.into_inner()).busy = false;
+        let mut pending = self.pending.lock().unwrap_or_else(|e| e.into_inner());
+        pending.busy = false;
+        if matches!(pending.phase, Phase::Checking | Phase::Downloading | Phase::Installing) {
+            pending.phase = if pending.bytes.is_some() { Phase::Ready } else { Phase::Idle };
+        }
     }
 }
 
@@ -109,7 +169,11 @@ pub fn init(app: &mut tauri::App) {
     } else {
         UpdaterState::disabled(DISABLED_UNSUPPORTED_OS)
     };
+    let enabled = state.enabled;
     app.manage(state);
+    if enabled {
+        schedule_startup(app.handle().clone());
+    }
 }
 
 /// 只有通過檢查的設定才呼叫 `register`。plugin 的解析可能比 `parse_config` 嚴格
@@ -291,12 +355,62 @@ fn summarize(update: &Update) -> UpdateInfo {
     }
 }
 
-#[tauri::command]
-pub fn updater_status(
-    handle: AppHandle,
-    app: State<'_, App>,
-    updater: State<'_, UpdaterState>,
-) -> UpdaterStatus {
+fn pref_enabled(raw: Option<&str>) -> bool {
+    raw == Some("1")
+}
+
+fn load_prefs(app: &App) -> Prefs {
+    Prefs {
+        check_on_start: pref_enabled(app.engine.store.setting(PREF_CHECK_ON_START).ok().flatten().as_deref()),
+        auto_download: pref_enabled(app.engine.store.setting(PREF_AUTO_DOWNLOAD).ok().flatten().as_deref()),
+    }
+}
+
+fn save_prefs(app: &App, prefs: Prefs) -> Reply<()> {
+    app.engine
+        .store
+        .set_setting(PREF_CHECK_ON_START, if prefs.check_on_start { "1" } else { "0" })
+        .map_err(|e| e.to_string())?;
+    app.engine
+        .store
+        .set_setting(PREF_AUTO_DOWNLOAD, if prefs.auto_download { "1" } else { "0" })
+        .map_err(|e| e.to_string())
+}
+
+fn ready_to_install(pending: &Pending) -> bool {
+    pending.update.is_some() && pending.bytes.is_some()
+}
+
+/// 相同版本仍可能換成另一份安裝檔；簽章或下載網址不同時不可沿用舊位元組。
+fn same_artifact(current: &Update, next: &Update) -> bool {
+    same_release(
+        &current.version,
+        &current.signature,
+        current.download_url.as_str(),
+        &next.version,
+        &next.signature,
+        next.download_url.as_str(),
+    )
+}
+
+fn same_release(version: &str, signature: &str, url: &str, next_version: &str, next_signature: &str, next_url: &str) -> bool {
+    version == next_version && signature == next_signature && url == next_url
+}
+
+fn emit_changed(handle: &AppHandle) {
+    let _ = handle.emit("updater-changed", ());
+}
+
+fn emit_progress(handle: &AppHandle, progress: DownloadProgress) {
+    let _ = handle.emit("updater-progress", progress);
+}
+
+fn notify(handle: &AppHandle, body: impl Into<String>) {
+    let _ = handle.notification().builder().title("SaveHub 更新").body(body.into()).show();
+}
+
+fn status_of(handle: &AppHandle, app: &App, updater: &UpdaterState) -> UpdaterStatus {
+    let prefs = load_prefs(app);
     let pending = updater.pending.lock().unwrap_or_else(|e| e.into_inner());
     UpdaterStatus {
         supported_platform: SUPPORTED_PLATFORM,
@@ -306,114 +420,353 @@ pub fn updater_status(
         syncing: app.engine.pause().is_none(),
         busy: pending.busy,
         available: pending.update.as_ref().map(summarize),
+        check_on_start: prefs.check_on_start,
+        auto_download: prefs.auto_download,
+        phase: pending.phase.as_str().into(),
+        downloaded: pending.downloaded,
+        total: pending.total,
+        ready_to_install: ready_to_install(&pending),
+        last_error: pending.last_error.clone(),
     }
+}
+
+fn begin_busy(updater: &UpdaterState, phase: Phase) -> Reply<BusyGuard> {
+    let mut pending = updater.pending.lock().unwrap_or_else(|e| e.into_inner());
+    if pending.busy {
+        return Err("正在檢查或安裝更新，請稍候。".into());
+    }
+    pending.busy = true;
+    pending.phase = phase;
+    pending.last_error = None;
+    Ok(BusyGuard {
+        pending: updater.pending.clone(),
+    })
+}
+
+fn disabled_reason(updater: &UpdaterState) -> String {
+    updater.reason.clone().unwrap_or_else(|| DISABLED_UNCONFIGURED.into())
+}
+
+async fn check_for_update(handle: &AppHandle, updater: &UpdaterState) -> Reply<Option<UpdateInfo>> {
+    if !updater.enabled {
+        return Err(disabled_reason(updater));
+    }
+    let _guard = begin_busy(updater, Phase::Checking)?;
+    emit_changed(handle);
+
+    let checker = restrict(handle.updater_builder())
+        .build()
+        .map_err(|e| format!("無法初始化簽章更新器：{e}"))?;
+    let found = match checker.check().await {
+        Ok(found) => found,
+        Err(e) => {
+            let message = format!("檢查更新失敗：{e}");
+            updater.pending.lock().unwrap_or_else(|e| e.into_inner()).last_error = Some(message.clone());
+            return Err(message);
+        }
+    };
+
+    if let Some(update) = found {
+        if let Err(e) = validate_https_endpoint(update.download_url.as_str()) {
+            let message = format!("更新套件下載網址未通過安全檢查：{e}");
+            updater.pending.lock().unwrap_or_else(|e| e.into_inner()).last_error = Some(message.clone());
+            return Err(message);
+        }
+        let info = summarize(&update);
+        let mut pending = updater.pending.lock().unwrap_or_else(|e| e.into_inner());
+        let same_ready = pending.update.as_ref().is_some_and(|current| same_artifact(current, &update))
+            && pending.bytes.is_some();
+        if !same_ready {
+            pending.bytes = None;
+            pending.downloaded = 0;
+            pending.total = None;
+            pending.phase = Phase::Idle;
+        } else {
+            pending.phase = Phase::Ready;
+        }
+        pending.update = Some(update);
+        drop(pending);
+        return Ok(Some(info));
+    }
+
+    let mut pending = updater.pending.lock().unwrap_or_else(|e| e.into_inner());
+    pending.update = None;
+    pending.bytes = None;
+    pending.downloaded = 0;
+    pending.total = None;
+    pending.phase = Phase::Idle;
+    drop(pending);
+    Ok(None)
+}
+
+async fn download_update(handle: &AppHandle, updater: &UpdaterState, version: &str) -> Reply<()> {
+    if !updater.enabled {
+        return Err(disabled_reason(updater));
+    }
+    // 先佔住 busy，再核對版本，避免檢查更新在選取與下載之間換掉 pending。
+    let _guard = begin_busy(updater, Phase::Downloading)?;
+    let update = {
+        let mut pending = updater.pending.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(update) = pending.update.as_ref().filter(|item| item.version == version) else {
+            drop(pending);
+            return Err("找不到對應的待下載更新，請先重新檢查更新。".into());
+        };
+        if pending.bytes.is_some() {
+            pending.phase = Phase::Ready;
+            drop(pending);
+            return Ok(());
+        }
+        let update = update.clone();
+        pending.downloaded = 0;
+        pending.total = None;
+        drop(pending);
+        update
+    };
+    emit_changed(handle);
+    emit_progress(
+        handle,
+        DownloadProgress {
+            version: version.to_owned(),
+            downloaded: 0,
+            total: None,
+        },
+    );
+
+    let progress_handle = handle.clone();
+    let progress_pending = updater.pending.clone();
+    let progress_version = version.to_owned();
+    let mut last_emitted = 0u64;
+    let bytes = match update
+        .download(
+            |chunk, total| {
+                let mut pending = progress_pending.lock().unwrap_or_else(|e| e.into_inner());
+                pending.downloaded = pending.downloaded.saturating_add(chunk as u64);
+                pending.total = total;
+                let downloaded = pending.downloaded;
+                drop(pending);
+                if downloaded == chunk as u64
+                    || downloaded.saturating_sub(last_emitted) >= PROGRESS_EMIT_STEP
+                    || total.is_some_and(|size| downloaded >= size)
+                {
+                    last_emitted = downloaded;
+                    emit_progress(
+                        &progress_handle,
+                        DownloadProgress {
+                            version: progress_version.clone(),
+                            downloaded,
+                            total,
+                        },
+                    );
+                }
+            },
+            || {},
+        )
+        .await
+    {
+        Ok(bytes) => bytes,
+        Err(e) => {
+            let message = format!("下載或驗證更新簽章失敗：{e}");
+            let mut pending = updater.pending.lock().unwrap_or_else(|e| e.into_inner());
+            pending.bytes = None;
+            pending.phase = Phase::Idle;
+            pending.last_error = Some(message.clone());
+            drop(pending);
+            emit_changed(handle);
+            return Err(message);
+        }
+    };
+
+    let mut pending = updater.pending.lock().unwrap_or_else(|e| e.into_inner());
+    let still_same = pending.update.as_ref().is_some_and(|current| same_artifact(current, &update));
+    if !still_same {
+        pending.bytes = None;
+        pending.phase = Phase::Idle;
+        let message = "下載完成時待安裝更新已變更，已捨棄這次下載。請重新檢查更新。".to_string();
+        pending.last_error = Some(message.clone());
+        drop(pending);
+        emit_changed(handle);
+        return Err(message);
+    }
+    pending.bytes = Some(bytes);
+    pending.phase = Phase::Ready;
+    pending.last_error = None;
+    let downloaded = pending.downloaded;
+    let total = pending.total.or(Some(downloaded));
+    pending.total = total;
+    drop(pending);
+    emit_progress(
+        handle,
+        DownloadProgress {
+            version: version.to_owned(),
+            downloaded,
+            total,
+        },
+    );
+    emit_changed(handle);
+    Ok(())
+}
+
+async fn maybe_auto_download(handle: &AppHandle, app: &App, updater: &UpdaterState, found: &Option<UpdateInfo>) {
+    if !load_prefs(app).auto_download {
+        return;
+    }
+    let Some(info) = found else {
+        return;
+    };
+    let already_ready = {
+        let pending = updater.pending.lock().unwrap_or_else(|e| e.into_inner());
+        ready_to_install(&pending)
+    };
+    if already_ready {
+        return;
+    }
+    if let Err(error) = download_update(handle, updater, &info.version).await {
+        let mut pending = updater.pending.lock().unwrap_or_else(|e| e.into_inner());
+        pending.last_error = Some(error);
+    }
+}
+
+fn schedule_startup(handle: AppHandle) {
+    tauri::async_runtime::spawn(async move {
+        let updater = handle.state::<UpdaterState>();
+        if !updater.enabled {
+            return;
+        }
+        let app = handle.state::<App>();
+        if !load_prefs(&app).check_on_start {
+            return;
+        }
+        match check_for_update(&handle, &updater).await {
+            Ok(found) => {
+                maybe_auto_download(&handle, &app, &updater, &found).await;
+                emit_changed(&handle);
+                let pending = updater.pending.lock().unwrap_or_else(|e| e.into_inner());
+                if let Some(update) = pending.update.as_ref() {
+                    let version = update.version.clone();
+                    let ready = pending.bytes.is_some();
+                    drop(pending);
+                    if ready {
+                        notify(&handle, format!("SaveHub v{version} 已下載並通過簽章驗證，請到設定確認安裝。"));
+                    } else {
+                        notify(&handle, format!("發現 SaveHub v{version}，請到設定下載並確認安裝。"));
+                    }
+                }
+            }
+            Err(error) => {
+                updater.pending.lock().unwrap_or_else(|e| e.into_inner()).last_error = Some(error);
+                emit_changed(&handle);
+            }
+        }
+    });
+}
+
+#[tauri::command]
+pub fn updater_status(handle: AppHandle, app: State<'_, App>, updater: State<'_, UpdaterState>) -> UpdaterStatus {
+    status_of(&handle, &app, &updater)
+}
+
+#[tauri::command]
+pub fn updater_set_prefs(
+    handle: AppHandle,
+    app: State<'_, App>,
+    updater: State<'_, UpdaterState>,
+    check_on_start: bool,
+    auto_download: bool,
+) -> Reply<UpdaterStatus> {
+    save_prefs(
+        &app,
+        Prefs {
+            check_on_start,
+            auto_download,
+        },
+    )?;
+    Ok(status_of(&handle, &app, &updater))
 }
 
 #[tauri::command]
 pub async fn updater_check(
     handle: AppHandle,
+    app: State<'_, App>,
     updater: State<'_, UpdaterState>,
 ) -> Reply<Option<UpdateInfo>> {
-    if !updater.enabled {
-        return Err(updater
-            .reason
-            .clone()
-            .unwrap_or_else(|| DISABLED_UNCONFIGURED.into()));
-    }
-    let _guard = {
-        let mut pending = updater.pending.lock().unwrap_or_else(|e| e.into_inner());
-        if pending.busy {
-            return Err("正在檢查或安裝更新，請稍候。".into());
-        }
-        pending.busy = true;
-        BusyGuard {
-            pending: updater.pending.clone(),
-        }
-    };
+    let found = check_for_update(&handle, &updater).await?;
+    maybe_auto_download(&handle, &app, &updater, &found).await;
+    emit_changed(&handle);
+    Ok(found)
+}
 
-    let checker = restrict(handle.updater_builder())
-        .build()
-        .map_err(|e| format!("無法初始化簽章更新器：{e}"))?;
-    let found = checker
-        .check()
-        .await
-        .map_err(|e| format!("檢查更新失敗：{e}"))?;
-
-    if let Some(update) = found {
-        validate_https_endpoint(update.download_url.as_str())
-            .map_err(|e| format!("更新套件下載網址未通過安全檢查：{e}"))?;
-        let info = summarize(&update);
-        updater.pending.lock().unwrap_or_else(|e| e.into_inner()).update = Some(update);
-        return Ok(Some(info));
-    }
-
-    updater.pending.lock().unwrap_or_else(|e| e.into_inner()).update = None;
-    Ok(None)
+#[tauri::command]
+pub async fn updater_download(
+    handle: AppHandle,
+    updater: State<'_, UpdaterState>,
+    version: String,
+) -> Reply<()> {
+    download_update(&handle, &updater, &version).await
 }
 
 #[tauri::command]
 pub async fn updater_install(
+    handle: AppHandle,
     app: State<'_, App>,
     updater: State<'_, UpdaterState>,
     version: String,
 ) -> Reply<()> {
     if !updater.enabled {
-        return Err(updater
-            .reason
-            .clone()
-            .unwrap_or_else(|| DISABLED_UNCONFIGURED.into()));
+        return Err(disabled_reason(&updater));
     }
     if app.engine.pause().is_none() {
         return Err(SYNCING_BLOCK_MESSAGE.into());
     }
 
-    let (update, _guard) = {
+    let (update, bytes, _guard) = {
         let mut pending = updater.pending.lock().unwrap_or_else(|e| e.into_inner());
         if pending.busy {
             return Err("正在檢查或安裝更新，請稍候。".into());
         }
-        let matches = pending
-            .update
-            .as_ref()
-            .is_some_and(|u| u.version == version);
+        let matches = pending.update.as_ref().is_some_and(|item| item.version == version);
         if !matches {
             return Err("找不到對應的待安裝更新，請先重新檢查更新。".into());
         }
+        let Some(bytes) = pending.bytes.take() else {
+            return Err(NEED_DOWNLOAD_MESSAGE.into());
+        };
         let update = pending.update.take().expect("checked above");
         pending.busy = true;
+        pending.phase = Phase::Installing;
+        pending.last_error = None;
         (
             update,
+            bytes,
             BusyGuard {
                 pending: updater.pending.clone(),
             },
         )
     };
-
-    let bytes = match update.download(|_, _| {}, || {}).await {
-        Ok(bytes) => bytes,
-        Err(e) => {
-            updater.pending.lock().unwrap_or_else(|e| e.into_inner()).update = Some(update);
-            return Err(format!("下載或驗證更新簽章失敗：{e}"));
-        }
-    };
+    emit_changed(&handle);
 
     let engine = app.engine.clone();
-    let (update, result) = tauri::async_runtime::spawn_blocking(move || {
+    let (update, bytes, result) = tauri::async_runtime::spawn_blocking(move || {
         // 安裝程式啟動後 plugin 會直接結束程序，因此暫停到那時為止；安裝失敗才會放開並恢復同步
         let Some(_paused) = engine.pause() else {
-            return (update, Err(SYNCING_ABORT_MESSAGE.to_string()));
+            return (update, bytes, Err(SYNCING_ABORT_MESSAGE.to_string()));
         };
         // plugin 啟動安裝程式前已清掉通知區圖示等資源，失敗後需要重新啟動才會恢復
         let result = update
             .install(&bytes)
             .map_err(|e| format!("安裝更新失敗，請重新啟動 SaveHub 後再試：{e}"));
-        (update, result)
+        (update, bytes, result)
     })
     .await
     .map_err(|e| format!("啟動更新安裝失敗：{e}"))?;
 
-    if result.is_err() {
-        updater.pending.lock().unwrap_or_else(|e| e.into_inner()).update = Some(update);
+    if let Err(error) = &result {
+        let mut pending = updater.pending.lock().unwrap_or_else(|e| e.into_inner());
+        pending.update = Some(update);
+        pending.bytes = Some(bytes);
+        pending.phase = Phase::Ready;
+        pending.last_error = Some(error.clone());
+        drop(pending);
+        emit_changed(&handle);
     }
     result
 }
@@ -556,5 +909,86 @@ mod tests {
         ] {
             assert_rejected("endpoints", json!([url]));
         }
+    }
+
+    #[test]
+    fn prefs_default_off_and_only_accept_stored_one() {
+        assert!(!pref_enabled(None));
+        assert!(!pref_enabled(Some("")));
+        assert!(!pref_enabled(Some("0")));
+        assert!(!pref_enabled(Some("true")));
+        assert!(pref_enabled(Some("1")));
+        assert_eq!(Prefs::default(), Prefs { check_on_start: false, auto_download: false });
+    }
+
+    #[test]
+    fn same_version_keeps_bytes_only_when_signature_and_url_match() {
+        assert!(same_release(
+            "0.0.3",
+            "sig-a",
+            "https://releases.savehub.app/a.exe",
+            "0.0.3",
+            "sig-a",
+            "https://releases.savehub.app/a.exe",
+        ));
+        assert!(!same_release(
+            "0.0.3",
+            "sig-a",
+            "https://releases.savehub.app/a.exe",
+            "0.0.3",
+            "sig-b",
+            "https://releases.savehub.app/a.exe",
+        ));
+        assert!(!same_release(
+            "0.0.3",
+            "sig-a",
+            "https://releases.savehub.app/a.exe",
+            "0.0.3",
+            "sig-a",
+            "https://releases.savehub.app/b.exe",
+        ));
+        assert!(!same_release(
+            "0.0.3",
+            "sig-a",
+            "https://releases.savehub.app/a.exe",
+            "0.0.4",
+            "sig-a",
+            "https://releases.savehub.app/a.exe",
+        ));
+    }
+
+    #[test]
+    fn install_requires_verified_bytes() {
+        let mut pending = Pending::default();
+        assert!(!ready_to_install(&pending));
+        pending.bytes = Some(vec![1, 2, 3]);
+        assert!(!ready_to_install(&pending), "沒有對應的更新資訊時不可安裝");
+        pending.bytes = None;
+        pending.phase = Phase::Ready;
+        assert!(!ready_to_install(&pending), "沒有已驗證下載內容時不可安裝");
+    }
+
+    #[test]
+    fn busy_guard_restores_ready_or_idle_phase() {
+        let pending = Arc::new(Mutex::new(Pending {
+            busy: true,
+            phase: Phase::Downloading,
+            bytes: Some(vec![9]),
+            ..Pending::default()
+        }));
+        drop(BusyGuard { pending: pending.clone() });
+        {
+            let state = pending.lock().unwrap();
+            assert!(!state.busy);
+            assert_eq!(state.phase, Phase::Ready);
+        }
+
+        pending.lock().unwrap().bytes = None;
+        pending.lock().unwrap().busy = true;
+        pending.lock().unwrap().phase = Phase::Checking;
+        drop(BusyGuard { pending: pending.clone() });
+        let state = pending.lock().unwrap();
+        assert!(!state.busy);
+        assert_eq!(state.phase, Phase::Idle);
     }
 }

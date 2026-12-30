@@ -1,0 +1,55 @@
+name: image
+
+on:
+  workflow_dispatch:
+  workflow_call:
+
+permissions:
+  contents: read
+  packages: write
+
+jobs:
+  image:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: 核對版本並建置 API 映像
+        run: |
+          version=$(cat VERSION)
+          if [[ "$GITHUB_REF_TYPE" == tag ]]; then
+            [[ "$GITHUB_REF_NAME" == "v$version" ]]
+          fi
+          node .forgejo/scripts/check-version.mjs
+          image="ghcr.io/${GITHUB_REPOSITORY_OWNER,,}/savehub-api"
+          docker build --tag "$image:$version" \
+            --label "org.opencontainers.image.source=$GITHUB_SERVER_URL/$GITHUB_REPOSITORY" \
+            --label "org.opencontainers.image.revision=$(git rev-parse HEAD)" \
+            --label "org.opencontainers.image.version=$version" server
+          echo "IMAGE=$image" >> "$GITHUB_ENV"
+          echo "VERSION=$version" >> "$GITHUB_ENV"
+      - name: 啟動 PostgreSQL 與映像，確認服務版本與儲存狀態
+        env:
+          POSTGRES_PASSWORD: image-test
+          SAVEHUB_API_IMAGE: ${{ env.IMAGE }}:${{ env.VERSION }}
+        run: |
+          set -o pipefail
+          docker compose -f deploy/compose.yaml up -d --no-build --wait --wait-timeout 120 savehub-api
+          docker compose -f deploy/compose.yaml exec -T savehub-api \
+            wget -qO- http://127.0.0.1:8080/api/v1/health/ready |
+            jq -e --arg version "$VERSION" '.version == $version and .status == "ok" and .checks.database == "ok" and .checks.storage == "ok"'
+      - name: 推送版本標籤與最新穩定版到 GitHub Container Registry
+        if: github.event_name == 'push' && github.ref_type == 'tag'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          echo "$GH_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+          docker push "$IMAGE:$VERSION"
+          # 重跑較舊的發行流程時不可讓 latest 倒退。
+          newest=$(git tag --list | grep -E '^v[0-9]+\.[0-9]+\.[0-9]+$' | sort -V | tail -1)
+          if [[ "v$VERSION" == "$newest" ]]; then
+            docker tag "$IMAGE:$VERSION" "$IMAGE:latest"
+            docker push "$IMAGE:latest"
+          fi

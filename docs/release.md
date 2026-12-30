@@ -1,26 +1,24 @@
 # 發行與封裝
 
-早期使用單一版本號，目前原始碼標示為 `0.0.2`。推送 `v*` tag 後，GitHub Actions 會自動測試、建置並發布 Release。
+早期使用單一版本號，目前原始碼標示為 `0.0.3`。推送 `v*` tag 後，GitHub Actions 會自動測試、建置並發布 Release。
 
 ## 發布 GitHub Release
 
 1. 依下方「版本」更新 `VERSION`、所有元件版本與兩份鎖檔，並遞增 Android `versionCode`，合併回 `master`。
-2. 選用：在 GitHub 手動觸發 `release.yml` 演練。它會完整測試、建置並在執行摘要顯示發行說明，但不發布。
+2. 在 GitHub 對 `master` 手動觸發 `release.yml` 演練，確認測試、建置與 Android 與 Windows 更新簽章均通過。演練只產生附件與執行摘要。
 3. 建立並推送與 `VERSION` 一致的 tag：
 
    ```bash
-   git tag -a v0.0.2 -m 'SaveHub v0.0.2'
-   git push origin v0.0.2   # Forgejo 主倉庫
-   git push github v0.0.2   # 觸發 GitHub Release
+   git tag -a v0.0.3 -m 'SaveHub v0.0.3'
+   git push origin v0.0.3   # Forgejo 主倉庫
+   git push github v0.0.3   # 觸發 GitHub Release
    ```
 
 任一測試或建置失敗、或 tag 與 `VERSION` 不一致時，都不會發布。發行說明由 [`release-notes.sh`](../.github/scripts/release-notes.sh) 依前一個 tag 之後的 `feat`、`fix`、`perf` commit 標題產生。
 
-Release 附上未做 Authenticode 簽章的 Windows 安裝檔、debug 簽章的 Android APK、Linux CLI 壓縮檔與 server 執行檔，不推送容器映像，也不產生 Windows 簽章更新檔。
+Release 附上 Windows 安裝檔、更新簽章與 `latest.json`（未做 Authenticode 簽章）、固定正式簽章的 `savehub-android.apk`、Linux CLI 壓縮檔與 server 執行檔，另將 Linux amd64 API 映像推送至 GHCR。
 
-Android 的 `applicationId` 固定為 `io.savehub.android`，未自訂 `signingConfigs`，各建置環境使用自己的 debug keystore 簽章：只要簽章相同且 `versionCode` 可相容升級，即可直接覆蓋安裝，不需解除安裝；只有不同 runner 或本機的 debug keystore 不一致（或版本不相容）時才無法直接覆蓋。解除安裝會一併刪除 app 私有資料、設定、已持久化的 SAF 授權、Room 內未完成的上傳／還原紀錄，以及存放於 app 內的本機備份，可能造成資料遺失與中斷後無法復原。非必要不要解除安裝；確需移除前，必須先確認重要存檔已同步到伺服器或複製到 app 私有目錄外的安全位置，並確認沒有未完成的上傳／還原操作。
-
-以下各節是本機與 Forgejo 手動封裝的說明。
+Android 沿用 `io.savehub.android`。正式版使用同一張簽章憑證並逐版遞增 `versionCode`，可直接覆蓋更新。**首次從舊版 debug APK 切換**時簽章不同，需先移除舊版。解除安裝會一併刪除 app 私有資料、設定、已持久化的 SAF 授權、Room 內未完成的上傳／還原紀錄，以及存放於 app 內的本機備份，可能造成資料遺失與中斷後無法復原。非必要不要解除安裝；確需移除前，必須先確認重要存檔已同步到伺服器或複製到 app 私有目錄外的安全位置，並確認沒有未完成的上傳／還原操作。
 
 GitHub Actions（`.github/workflows/`）涵蓋 PR、推送 `master` 與 `v*` tag。
 
@@ -30,7 +28,7 @@ Forgejo 目前沒有 runner，下列 Forgejo 流程尚未驗證。
 
 ## 版本
 
-根目錄 [`VERSION`](../VERSION) 是早期單一版本號的基準來源（不含 `v` 前綴），目前為 `0.0.2`。所有元件版本都必須與 `VERSION` 一致：
+根目錄 [`VERSION`](../VERSION) 是早期單一版本號的基準來源（不含 `v` 前綴），目前為 `0.0.3`。所有元件版本都必須與 `VERSION` 一致：
 
 | 元件 | 版本來源 |
 | --- | --- |
@@ -48,7 +46,7 @@ Forgejo 目前沒有 runner，下列 Forgejo 流程尚未驗證。
 ```bash
 node .forgejo/scripts/check-version.mjs
 # 選填：同時比對預計發行版本號
-EXPECTED_VERSION=0.0.2 node .forgejo/scripts/check-version.mjs
+EXPECTED_VERSION=0.0.3 node .forgejo/scripts/check-version.mjs
 ```
 
 GitHub 的 `ci.yml` 與 `release.yml`，以及 Forgejo 除只跑測試的 `e2e.yml`、只檢查設定的 `compose.yml` 外的 workflow，都會執行同一份核對腳本。GitHub 的 `desktop.yml` 與 `android.yml` 不單獨核對版本（由 `release.yml` 的 `version` job 先核對），見 [CI 維護](ci.md)。
@@ -66,7 +64,9 @@ cargo update --workspace --manifest-path client-desktop/src-tauri/Cargo.toml
 
 ## Go server
 
-部署入口是 Docker Compose，不是單獨散布的執行檔。
+GitHub 的 [image.yml](../.github/workflows/image.yml) 在發行演練和推送 tag 時都會以 PostgreSQL 啟動 API，驗證就緒狀態與版本。只有推送 tag 時才以 `GITHUB_TOKEN` 的 `packages: write` 權限發布 `ghcr.io/crystalvibe28/savehub-api:<版本號>`，最新穩定版本另加 `latest`。首次發行後請核對 [Package](https://github.com/users/CrystalVibe28/packages/container/package/savehub-api) 可見性，私有套件需要先登入 GHCR。
+
+部署入口是 Docker Compose。使用預建映像的步驟見 [README](../README.md#部署)。以下為自行建置方式。
 
 ```bash
 cp deploy/.env.example deploy/.env   # 填入 POSTGRES_PASSWORD 與 BLOB_HOST_DIR
@@ -81,7 +81,11 @@ docker compose -f deploy/compose.yaml build
 
 ## Windows 桌面端
 
-預定產物是 Tauri NSIS 安裝檔。`client-desktop/src-tauri/tauri.conf.json` 已設定 `bundle.targets = ["nsis"]`，但預設**不開啟** `bundle.createUpdaterArtifacts`，也**不內建** `plugins.updater` 端點或簽章公鑰。
+GitHub 正式版內建 `https://github.com/CrystalVibe28/GameSave-SyncTool/releases/latest/download/latest.json` 和驗章公鑰。`desktop.yml` 在發行時只將 GitHub Actions 變數 `SAVEHUB_UPDATER_PUBKEY`（Tauri 產生的 .pub 檔內容）與端點編入應用程式。獨立的 `sign-windows` job 在 `windows-release` 環境使用 [簽章腳本](../.github/scripts/sign-windows.sh) 為 NSIS 綁定版本並簽章，使用 minisign 核對安裝檔與簽章版本後才產生更新清單。演練也會驗證這條路徑。
+
+請將環境限於 `master` 分支及 `v*` 標籤，環境 Secret 為 `TAURI_SIGNING_PRIVATE_KEY` 和選用的 `TAURI_SIGNING_PRIVATE_KEY_PASSWORD`。離線備份私鑰並限制存取。任意更換公鑰會讓既有安裝無法驗證新版本。
+
+一般開發建置使用 Tauri NSIS 安裝檔。`client-desktop/src-tauri/tauri.conf.json` 已設定 `bundle.targets = ["nsis"]`，但預設**不開啟** `bundle.createUpdaterArtifacts`，也**不內建** `plugins.updater` 端點或簽章公鑰。
 
 在 **Windows** 主機、已安裝 Tauri 前置需求後，預設建置（停用簽章更新）：
 
@@ -93,7 +97,7 @@ npm run tauri build
 
 預期輸出目錄為 `client-desktop/src-tauri/target/release/bundle/nsis/`。實際檔名與能否成功產出，需在 Windows 上建置後才能確認。
 
-Forgejo 有 Windows runner 時，可手動觸發 Forgejo `package.yml` 的 `windows-nsis` job，從 Forgejo 站內 artifact `savehub-windows-nsis` 取回輸出（目前沒有 Forgejo runner）。GitHub 的 [`.github/workflows/desktop.yml`](../.github/workflows/desktop.yml) 則在 `windows-latest` 執行測試並建置 NSIS，於相關路徑的 PR、推送 `master`、手動觸發及 `release.yml` 呼叫時上傳 GitHub Actions artifact；Forgejo 的 `desktop.yml` 只做前端建置與 `cargo test`，不產生 NSIS。GitHub `desktop.yml` 與 `release.yml` 產出的安裝檔皆未啟用選用簽章更新（無 `.sig`／`latest.json`）。Linux 開發環境不能當成 Windows 安裝檔的建置機。
+Forgejo 有 Windows runner 時，可手動觸發 Forgejo `package.yml` 的 `windows-nsis` job，從 Forgejo 站內 artifact `savehub-windows-nsis` 取回輸出（目前沒有 Forgejo runner）。GitHub 的 [`.github/workflows/desktop.yml`](../.github/workflows/desktop.yml) 則在 `windows-latest` 執行測試並建置 NSIS，於相關路徑的 PR、推送 `master`、手動觸發及 `release.yml` 呼叫時上傳 GitHub Actions artifact；Forgejo 的 `desktop.yml` 只做前端建置與 `cargo test`，不產生 NSIS。一般 PR 和分支建置不使用正式簽章。Linux 開發環境不能當成 Windows 安裝檔的建置機。
 
 Refresh token 使用 Windows 認證管理員；這與安裝檔或更新器簽章無關。目前沒有 Windows Authenticode 程式碼簽章設定。
 
@@ -107,10 +111,10 @@ SaveHub Windows 桌面端整合官方 Tauri v2 updater（`tauri-plugin-updater`�
   - 任何未設為 `false` 的 `dangerous*` 選項（`dangerousInsecureTransportProtocol`、`dangerousAcceptInvalidCerts`、`dangerousAcceptInvalidHostnames` 及其 kebab-case 寫法）與 `allowDowngrades`。
   - 未設 `requireSignedVersion: true`。`latest.json` 本身沒有簽章，這個選項要求安裝檔簽章內的版本與公告版本相同，舊安裝檔才無法冒充新版。
 - 設定通過上述檢查、但 updater plugin 仍無法載入時（例如同一選項同時以 camelCase 與 kebab-case 寫入），只停用更新並在設定頁說明原因，SaveHub 仍可正常開啟與同步；不會改用較寬鬆的設定重試。
-- 啟用後，檢查更新須由使用者在「SaveHub 設定」主動點擊；安裝前一定跳出確認對話框，不在背景自動安裝或重啟。
+- 可在設定中手動檢查，或選擇啟動時自動檢查、自動下載。安裝前仍需確認。
 - 檢查與下載只使用 HTTPS；端點或安裝檔網址若轉址到 `http://`，該次檢查或下載會失敗，因此託管主機的每一段轉址都必須是 HTTPS。
 - 連線逾時為 15 秒，超過 30 秒沒有收到資料就中止；每個端點的檢查總共最多 60 秒。下載不設總時間上限，只要持續收到資料就不會中斷。逾時後可在設定頁重試，下載會從頭開始。
-- 正在同步、還原、匯出或變更同步設定時不能開始更新。下載完成後會先暫停同步引擎，暫停後不會有新的操作開始，直到安裝程式啟動、SaveHub 結束；下載期間若已開始同步或匯出，就取消這次安裝。因此更新不會中斷存檔寫入。
+- 下載的更新檔留在記憶體中，關閉應用程式後需重新下載。正在同步、還原、匯出或變更同步設定時不可安裝。安裝前會暫停同步引擎，避免中斷存檔寫入。
 - 安裝程式啟動失敗時會恢復同步，但通知區圖示可能已經消失，需要重新啟動 SaveHub。
 - 依官方 Tauri v2 行為，Windows 安裝程式啟動後 SaveHub 會立即結束以便覆寫執行檔，安裝完成後自動重新啟動。
 
@@ -122,10 +126,10 @@ SaveHub Windows 桌面端整合官方 Tauri v2 updater（`tauri-plugin-updater`�
 npx tauri signer generate -w <私鑰儲存路徑>
 ```
 
-- 私鑰內容與（可選）私鑰密碼只存放在維護者受控機器環境變數或 Forgejo runner secrets：
+- 私鑰內容與（可選）私鑰密碼只存放在維護者受控機器、GitHub 受限發行環境或 Forgejo runner secrets：
   - `TAURI_SIGNING_PRIVATE_KEY`
   - `TAURI_SIGNING_PRIVATE_KEY_PASSWORD`（私鑰有設密碼時）
-- 對應的公鑰（`.pub` 檔內容，本身已是 Base64，原樣使用）存放於 Forgejo secret `SAVEHUB_UPDATER_PUBKEY`（或本機建置期暫存覆寫檔），不進 git。
+- 對應的公鑰（`.pub` 檔內容，本身已是 Base64，原樣使用）存放於 GitHub Actions 變數或 Forgejo secret `SAVEHUB_UPDATER_PUBKEY`（或本機建置期暫存覆寫檔），不進 git。
 
 #### 2. 透過手動 workflow 產出簽章更新產物
 
@@ -158,24 +162,30 @@ npm run tauri build -- --config <暫存覆寫檔路徑>
 
 ## Android
 
-目前沒有 release keystore，也沒有 Play 上架設定。可重現的本機組裝目標是 **debug APK**：
+### GitHub Release 正式簽章
 
-```bash
-cd client-android
-./gradlew assembleDebug
+`release.yml` 以 `release: true` 呼叫 `android.yml`。測試通過後，`assembleRelease` 產生未簽章 APK，作為保留一天的中間產物 `android-unsigned`。獨立的 `sign-android` job 使用 [簽章腳本](../.github/scripts/sign-android.sh) 檢查對齊、簽署並驗證憑證。缺少金鑰、簽章失敗或指紋不符都會中止發行。Release 附件只收錄驗證過的 `savehub-android.apk`。
+
+在 GitHub 的 Settings → Environments → `android-release` 限制來源為分支 `master` 和標籤 `v*`。只讓受信任的維護者推送這些 ref，標籤須指向已演練的提交。把下列資料設為該環境的 Secrets，僅供簽署步驟使用。
+
+| 名稱 | 內容 |
+| --- | --- |
+| `ANDROID_KEYSTORE_BASE64` | JKS 金鑰庫的單行 Base64 編碼 |
+| `ANDROID_KEYSTORE_PASSWORD` | 金鑰庫密碼 |
+| `ANDROID_KEY_ALIAS` | 簽章金鑰別名 `savehub-release` |
+| `ANDROID_KEY_PASSWORD` | 私鑰密碼 |
+
+請在倉庫外保管原始金鑰庫，另做離線備份，密碼分開保存。Base64 可直接解碼，禁止寫入 git、日誌或附件。若重建 GitHub 環境，從原始備份還原同一把金鑰和兩組密碼。遺失金鑰會影響既有安裝的更新，切勿為排除指紋錯誤而重建金鑰或改掉驗證值。
+
+下載 APK 後，可用 Android SDK Build Tools 執行 `apksigner verify --print-certs savehub-android.apk`，核對簽章憑證 SHA-256 指紋。
+
+```text
+d70ff983bdd1deb0e1247b5ce2e5a96fdc6d54daac952654131e92e4ae50d807
 ```
 
-預期輸出：`client-android/app/build/outputs/apk/debug/app-debug.apk`。
+### 本機與一般 CI
 
-需要 JDK 17、Gradle Wrapper 8.11.1、Android SDK 35。debug APK 僅供自行側載測試，不是已簽章的正式發行檔。
-
-Forgejo 的 `android.yml` 與 `package.yml` 的 Android job 使用 Node 容器，並明確安裝 JDK 17 與 Android SDK 35，以配合 checkout 與 `jvmToolchain(17)`。有 Forgejo runner 時，debug APK 會上傳成 Forgejo 站內 artifact `savehub-android-debug`，沒有 runner 時不會產生 APK。GitHub 的 `android.yml` 則在 `ubuntu-latest` 以 JDK 17 組裝並測試 debug APK，上傳 GitHub Actions artifact `savehub-android-debug`；兩者都只有 debug 簽章，不是 release 簽章 APK。
-
-之後若要做 release 簽章：
-
-- keystore 與密碼只放在建置機或 Forgejo secrets，不進 git。
-- 先補 `signingConfigs`，再改 `assembleRelease`。
-- 在實際簽出 APK 或 AAB 之前，不要把 release 產物寫進發行說明。
+使用 JDK 17、Gradle Wrapper 8.11.1 和 Android SDK 35，在 `client-android/` 執行 `./gradlew assembleDebug` 可建立 `app/build/outputs/apk/debug/app-debug.apk`。一般 GitHub CI 和 Forgejo 備用工作流程保留 `savehub-android-debug` 供側載測試，無須正式金鑰。專案未設定 Play 上架。
 
 ## Linux CLI
 
@@ -189,7 +199,7 @@ cargo build --release -p savehub-cli --locked
 
 預期執行檔為 `target/release/savehub` 與 `target/release/savehubd`。`package.yml` 會將兩者與 [`savehubd.service`](../client-cli/systemd/savehubd.service) 打包成 `savehub-cli-linux.tar.gz`。在實際跑過建置與驗證前，不要把它當成可交付的 Linux 發行版。
 
-安裝與啟動步驟見 [client-cli/README.md](../client-cli/README.md) 的「常駐同步」。更新時先停止 `savehubd`，替換兩個執行檔後再啟動。Linux 不做自動更新。
+安裝與啟動步驟見 [client-cli/README.md](../client-cli/README.md) 的「常駐同步」。使用 `savehub update --check` 查詢。更新時先停止 `savehubd`，執行 `savehub update` 驗證並替換同一目錄內的兩個執行檔後再啟動。Linux 不做自動更新。
 
 ## 手動封裝 workflow
 
@@ -211,9 +221,9 @@ cargo build --release -p savehub-cli --locked
 3. 沒有把 `.env`、私鑰、keystore、token 或真實存檔打進倉庫或產物。
 4. Server 仍以 Compose 部署，並已準備備份。
 5. 若啟用 Windows 簽章更新，已核對 `*-setup.exe`、`*-setup.exe.sig` 與 `latest.json` 的版本號、`https://` 下載連結與簽章內容，並確認未啟用任何 `dangerous*` 選項或 `allowDowngrades`。
-6. Android 若改為 release 簽章，簽章材料未進入倉庫。
+6. 確認 Android APK 的簽章憑證指紋與上方記錄相符，附件不含 debug APK、未簽章 APK 或金鑰。
 7. Linux CLI 產物檔名已由整合員確認。
 8. 發行說明只描述實際產出並核對過的檔案。
 9. 一般 Rust 測試通過，不能代替已設定 `SAVEHUB_TEST_URL` 的 E2E。
 
-商店上架、Windows Authenticode 憑證簽章與非 Windows 平台自動更新仍不在目前範圍。
+商店上架、Windows Authenticode 憑證簽章與無人確認的安裝仍不在目前範圍。

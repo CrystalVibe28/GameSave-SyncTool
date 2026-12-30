@@ -1034,7 +1034,9 @@ fn main() {
             catalog_ui::catalog_submit_game,
             catalog_ui::catalog_my_submissions,
             updater::updater_status,
+            updater::updater_set_prefs,
             updater::updater_check,
+            updater::updater_download,
             updater::updater_install
         ])
         .run(tauri::generate_context!())

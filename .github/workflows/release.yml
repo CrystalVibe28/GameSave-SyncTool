@@ -27,10 +27,75 @@ jobs:
   desktop:
     needs: version
     uses: ./.github/workflows/desktop.yml
+    with:
+      release: true
+
+  sign-windows:
+    needs: desktop
+    runs-on: ubuntu-latest
+    environment: windows-release
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24
+      - uses: actions/download-artifact@v8
+        with:
+          name: windows-unsigned
+          path: nsis
+      - run: |
+          npm ci --ignore-scripts --prefix client-desktop
+          sudo apt-get update -qq
+          sudo apt-get install -y minisign
+      - name: 簽署安裝檔，驗證版本與簽章並建立 latest.json
+        env:
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+          SAVEHUB_UPDATER_PUBKEY: ${{ vars.SAVEHUB_UPDATER_PUBKEY }}
+        run: .github/scripts/sign-windows.sh
+      - uses: actions/upload-artifact@v7
+        with:
+          name: savehub-windows-nsis
+          path: dist/
+          if-no-files-found: error
 
   android:
     needs: version
     uses: ./.github/workflows/android.yml
+    with:
+      release: true
+
+  sign-android:
+    needs: android
+    runs-on: ubuntu-latest
+    environment: android-release
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v8
+        with:
+          name: android-unsigned
+          path: unsigned
+      - name: 確認 Android SDK Build Tools
+        run: |
+          if [[ ! -x "$ANDROID_HOME/build-tools/35.0.0/apksigner" ]]; then
+            sdkmanager "build-tools;35.0.0"
+          fi
+      - name: 簽署 APK 並核對發行憑證
+        env:
+          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: .github/scripts/sign-android.sh unsigned/app-release-unsigned.apk
+      - uses: actions/upload-artifact@v7
+        with:
+          name: savehub-android
+          path: savehub-android.apk
+          if-no-files-found: error
 
   server:
     needs: version
@@ -66,8 +131,15 @@ jobs:
           path: savehub-cli-linux-amd64.tar.gz
           if-no-files-found: error
 
+  image:
+    needs: [ci, sign-windows, sign-android, server, cli]
+    permissions:
+      contents: read
+      packages: write
+    uses: ./.github/workflows/image.yml
+
   publish:
-    needs: [ci, desktop, android, server, cli]
+    needs: image
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -77,12 +149,17 @@ jobs:
           fetch-depth: 0
       - uses: actions/download-artifact@v8
         with:
+          pattern: savehub-*
           path: dist
           merge-multiple: true
       - run: |
           ls -l dist
           .github/scripts/release-notes.sh | tee notes.md "$GITHUB_STEP_SUMMARY"
-      - if: github.ref_type == 'tag'
+      - if: github.event_name == 'push' && github.ref_type == 'tag'
         env:
           GH_TOKEN: ${{ github.token }}
-        run: gh release create "$GITHUB_REF_NAME" dist/* --verify-tag --title "SaveHub $GITHUB_REF_NAME" --notes-file notes.md
+        run: |
+          gh release create "$GITHUB_REF_NAME" dist/*-setup.exe dist/*-setup.exe.sig dist/latest.json \
+            dist/savehub-android.apk \
+            dist/savehub-cli-linux-amd64.tar.gz dist/savehub-api-linux-amd64 \
+            --verify-tag --title "SaveHub $GITHUB_REF_NAME" --notes-file notes.md

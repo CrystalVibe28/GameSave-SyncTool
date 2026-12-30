@@ -88,6 +88,8 @@ savehub note <SNAPSHOT_ID> "通關前" ; savehub note <SNAPSHOT_ID> --clear
 savehub export "Hollow Knight" [--snapshot <SNAPSHOT_ID>] --output ~/hollow-knight.zip
 savehub diagnostics                              # 只預覽，不寫檔
 savehub diagnostics --output ~/savehub-diagnostics.json --confirm
+savehub update --check                           # 只檢查 GitHub 最新穩定版
+savehub update                                   # 下載並替換同目錄的 savehub 與 savehubd
 
 # 衝突處理（顯示雙方最後存檔時間、上傳時間、裝置名稱並高亮伺服器最新版）
 savehub conflict list ["Hollow Knight"]
@@ -142,6 +144,21 @@ SQLite 的 WAL 模式會記在資料庫檔頭。正常關閉後 `-wal`／`-shm` 
 報告只含白名單欄位：`schema`、`version`、`platform`、`arch`、`loginState`（固定 `unknown`，因為不存取憑證）、`tokenStore`（`unset`／`secretService`／`file`／`unknown`）、`dbState`（`missing`／`unreadable`／`ready`）、遊戲與綁定／備份統計，以及每款遊戲的序號、本機狀態、自動同步、保留份數、設定版本與是否有 base／衝突／Held／等待首次同步／待完成上傳或發布／中斷替換。遊戲清單合併 `games`、`game_paths` 與 `backups`，以排序後的序號表示。不含帳號、裝置、遊戲名稱、任何識別碼、伺服器網址、絕對路徑、原始錯誤、權杖或存檔內容。CLI 沒有跨行程保存的 `lastError`，也不包含 `savehubd` 執行期記憶體狀態。
 
 寫檔時絕不覆寫既有檔案，拒絕目的地或任一祖先為符號連結，也不寫進資料目錄、`client.db` 與其 WAL／SHM、鎖定檔、token 檔或已綁定的存檔位置。單檔目標只阻擋同一個檔案；備份的 `dir` 一律視為目錄。換帳號後只剩備份的遊戲仍列入報告。若無法讀取資料庫而掌握不了綁定位置，會拒絕寫入。先寫入同目錄暫存檔並以不覆寫方式完成；檔案系統若不支援安全的不覆寫操作則明確失敗。失敗不留下半成品；新檔權限為 `0600`。`--json` 時預覽與寫入結果都包在 `written` 與 `diagnostics`；指定 `--output` 但未 `--confirm` 時仍只輸出一份含 `exitCode` 的 JSON。檢查與寫入之間仍可能有競態；無法取得一致唯讀內容時會拒絕，不會改用較寬鬆的開啟方式。
+
+## 手動更新
+
+`savehub update --check` 與 `savehub update` 只在使用者明確執行時運作，不會在背景自動下載或重啟。兩者都不需要登入，也不讀取憑證。
+
+- 查詢 `https://api.github.com/repos/CrystalVibe28/GameSave-SyncTool/releases/latest` 的最新穩定版，只接受 Linux x86_64 資產 `savehub-cli-linux-amd64.tar.gz`。
+- 發行標籤必須是 `vMAJOR.MINOR.PATCH`。草稿、預發行、缺少資產、平台或架構不符時拒絕。
+- 必須使用 GitHub Release API 提供的 `digest`（`sha256:<hex>`）。缺少 digest、格式不對或下載後 SHA-256 不符時丟棄暫存檔，不替換執行檔。
+- 查詢與下載只走 HTTPS，並限制 GitHub 與其 `githubusercontent.com` 下載主機；轉址若離開 HTTPS 或允許清單即失敗。
+- 壓縮檔只接受根目錄的 `savehub`、`savehubd` 與可忽略的 `savehubd.service`。拒絕路徑穿越、連結、重複項目與非 x86_64 ELF。
+- `--check` 只回報目前版本、最新穩定版與 `savehubd` 是否正在運作。
+- `savehub update` 在校驗通過後，於安裝目錄內建立私有暫存子目錄，再替換目前 `savehub` 所在目錄的 `savehub` 與 `savehubd`。替換前以 hard link 保留舊檔，再原子 rename，原路徑不會先消失。安裝失敗時以備份 rename 還原。
+- 同一個安裝目錄同時只能有一個更新在進行；另一個 `savehub update` 會被拒絕。
+- `savehubd` 正在運作時拒絕安裝。請先 `savehub daemon stop` 或 `systemctl --user stop savehubd`，更新後再啟動。
+- 已是最新版，或本機版本新於 GitHub 最新穩定版時，不會降級。
 
 ## 背景同步限速
 

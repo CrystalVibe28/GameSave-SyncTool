@@ -40,6 +40,10 @@ local.properties
 **/build/
 *.apk
 *.aab
+*.jks
+*.keystore
+*.p12
+*.pfx
 
 # Deploy local data
 deploy/data/
