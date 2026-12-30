@@ -24,8 +24,31 @@ pub struct Change {
     pub remote: Vec<FileEntry>,
 }
 
+// 單檔在換檔途中可能不存在，固定的是其父目錄。保留使用者綁定的路徑供重新查證。
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct Destination {
+    dir: PathBuf,
+    real: PathBuf,
+}
+
+impl Destination {
+    fn capture(target: &Target) -> Result<Self> {
+        let dir = target.app_dir().parent().unwrap().to_owned();
+        let real = fs::canonicalize(&dir).map_err(Error::io(&dir))?;
+        Ok(Self { dir, real })
+    }
+
+    fn check(&self) -> Result<()> {
+        if fs::canonicalize(&self.dir).map_err(Error::io(&self.dir))? != self.real || !self.real.is_dir() {
+            return Err(Error::Invalid("存檔位置已變更，請先接回原本的目錄".into()));
+        }
+        Ok(())
+    }
+}
+
 pub struct Staged {
     target: Target,
+    destination: Destination,
     before: Vec<FileEntry>,
     after: Vec<FileEntry>,
     delete: Vec<FileEntry>,
@@ -46,6 +69,8 @@ pub struct Journal {
 #[derive(Debug, Serialize, Deserialize)]
 pub struct JournalTarget {
     pub root: PathBuf,
+    #[serde(default)]
+    destination: Option<Destination>,
     /// 替換前的完整內容，用來確認回復後沒有混入其他變更。
     #[serde(default)]
     pub before: Vec<FileEntry>,
@@ -224,6 +249,7 @@ pub fn stage_into(
     ensure_apply_space(changes, backup_root)?;
     let mut out = Vec::new();
     for change in changes {
+        let destination = Destination::capture(&change.target)?;
         let d = diff(&change.local, &change.remote);
         let mut old: HashMap<_, _> = change.local.iter().map(|e| (fold(&e.path), e.clone())).collect();
         let dir = staging_dir(&change.target);
@@ -253,7 +279,9 @@ pub fn stage_into(
             };
             write.push((entry.clone(), old.remove(&fold(&entry.path)), path));
         }
+        destination.check()?;
         out.push(Staged {
+            destination,
             target: change.target.clone(),
             before: change.local.clone(),
             after: change.remote.clone(),
@@ -351,6 +379,7 @@ pub fn journal(staged: &[Staged], backup_id: &str) -> Journal {
         }
         JournalTarget {
             root: s.target.path.clone(),
+            destination: Some(s.destination.clone()),
             before: s.before.clone(),
             backup: backup_dir(&s.target, backup_id),
             files,
@@ -433,11 +462,14 @@ pub fn swap_recorded(
 }
 
 fn swap_inner(staged: &[Staged], mut record: impl FnMut(usize, usize) -> Result<()>) -> Result<()> {
+    for s in staged {
+        s.destination.check()?;
+    }
     for (index, s) in staged.iter().enumerate() {
         let mut started = 0;
         let mut change = |action: &mut dyn FnMut() -> Result<()>| -> Result<()> {
             record(index, started + 1)?;
-            if let Err(e) = action() {
+            if let Err(e) = s.destination.check().and_then(|()| action()) {
                 // 尚未改到這個檔案，不可將遊戲剛寫入的相同內容誤認為本次寫入。
                 record(index, started)?;
                 return Err(e);
@@ -487,6 +519,7 @@ fn swap_inner(staged: &[Staged], mut record: impl FnMut(usize, usize) -> Result<
         }
     }
     for s in staged {
+        s.destination.check()?;
         if !same(&scan(&s.target, &mut HashCache::new())?, &s.after) {
             return Err(Error::LocalChanged);
         }
@@ -511,6 +544,12 @@ fn remove_empty_parents(root: &Path, path: &Path) {
 /// 回復到替換前的內容，可重複執行。當機後又被遊戲改過的檔案保持不動，備份仍在；
 /// 呼叫端必須比對 `before`，內容不同就不能自動上傳。
 pub fn recover(journal: &Journal) -> Result<()> {
+    // 任一目標已改指其他位置時，整批保留，避免先改掉其他目標才發現問題。
+    for target in &journal.targets {
+        if let Some(destination) = &target.destination {
+            destination.check()?;
+        }
+    }
     for target in &journal.targets {
         let started = target.started.unwrap_or(target.files.len());
         let mut files = target
@@ -524,6 +563,9 @@ pub fn recover(journal: &Journal) -> Result<()> {
             files = &files[..started - 1];
         }
         for file in files {
+            if let Some(destination) = &target.destination {
+                destination.check()?;
+            }
             refuse_symlinks(&target.root, &file.path)?;
             let Some(new) = &file.new else { continue };
             if file.old.as_ref().is_some_and(|o| o.hash == *new) || !file.path.is_file() {
@@ -541,6 +583,9 @@ pub fn recover(journal: &Journal) -> Result<()> {
         for file in files {
             let Some(old) = &file.old else { continue };
             if !file.path.exists() {
+                if let Some(destination) = &target.destination {
+                    destination.check()?;
+                }
                 // 用目的磁碟的獨立隨機暫存檔，不在備份內建立任何工作檔。
                 let root = if old.path == "." {
                     target
@@ -658,6 +703,42 @@ mod tests {
         let saved = backup_dir(&c.change.target, "b1");
         assert_eq!(fs::read_to_string(saved.join("edit")).unwrap(), "old");
         assert_eq!(fs::read_to_string(saved.join("gone/deep")).unwrap(), "x");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn recovery_checks_all_destination_directories_before_removing_any_file() {
+        use std::os::unix::fs::symlink;
+
+        let first = case(&[("slot", "old")], &[("slot", "new")]);
+        let mut second = case(&[("slot", "old")], &[("slot", "new")]);
+        let alias = first._dir.path().join("alias");
+        symlink(second._dir.path(), &alias).unwrap();
+        second.change.target.path = alias.join("save");
+        let mut changes = staged(&first);
+        changes.extend(staged(&second));
+        let backup = first._dir.path().join("independent");
+        for (index, c) in [&first, &second].iter().enumerate() {
+            write(&backup.join(index.to_string()), &[("slot", "old")]);
+            assert_eq!(now(c), c.change.local);
+        }
+        let mut log = journal(&changes, "b1");
+        for (index, target) in log.targets.iter_mut().enumerate() {
+            target.backup = backup.join(index.to_string());
+        }
+        let log = serde_json::to_string(&log).unwrap();
+        swap(&changes).unwrap();
+        let other = case(&[("slot", "new")], &[]);
+        fs::remove_file(&alias).unwrap();
+        symlink(other._dir.path(), &alias).unwrap();
+        assert!(recover(&serde_json::from_str(&log).unwrap()).is_err());
+        assert!(same(&now(&first), &first.change.remote));
+        assert!(same(&now(&other), &other.change.local));
+        fs::remove_file(&alias).unwrap();
+        symlink(second._dir.path(), &alias).unwrap();
+        recover(&serde_json::from_str(&log).unwrap()).unwrap();
+        assert!(same(&now(&first), &first.change.local));
+        assert!(same(&now(&second), &second.change.local));
     }
 
     #[test]
