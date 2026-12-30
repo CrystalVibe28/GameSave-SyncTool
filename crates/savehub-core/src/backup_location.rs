@@ -165,8 +165,28 @@ pub fn ready(store: &Store) -> Result<Option<PathBuf>> {
 
 /// `path` 是否與備份位置重疊；加入同步目標前必須檢查。
 pub fn overlaps(store: &Store, path: &Path) -> Result<bool> {
-    let Some(root) = root(store)? else { return Ok(false) };
-    Ok(nested(&located(&root), &located(path)))
+    let path = located(path);
+    if root(store)?.is_some_and(|root| nested(&located(&root), &path)) {
+        return Ok(true);
+    }
+    // 換磁碟後，尚未搬移的還原點和保留待清理的舊副本都不能成為同步目標。
+    let legacy = Path::new(crate::APP_DIR).join("backups");
+    let protected = |dir: &Path| {
+        let dir = located(dir);
+        // 從遊戲目錄掃描時會排除 .savehub；直接選取 .savehub 或其中的備份則沒有這層保護。
+        if let Ok(relative) = dir.strip_prefix(&path)
+            && relative.parent().is_some_and(|parent| parent.ends_with(&legacy))
+        {
+            return false;
+        }
+        nested(&dir, &path)
+    };
+    for game in store.backup_games()? {
+        if store.backups(&game)?.iter().any(|b| folders(&b.targets).into_iter().any(protected)) {
+            return Ok(true);
+        }
+    }
+    Ok(store.backup_leftovers()?.iter().any(|(dir, _)| protected(dir)))
 }
 
 fn refuse_overlap(store: &Store, root: &Path) -> Result<()> {
@@ -872,6 +892,51 @@ mod tests {
         let c = case();
         std::os::unix::fs::symlink(c.path("save"), c.path("link")).unwrap();
         assert!(set_root(&c.store, &c.path("link/inner")).is_err());
+    }
+
+    #[test]
+    fn old_backup_locations_stay_protected_until_the_original_is_removed() {
+        let c = case();
+        fs::create_dir(c.path("disk")).unwrap();
+        let old = c.use_root("disk/SaveHub-Backups");
+        let backup = c.backup();
+        let original = &backup.targets[0].dir;
+        c.use_root("new");
+        let protected = || {
+            for path in [c.path("disk"), old.clone(), old.join(&backup.id), original.clone(), original.join("slot")] {
+                assert!(overlaps(&c.store, &path).unwrap(), "{}", path.display());
+            }
+            assert!(!overlaps(&c.store, &c.path("disk/unrelated")).unwrap());
+        };
+        c.go_offline("disk");
+        assert!(relocate(&c.store, "g", &backup.id).is_err());
+        protected();
+        fs::rename(c.path("unplugged"), c.path("disk")).unwrap();
+        protected();
+        relocate(&c.store, "g", &backup.id).unwrap();
+        protected();
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(original, c.path("alias")).unwrap();
+            assert!(overlaps(&c.store, &c.path("alias/slot")).unwrap());
+        }
+        clear_leftover(&c.store, &old.join(&backup.id)).unwrap();
+        assert!(!overlaps(&c.store, &c.path("disk")).unwrap());
+    }
+
+    #[test]
+    fn legacy_backups_allow_the_game_root_but_not_the_backup_as_a_target() {
+        let c = case();
+        let backup = c.backup();
+        c.use_root("new");
+        for moved in [false, true] {
+            if moved {
+                relocate(&c.store, "g", &backup.id).unwrap();
+            }
+            assert!(!overlaps(&c.store, &c.path("save")).unwrap());
+            assert!(overlaps(&c.store, &c.path("save/.savehub")).unwrap());
+            assert!(overlaps(&c.store, &backup.targets[0].dir).unwrap());
+        }
     }
 
     #[test]
