@@ -12,7 +12,12 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
@@ -38,24 +43,25 @@ internal data class AppUpdateUiState(
 internal fun AppUpdatePanel(model: SaveHubModel, installBlocked: Boolean) {
   val state = model.update
   val context = LocalContext.current
+  var expanded by rememberSaveable { mutableStateOf(false) }
   Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-    Text("應用程式更新", style = MaterialTheme.typography.titleMedium)
-    Text(
-      "目前版本 ${state.installedVersion.ifBlank { "未知" }}。只會安裝 GitHub 穩定版的 $UPDATE_APK_NAME，並核對 SHA-256、套件名稱、正式簽章與版本代碼。",
-      style = MaterialTheme.typography.bodyMedium,
-      color = MaterialTheme.colorScheme.onSurfaceVariant
-    )
-    UpdateOption("啟動時自動檢查更新", state.settings.autoCheck) {
-      model.setUpdateSettings(state.settings.copy(autoCheck = it))
+    Row(verticalAlignment = Alignment.CenterVertically) {
+      Text("應用程式更新 · ${state.installedVersion}", Modifier.weight(1f), style = MaterialTheme.typography.titleMedium)
+      TextButton(onClick = { expanded = !expanded }) { Text(if (expanded) "收合" else "更新設定") }
     }
-    UpdateOption("發現新版時自動下載", state.settings.autoDownload) {
-      model.setUpdateSettings(state.settings.copy(autoDownload = it))
+    if (expanded) {
+      UpdateOption("啟動時自動檢查更新", state.settings.autoCheck) {
+        model.setUpdateSettings(state.settings.copy(autoCheck = it))
+      }
+      UpdateOption("發現新版時自動下載", state.settings.autoDownload) {
+        model.setUpdateSettings(state.settings.copy(autoDownload = it))
+      }
+      Text(
+        "僅從 GitHub 下載穩定版。驗證檔案與簽章後，仍需你確認安裝。",
+        style = MaterialTheme.typography.bodyMedium,
+        color = MaterialTheme.colorScheme.onSurfaceVariant
+      )
     }
-    Text(
-      "自動下載只保存已驗證的 APK，不會自行安裝。安裝前一定會出現系統確認。",
-      style = MaterialTheme.typography.bodyMedium,
-      color = MaterialTheme.colorScheme.onSurfaceVariant
-    )
     when (state.phase) {
       AppUpdatePhase.CHECKING -> Text("正在檢查 GitHub 穩定版…")
       AppUpdatePhase.UP_TO_DATE -> Text("目前已是最新穩定版。")
@@ -71,7 +77,7 @@ internal fun AppUpdatePanel(model: SaveHubModel, installBlocked: Boolean) {
         } else LinearProgressIndicator(Modifier.fillMaxWidth())
       }
       AppUpdatePhase.READY -> Text("已下載並驗證 ${state.release?.tag}，可以開始安裝。")
-      AppUpdatePhase.INSTALLING -> Text("請在系統畫面確認安裝。SaveHub 不會略過確認。")
+      AppUpdatePhase.INSTALLING -> Text("請在系統畫面確認安裝。")
       AppUpdatePhase.FAILED, AppUpdatePhase.IDLE -> Unit
     }
     state.message?.let {
@@ -79,9 +85,6 @@ internal fun AppUpdatePanel(model: SaveHubModel, installBlocked: Boolean) {
     }
     if (needsInstallPermissionPrompt(state.phase == AppUpdatePhase.READY, state.canInstallPackages)) {
       Text("安裝前需要允許 SaveHub 安裝未知應用程式。", color = MaterialTheme.colorScheme.error)
-      OutlinedButton(onClick = model::openUnknownSources, modifier = Modifier.fillMaxWidth()) {
-        Text("開啟安裝權限設定")
-      }
     }
     Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
       OutlinedButton(
@@ -101,7 +104,7 @@ internal fun AppUpdatePanel(model: SaveHubModel, installBlocked: Boolean) {
           onClick = { if (state.canInstallPackages) model.installUpdate() else model.openUnknownSources() },
           enabled = !installBlocked,
           modifier = Modifier.weight(1f)
-        ) { Text(if (state.canInstallPackages) "安裝更新" else "授權後安裝") }
+        ) { Text(if (state.canInstallPackages) "安裝更新" else "開啟安裝權限") }
       }
     }
     if (installBlocked && state.phase == AppUpdatePhase.READY) {

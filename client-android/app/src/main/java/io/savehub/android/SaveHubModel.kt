@@ -186,7 +186,11 @@ class SaveHubModel(application: Application) : AndroidViewModel(application) {
 
   internal fun openUnknownSources() {
     if (update.phase != AppUpdatePhase.READY && !(update.release != null && updateApkFile().isFile)) return
-    getApplication<Application>().startActivity(updateInstaller.unknownSourcesIntent())
+    try {
+      getApplication<Application>().startActivity(updateInstaller.unknownSourcesIntent())
+    } catch (_: android.content.ActivityNotFoundException) {
+      update = update.copy(message = "請在系統設定中允許 SaveHub 安裝未知應用程式。")
+    }
   }
 
   internal fun updateInstallBlocked() =
@@ -272,7 +276,7 @@ class SaveHubModel(application: Application) : AndroidViewModel(application) {
             phase = AppUpdatePhase.READY,
             downloaded = release.apkSize,
             total = release.apkSize,
-            message = "已下載並驗證 ${release.tag}",
+            message = null,
             canInstallPackages = updateInstaller.canRequestInstalls()
           )
         }
@@ -307,12 +311,14 @@ class SaveHubModel(application: Application) : AndroidViewModel(application) {
       update = update.copy(phase = AppUpdatePhase.READY, message = "請先允許 SaveHub 安裝未知應用程式。")
       return
     }
-    if (!operations.tryLock()) {
-      update = update.copy(message = "同步、還原、復原或背景作業進行中時不能安裝更新。")
-      return
-    }
-    update = update.copy(phase = AppUpdatePhase.INSTALLING, message = "請在系統畫面確認安裝。")
+    update = update.copy(phase = AppUpdatePhase.INSTALLING, message = null)
     viewModelScope.launch(Dispatchers.IO) {
+      if (!operations.tryLock()) {
+        withContext(Dispatchers.Main) {
+          update = update.copy(phase = AppUpdatePhase.READY, message = "背景作業進行中，請稍後重試。")
+        }
+        return@launch
+      }
       try {
         updateInstaller.install(updateApkFile(), release)
       } catch (e: Exception) {
