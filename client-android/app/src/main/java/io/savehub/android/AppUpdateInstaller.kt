@@ -16,7 +16,7 @@ internal class AppUpdateInstaller(private val context: Context) {
   private val app = context.applicationContext
 
   fun installed(): InstalledApp {
-    val info = packageInfo(app.packageManager.getPackageInfo(app.packageName, signingFlags()))
+    val info = app.packageManager.getPackageInfo(app.packageName, signingFlags())
     return InstalledApp(info.packageName, info.versionName ?: "", versionCode(info), certSha256(info))
   }
 
@@ -38,7 +38,7 @@ internal class AppUpdateInstaller(private val context: Context) {
   fun abandonUncommittedSessions() {
     val installer = app.packageManager.packageInstaller
     for (info in installer.mySessions) {
-      if (!info.isCommitted) runCatching { installer.abandonSession(info.sessionId) }
+      if (!info.isSealed) runCatching { installer.abandonSession(info.sessionId) }
     }
   }
 
@@ -81,8 +81,6 @@ internal class AppUpdateInstaller(private val context: Context) {
       @Suppress("DEPRECATION")
       PackageManager.GET_SIGNATURES
     }
-
-  private fun packageInfo(info: PackageInfo) = info
 
   private fun versionCode(info: PackageInfo): Long =
     if (Build.VERSION.SDK_INT >= 28) info.longVersionCode

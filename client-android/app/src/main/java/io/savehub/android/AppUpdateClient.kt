@@ -6,6 +6,8 @@ import java.security.MessageDigest
 import java.util.concurrent.atomic.AtomicBoolean
 import javax.net.ssl.HttpsURLConnection
 
+private val REDIRECTS = setOf(301, 302, 303, 307, 308)
+
 internal class AppUpdateClient(
   private val userAgent: String,
   private val store: AppUpdateStore,
@@ -57,7 +59,7 @@ internal class AppUpdateClient(
         val connection = connect(uri.toString(), api = false, etag = null)
         try {
           val status = connection.responseCode
-          if (status in 300..399) {
+          if (status in REDIRECTS) {
             url = resolveUpdateRedirect(uri, connection.getHeaderField("Location"), hops, release.tag, api = false).toString()
             hops++
             continue
@@ -110,7 +112,7 @@ internal class AppUpdateClient(
       val connection = connect(uri.toString(), api, etag.takeIf { hops == 0 })
       try {
         val status = connection.responseCode
-        if (status in 300..399) {
+        if (status in REDIRECTS) {
           current = resolveUpdateRedirect(uri, connection.getHeaderField("Location"), hops, tag, api).toString()
           hops++
           continue
@@ -161,7 +163,7 @@ internal class AppUpdateClient(
       if (total > maxBytes) throw AppUpdateException("GitHub 發行資料過大")
       output.write(buffer, 0, read)
     }
-    return output.toString(Charsets.UTF_8)
+    return output.toString("UTF-8")
   }
 
   private fun copyLimited(

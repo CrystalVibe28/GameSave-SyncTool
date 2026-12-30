@@ -30,6 +30,32 @@ class AppUpdateStoreTest {
   }
 
   @Test
+  fun notModifiedReusesCachedReleaseWithoutRedirect() {
+    val store = AppUpdateStore(app)
+    val url = "https://github.com/CrystalVibe28/GameSave-SyncTool/releases/download/v0.0.3/$UPDATE_APK_NAME"
+    store.saveReleaseCache("tag", """
+      {"tag_name":"v0.0.3","assets":[{"name":"$UPDATE_APK_NAME","state":"uploaded",
+        "browser_download_url":"$url","size":123,"digest":"sha256:${"b".repeat(64)}"}]}
+    """.trimIndent())
+    val client = AppUpdateClient("test", store) {
+      object : javax.net.ssl.HttpsURLConnection(java.net.URL(it)) {
+        override fun connect() = Unit
+        override fun disconnect() = Unit
+        override fun usingProxy() = false
+        override fun getCipherSuite() = ""
+        override fun getLocalCertificates() = null
+        override fun getServerCertificates() = null
+        override fun getHeaderField(name: String?) = null
+        override fun getResponseCode(): Int {
+          assertEquals("tag", getRequestProperty("If-None-Match"))
+          return 304
+        }
+      }
+    }
+    assertEquals("0.0.3", client.fetchLatest().versionName)
+  }
+
+  @Test
   fun cachesReleaseBodyAndRateLimit() {
     val store = AppUpdateStore(app)
     assertNull(store.cachedRelease())
