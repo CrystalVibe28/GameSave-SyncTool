@@ -256,6 +256,7 @@ struct Lossy {
     list_hook: Arc<Mutex<Option<Box<dyn FnOnce() + Send>>>>,
     gets: Arc<AtomicUsize>,
     rollback: Arc<AtomicBool>,
+    rollback_on_snapshot: Arc<AtomicBool>,
     advanced_list: Arc<AtomicBool>,
     missing_file: Arc<AtomicBool>,
 }
@@ -286,6 +287,7 @@ impl Lossy {
             list_hook: Arc::default(),
             gets: Arc::default(),
             rollback: Arc::default(),
+            rollback_on_snapshot: Arc::default(),
             advanced_list: Arc::default(),
             missing_file: Arc::default(),
         };
@@ -295,6 +297,7 @@ impl Lossy {
         let list_hook = proxy.list_hook.clone();
         let gets = proxy.gets.clone();
         let rollback = proxy.rollback.clone();
+        let rollback_on_snapshot = proxy.rollback_on_snapshot.clone();
         let advanced_list = proxy.advanced_list.clone();
         let missing_file = proxy.missing_file.clone();
         let (missing, heads) = (proxy.missing.clone(), proxy.heads.clone());
@@ -349,6 +352,12 @@ impl Lossy {
                     let key = br#""latestRevision":2"#;
                     let pos = reply.windows(key.len()).position(|w| w == key).unwrap();
                     reply[pos + key.len() - 1] = b'3';
+                }
+                // 模擬先讀到原遊戲，查詢或完成快照時才接到還原後的 NAS。
+                if first.contains("/snapshots/") && rollback_on_snapshot.swap(false, Ordering::SeqCst) {
+                    rollback.store(true, Ordering::SeqCst);
+                    let body = r#"{"error":{"code":"snapshot_not_found","message":"missing"}}"#;
+                    reply = format!("HTTP/1.1 404 Not Found\r\nContent-Length: {}\r\n\r\n{body}", body.len()).into_bytes();
                 }
                 if rollback.load(Ordering::SeqCst) {
                     let key = br#""serverGeneration":""#;
@@ -1353,6 +1362,47 @@ fn shared_offline_replay() {
         assert_eq!(one.pending(), None);
         assert_eq!(one.read("a"), after);
     }
+}
+
+#[test]
+fn missing_snapshot_after_nas_switch_keeps_pending_complete() {
+    let Some((mut one, _, proxy, user)) = lossy_pair() else { return };
+    let base = one.latest();
+    one.write("a", "mine");
+    proxy.lose("/complete");
+    assert!(matches!(one.sync(), Status::Offline { .. }));
+    let pending = one.pending().unwrap();
+    proxy.rollback_on_snapshot.store(true, Ordering::SeqCst);
+    assert_eq!(one.engine.sync(&one.game).unwrap(), Status::HistoryChanged);
+    assert!(proxy.posts("/fail").is_empty());
+    assert_eq!(one.pending().as_ref(), Some(&pending));
+    let sent = proxy.posts("/complete");
+    proxy.rollback.store(false, Ordering::SeqCst);
+    one.restart(&user);
+    assert_eq!(one.engine.sync(&one.game).unwrap(), Status::HistoryChanged);
+    assert_eq!(proxy.posts("/complete"), sent);
+    assert_eq!(one.pending(), Some(pending));
+    assert_eq!(one.engine.store.game(&one.game).unwrap().base_id, Some(base));
+}
+
+#[test]
+fn missing_snapshot_after_nas_switch_keeps_pending_publish() {
+    let Some((mut one, _, proxy, user)) = lossy_pair() else { return };
+    let source = one.latest();
+    one.write("a", "mine");
+    assert_eq!(one.sync(), Status::Synced);
+    let base = one.latest();
+    proxy.lose("/publish");
+    assert!(one.engine.publish(&one.game, &source, &base).is_err());
+    let sent = proxy.posts("/publish");
+    proxy.rollback_on_snapshot.store(true, Ordering::SeqCst);
+    assert!(matches!(one.engine.publish(&one.game, &source, &base), Err(Error::HistoryChanged)));
+    proxy.rollback.store(false, Ordering::SeqCst);
+    one.restart(&user);
+    assert_eq!(one.engine.sync(&one.game).unwrap(), Status::HistoryChanged);
+    assert_eq!(proxy.posts("/publish"), sent);
+    assert!(one.engine.publish_unsettled(&one.game, &source));
+    assert_eq!(one.engine.store.game(&one.game).unwrap().base_id, Some(base));
 }
 
 #[test]

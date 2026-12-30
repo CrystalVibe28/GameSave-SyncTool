@@ -1067,7 +1067,7 @@ impl Engine {
     // 只有能再次確認遊戲仍可存取時，404 才代表個別請求已失效。
     fn confirm_live_on_missing(&self, game_id: &str, error: &Error) -> Result<()> {
         if matches!(error, Error::Api { status: 404, .. }) {
-            let game = self.api.game(game_id)?;
+            let game = self.checked_game(game_id)?;
             if game.id != game_id || game.deleted_at.is_some() || game.is_archived() {
                 return Err(Error::Invalid("遊戲目前不可用，已保留待確認操作".into()));
             }
