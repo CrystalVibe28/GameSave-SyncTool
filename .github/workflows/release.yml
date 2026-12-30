@@ -27,6 +27,39 @@ jobs:
   desktop:
     needs: version
     uses: ./.github/workflows/desktop.yml
+    with:
+      release: true
+
+  sign-windows:
+    needs: desktop
+    runs-on: ubuntu-latest
+    environment: windows-release
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24
+      - uses: actions/download-artifact@v8
+        with:
+          name: windows-unsigned
+          path: nsis
+      - run: |
+          npm ci --ignore-scripts --prefix client-desktop
+          sudo apt-get update -qq
+          sudo apt-get install -y minisign
+      - name: 簽署安裝檔，驗證版本與簽章並建立 latest.json
+        env:
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+          SAVEHUB_UPDATER_PUBKEY: ${{ vars.SAVEHUB_UPDATER_PUBKEY }}
+        run: .github/scripts/sign-windows.sh
+      - uses: actions/upload-artifact@v7
+        with:
+          name: savehub-windows-nsis
+          path: dist/
+          if-no-files-found: error
 
   android:
     needs: version
@@ -99,7 +132,7 @@ jobs:
           if-no-files-found: error
 
   image:
-    needs: [ci, desktop, sign-android, server, cli]
+    needs: [ci, sign-windows, sign-android, server, cli]
     permissions:
       contents: read
       packages: write
@@ -126,6 +159,7 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          gh release create "$GITHUB_REF_NAME" dist/*-setup.exe dist/savehub-android.apk \
+          gh release create "$GITHUB_REF_NAME" dist/*-setup.exe dist/*-setup.exe.sig dist/latest.json \
+            dist/savehub-android.apk \
             dist/savehub-cli-linux-amd64.tar.gz dist/savehub-api-linux-amd64 \
             --verify-tag --title "SaveHub $GITHUB_REF_NAME" --notes-file notes.md

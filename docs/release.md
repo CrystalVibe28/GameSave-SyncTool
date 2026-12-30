@@ -5,7 +5,7 @@
 ## 發布 GitHub Release
 
 1. 依下方「版本」更新 `VERSION`、所有元件版本與兩份鎖檔，並遞增 Android `versionCode`，合併回 `master`。
-2. 在 GitHub 對 `master` 手動觸發 `release.yml` 演練，確認測試、建置與 Android 簽章均通過。演練只產生附件與執行摘要。
+2. 在 GitHub 對 `master` 手動觸發 `release.yml` 演練，確認測試、建置與 Android 與 Windows 更新簽章均通過。演練只產生附件與執行摘要。
 3. 建立並推送與 `VERSION` 一致的 tag：
 
    ```bash
@@ -16,7 +16,7 @@
 
 任一測試或建置失敗、或 tag 與 `VERSION` 不一致時，都不會發布。發行說明由 [`release-notes.sh`](../.github/scripts/release-notes.sh) 依前一個 tag 之後的 `feat`、`fix`、`perf` commit 標題產生。
 
-Release 附上未做 Authenticode 簽章的 Windows 安裝檔、固定正式簽章的 `savehub-android.apk`、Linux CLI 壓縮檔與 server 執行檔，另將 Linux amd64 API 映像推送至 GHCR。
+Release 附上Windows 安裝檔、更新簽章與 `latest.json`（未做 Authenticode 簽章）、固定正式簽章的 `savehub-android.apk`、Linux CLI 壓縮檔與 server 執行檔，另將 Linux amd64 API 映像推送至 GHCR。
 
 Android 沿用 `io.savehub.android`。正式版使用同一張簽章憑證並逐版遞增 `versionCode`，可直接覆蓋更新。**首次從舊版 debug APK 切換**時簽章不同，需先移除舊版。解除安裝會一併刪除 app 私有資料、設定、已持久化的 SAF 授權、Room 內未完成的上傳／還原紀錄，以及存放於 app 內的本機備份，可能造成資料遺失與中斷後無法復原。非必要不要解除安裝；確需移除前，必須先確認重要存檔已同步到伺服器或複製到 app 私有目錄外的安全位置，並確認沒有未完成的上傳／還原操作。
 
@@ -81,7 +81,11 @@ docker compose -f deploy/compose.yaml build
 
 ## Windows 桌面端
 
-預定產物是 Tauri NSIS 安裝檔。`client-desktop/src-tauri/tauri.conf.json` 已設定 `bundle.targets = ["nsis"]`，但預設**不開啟** `bundle.createUpdaterArtifacts`，也**不內建** `plugins.updater` 端點或簽章公鑰。
+GitHub 正式版內建 `https://github.com/CrystalVibe28/GameSave-SyncTool/releases/latest/download/latest.json` 和驗章公鑰。`desktop.yml` 在發行時只將 GitHub Actions 變數 `SAVEHUB_UPDATER_PUBKEY`（Tauri 產生的 .pub 檔內容）與端點編入應用程式。獨立的 `sign-windows` job 在 `windows-release` 環境使用 [簽章腳本](../.github/scripts/sign-windows.sh) 為 NSIS 綁定版本並簽章，使用 minisign 核對安裝檔與簽章版本後才產生更新清單。演練也會驗證這條路徑。
+
+請將環境限於 `master` 分支及 `v*` 標籤，環境 Secret 為 `TAURI_SIGNING_PRIVATE_KEY` 和選用的 `TAURI_SIGNING_PRIVATE_KEY_PASSWORD`。離線備份私鑰並限制存取。任意更換公鑰會讓既有安裝無法驗證新版本。
+
+一般開發建置使用 Tauri NSIS 安裝檔。`client-desktop/src-tauri/tauri.conf.json` 已設定 `bundle.targets = ["nsis"]`，但預設**不開啟** `bundle.createUpdaterArtifacts`，也**不內建** `plugins.updater` 端點或簽章公鑰。
 
 在 **Windows** 主機、已安裝 Tauri 前置需求後，預設建置（停用簽章更新）：
 
@@ -93,7 +97,7 @@ npm run tauri build
 
 預期輸出目錄為 `client-desktop/src-tauri/target/release/bundle/nsis/`。實際檔名與能否成功產出，需在 Windows 上建置後才能確認。
 
-Forgejo 有 Windows runner 時，可手動觸發 Forgejo `package.yml` 的 `windows-nsis` job，從 Forgejo 站內 artifact `savehub-windows-nsis` 取回輸出（目前沒有 Forgejo runner）。GitHub 的 [`.github/workflows/desktop.yml`](../.github/workflows/desktop.yml) 則在 `windows-latest` 執行測試並建置 NSIS，於相關路徑的 PR、推送 `master`、手動觸發及 `release.yml` 呼叫時上傳 GitHub Actions artifact；Forgejo 的 `desktop.yml` 只做前端建置與 `cargo test`，不產生 NSIS。GitHub `desktop.yml` 與 `release.yml` 產出的安裝檔皆未啟用選用簽章更新（無 `.sig`／`latest.json`）。Linux 開發環境不能當成 Windows 安裝檔的建置機。
+Forgejo 有 Windows runner 時，可手動觸發 Forgejo `package.yml` 的 `windows-nsis` job，從 Forgejo 站內 artifact `savehub-windows-nsis` 取回輸出（目前沒有 Forgejo runner）。GitHub 的 [`.github/workflows/desktop.yml`](../.github/workflows/desktop.yml) 則在 `windows-latest` 執行測試並建置 NSIS，於相關路徑的 PR、推送 `master`、手動觸發及 `release.yml` 呼叫時上傳 GitHub Actions artifact；Forgejo 的 `desktop.yml` 只做前端建置與 `cargo test`，不產生 NSIS。一般 PR 和分支建置不使用正式簽章。Linux 開發環境不能當成 Windows 安裝檔的建置機。
 
 Refresh token 使用 Windows 認證管理員；這與安裝檔或更新器簽章無關。目前沒有 Windows Authenticode 程式碼簽章設定。
 
@@ -107,7 +111,7 @@ SaveHub Windows 桌面端整合官方 Tauri v2 updater（`tauri-plugin-updater`�
   - 任何未設為 `false` 的 `dangerous*` 選項（`dangerousInsecureTransportProtocol`、`dangerousAcceptInvalidCerts`、`dangerousAcceptInvalidHostnames` 及其 kebab-case 寫法）與 `allowDowngrades`。
   - 未設 `requireSignedVersion: true`。`latest.json` 本身沒有簽章，這個選項要求安裝檔簽章內的版本與公告版本相同，舊安裝檔才無法冒充新版。
 - 設定通過上述檢查、但 updater plugin 仍無法載入時（例如同一選項同時以 camelCase 與 kebab-case 寫入），只停用更新並在設定頁說明原因，SaveHub 仍可正常開啟與同步；不會改用較寬鬆的設定重試。
-- 啟用後，檢查更新須由使用者在「SaveHub 設定」主動點擊；安裝前一定跳出確認對話框，不在背景自動安裝或重啟。
+- 可在設定中手動檢查，或選擇啟動時自動檢查、自動下載。安裝前仍需確認。
 - 檢查與下載只使用 HTTPS；端點或安裝檔網址若轉址到 `http://`，該次檢查或下載會失敗，因此託管主機的每一段轉址都必須是 HTTPS。
 - 連線逾時為 15 秒，超過 30 秒沒有收到資料就中止；每個端點的檢查總共最多 60 秒。下載不設總時間上限，只要持續收到資料就不會中斷。逾時後可在設定頁重試，下載會從頭開始。
 - 正在同步、還原、匯出或變更同步設定時不能開始更新。下載完成後會先暫停同步引擎，暫停後不會有新的操作開始，直到安裝程式啟動、SaveHub 結束；下載期間若已開始同步或匯出，就取消這次安裝。因此更新不會中斷存檔寫入。
@@ -122,10 +126,10 @@ SaveHub Windows 桌面端整合官方 Tauri v2 updater（`tauri-plugin-updater`�
 npx tauri signer generate -w <私鑰儲存路徑>
 ```
 
-- 私鑰內容與（可選）私鑰密碼只存放在維護者受控機器環境變數或 Forgejo runner secrets：
+- 私鑰內容與（可選）私鑰密碼只存放在維護者受控機器、GitHub 受限發行環境或 Forgejo runner secrets：
   - `TAURI_SIGNING_PRIVATE_KEY`
   - `TAURI_SIGNING_PRIVATE_KEY_PASSWORD`（私鑰有設密碼時）
-- 對應的公鑰（`.pub` 檔內容，本身已是 Base64，原樣使用）存放於 Forgejo secret `SAVEHUB_UPDATER_PUBKEY`（或本機建置期暫存覆寫檔），不進 git。
+- 對應的公鑰（`.pub` 檔內容，本身已是 Base64，原樣使用）存放於 GitHub Actions 變數或 Forgejo secret `SAVEHUB_UPDATER_PUBKEY`（或本機建置期暫存覆寫檔），不進 git。
 
 #### 2. 透過手動 workflow 產出簽章更新產物
 

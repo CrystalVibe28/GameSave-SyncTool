@@ -62,18 +62,18 @@ function validatePubkey(raw) {
   return key;
 }
 
-function prepareConfig(outPath) {
+function prepareConfig(outPath, signDuringBuild) {
   if (!outPath) fail("缺少輸出設定檔路徑");
-  if (!(process.env.TAURI_SIGNING_PRIVATE_KEY ?? "").trim()) {
+  if (signDuringBuild && !(process.env.TAURI_SIGNING_PRIVATE_KEY ?? "").trim()) {
     fail("啟用 Windows 簽章更新時，必須在 runner secret 設定 TAURI_SIGNING_PRIVATE_KEY");
   }
   const pubkey = validatePubkey(process.env.SAVEHUB_UPDATER_PUBKEY ?? "");
   const endpoint = validateHttpsUrl(process.env.SAVEHUB_UPDATER_ENDPOINT ?? "", "windows_updater_endpoint");
-  validateHttpsUrl(process.env.SAVEHUB_UPDATER_DOWNLOAD_BASE_URL ?? "", "windows_updater_download_base_url");
+  if (signDuringBuild) validateHttpsUrl(process.env.SAVEHUB_UPDATER_DOWNLOAD_BASE_URL ?? "", "windows_updater_download_base_url");
 
   const config = {
     bundle: {
-      createUpdaterArtifacts: true,
+      createUpdaterArtifacts: signDuringBuild,
     },
     plugins: {
       updater: {
@@ -151,9 +151,12 @@ function writeManifest(nsisDir, distDir) {
 
 const [command, ...args] = process.argv.slice(2);
 if (command === "prepare-config") {
-  prepareConfig(args[0]);
+  prepareConfig(args[0], true);
+} else if (command === "prepare-external-signing") {
+  // GitHub 的 Windows 建置環境只拿公鑰，另由受限的 Linux job 簽署 NSIS。
+  prepareConfig(args[0], false);
 } else if (command === "write-manifest") {
   writeManifest(args[0], args[1]);
 } else {
-  fail("未知子命令；請使用 prepare-config 或 write-manifest");
+  fail("未知子命令；請使用 prepare-config、prepare-external-signing 或 write-manifest");
 }

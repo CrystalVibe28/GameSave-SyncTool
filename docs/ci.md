@@ -10,7 +10,7 @@ Forgejo 是主倉庫，GitHub 是鏡像站。自動 CI 與發行在 GitHub Actio
 | [`desktop.yml`](../.github/workflows/desktop.yml) | 在 Windows 上測試桌面端並建置 NSIS 安裝檔 | 推送到 `master` 或 PR 且改到 `client-desktop/`、`crates/`，手動 |
 | [`android.yml`](../.github/workflows/android.yml) | Android JVM 單元測試、debug APK 與裝置測試 APK 組裝。發行時另建置未簽章 release APK | 推送到 `master` 或 PR 且改到 `client-android/`，手動 |
 | [`image.yml`](../.github/workflows/image.yml) | 建置 Linux amd64 API 映像，以 PostgreSQL 檢查實際版本、資料庫及 blob 儲存區。只有發行流程收到版本 tag 才推送 GHCR | 手動檢查或由 `release.yml` 呼叫 |
-| [`release.yml`](../.github/workflows/release.yml) | 重跑以上檢查，在 `android-release` 環境簽署並驗證 APK，建置 server 與 Linux CLI，再發布 GitHub Release | 推送 `v*` tag；手動觸發只演練，不發布 |
+| [`release.yml`](../.github/workflows/release.yml) | 重跑以上檢查，分別在 `android-release` 和 `windows-release` 環境簽署並驗證 APK 與 NSIS 更新檔，建置 server 與 Linux CLI，再發布 GitHub Release | 推送 `v*` tag；手動觸發只演練，不發布 |
 
 Linux CLI 的測試包含在 `ci.yml` 的 `rust` job，不另設 workflow。發行步驟見 [發行與封裝](release.md#發布-github-release)。
 

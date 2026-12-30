@@ -8,6 +8,10 @@ on:
     paths: ["client-desktop/**", "crates/**", ".github/workflows/desktop.yml", "!**/*.md"]
   workflow_dispatch:
   workflow_call:
+    inputs:
+      release:
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -26,9 +30,20 @@ jobs:
       - run: npm ci
       - run: npm run build
       - run: cargo test --locked --manifest-path src-tauri/Cargo.toml
-      - run: npm run tauri build -- -- --locked
+      - if: ${{ !inputs.release }}
+        run: npm run tauri build -- -- --locked
+      - name: 內建正式更新端點與驗章公鑰
+        if: inputs.release
+        env:
+          SAVEHUB_UPDATER_PUBKEY: ${{ vars.SAVEHUB_UPDATER_PUBKEY }}
+          SAVEHUB_UPDATER_ENDPOINT: ${{ github.server_url }}/${{ github.repository }}/releases/latest/download/latest.json
+        run: |
+          $config = Join-Path $env:RUNNER_TEMP "updater.json"
+          node ../.forgejo/scripts/windows-updater.mjs prepare-external-signing "$config"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          npm run tauri build -- --config "$config" -- --locked
       - uses: actions/upload-artifact@v7
         with:
-          name: savehub-windows-nsis
+          name: ${{ inputs.release && 'windows-unsigned' || 'savehub-windows-nsis' }}
           path: client-desktop/src-tauri/target/release/bundle/nsis/*-setup.exe
           if-no-files-found: error
