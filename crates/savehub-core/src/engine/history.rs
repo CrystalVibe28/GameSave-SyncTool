@@ -12,6 +12,8 @@ struct VersionedGame {
     server_generation: Value,
     #[serde(default)]
     latest_revision: Value,
+    #[serde(default)]
+    rescue_id: Value,
 }
 
 #[derive(Serialize, Deserialize, PartialEq)]
@@ -25,9 +27,14 @@ pub(super) struct Expected {
     marker: Marker,
     config: i64,
     reviewed: bool,
+    rescue_id: Option<String>,
 }
 
 impl VersionedGame {
+    fn rescue_id(&self) -> Option<&str> {
+        self.rescue_id.as_str().filter(|s| Uuid::parse_str(s).is_ok())
+    }
+
     fn marker(&self) -> Marker {
         Marker {
             generation: self.server_generation.as_str().map(str::to_owned),
@@ -73,6 +80,11 @@ impl Engine {
         let _gate = self.running();
         let game = self.game_lock(id);
         let _guard = lock(&game);
+        if !deferred && self.pending_rescue(id)?.is_some() {
+            // 清單已先發現救回時，明確恢復仍須核對當前遊戲，不能由過期的清單解鎖。
+            self.require_stopped(id)?;
+            self.require_active_history(id)?;
+        }
         self.store.set_setting(&format!("deferred:{id}"), if deferred { "true" } else { "false" })
     }
 
@@ -110,6 +122,12 @@ impl Engine {
         let before = self.store.poll_history()?;
         self.api.list_games(false, |view: VersionedGame| {
             let id = &view.game.id;
+            // 遲到的舊清單不可解除結束遊玩後的核對。只在看見不同識別碼時加上保護。
+            if self.pending_rescue(id)?.is_some() || self.playing(id)?.is_some() {
+                let game = self.game_lock(id);
+                let _guard = lock(&game);
+                self.observe_rescue(&view, true)?;
+            }
             if let Some(recorded) = before.get(id) {
                 let previous = serde_json::from_str(recorded)?;
                 let observed = view.marker();
@@ -150,7 +168,12 @@ impl Engine {
 
     pub(super) fn expected(&self, game: &Game) -> Result<Expected> {
         let recorded = self.store.setting(&format!("history:{}", game.id))?.ok_or(Error::HistoryChanged)?;
-        Ok(Expected { marker: serde_json::from_str(&recorded)?, config: game.config_version, reviewed: false })
+        Ok(Expected {
+            marker: serde_json::from_str(&recorded)?,
+            config: game.config_version,
+            reviewed: false,
+            rescue_id: self.known_rescue(&game.id)?,
+        })
     }
 
     // 比對、等待、備份與傳輸都可能耗時。送出請求或替換前再次檢查原本看到的版本。
@@ -167,10 +190,38 @@ impl Engine {
         if view.game.is_archived() {
             return Err(archived_error());
         }
+        if view.rescue_id() != expected.rescue_id.as_deref() {
+            self.store.set_setting(&format!("deferred:{id}"), "true")?;
+            return Err(Error::Invalid("遊戲的救回紀錄已變更，請重新比對".into()));
+        }
         if view.game.config_version != expected.config || (!completing && current != expected.marker) {
             return Err(Error::Invalid("遠端版本或設定已變更，請重新比對".into()));
         }
         Ok(view.game)
+    }
+
+    fn observe_rescue(&self, view: &VersionedGame, from_list: bool) -> Result<()> {
+        let id = &view.game.id;
+        let current = view.rescue_id().unwrap_or("");
+        let active = self.playing(id)?;
+        let pending = self.pending_rescue(id)?;
+        let expected = pending.as_deref().or_else(|| active.as_ref()?.rescue_id.as_deref());
+        if let Some(seen) = expected
+            && (seen != current || current.is_empty())
+        {
+            self.store.set_setting(&format!("deferred:{id}"), "true")?;
+        }
+        if !from_list {
+            let key = format!("rescue:{id}");
+            if self.store.setting(&key)?.as_deref().unwrap_or("") != current {
+                self.store.set_setting(&key, current)?;
+            }
+            // 必須先持久化暫停，再清除待核對紀錄。輪詢回應可能早於遊玩結束。
+            if pending.is_some() && active.is_none() {
+                self.store.set_setting(&format!("play-rescue:{id}"), "")?;
+            }
+        }
+        Ok(())
     }
 
     pub(super) fn checked_game(&self, id: &str) -> Result<Game> {
@@ -179,6 +230,7 @@ impl Engine {
 
     pub(super) fn observe_game(&self, id: &str, preview_play: bool) -> Result<Game> {
         let view = self.versioned_game(id)?;
+        self.observe_rescue(&view, false)?;
         let marker = view.marker();
         let key = format!("history:{id}");
         let row = self.store.game(id)?;
@@ -240,6 +292,7 @@ impl Engine {
         let seen = json!([
             id,
             marker,
+            view.rescue_id(),
             view.game.config_version,
             local_preview_token(id, &bound, &local),
             token(&remote)
@@ -370,7 +423,12 @@ impl Engine {
                 return Err(Error::LocalChanged);
             }
             let marker = view.marker();
-            let expected = Expected { marker: view.marker(), config: view.game.config_version, reviewed: true };
+            let expected = Expected {
+                marker: view.marker(),
+                config: view.game.config_version,
+                reviewed: true,
+                rescue_id: view.rescue_id().map(str::to_owned),
+            };
             // 此處不經過 run。傳輸失敗或取消後，不可讓進度遮住選版或復原入口。
             let reset_progress = |_: &Error| {
                 lock(&self.statuses).remove(id);

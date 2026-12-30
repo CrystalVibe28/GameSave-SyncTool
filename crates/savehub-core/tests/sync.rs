@@ -257,6 +257,7 @@ struct Lossy {
     gets: Arc<AtomicUsize>,
     rollback: Arc<AtomicBool>,
     bad_generation: Arc<AtomicBool>,
+    legacy_rescue: Arc<AtomicBool>,
     rollback_on_snapshot: Arc<AtomicBool>,
     rollback_on_put: Arc<AtomicBool>,
     puts: Arc<AtomicUsize>,
@@ -291,6 +292,7 @@ impl Lossy {
             gets: Arc::default(),
             rollback: Arc::default(),
             bad_generation: Arc::default(),
+            legacy_rescue: Arc::default(),
             rollback_on_snapshot: Arc::default(),
             rollback_on_put: Arc::default(),
             puts: Arc::default(),
@@ -304,6 +306,7 @@ impl Lossy {
         let gets = proxy.gets.clone();
         let rollback = proxy.rollback.clone();
         let bad_generation = proxy.bad_generation.clone();
+        let legacy_rescue = proxy.legacy_rescue.clone();
         let rollback_on_snapshot = proxy.rollback_on_snapshot.clone();
         let rollback_on_put = proxy.rollback_on_put.clone();
         let puts = proxy.puts.clone();
@@ -372,6 +375,14 @@ impl Lossy {
                     puts.fetch_add(1, Ordering::SeqCst);
                     if rollback_on_put.swap(false, Ordering::SeqCst) {
                         rollback.store(true, Ordering::SeqCst);
+                    }
+                }
+                if legacy_rescue.load(Ordering::SeqCst) {
+                    // 舊伺服器不回傳 rescueId。只換鍵名，避免改變內容長度。
+                    for pos in 0..reply.len().saturating_sub(10) {
+                        if &reply[pos..pos + 10] == br#""rescueId""# {
+                            reply[pos + 1] = b'x';
+                        }
                     }
                 }
                 if bad_generation.load(Ordering::SeqCst) {
@@ -3731,4 +3742,104 @@ fn remote_deletion_before_the_next_poll_also_pauses_a_normal_play_end() {
     assert_eq!(one.engine.sync_background(&one.game).unwrap(), Status::Held);
     assert_eq!(two.versions(), 1);
     assert_eq!(one.read("a"), "newest");
+}
+
+#[test]
+fn rescue_during_play_is_detected_even_if_deletion_was_never_observed() {
+    for offline_end in [false, true] {
+        let Some(user) = user() else { return };
+        let (mut one, two) = pair_of(&user, &user);
+        let before = one.latest();
+        let id = one.game.clone();
+        let preview = one.engine.preview_play(&id).unwrap();
+        one.engine.start_play(&id, &preview.token, false).unwrap();
+        one.write("a", "private progress");
+        if offline_end {
+            one.engine = offline(one.dir.path());
+            one.engine.end_play(&id).unwrap();
+        }
+        two.engine.api.delete_game(&id).unwrap();
+        two.engine.api.restore_game(&id).unwrap();
+        one.restart(&user);
+        // 新清單不能把遊玩開始時或離線結束留下的紀錄蓋掉。
+        one.engine.poll_games().unwrap();
+        if !offline_end {
+            one.engine.end_play(&id).unwrap();
+        }
+        assert_eq!(one.engine.sync_background(&id).unwrap(), Status::Held);
+        assert!(one.engine.deferred(&id).unwrap());
+        one.restart(&user);
+        assert_eq!(one.engine.sync(&id).unwrap(), Status::Held);
+        assert_eq!(one.read("a"), "private progress");
+        assert_eq!(one.latest(), before);
+        assert_eq!(one.engine.store.game(&id).unwrap().base_id, Some(before.clone()));
+        let review = one.engine.review_resume(&id, None).unwrap().unwrap();
+        assert!(one.engine.review_resume(&id, Some(&review.token)).unwrap().is_none());
+        assert_eq!(one.sync(), Status::Synced);
+        assert_ne!(one.latest(), before);
+    }
+}
+
+#[test]
+fn legacy_rescue_marker_missing_at_offline_end_keeps_progress_paused() {
+    let Some((mut one, _, proxy, user)) = lossy_pair() else { return };
+    proxy.legacy_rescue.store(true, Ordering::SeqCst);
+    let before = one.latest();
+    let id = one.game.clone();
+    let plan = one.engine.preview_play(&id).unwrap();
+    one.engine.start_play(&id, &plan.token, false).unwrap();
+    one.write("a", "offline");
+    one.engine = offline(one.dir.path());
+    one.engine.end_play(&id).unwrap();
+    assert!(one.engine.deferred(&id).unwrap());
+    one.restart(&user);
+    assert_eq!(one.engine.sync_background(&id).unwrap(), Status::Held);
+    assert_eq!(one.latest(), before);
+    assert_eq!(one.read("a"), "offline");
+}
+
+#[test]
+fn offline_rescue_check_survives_repeated_play_and_explicit_resume_works_once() {
+    for poll in [false, true] {
+        let Some(user) = user() else { return };
+        let (mut one, two) = pair_of(&user, &user);
+        let id = one.game.clone();
+        let before = one.latest();
+        for value in ["offline", "played again"] {
+            one.engine = offline(one.dir.path());
+            let preview = one.engine.preview_play(&id).unwrap();
+            one.engine.start_play(&id, &preview.token, false).unwrap();
+            one.write("a", value);
+            assert!(matches!(one.engine.end_play(&id).unwrap(), Status::Offline { .. }));
+            if value == "offline" {
+                two.engine.api.delete_game(&id).unwrap();
+                two.engine.api.restore_game(&id).unwrap();
+            }
+        }
+        one.restart(&user);
+        if poll {
+            one.engine.poll_games().unwrap();
+            assert!(one.engine.deferred(&id).unwrap());
+        }
+        assert_eq!(one.engine.sync_background(&id).unwrap(), Status::Held);
+        assert!(one.engine.deferred(&id).unwrap());
+        assert_eq!(one.latest(), before);
+        assert_eq!(one.read("a"), "played again");
+        // Windows 使用者已明確選擇「恢復同步」，不應再次被同一次救回攔下。
+        one.engine.set_deferred(&id, false).unwrap();
+        assert_eq!(one.sync(), Status::Synced);
+        assert_ne!(one.latest(), before);
+    }
+}
+
+#[test]
+fn rescue_invalidates_an_earlier_resume_token_even_with_identical_content() {
+    let Some((one, two)) = pair() else { return };
+    let id = &one.game;
+    one.engine.set_deferred(id, true).unwrap();
+    let seen = one.engine.review_resume(id, None).unwrap().unwrap();
+    two.engine.api.delete_game(id).unwrap();
+    two.engine.api.restore_game(id).unwrap();
+    assert!(one.engine.review_resume(id, Some(&seen.token)).unwrap().is_some());
+    assert!(one.engine.deferred(id).unwrap());
 }

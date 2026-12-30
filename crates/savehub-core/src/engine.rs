@@ -691,6 +691,20 @@ impl Engine {
         if let Some(session) = self.playing(game_id)? {
             return Ok(Status::Playing { local_only: session.revision.is_none() });
         }
+        // 在線上核對遊玩期間有無救回，必須早於第一次重送或任何寫入。
+        if self.pending_rescue(game_id)?.is_some() && !self.deferred(game_id)? {
+            match self.checked_game(game_id) {
+                Ok(_) => {}
+                Err(e) if e.code() == "game_not_found" => {
+                    self.store.set_setting(&format!("deferred:{game_id}"), "true")?;
+                }
+                Err(Error::Network(_)) => return Ok(Status::Offline {
+                    pending: self.has_local_changes(game_id).unwrap_or(true),
+                }),
+                Err(Error::HistoryChanged) => return Ok(Status::HistoryChanged),
+                Err(e) => return Err(e),
+            }
+        }
         let deferred = self.deferred(game_id)?;
         let fixed = self.fixed(game_id)?;
         if deferred && !fixed && matches!(mode, RunMode::Sync | RunMode::Repair | RunMode::Recover)

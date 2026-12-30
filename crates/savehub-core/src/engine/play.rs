@@ -10,6 +10,8 @@ pub struct PlaySession {
     pub source_id: Option<String>,
     pub revision: Option<i64>,
     pub started_at: Timestamp,
+    #[serde(default)]
+    pub(super) rescue_id: Option<String>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -43,6 +45,14 @@ impl Engine {
     pub fn playing(&self, game_id: &str) -> Result<Option<PlaySession>> {
         let raw = self.store.setting(&format!("play:{game_id}"))?;
         Ok(serde_json::from_str(raw.as_deref().unwrap_or("null"))?)
+    }
+
+    pub(super) fn pending_rescue(&self, id: &str) -> Result<Option<String>> {
+        Ok(self.store.setting(&format!("play-rescue:{id}"))?.filter(|s| !s.is_empty()))
+    }
+
+    pub(super) fn known_rescue(&self, id: &str) -> Result<Option<String>> {
+        Ok(self.store.setting(&format!("rescue:{id}"))?.filter(|s| !s.is_empty()))
     }
 
     fn save_play(&self, game_id: &str, session: Option<&PlaySession>) -> Result<()> {
@@ -149,6 +159,7 @@ impl Engine {
             row.base_id,
             latest_id,
             version,
+            self.known_rescue(id)?,
             offline,
             revision,
             occupant.as_ref().map(|o| &o.session_id)
@@ -182,6 +193,7 @@ impl Engine {
             base_id: plan.base_id,
             revision: None,
             started_at: Timestamp::now(),
+            rescue_id: self.known_rescue(id)?,
         };
         // 發出請求前先落盤。回應遺失或程序中斷時一律維持保護。
         self.save_play(id, Some(&active))?;
@@ -288,9 +300,15 @@ impl Engine {
             } else {
                 self.observe_game(id, true).is_err_and(|e| e.code() == "game_not_found")
             };
-            if local_only {
+            if local_only || session.rescue_id.is_none() {
+                // 舊版紀錄或舊伺服器無法證明遊玩期間沒有刪除又救回。
                 // 先持久化暫停，再結束本機保護。即使此時當機，救回後仍需使用者選版。
                 self.store.set_setting(&format!("deferred:{id}"), "true")?;
+            } else if let Some(expected) = session.rescue_id
+                && self.pending_rescue(id)?.is_none()
+            {
+                // 離線結束後可能重啟或再玩一次。保留最早尚未核對的識別碼。
+                self.store.set_setting(&format!("play-rescue:{id}"), &expected)?;
             }
             self.save_play(id, None)?;
             lock(&self.statuses).remove(id);
