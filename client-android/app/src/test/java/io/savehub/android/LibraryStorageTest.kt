@@ -328,6 +328,60 @@ class LibraryStorageTest {
   }
 
   @Test
+  fun missingSnapshotOnRestoredNasKeepsUnconfirmedRequestsAcrossRestart() {
+    val original = "55555555-5555-4555-8555-555555555555"
+    var generation = original
+    var writes = 0
+    val server = object : Api(SessionStore(app)) {
+      override fun json(method: String, path: String, body: JSONObject?): JSONObject {
+        if (path.startsWith("/games/")) return JSONObject().put("id", path.substringAfterLast('/'))
+          .put("name", "Fake RPG").put("latest", JSONObject().put("id", "v1"))
+          .put("serverGeneration", generation).put("latestRevision", 1)
+        writes++
+        generation = "11111111-1111-4111-8111-111111111111"
+        throw ApiError(404, "snapshot_not_found", "找不到版本")
+      }
+    }
+    val complete = UploadState("g1", base = "v1", pendingSnapshot = "pending")
+    val publish = UploadState("g2", base = "v1", pendingPublishSource = "v0", pendingPublishExpected = "v1")
+    val source = Version("v0", "desktop", "2026-01-01T00:00:00Z", null, 1)
+    val selected = game.copy(id = "g2", latestId = "v1")
+    withLibrary(server) {
+      it.dao.saveUpload(complete)
+      assertThrows(ApiError::class.java) { it.reconcilePendingUpload("g1") }
+      generation = original
+      it.dao.saveUpload(publish)
+      assertThrows(ApiError::class.java) { it.publish(selected, source) }
+    }
+    generation = original
+    withLibrary(server) {
+      it.reconcilePendingUpload("g1")
+      assertThrows(IllegalStateException::class.java) { it.publish(selected, source) }
+      assertEquals(2, writes)
+      for (state in listOf(complete, publish)) {
+        assertEquals(state, it.dao.upload(state.gameId))
+        assertNotNull(it.historyWarning(state.gameId))
+        assertTrue(File(it.gameDirectory(state.gameId), "archived-requests").listFiles().orEmpty().isNotEmpty())
+      }
+    }
+  }
+
+  @Test
+  fun rejectedEmptyTargetPublishKeepsBaseWithoutPendingReplay() {
+    val server = ArchivedServer { throw ApiError(409, "empty_target_identity_unknown", "無法確認空目標身分") }
+    val source = Version("v0", "desktop", "2026-01-01T00:00:00Z", null, 0)
+    withLibrary(server) {
+      val current = it.setArchived("g1", false)
+      val state = UploadState("g1", base = "v1")
+      it.dao.saveUpload(state)
+      val error = assertThrows(ApiError::class.java) { it.publish(current, source) }
+      assertEquals("empty_target_identity_unknown", error.code)
+      assertEquals("無法確認空目標身分", error.message)
+      assertEquals(state, it.dao.upload("g1"))
+    }
+  }
+
+  @Test
   fun freshArchiveStopsReplayAndPublishEvenWithAnActiveCachedGame() {
     val writes = mutableListOf<String>()
     val server = object : Api(SessionStore(app)) {

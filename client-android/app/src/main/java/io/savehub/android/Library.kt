@@ -324,7 +324,8 @@ class Library(context: Context, val account: Account, private val api: Api) {
     }
   }
 
-  // 404 時先確認遊戲仍在且未刪除，才可把 pending 當成已失效。軟刪除期間必須保留原請求。
+  // 404 時先確認遊戲仍在、未封存且仍是同一個 NAS 世代，才可把 pending 當成已失效。
+  // 還原過的 NAS 也會回報找不到版本，此時原請求與基準都要保留。
   private fun confirmLiveGameOrKeepPending(gameId: String, error: ApiError) {
     if (error.status != 404) return
     val game = try {
@@ -333,7 +334,7 @@ class Library(context: Context, val account: Account, private val api: Api) {
       if (lookup.status == 404) throw error
       throw lookup
     }
-    if (!liveGameAllowsClearingPending(game, gameId)) throw error
+    if (!liveGameAllowsClearingPending(game, gameId) || !checkHistory(gameId, game, api) || game.archived()) throw error
   }
 
   // state 必須已記下 body 的摘要。伺服器會先依 operationId 回傳原結果，因此首次送出與重送走同一流程。
