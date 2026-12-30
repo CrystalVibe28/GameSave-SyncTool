@@ -56,6 +56,11 @@ class MainActivity : ComponentActivity() {
     model.onForeground(true)
   }
 
+  override fun onResume() {
+    super.onResume()
+    model.refreshUpdatePermission()
+  }
+
   override fun onStop() {
     model.onForeground(false)
     super.onStop()
@@ -284,6 +289,7 @@ private fun Login(model: SaveHubModel) {
       ) { Text("登入") }
       DiagnosticsExport(model)
     }
+    Panel { AppUpdatePanel(model, installBlocked = model.screen.busy != null) }
   }
 }
 
@@ -339,6 +345,7 @@ private fun Games(model: SaveHubModel, state: Screen, pickRoot: () -> Unit) {
     item { Panel { OfflineBackupEntry(model) } }
     item { Panel { BackgroundSyncSettings(model.background, model::setBackground) } }
     item { Panel { DiagnosticsExport(model) } }
+    item { Panel { AppUpdatePanel(model, installBlocked = state.busy != null || state.pending != null) } }
     item {
       Row(verticalAlignment = Alignment.CenterVertically) {
         Heading("我的遊戲 · ${games.size}")
