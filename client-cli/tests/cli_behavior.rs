@@ -1132,3 +1132,41 @@ fn resume_token_does_not_authorize_a_swap_or_override_a_nas_rollback() {
     assert_eq!(store.setting(&format!("deferred:{game}")).unwrap().as_deref(), Some("true"));
     assert_eq!(one.read("a").as_deref(), Some("1"));
 }
+
+#[test]
+fn deferred_recovery_can_keep_changes_without_resuming_sync() {
+    let Some((one, _two, game)) = two_devices() else { return };
+    let game = game.as_str();
+    let before = one.latest(game);
+    set_setting(&one, &format!("deferred:{game}"), "true");
+    crash_during_swap(&one, game);
+    one.write("a", "new progress");
+    let (code, out) = one.json(&["sync", game, "--yes", "--game-closed"]);
+    assert_eq!((code, &out["results"][0]["status"]["state"]), (ACTION, &"interrupted".into()), "{out}");
+    let (code, out) = one.json(&["sync", game, "--interrupted", "keep", "--yes", "--game-closed"]);
+    assert_eq!(code, 0, "{out}");
+    let store = savehub_core::store::Store::open(&one.path("data").join("client.db")).unwrap();
+    assert!(store.game(game).unwrap().journal.is_none());
+    assert_eq!(store.setting(&format!("deferred:{game}")).unwrap().as_deref(), Some("true"));
+    assert_eq!(one.read("a").as_deref(), Some("new progress"));
+    assert_eq!(one.latest(game), before);
+}
+
+#[test]
+fn deferred_recovery_can_restore_without_resuming_sync() {
+    let Some((one, _two, game)) = two_devices() else { return };
+    let game = game.as_str();
+    let before = one.latest(game);
+    set_setting(&one, &format!("deferred:{game}"), "true");
+    crash_during_swap(&one, game);
+    one.write("a", "after crash");
+    let _ = one.json(&["sync", game, "--yes", "--game-closed"]);
+    let (code, out) = one.json(&["sync", game, "--interrupted", "restore", "--yes", "--game-closed"]);
+    assert_eq!(code, 0, "{out}");
+    assert_eq!(one.read("a").as_deref(), Some("1"));
+    assert_eq!(one.latest(game), before);
+    let store = savehub_core::store::Store::open(&one.path("data").join("client.db")).unwrap();
+    assert!(store.game(game).unwrap().journal.is_none());
+    assert_eq!(store.setting(&format!("deferred:{game}")).unwrap().as_deref(), Some("true"));
+    assert!(!store.backups(game).unwrap().is_empty());
+}

@@ -493,6 +493,7 @@ enum RunMode {
     Repair,
     Choose,
     Resolve,
+    Recover,
 }
 
 impl Engine {
@@ -691,7 +692,19 @@ impl Engine {
             return Ok(Status::Playing { local_only: session.revision.is_none() });
         }
         let deferred = self.deferred(game_id)?;
-        if self.fixed(game_id)? || (deferred && matches!(mode, RunMode::Sync | RunMode::Repair)) {
+        let fixed = self.fixed(game_id)?;
+        if deferred && !fixed && matches!(mode, RunMode::Sync | RunMode::Repair | RunMode::Recover)
+            && let Some(interrupted) = self.interrupted(game_id)?
+        {
+            if mode != RunMode::Recover {
+                return Ok(interrupted);
+            }
+            // 只處理中斷的換檔。保留暫停，不重送舊請求或啟動後續同步。
+            action()?;
+            self.set_status(game_id, Status::Held);
+            return Ok(Status::Held);
+        }
+        if fixed || (deferred && matches!(mode, RunMode::Sync | RunMode::Repair | RunMode::Recover)) {
             self.backup_progress(game_id)?;
             return Ok(Status::Held);
         }
@@ -762,6 +775,7 @@ impl Engine {
                 Err(Error::Network("上次上傳的結果還沒確認，這項操作沒有執行".into()))
             }
             Status::RecoveryRequired if !ran => Err(Error::Invalid("請先關閉遊戲並確認復原".into())),
+            Status::Interrupted { .. } if !ran => Err(Error::Invalid("請先處理中斷後的存檔".into())),
             Status::HistoryChanged if !ran => Err(Error::HistoryChanged),
             Status::Held if !ran && self.deferred(game_id)? => Err(Error::Invalid("已選擇稍後決定，請重新比對選版或恢復同步".into())),
             Status::Held if !ran => Err(Error::Invalid("請先解除固定本機版本".into())),
@@ -935,7 +949,7 @@ impl Engine {
 
     /// 使用者確認以中斷後的目前內容繼續同步。要改用其他內容時使用 `restore`。
     pub fn keep_interrupted(&self, game_id: &str, seen: &str) -> Result<Status> {
-        self.act(game_id, || {
+        self.act_with_mode(game_id, RunMode::Recover, || {
             self.confirmed(game_id, seen, None)?;
             self.store.set_journal(game_id, None)
         })
@@ -1977,7 +1991,7 @@ impl Engine {
 
     /// 只還原到本機，不改動 base。封存的遊戲也可以還原，解封後仍等待使用者決定是否上傳。
     pub fn restore(&self, game_id: &str, source: &Source, seen: &str) -> Result<Status> {
-        self.act(game_id, || {
+        self.act_with_mode(game_id, RunMode::Recover, || {
             let (files, backup) = self.source_files(game_id, source)?;
             let (bound, mut local) = self.confirmed(game_id, seen, Some((source, &files)))?;
             let changes: Vec<_> = bound
