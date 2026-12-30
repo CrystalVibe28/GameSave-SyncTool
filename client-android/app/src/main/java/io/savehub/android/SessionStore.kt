@@ -12,7 +12,8 @@ import javax.crypto.KeyGenerator
 import javax.crypto.SecretKey
 import javax.crypto.spec.GCMParameterSpec
 
-class SessionStore(context: Context) {
+// open 只供測試替換 Android Keystore。
+open class SessionStore(context: Context) {
   private val prefs = context.getSharedPreferences("installation", Context.MODE_PRIVATE)
   private val alias = "savehub-session"
 
@@ -33,7 +34,7 @@ class SessionStore(context: Context) {
   }
 
   // 伺服器網址也要驗證，避免把 refresh token 送往遭竄改的位址。
-  fun save(session: JSONObject) {
+  open fun save(session: JSONObject) {
     val cipher = Cipher.getInstance("AES/GCM/NoPadding")
     cipher.init(Cipher.ENCRYPT_MODE, key())
     val payload = cipher.iv + cipher.doFinal(session.toString().toByteArray())
@@ -42,7 +43,7 @@ class SessionStore(context: Context) {
     }
   }
 
-  fun load(): JSONObject? {
+  open fun load(): JSONObject? {
     val encoded = prefs.getString("session", null) ?: return null
     val payload = Base64.decode(encoded, Base64.NO_WRAP)
     val cipher = Cipher.getInstance("AES/GCM/NoPadding")

@@ -254,17 +254,24 @@ open class Upload(private val library: Library, private val api: Api, private va
     }
     val limit = created.getLong("maxUploadBytes").coerceAtMost(2L * 1024 * 1024)
     check(limit > 0)
+    // 按 hash 上傳時伺服器看不到遊戲 ID，每段送出前和完成前都必須重查。
+    fun recheck() {
+      val data = api.json("GET", "/games/${game.id}")
+      library.checkHistory(game.id, data, api)
+      val fresh = parseGame(data)
+      fresh.requireActive()
+      check(library.historyWarning(game.id) == review.historyWarning && fresh.configVersion == game.configVersion) {
+        "NAS 或同步設定已變更，已停止上傳"
+      }
+    }
     api.transfer.value?.begin(missing.sumOf { it.size })
     for (entry in missing) {
       withStableUpload(library.gameDirectory(game.id), entry, api.transfer.value, documents::open) { copy ->
-        transfer(entry, limit, copy)
+        transfer(entry, limit, copy, ::recheck)
       }
     }
     check(scan(game).targets == current.targets) { "上傳期間存檔已變更，請重新掃描" }
-    val fresh = api.json("GET", "/games/${game.id}")
-    library.checkHistory(game.id, fresh, api)
-    check(library.historyWarning(game.id) == review.historyWarning && !fresh.archived() &&
-      fresh.getInt("configVersion") == game.configVersion) { "NAS 或同步設定已變更，已停止完成上傳" }
+    recheck()
     // 取消時保留已建立版本的續傳資訊，不可讓下次比對代為送出 complete。
     api.transfer.value?.check()
     val ready = prepared.copy(pendingSnapshot = created.getString("snapshotId"))
@@ -286,7 +293,7 @@ open class Upload(private val library: Library, private val api: Api, private va
     dao.saveUpload(state.settled(linkingIds = state.linkingIds))
   }
 
-  private fun transfer(entry: Entry, limit: Long, copy: java.io.File) {
+  private fun transfer(entry: Entry, limit: Long, copy: java.io.File, beforePut: () -> Unit) {
     var conflicts = 0
     var progressed = false
     while (true) {
@@ -305,7 +312,7 @@ open class Upload(private val library: Library, private val api: Api, private va
           do {
             val chunk = ByteArray(minOf(limit, entry.size - offset).toInt())
             stream.readFully(chunk)
-            if (api.putBlob(entry.hash, chunk, offset, entry.size)) return
+            if (api.putBlob(entry.hash, chunk, offset, entry.size, beforePut)) return
             offset += chunk.size
             progressed = true
             conflicts = uploadConflictRetriesAfterProgress(conflicts, true)

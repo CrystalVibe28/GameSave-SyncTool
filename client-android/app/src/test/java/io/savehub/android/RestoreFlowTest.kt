@@ -69,7 +69,10 @@ class RestoreFlowTest {
       return 0L
     }
 
-    override fun putBlob(hash: String, chunk: ByteArray, start: Long, size: Long): Boolean {
+    override fun putBlob(
+      hash: String, chunk: ByteArray, start: Long, size: Long, beforeSend: () -> Unit
+    ): Boolean {
+      beforeSend()
       puts++
       onPut()
       return start + chunk.size == size
@@ -88,6 +91,8 @@ class RestoreFlowTest {
           .put("bindings", JSONArray().put(
             JSONObject().put("deviceId", "d1").put("localPathHint", "SAF/saves").put("linked", true)))
       ))
+      "/games/g/snapshots" -> JSONObject().put("snapshotId", "pending").put("status", "pending")
+        .put("missingBlobHashes", JSONArray().put("1111".sha256())).put("maxUploadBytes", 2)
       "/games/g/latest", "/snapshots/v2" -> snapshot()
       "/sync-targets/t/binding" -> JSONObject()
       else -> error("未預期的請求 $method $path")
@@ -314,6 +319,40 @@ class RestoreFlowTest {
     downloaded("2222")
     restore.prefetch(restore.preview(game(), Source.LATEST, stageOnly = true))
     assertEquals("mine", unknown.readText())
+  }
+
+  private fun submitLocal() {
+    val upload = object : Upload(library, api, documents) {
+      override fun pause(millis: Long) = Unit
+    }
+    upload.submit(upload.review(upload.scan(game())))
+  }
+
+  @Test
+  fun regularUploadRechecksGenerationAfterOffsetAndBeforeFirstChunk() = background {
+    onOffset = { generation = "33333333-3333-4333-8333-333333333333" }
+    assertThrows(IllegalStateException::class.java) { submitLocal() }
+    assertTrue(library.historyWarning("g") != null)
+    assertEquals(0, puts)
+    assertUntouched("1111")
+  }
+
+  @Test
+  fun regularUploadStopsBeforeSendingAnotherChunkAfterRollback() = background {
+    onPut = { generation = "33333333-3333-4333-8333-333333333333" }
+    assertThrows(IllegalStateException::class.java) { submitLocal() }
+    assertTrue(library.historyWarning("g") != null)
+    assertEquals(1, puts)
+    assertUntouched("1111")
+  }
+
+  @Test
+  fun regularUploadStopsBeforeSendingAnotherChunkAfterArchive() = background {
+    onPut = { archived = true }
+    val error = assertThrows(ApiError::class.java) { submitLocal() }
+    assertEquals("game_archived", error.code)
+    assertEquals(1, puts)
+    assertUntouched("1111")
   }
 
   @Test

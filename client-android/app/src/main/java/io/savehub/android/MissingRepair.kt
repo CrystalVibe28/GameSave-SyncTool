@@ -111,8 +111,7 @@ class MissingRepair(private val library: Library, private val api: Api, private 
       do {
         val chunk = ByteArray(minOf(limit, entry.size - offset).toInt())
         stream.readFully(chunk)
-        beforePut()
-        if (api.putBlob(entry.hash, chunk, offset, entry.size)) return
+        if (api.putBlob(entry.hash, chunk, offset, entry.size, beforePut)) return
         offset += chunk.size
       } while (offset < entry.size)
     }
