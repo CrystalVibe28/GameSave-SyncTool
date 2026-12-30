@@ -3677,3 +3677,58 @@ fn transfer_cancel_stops_before_completion_or_swap_and_does_not_pause_the_next_r
     assert_eq!(apply().unwrap(), Status::Synced);
     assert_eq!(one.read("a"), "another device");
 }
+
+#[test]
+fn reviewed_cancellation_keeps_deferred_and_releases_history_progress() {
+    use savehub_core::engine::SyncPhase;
+    let Some(user) = user() else { return };
+    let (one, two) = pair_of(&user, &user);
+    let engine = Arc::new_cyclic(|weak: &std::sync::Weak<Engine>| {
+        let weak = weak.clone();
+        let id = one.game.clone();
+        let changed = move || {
+            let engine = weak.upgrade().unwrap();
+            if let Some(Status::Syncing { phase: SyncPhase::Upload | SyncPhase::Download, .. }) = engine.status(&id)
+                && let Some(transfer) = engine.transfer_id(&id)
+            {
+                assert!(engine.cancel_transfer(&id, &transfer));
+            }
+        };
+        Engine::new(Store::open(&one.dir.path().join("client.db")).unwrap(),
+            Api::new(String::new(), Box::<Memory>::default()), Box::new(changed)).with_wait(|_| {})
+    });
+    engine.login(&user.0, &user.1, PASSWORD, "one").unwrap();
+    let id = &one.game;
+    one.write("a", "new-local");
+    let latest = two.latest();
+    engine.set_deferred(id, true).unwrap();
+    let preview = engine.preview(id, &Source::Snapshot { id: latest.clone() }).unwrap();
+    assert!(matches!(engine.choose(id, &["save".into()], false, &latest, &preview.token), Err(Error::Cancelled)));
+    assert!(engine.deferred(id).unwrap());
+    assert_eq!(engine.sync_background(id).unwrap(), Status::Held);
+    assert_eq!(two.latest(), latest);
+    engine.store.set_setting(&format!("review-history:{id}"), "true").unwrap();
+    for remote in [true, false] {
+        let preview = engine.preview_history(id).unwrap();
+        assert!(matches!(engine.choose_history(id, &preview.token, remote), Err(Error::Cancelled)));
+        assert_eq!(engine.status(id), Some(Status::HistoryChanged));
+        assert!(engine.deferred(id).unwrap());
+        assert_eq!(one.read("a"), "new-local");
+        assert_eq!(two.latest(), latest);
+    }
+}
+
+#[test]
+fn remote_deletion_before_the_next_poll_also_pauses_a_normal_play_end() {
+    let Some((one, two)) = pair() else { return };
+    let plan = one.engine.preview_play(&one.game).unwrap();
+    one.engine.start_play(&one.game, &plan.token, false).unwrap();
+    one.write("a", "newest");
+    two.engine.api.delete_game(&two.game).unwrap();
+    assert_eq!(one.engine.end_play(&one.game).unwrap(), Status::Held);
+    assert!(one.engine.deferred(&one.game).unwrap());
+    two.engine.api.restore_game(&two.game).unwrap();
+    assert_eq!(one.engine.sync_background(&one.game).unwrap(), Status::Held);
+    assert_eq!(two.versions(), 1);
+    assert_eq!(one.read("a"), "newest");
+}
