@@ -715,10 +715,12 @@ impl Engine {
                     self.set_status(game_id, Status::Held);
                     return Ok(Status::Held);
                 }
-                if deferred && mode == RunMode::Choose {
+                // 選本機版時到這裡才開始上傳。傳輸尚可取消或程式中斷時保留原暫停。
+                let result = self.sync_locked(game_id, confirm_empty, force_repair);
+                if deferred && mode == RunMode::Choose && !matches!(result, Err(Error::Cancelled)) {
                     self.store.set_setting(&format!("deferred:{game_id}"), "false")?;
                 }
-                self.sync_locked(game_id, confirm_empty, force_repair)
+                result
             }
         };
         if matches!(result, Err(Error::Cancelled)) {
