@@ -84,7 +84,7 @@ dc exec postgres psql -U savehub -d savehub -c 'SELECT username, quota_bytes, cr
 
 ## 升級與 migration
 
-照[升級步驟](../plan/05-production/deployment.md#升級步驟)進行：**備份 → 把現用 image 另存為 rollback tag → 切換版本 → build → `dc up -d` → 檢查**。
+照[升級步驟](../plan/05-production/deployment.md#升級步驟)進行：**備份 → 把現用 image 另存為 rollback tag → 切換版本 → build → `dc up -d` → 檢查**。從 v0.0.3 及更早版本升級時，`dc up -d` 之前要先做一次該步驟中的 `caddy_data` 擁有者調整。
 
 migration 不需要手動執行，API 啟動時會先套用再開始服務。需要知道的是：
 
@@ -367,6 +367,7 @@ curl -sS https://<網域>/api/v1/health/ready
 | API 反覆重啟，log 有 `migration <檔名>: …` | 該次升級已整批回滾，資料庫沒有改變。保留 log，換回升級前的 image |
 | API 反覆重啟，log 有 `無法連線資料庫` | 檢查 `dc ps` 的 postgres。若剛改過 `POSTGRES_PASSWORD`：改 `.env` 不會改變既有資料庫的密碼 |
 | API 反覆重啟，log 有 `必須是…` 或 `必須為…` | `deploy/.env` 的值格式錯誤，訊息會指出變數名稱。管理指令也會因此失敗 |
+| 升級後 Caddy 反覆重啟或 HTTPS 失效，log 有 `/data/caddy/…: permission denied` | 舊憑證仍屬於 root。執行[升級步驟](../plan/05-production/deployment.md#升級步驟)第 4 步的 `chown` 後再 `dc up -d` |
 | 首次啟動出現 `無法初始化 blob 目錄` | blob 目錄不存在或 `PUID:PGID` 無法寫入 |
 | `ready` 的 `storage` 為 `error`，API 回 503 `storage_unavailable` | 目錄未掛載、掛錯位置或沒有權限。`blob directory is not the expected storage` 表示標記檔不符。不要自行建立或修改 `.savehub-storage` |
 | 升級 PostgreSQL 後資料全部不見 | 新版建立了空資料庫，舊資料仍在原 volume。停止服務，不要刪任何 volume，照 PG 大版本升級步驟處理 |

@@ -1,4 +1,6 @@
 {
+	# 設定一律來自本檔；非 root 也無法寫入映像內的 /config
+	persist_config off
 	servers {
 		trusted_proxies static {$TRUSTED_PROXIES:127.0.0.1/32}
 		# 從右往左找第一個不可信 IP（需 Caddy >= 2.8），避免 client 在 XFF 左側塞假 IP 繞過登入限流
