@@ -29,6 +29,8 @@ Volumes 與掛載：
 | PostgreSQL 資料 | `/var/lib/postgresql` | 具名 volume 邏輯名 `postgres_data`（實際名稱 `<專案名>_postgres_data`） | `POSTGRES_VOLUME` 填入時直接指定實際 volume 完整名稱（不加專案前綴）；留空維持預設 |
 | Caddy 憑證與狀態 | `/data`（容器） | 具名 volume `caddy_data` | 不建議手動變更 |
 
+所有容器的主程序都以非 root 執行：`caddy` 為 `1000:1000`、`savehub-api` 為 `PUID:PGID`、`postgres` 為映像內的 `postgres` 使用者、`cloudflared` 為映像預設的 `65532`。`deploy/Caddyfile` 因此須讓其他使用者可讀（`chmod 644 deploy/Caddyfile`）。既有部署第一次升級到此設定時，要先[調整 `caddy_data` 的擁有者](#升級步驟)。
+
 PostgreSQL 18 起資料目錄位於 `/var/lib/postgresql/18/docker`（`<major>/docker` 子目錄），所以 volume **必須掛在 `/var/lib/postgresql`**，不要改掛 `/var/lib/postgresql/data`。
 
 ### 環境變數（`deploy/.env`）
@@ -46,7 +48,7 @@ cp deploy/.env.example deploy/.env
 | --- | --- |
 | `POSTGRES_PASSWORD` | `savehub` 資料庫角色密碼，建議 `openssl rand -hex 32` 產生。**只在 postgres volume 首次初始化時寫入角色**；之後只改 `.env` 不會改變既有資料庫裡的密碼 |
 | `BLOB_HOST_DIR` | blob 的 NAS 絕對路徑（建議專用子目錄）；留空使用具名 volume |
-| `PUID` / `PGID` | API 容器執行身分（預設 `1000:1000`），須能讀寫 blob 目錄 |
+| `PUID` / `PGID` | API 容器執行身分（預設 `1000:1000`），須能讀寫 blob 目錄；不要設為 `0`（root） |
 | `ALLOW_REGISTRATION` | HTTP 註冊開關，預設 `false` |
 | `CADDY_SITE_ADDRESS` | 對外網域（自動 ACME 憑證）、`:80`（Tunnel 或前置 HTTP 代理）或 `http://localhost` |
 | `HTTP_PORT` / `HTTPS_PORT` | Caddy 對主機發布的埠，預設 `80` / `443`；也可設成 `127.0.0.1:8080` 這類值只綁本機 |
@@ -109,7 +111,9 @@ docker run --rm -v deploy_blob_data:/data alpine chown -R 1000:1000 /data
 
 ### PostgreSQL volume
 
-`postgres` 容器不要設定 `user:` 覆寫：官方 entrypoint 會以 root 啟動並自行 `chown` 後降權到容器內 `postgres`（alpine 為 uid 70）。`POSTGRES_VOLUME` 用於讓 PG 大版本升級或還原演練切換到全新的具名 volume，避免動到舊 volume。
+`postgres` 容器以 `user: postgres` 直接用非 root 身分啟動（alpine 為 uid 70，Debian 版為 999），不再由 entrypoint 以 root 自動 `chown`。由先前版本建立的 volume 擁有者已經正確，不需處理；但同一個 volume 不可在 alpine 與 Debian 版映像之間互換。請使用具名 volume，不要自行改成 root 擁有的主機目錄。
+
+`POSTGRES_VOLUME` 用於讓 PG 大版本升級或還原演練切換到全新的具名 volume，避免動到舊 volume。
 
 Compose 內 `postgres_data` 的實際 volume 名稱是透過 `name:` 插值設定的（預設 `${COMPOSE_PROJECT_NAME}` 對應的專案名 + `_postgres_data`）。升級 Compose、首次使用此設定、或搭配 `-p` 自訂專案名時，請先執行：
 
@@ -474,6 +478,13 @@ Compose 的 `savehub-api` 同時設有 `build` 與 `image: ${SAVEHUB_API_IMAGE:-
 3. 切換 repo 到目標版本（tag 或 commit），並在 `deploy/.env` 把 `SAVEHUB_API_IMAGE` 設為明確的新版本 tag（例如 `savehub-api:2026.12.27`），方便日後辨識與回退。
 4. 建置並更新：
 
+   **從 Caddy 仍以 root 執行的版本（v0.0.3 及更早）升級時**，`up -d` 之前先執行一次下面的指令，把既有憑證的擁有者改成 `1000:1000`。略過的話 Caddy 讀不到舊憑證，會反覆重啟或無法提供 HTTPS。全新安裝不需要；回退到舊版也不必改回來。
+
+   ```bash
+   docker compose -f deploy/compose.yaml stop caddy
+   docker compose -f deploy/compose.yaml run --rm --no-deps --user root caddy chown -R 1000:1000 /data
+   ```
+
    ```bash
    docker compose -f deploy/compose.yaml build savehub-api
    docker compose -f deploy/compose.yaml up -d            # Tunnel 環境加 --profile tunnel，或設 COMPOSE_PROFILES=tunnel
@@ -606,11 +617,12 @@ PG 大版本（例如 18 → 19）**不能用改 `POSTGRES_IMAGE` tag 後直接�
    #    MIGDIR 是步驟 3 建立的遷移目錄；若已重新登入，先重新設定這個變數
    docker compose -f deploy/compose.yaml cp "$MIGDIR/pg18.dump" postgres:/tmp/pg-restore.dump
 
+   #    cp 保留主機檔案的擁有者與權限，容器的 postgres 使用者可能讀不到，所以這兩步用 -u root
    # 2) 還原；--single-transaction 會自動啟用 --exit-on-error，任何錯誤都整批 rollback
-   docker compose -f deploy/compose.yaml exec postgres pg_restore -U savehub -d savehub --single-transaction --no-owner --no-privileges /tmp/pg-restore.dump
+   docker compose -f deploy/compose.yaml exec -u root postgres pg_restore -U savehub -d savehub --single-transaction --no-owner --no-privileges /tmp/pg-restore.dump
 
    # 3) 清理容器內暫存檔
-   docker compose -f deploy/compose.yaml exec postgres rm -f /tmp/pg-restore.dump
+   docker compose -f deploy/compose.yaml exec -u root postgres rm -f /tmp/pg-restore.dump
    ```
 
    - 使用 `--single-transaction` 的前提就是目標 DB 必須是**剛建好、空的** `savehub` DB（第 4 步新 volume 已保證這點）。不要對已經有表格的 DB 重複跑，也不要為了省事自行加上 `--clean` 或平行 `-j`（與 single-transaction／乾淨還原目的相衝或不必要）。
@@ -727,17 +739,17 @@ BK=/volume1/savehub-backups/20261227-030015
 
 5. **使用 `pg_restore` 還原 dump**
 
-   分三步依序執行，**前一步成功（exit code 0）才繼續下一步**。因為 `savehub.dump` 是 root `0600` 檔案，第 1 步 `docker compose cp` 由本機 CLI 讀取主機檔案，必須加 `sudo`（第 2、3 步只在容器內操作已複製進去的檔案，不需加 `sudo`）：
+   分三步依序執行，**前一步成功（exit code 0）才繼續下一步**。因為 `savehub.dump` 是 root `0600` 檔案，第 1 步 `docker compose cp` 由本機 CLI 讀取主機檔案，必須加 `sudo`（第 2、3 步只在容器內操作已複製進去的檔案，主機端不需加 `sudo`；但檔案在容器內仍是 root `0600`，所以要加 `-u root`）：
 
    ```bash
    # 1) 以 root 讀取主機 dump 並複製進容器（避免用 stdin pipe 造成 custom format 讀取或終端 TTY 問題）
    sudo docker compose -f deploy/compose.yaml cp "$BK/savehub.dump" postgres:/tmp/savehub.restore.dump
 
    # 2) 單一交易還原到空的 savehub DB（--single-transaction 隱含 --exit-on-error，失敗整批回滾）
-   docker compose -f deploy/compose.yaml exec postgres pg_restore -U savehub -d savehub --single-transaction --no-owner --no-privileges /tmp/savehub.restore.dump
+   docker compose -f deploy/compose.yaml exec -u root postgres pg_restore -U savehub -d savehub --single-transaction --no-owner --no-privileges /tmp/savehub.restore.dump
 
    # 3) 移除容器內暫存檔
-   docker compose -f deploy/compose.yaml exec postgres rm -f /tmp/savehub.restore.dump
+   docker compose -f deploy/compose.yaml exec -u root postgres rm -f /tmp/savehub.restore.dump
    ```
 
    注意：

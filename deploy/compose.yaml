@@ -11,6 +11,8 @@ services:
     <<: *common
     # Caddyfile 的 read_body_idle／write_idle 需 2.11.5 以上；固定完整版本，避免沿用本機舊的 2-alpine 快取而無法啟動
     image: caddy:2.11.9-alpine
+    # 既有 caddy_data 若由 root 版建立，升級前須先 chown（見 plan/05-production/deployment.md）
+    user: "1000:1000"
     environment:
       CADDY_SITE_ADDRESS: ${CADDY_SITE_ADDRESS:-http://localhost}
       TRUSTED_PROXIES: ${TRUSTED_PROXIES:-127.0.0.1/32}
@@ -72,6 +74,8 @@ services:
   postgres:
     <<: *common
     image: ${POSTGRES_IMAGE:-postgres:18-alpine}
+    # 用名稱而非數字：alpine 為 uid 70，Debian 版為 999
+    user: postgres
     environment:
       POSTGRES_DB: savehub
       POSTGRES_USER: savehub
